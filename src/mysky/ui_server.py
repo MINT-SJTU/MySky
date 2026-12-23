@@ -93,6 +93,8 @@ _EDITABLE_SETTING_FIELDS: tuple[str, ...] = (
     "act_while_speaking",
     "voice_tts",
     "safety_mode",
+    "protect_sensitive_windows",
+    "protect_system_settings",
     "takeover_guard",
     "use_ax_tree",
     "record_session",
@@ -340,6 +342,8 @@ class UiSettings(BaseModel):
     act_while_speaking: bool = True
     voice_tts: bool = False
     safety_mode: SafetyMode = "supervised"
+    protect_sensitive_windows: bool = True
+    protect_system_settings: bool = True
     takeover_guard: bool = False
     use_ax_tree: bool = False
     record_session: bool = False
@@ -370,6 +374,8 @@ class UiSettings(BaseModel):
             voice_channel=_env_voice_channel("local"),
             act_while_speaking=cfg.audio.act_while_speaking,
             safety_mode=cfg.safety.mode,
+            protect_sensitive_windows=cfg.safety.protect_sensitive_windows,
+            protect_system_settings=cfg.safety.protect_system_settings,
             takeover_guard=cfg.safety.takeover_mouse_threshold_px > 0,
             use_ax_tree=cfg.ax_tree.enabled,
             gateway_url=cfg.gateway_url,
@@ -421,6 +427,8 @@ class UiSettings(BaseModel):
             safety=replace(
                 base.safety,
                 mode=self.safety_mode,
+                protect_sensitive_windows=self.protect_sensitive_windows,
+                protect_system_settings=self.protect_system_settings,
                 protected_titles=tuple(self.protected_titles),
                 takeover_mouse_threshold_px=takeover_px,
                 max_steps=self.max_steps,
@@ -443,6 +451,8 @@ class UiSettingsPatch(BaseModel):
     act_while_speaking: bool | None = None
     voice_tts: bool | None = None
     safety_mode: SafetyMode | None = None
+    protect_sensitive_windows: bool | None = None
+    protect_system_settings: bool | None = None
     takeover_guard: bool | None = None
     use_ax_tree: bool | None = None
     record_session: bool | None = None
@@ -1632,6 +1642,11 @@ class UiControlHub:
         ctrl = self._controller
         if ctrl is not None:
             ctrl.set_ax_tree_enabled(settings.use_ax_tree)
+            ctrl.set_window_protection(
+                protect_sensitive_windows=settings.protect_sensitive_windows,
+                protect_system_settings=settings.protect_system_settings,
+                protected_titles=tuple(settings.protected_titles),
+            )
         self.sync_act_while_speaking_policy(settings)
 
     async def broadcast_settings(self) -> None:

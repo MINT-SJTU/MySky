@@ -3584,6 +3584,9 @@ async def test_ui_hub_reports_executed_steps_on_cancel_and_unexpected_exception(
         def set_ax_tree_enabled(self, _enabled: bool) -> None:
             return None
 
+        def set_window_protection(self, **_kwargs: Any) -> None:
+            return None
+
         def cancel(self) -> None:
             return None
 
@@ -5166,3 +5169,236 @@ def test_api_capture_exclusions_auth_validation_and_dead_pid_cleanup(
         assert clear_resp.status_code == 200
         assert clear_resp.json() == {"ok": True, "window_ids": [], "owner_pid": None}
         assert hub.capture_exclusions() == (frozenset(), frozenset())
+
+
+@pytest.mark.asyncio
+async def test_two_tier_window_protection_settings_api_persistence_and_live_hot_sync(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two-tier window protection persists via /api/settings, defaults safely, and hot-syncs live."""
+    from mysky.client.controller import MySkyController
+    from mysky.providers.base import PlannerResult, TurnContext, VisionPlanner
+    from mysky.runtime.base import WindowInfo
+
+    monkeypatch.delenv("MYSKY_PROTECT_SENSITIVE_WINDOWS", raising=False)
+    monkeypatch.delenv("MYSKY_PROTECT_SYSTEM_SETTINGS", raising=False)
+
+    # 1) Default UiSettings and from_app_settings preserve both protections ON.
+    default_ui = UiSettings()
+    assert default_ui.protect_sensitive_windows is True
+    assert default_ui.protect_system_settings is True
+
+    app_default = AppSettings.from_env()
+    from_default = UiSettings.from_app_settings(app_default)
+    assert from_default.protect_sensitive_windows is True
+    assert from_default.protect_system_settings is True
+
+    # Env overrides flow through from_app_settings -> to_app_settings cleanly.
+    monkeypatch.setenv("MYSKY_PROTECT_SENSITIVE_WINDOWS", "1")
+    monkeypatch.setenv("MYSKY_PROTECT_SYSTEM_SETTINGS", "0")
+    app_env = AppSettings.from_env()
+    from_env = UiSettings.from_app_settings(app_env)
+    assert from_env.protect_sensitive_windows is True
+    assert from_env.protect_system_settings is False
+    merged_env = from_env.to_app_settings(app_default)
+    assert merged_env.safety.protect_sensitive_windows is True
+    assert merged_env.safety.protect_system_settings is False
+    monkeypatch.delenv("MYSKY_PROTECT_SENSITIVE_WINDOWS", raising=False)
+    monkeypatch.delenv("MYSKY_PROTECT_SYSTEM_SETTINGS", raising=False)
+
+    # 2) Backward compatibility: older ui_settings.json without the new keys defaults to True.
+    legacy_dir = tmp_path / "legacy_window_protection"
+    legacy_dir.mkdir()
+    (legacy_dir / "ui_settings.json").write_text(
+        json.dumps({"work_mode": "step", "safety_mode": "supervised", "revision": 4}),
+        encoding="utf-8",
+    )
+    legacy_store = UiSettingsStore(legacy_dir, UiSettings())
+    legacy_loaded = legacy_store.get()
+    assert legacy_loaded.protect_sensitive_windows is True
+    assert legacy_loaded.protect_system_settings is True
+    assert legacy_loaded.revision == 4
+
+    # 3) GET/PUT /api/settings persistence, live hot-sync to active controller/guard,
+    #    and end-to-end execution on macOS System Settings when protect_system_settings=False.
+    step1_entered = asyncio.Event()
+    step1_release = asyncio.Event()
+
+    class _HotSafetyPlanner(VisionPlanner):
+        model_name = "hot-safety-planner"
+
+        async def plan(self, ctx: TurnContext) -> PlannerResult:
+            if ctx.step == 1:
+                step1_entered.set()
+                await asyncio.wait_for(step1_release.wait(), timeout=3.0)
+                return PlannerResult(
+                    action=DesktopAction(
+                        kind=ActionKind.CLICK, target=NormCoord(500, 500), label="CONFIRM"
+                    ),
+                    latency_ms=1.0,
+                    model=self.model_name,
+                )
+            return PlannerResult(
+                action=DesktopAction(kind=ActionKind.DONE, reason="verified"),
+                latency_ms=1.0,
+                model=self.model_name,
+            )
+
+    gw_cfg = replace(
+        AppSettings(),
+        safety=replace(AppSettings().safety, mode="autonomous", max_steps=6),
+    )
+    gw_app = create_gateway_app(gw_cfg, planner=_HotSafetyPlanner())
+    gw_server = uvicorn.Server(uvicorn.Config(gw_app, host="127.0.0.1", port=0, log_level="error"))
+    gw_task = asyncio.create_task(gw_server.serve())
+    while not gw_server.started:
+        await asyncio.sleep(0.01)
+    gw_port = gw_server.servers[0].sockets[0].getsockname()[1]
+
+    class _SystemSettingsRuntime(VirtualDesktopRuntime):
+        def foreground_window(self) -> WindowInfo:
+            return WindowInfo(
+                title="通用",
+                app_name="系统设置",
+                owner_name="系统设置",
+                window_id="cgwin:42:1",
+                bundle_id="com.apple.systempreferences",
+                readable=True,
+            )
+
+    try:
+        state_dir = tmp_path / "window_protection_live"
+        ui_cfg = replace(
+            AppSettings(),
+            gateway=replace(AppSettings().gateway, max_fps=15.0),
+            gateway_url=f"ws://127.0.0.1:{gw_port}/ws/session",
+            safety=replace(AppSettings().safety, mode="autonomous", max_steps=6),
+        )
+        ui_app = create_ui_app(
+            ui_cfg,
+            virtual_runtime=True,
+            state_dir=state_dir,
+            ui_token="tok-safety-live",
+            local_asr=MockASRBackend(["ok"]),
+        )
+        hub = ui_app.state.mysky_ui_hub
+        store = ui_app.state.mysky_ui_store
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=ui_app),
+            base_url="http://127.0.0.1:8000",
+            headers={UI_TOKEN_HEADER: "tok-safety-live"},
+            trust_env=False,
+        ) as client:
+            g0 = await client.get("/api/settings")
+            assert g0.status_code == 200
+            assert g0.json()["protect_sensitive_windows"] is True
+            assert g0.json()["protect_system_settings"] is True
+
+            # Start an active run and hot-toggle both protection switches mid-run via PUT /api/settings.
+            assert await hub.start_goal("Verify live window protection sync") is True
+            await asyncio.wait_for(step1_entered.wait(), timeout=3.0)
+            active_ctrl = hub._controller
+            assert isinstance(active_ctrl, MySkyController)
+            assert active_ctrl.guard.is_protected_window("系统设置") is True
+            assert active_ctrl.guard.is_protected_bundle_id("com.apple.systempreferences") is True
+
+            r1 = await client.put(
+                "/api/settings",
+                json={
+                    "expected_revision": store.get().revision,
+                    "protect_system_settings": False,
+                },
+            )
+            assert r1.status_code == 200
+            assert r1.json()["protect_sensitive_windows"] is True
+            assert r1.json()["protect_system_settings"] is False
+            assert active_ctrl.guard.is_protected_window("系统设置") is False
+            assert active_ctrl.guard.is_protected_bundle_id("com.apple.systempreferences") is False
+            assert active_ctrl.guard.is_protected_window("1Password - Vault") is True
+            assert active_ctrl.guard.is_protected_bundle_id("com.apple.Passwords") is True
+
+            r2 = await client.put(
+                "/api/settings",
+                json={
+                    "expected_revision": store.get().revision,
+                    "protect_sensitive_windows": False,
+                },
+            )
+            assert r2.status_code == 200
+            assert r2.json()["protect_sensitive_windows"] is False
+            assert active_ctrl.guard.is_protected_window("1Password - Vault") is False
+            assert active_ctrl.guard.is_protected_bundle_id("com.apple.Passwords") is False
+
+            # Restore master ON while keeping System Settings protection OFF for persistence + E2E check.
+            r3 = await client.put(
+                "/api/settings",
+                json={
+                    "expected_revision": store.get().revision,
+                    "protect_sensitive_windows": True,
+                    "protect_system_settings": False,
+                },
+            )
+            assert r3.status_code == 200
+            step1_release.set()
+            assert hub._task is not None
+            await asyncio.wait_for(hub._task, timeout=3.0)
+
+        # Reload store from disk and verify persistence + to_app_settings propagation.
+        reloaded = UiSettingsStore(state_dir, UiSettings.from_app_settings(ui_cfg)).get()
+        assert reloaded.protect_sensitive_windows is True
+        assert reloaded.protect_system_settings is False
+        reloaded_app = reloaded.to_app_settings(ui_cfg)
+        assert reloaded_app.safety.protect_sensitive_windows is True
+        assert reloaded_app.safety.protect_system_settings is False
+        await hub.close()
+
+        # E2E contrast on a System Settings foreground window (com.apple.systempreferences / 系统设置):
+        # default settings (protect_system_settings=True) block at 0 clicks;
+        # persisted settings (protect_system_settings=False) execute the click cleanly.
+        step1_entered.clear()
+        step1_release.set()
+        blocked_rt = _SystemSettingsRuntime(window_title="系统设置")
+        blocked_ui_app = create_ui_app(
+            ui_cfg,
+            virtual_runtime=True,
+            runtime_factory=lambda: blocked_rt,
+            state_dir=tmp_path / "window_protection_default_blocked",
+            ui_token="tok-sys-blocked",
+            local_asr=MockASRBackend(["ok"]),
+        )
+        blocked_hub = blocked_ui_app.state.mysky_ui_hub
+        assert await blocked_hub.start_goal("Blocked inside System Settings by default") is True
+        assert blocked_hub._task is not None
+        await asyncio.wait_for(blocked_hub._task, timeout=5.0)
+        assert blocked_rt.buttons[0].clicked_count == 0
+        assert any(
+            ev.get("kind") == "run.end" and "protected" in str(ev.get("reason", "")).lower()
+            for ev in blocked_hub.traces_list()
+        )
+        await blocked_hub.close()
+
+        sys_rt = _SystemSettingsRuntime(window_title="系统设置")
+        sys_ui_app = create_ui_app(
+            ui_cfg,
+            virtual_runtime=True,
+            runtime_factory=lambda: sys_rt,
+            state_dir=state_dir,
+            ui_token="tok-sys-e2e",
+            local_asr=MockASRBackend(["ok"]),
+        )
+        sys_hub = sys_ui_app.state.mysky_ui_hub
+        assert await sys_hub.start_goal("Click CONFIRM inside System Settings") is True
+        assert sys_hub._task is not None
+        await asyncio.wait_for(sys_hub._task, timeout=5.0)
+        assert sys_rt.buttons[0].clicked_count == 1
+        assert not any(ev.get("blocked") for ev in sys_hub.traces_list())
+        assert any(
+            ev.get("kind") == "run.end" and ev.get("completed") is True
+            for ev in sys_hub.traces_list()
+        )
+        await sys_hub.close()
+    finally:
+        gw_server.should_exit = True
+        await gw_task

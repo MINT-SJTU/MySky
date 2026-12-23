@@ -268,34 +268,48 @@ class AudioSettings:
         )
 
 
+DEFAULT_CREDENTIAL_PROTECTED_TITLES: tuple[str, ...] = (
+    "1password",
+    "bitwarden",
+    "keychain",
+    "password",
+    "钥匙串",
+    "密码",
+)
+DEFAULT_SYSTEM_SETTINGS_PROTECTED_TITLES: tuple[str, ...] = (
+    "system settings",
+    "system preferences",
+    "系统设置",
+    "系统偏好设置",
+)
+DEFAULT_CREDENTIAL_PROTECTED_BUNDLE_IDS: tuple[str, ...] = (
+    "com.apple.passwords",
+    "com.apple.keychainaccess",
+    "com.1password.",
+    "com.agilebits.onepassword",
+    "com.agilebits.onepassword7",
+    "com.bitwarden.",
+)
+DEFAULT_SYSTEM_SETTINGS_PROTECTED_BUNDLE_IDS: tuple[str, ...] = ("com.apple.systempreferences",)
+
+
 @dataclass(frozen=True)
 class SafetySettings:
     mode: SafetyMode = "supervised"
     protected_titles: tuple[str, ...] = (
-        "1password",
-        "bitwarden",
-        "keychain",
-        "password",
-        "system settings",
-        "system preferences",
-        "系统设置",
-        "系统偏好设置",
-        "钥匙串",
-        "密码",
+        *DEFAULT_CREDENTIAL_PROTECTED_TITLES,
+        *DEFAULT_SYSTEM_SETTINGS_PROTECTED_TITLES,
     )
     protected_bundle_ids: tuple[str, ...] = (
-        "com.apple.systempreferences",
-        "com.apple.passwords",
-        "com.apple.keychainaccess",
-        "com.1password.",
-        "com.agilebits.onepassword",
-        "com.agilebits.onepassword7",
-        "com.bitwarden.",
+        *DEFAULT_CREDENTIAL_PROTECTED_BUNDLE_IDS,
+        *DEFAULT_SYSTEM_SETTINGS_PROTECTED_BUNDLE_IDS,
     )
     loop_repeat_limit: int = 3
     takeover_mouse_threshold_px: int = 0
     max_steps: int = 20
     noop_settle_limit: int = 2
+    protect_sensitive_windows: bool = field(default=True, kw_only=True)
+    protect_system_settings: bool = field(default=True, kw_only=True)
 
     @classmethod
     def from_env(cls) -> SafetySettings:
@@ -319,6 +333,8 @@ class SafetySettings:
         takeover_px = 0 if raw_takeover_px <= 0 else max(10, raw_takeover_px)
         return cls(
             mode=mode,
+            protect_sensitive_windows=_env_bool("MYSKY_PROTECT_SENSITIVE_WINDOWS", True),
+            protect_system_settings=_env_bool("MYSKY_PROTECT_SYSTEM_SETTINGS", True),
             protected_titles=titles,
             protected_bundle_ids=bundle_ids,
             loop_repeat_limit=max(2, _env_int("MYSKY_LOOP_REPEAT_LIMIT", 3)),

@@ -5,10 +5,14 @@ from __future__ import annotations
 import math
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
-from .config import SafetySettings
+from .config import (
+    DEFAULT_SYSTEM_SETTINGS_PROTECTED_BUNDLE_IDS,
+    DEFAULT_SYSTEM_SETTINGS_PROTECTED_TITLES,
+    SafetySettings,
+)
 from .protocol import (
     READ_ONLY_ACTIONS,
     ActionKind,
@@ -44,6 +48,13 @@ RISKY_TEXT_TOKENS: tuple[str, ...] = (
 )
 
 
+_SYSTEM_SETTINGS_PROTECTED_TITLES: frozenset[str] = frozenset(
+    p.strip().lower() for p in DEFAULT_SYSTEM_SETTINGS_PROTECTED_TITLES if p.strip()
+)
+_SYSTEM_SETTINGS_PROTECTED_BUNDLE_IDS: frozenset[str] = frozenset(
+    p.strip().lower() for p in DEFAULT_SYSTEM_SETTINGS_PROTECTED_BUNDLE_IDS if p.strip()
+)
+
 LoopStateSnapshot = tuple[tuple[Any, ...] | None, int, tuple[str, ...]]
 
 
@@ -72,19 +83,66 @@ class SafetyGuard:
         self._repeat_action_count: int = 0
         self._recent_scroll_digests: deque[str] = deque(maxlen=self._SCROLL_DIGEST_WINDOW)
 
+    def update_window_protection(
+        self,
+        *,
+        protect_sensitive_windows: bool | None = None,
+        protect_system_settings: bool | None = None,
+        protected_titles: tuple[str, ...] | None = None,
+    ) -> None:
+        """Hot-update protected-window policy atomically on a frozen `SafetySettings` snapshot."""
+        cur = self.settings
+        next_titles = cur.protected_titles
+        if protected_titles is not None:
+            cleaned = tuple(t.strip().lower() for t in protected_titles if t and t.strip())
+            if cleaned:
+                next_titles = cleaned
+        self.settings = replace(
+            cur,
+            protect_sensitive_windows=(
+                cur.protect_sensitive_windows
+                if protect_sensitive_windows is None
+                else bool(protect_sensitive_windows)
+            ),
+            protect_system_settings=(
+                cur.protect_system_settings
+                if protect_system_settings is None
+                else bool(protect_system_settings)
+            ),
+            protected_titles=next_titles,
+        )
+
     def is_protected_window(self, title: str) -> bool:
+        settings = self.settings
+        if not settings.protect_sensitive_windows:
+            return False
         low = (title or "").strip().lower()
         if not low:
             return False
-        return any(pattern in low for pattern in self.settings.protected_titles)
+        skip_system_settings = not settings.protect_system_settings
+        for raw_pat in settings.protected_titles:
+            pat = (raw_pat or "").strip().lower()
+            if not pat:
+                continue
+            if skip_system_settings and pat in _SYSTEM_SETTINGS_PROTECTED_TITLES:
+                continue
+            if pat in low:
+                return True
+        return False
 
     def is_protected_bundle_id(self, bundle_id: str) -> bool:
+        settings = self.settings
+        if not settings.protect_sensitive_windows:
+            return False
         bid = (bundle_id or "").strip().lower()
         if not bid:
             return False
-        for raw_pat in self.settings.protected_bundle_ids:
+        skip_system_settings = not settings.protect_system_settings
+        for raw_pat in settings.protected_bundle_ids:
             pat = (raw_pat or "").strip().lower()
             if not pat:
+                continue
+            if skip_system_settings and pat in _SYSTEM_SETTINGS_PROTECTED_BUNDLE_IDS:
                 continue
             if pat.endswith("."):
                 if bid.startswith(pat):
