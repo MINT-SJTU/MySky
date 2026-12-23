@@ -1,4 +1,4 @@
-"""Unified CLI entry point for MySky (`mysky gateway|run|ui|demo|doctor|setup-voice`)."""
+"""Unified CLI entry point for MySky (`mysky gateway|run|ui|demo|doctor|setup-voice|update`)."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from dataclasses import replace
 
 import uvicorn
 
-from . import __version__
+from . import format_version_string
 from .audio import setup_local_voice_models
 from .client import MySkyController
 from .config import AppSettings, same_gateway_origin
@@ -22,7 +22,8 @@ from .duplex.bench import run_duplex_bench
 from .gateway import create_gateway_app
 from .protocol import DesktopAction
 from .runtime import LocalDesktopRuntime, VirtualDesktopRuntime, doctor_checks
-from .ui_server import DEFAULT_UI_PORT, create_ui_app
+from .ui_server import DEFAULT_UI_PORT, _default_state_dir, create_ui_app
+from .updater import UpdateManager
 
 _LOG_QUERY_RE = re.compile(r"(/[^\s\"']*)\?[^\s\"']*")
 
@@ -76,13 +77,42 @@ def _cli_confirm(action: DesktopAction, reason: str) -> bool:
     return answer in {"y", "yes"}
 
 
+class _VersionAction(argparse.Action):
+    """Lazily resolve build version, short commit SHA, and UTC release time on `--version`."""
+
+    def __init__(
+        self,
+        option_strings: list[str],
+        dest: str = argparse.SUPPRESS,
+        default: str = argparse.SUPPRESS,
+        help: str = "show program's version number and exit",
+    ) -> None:
+        super().__init__(
+            option_strings=option_strings,
+            dest=dest,
+            default=default,
+            nargs=0,
+            help=help,
+        )
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: object,
+        option_string: str | None = None,
+    ) -> None:
+        parser._print_message(f"{format_version_string()}\n", sys.stdout)
+        parser.exit()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="mysky",
         description="MySky real-time desktop control framework",
         allow_abbrev=False,
     )
-    parser.add_argument("--version", action="version", version=f"mysky {__version__}")
+    parser.add_argument("--version", action=_VersionAction)
     sub = parser.add_subparsers(dest="command", required=True)
 
     gw = sub.add_parser(
@@ -234,6 +264,22 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Re-download and overwrite existing local voice model files",
     )
+    upd = sub.add_parser(
+        "update",
+        help="Check for or safely apply MySky updates from GitHub Releases or main",
+        allow_abbrev=False,
+    )
+    upd.add_argument(
+        "--check",
+        action="store_true",
+        help="Check for available updates without modifying the local checkout",
+    )
+    upd.add_argument(
+        "--channel",
+        choices=["release", "main"],
+        default=None,
+        help="Update channel override (default: MYSKY_AUTO_UPDATE_CHANNEL or release)",
+    )
     return parser
 
 
@@ -305,6 +351,21 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "demo":
         return asyncio.run(_run_demo())
+
+    if args.command == "update":
+        upd_cfg = (
+            replace(settings.update, channel=args.channel)
+            if args.channel is not None
+            else settings.update
+        )
+        manager = UpdateManager(upd_cfg, state_dir=_default_state_dir())
+        checked = asyncio.run(manager.check_for_updates(auto_apply=False))
+        if args.check or checked.state == "error" or not checked.update_available:
+            print(json.dumps(checked.to_dict(), ensure_ascii=False, indent=2))
+            return 0 if checked.state != "error" else 1
+        applied = asyncio.run(manager.apply_update())
+        print(json.dumps(applied.to_dict(), ensure_ascii=False, indent=2))
+        return 0 if applied.state in {"restart_required", "up_to_date"} else 1
 
     if args.command == "duplex-bench":
         if not math.isfinite(args.duplex_video_stream_fps) or not (

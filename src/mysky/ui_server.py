@@ -36,16 +36,15 @@ import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 import websockets
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from . import __version__
 from .audio import (
     ASRBackend,
     AudioGatePipeline,
@@ -63,10 +62,12 @@ from .audio.asr import resolve_local_firered_files
 from .audio.pipeline import MIN_PARTIAL_INTERVAL_MS
 from .client.controller import MySkyController
 from .config import (
+    ALLOWED_AUTO_UPDATE_INTERVAL_HOURS,
     AppSettings,
     AudioSettings,
     DenoiseMode,
     SafetySettings,
+    UpdateChannel,
     VoiceSensitivity,
     gateway_origin_key,
     parse_gateway_url,
@@ -79,6 +80,7 @@ from .runtime import (
     register_macos_main_loop,
 )
 from .skydive_dsl import SkydiveVerb, parse_skydive_line
+from .updater import BuildInfo, UpdateBusyError, UpdateManager
 
 try:
     import fcntl
@@ -113,6 +115,9 @@ _EDITABLE_SETTING_FIELDS: tuple[str, ...] = (
     "max_fps",
     "max_steps",
     "protected_titles",
+    "auto_update_enabled",
+    "auto_update_interval_hours",
+    "auto_update_channel",
 )
 
 _CSP_POLICY = (
@@ -367,8 +372,22 @@ class UiSettings(BaseModel):
     max_fps: float = Field(default=4.0, ge=0.5, le=15.0)
     max_steps: int = Field(default=20, ge=1, le=100)
     protected_titles: list[str] = Field(default_factory=lambda: list(_DEFAULT_PROTECTED_TITLES))
+    auto_update_enabled: bool = True
+    auto_update_interval_hours: int = 24
+    auto_update_channel: UpdateChannel = "release"
     revision: int = Field(default=1, ge=1)
     gateway_endpoint_epoch: int = Field(default=1, ge=1)
+
+    @field_validator("auto_update_interval_hours", mode="before")
+    @classmethod
+    def _validate_auto_update_interval_hours(cls, value: Any) -> int:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or value not in ALLOWED_AUTO_UPDATE_INTERVAL_HOURS
+        ):
+            raise ValueError("auto_update_interval_hours must be one of 0, 6, 12, 24")
+        return value
 
     @field_validator("gateway_url")
     @classmethod
@@ -401,6 +420,9 @@ class UiSettings(BaseModel):
             max_fps=min(15.0, max(0.5, cfg.gateway.max_fps)),
             max_steps=min(100, max(1, cfg.safety.max_steps)),
             protected_titles=list(cfg.safety.protected_titles),
+            auto_update_enabled=cfg.update.enabled,
+            auto_update_interval_hours=cfg.update.interval_hours,
+            auto_update_channel=cfg.update.channel,
         )
 
     def public_dict(self) -> dict[str, Any]:
@@ -459,6 +481,12 @@ class UiSettings(BaseModel):
             ),
             ax_tree=replace(base.ax_tree, enabled=self.use_ax_tree),
             gateway_url=self.gateway_url,
+            update=replace(
+                base.update,
+                enabled=self.auto_update_enabled,
+                interval_hours=self.auto_update_interval_hours,
+                channel=self.auto_update_channel,
+            ),
         )
 
 
@@ -488,6 +516,30 @@ class UiSettingsPatch(BaseModel):
     max_fps: float | None = Field(default=None, ge=0.5, le=15.0)
     max_steps: int | None = Field(default=None, ge=1, le=100)
     protected_titles: list[str] | None = None
+    auto_update_enabled: bool | None = None
+    auto_update_interval_hours: int | None = None
+    auto_update_channel: UpdateChannel | None = None
+
+    @field_validator("auto_update_interval_hours", mode="before")
+    @classmethod
+    def _validate_auto_update_interval_hours(cls, value: Any) -> int | None:
+        if value is None:
+            return None
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or value not in ALLOWED_AUTO_UPDATE_INTERVAL_HOURS
+        ):
+            raise ValueError("auto_update_interval_hours must be one of 0, 6, 12, 24")
+        return value
+
+
+class UpdateCheckRequest(BaseModel):
+    """Optional payload for `POST /api/update/check`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    auto_apply: bool = False
 
 
 class GatewayProbeRequest(BaseModel):
@@ -1046,6 +1098,8 @@ class UiControlHub:
         runtime_factory: Callable[[], DesktopRuntime] | None = None,
         trace_verbose: bool | None = None,
         local_asr: ASRBackend | None = None,
+        update_manager: UpdateManager | None = None,
+        auto_update_background: bool | None = None,
     ) -> None:
         self._base_settings = base_settings
         self._store = store
@@ -1109,6 +1163,51 @@ class UiControlHub:
         self._excluded_capture_owner_pid: int | None = (
             parsed_env_pid if 1 <= parsed_env_pid <= 0x7FFFFFFF else None
         )
+        self._auto_update_background = _background_updater_allowed(
+            virtual_runtime=virtual_runtime,
+            explicit=auto_update_background,
+        )
+        initial_ui = self._store.get()
+        if update_manager is not None:
+            self._updater = update_manager
+            self._updater.configure(
+                enabled=initial_ui.auto_update_enabled,
+                interval_hours=initial_ui.auto_update_interval_hours,
+                channel=initial_ui.auto_update_channel,
+            )
+        else:
+            from dataclasses import replace
+
+            merged_upd = replace(
+                base_settings.update,
+                enabled=initial_ui.auto_update_enabled,
+                interval_hours=initial_ui.auto_update_interval_hours,
+                channel=initial_ui.auto_update_channel,
+            )
+            self._updater = UpdateManager(
+                merged_upd,
+                state_dir=self._store.state_dir,
+                is_busy=self.is_active,
+            )
+
+    @property
+    def updater(self) -> UpdateManager:
+        return self._updater
+
+    @property
+    def build_info(self) -> BuildInfo:
+        return self._updater.build_info
+
+    def is_active(self) -> bool:
+        """Return True whenever a desktop automation task is running or waiting on confirmation."""
+        return self._state in {"running", "waiting_user"}
+
+    def update_status_dict(self) -> dict[str, Any]:
+        return self._updater.status_dict()
+
+    def start_background_updater(self) -> None:
+        if self._auto_update_background and not self._closed:
+            self._updater.start_background()
 
     @property
     def latest_trace_path(self) -> pathlib.Path:
@@ -1758,6 +1857,11 @@ class UiControlHub:
                 protected_titles=tuple(settings.protected_titles),
             )
         self.sync_act_while_speaking_policy(settings)
+        self._updater.configure(
+            enabled=settings.auto_update_enabled,
+            interval_hours=settings.auto_update_interval_hours,
+            channel=settings.auto_update_channel,
+        )
 
     async def broadcast_settings(self) -> None:
         await self.broadcast(
@@ -2235,6 +2339,8 @@ class UiControlHub:
                 }
             )
         await self._broadcast_status()
+        if had_active:
+            self._updater.notify_hub_idle()
         return had_active
 
     async def barge_in(self) -> bool:
@@ -2432,6 +2538,7 @@ class UiControlHub:
         if denied is not None:
             await self._broadcast_confirm_resolved(denied[0], False)
         await self._broadcast_status()
+        self._updater.notify_hub_idle()
 
     async def _run_worker(
         self,
@@ -2563,6 +2670,7 @@ class UiControlHub:
 
     async def close(self) -> None:
         self._closed = True
+        await self._updater.stop_background()
         prewarm = self._prewarm_task
         self._prewarm_task = None
         if prewarm is not None and not prewarm.done():
@@ -2785,18 +2893,45 @@ def _register_api_routes(app: FastAPI, ctx: _UiAppContext) -> None:
                     "local_asr_ready": False,
                     "local_asr_hint": load_err,
                 }
+        build = ctx.hub.build_info
         return {
             "ok": True,
             "service": "mysky-ui",
             "instance_id": ctx.instance_id,
-            "version": __version__,
+            "version": build.version,
+            "commit": build.commit,
+            "released_at": build.released_at,
             "runtime": "virtual" if ctx.virtual_runtime else "desktop",
             "audio_capabilities": audio_caps,
             "local_asr_ready": audio_caps["local_asr_ready"],
             "silero_vad_ready": audio_caps["silero_vad_ready"],
             "neural_vad_ready": audio_caps["neural_vad_ready"],
             "gtcrn_denoiser_ready": audio_caps["gtcrn_denoiser_ready"],
+            "update": ctx.hub.update_status_dict(),
         }
+
+    @app.get("/api/update/status")
+    async def api_update_status() -> dict[str, Any]:
+        return ctx.hub.update_status_dict()
+
+    @app.post("/api/update/check")
+    async def api_update_check(
+        req: Annotated[UpdateCheckRequest | None, Body()] = None,
+    ) -> dict[str, Any]:
+        auto_apply = bool(req.auto_apply) if req is not None else False
+        snap = await ctx.hub.updater.check_for_updates(auto_apply=auto_apply)
+        return snap.to_dict()
+
+    @app.post("/api/update/apply")
+    async def api_update_apply() -> Response:
+        try:
+            snap = await ctx.hub.updater.apply_update()
+        except UpdateBusyError as exc:
+            return JSONResponse(
+                status_code=409,
+                content={"detail": str(exc), "status": exc.snapshot.to_dict()},
+            )
+        return JSONResponse(snap.to_dict())
 
     @app.post("/api/ws-ticket")
     async def api_issue_ws_ticket(req: WsTicketRequest) -> dict[str, Any]:
@@ -4381,6 +4516,19 @@ def _register_static_routes(app: FastAPI, dist_dir: pathlib.Path) -> None:
         return FileResponse(target)
 
 
+def _background_updater_allowed(*, virtual_runtime: bool, explicit: bool | None) -> bool:
+    if explicit is not None:
+        return bool(explicit)
+    if os.environ.get("MYSKY_DISABLE_BACKGROUND_UPDATER", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
+        return False
+    return not virtual_runtime
+
+
 def create_ui_app(
     settings: AppSettings | None = None,
     *,
@@ -4391,6 +4539,8 @@ def create_ui_app(
     ui_token: str | None = None,
     trace_verbose: bool | None = None,
     local_asr: ASRBackend | None = None,
+    update_manager: UpdateManager | None = None,
+    auto_update_background: bool | None = None,
 ) -> FastAPI:
     """Create the local FastAPI + WebSocket UI daemon app for the MySky desktop shell."""
     base_cfg = settings or AppSettings.from_env()
@@ -4411,6 +4561,8 @@ def create_ui_app(
         runtime_factory=runtime_factory,
         trace_verbose=trace_verbose,
         local_asr=local_asr,
+        update_manager=update_manager,
+        auto_update_background=auto_update_background,
     )
     ctx = _UiAppContext(
         store=store,
@@ -4427,12 +4579,13 @@ def create_ui_app(
         register_macos_main_loop()
         if store.get().voice_channel == "local":
             hub.prewarm_local_asr_background()
+        hub.start_background_updater()
         try:
             yield
         finally:
             await hub.close()
 
-    app = FastAPI(title="MySky Local UI Daemon", version=__version__, lifespan=_lifespan)
+    app = FastAPI(title="MySky Local UI Daemon", version=hub.build_info.version, lifespan=_lifespan)
     app.state.mysky_ui_store = store
     app.state.mysky_ui_hub = hub
     app.state.mysky_ui_token = resolved_token
