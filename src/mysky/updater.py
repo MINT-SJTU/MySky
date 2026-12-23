@@ -24,6 +24,7 @@ import logging
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -1199,13 +1200,37 @@ class UpdateManager:
             return f"refs/tags/{snap.latest_tag}"
         return "refs/heads/main"
 
+    def _resolve_npm_command(self, env: dict[str, str]) -> tuple[str, dict[str, str]]:
+        """Resolve `npm` reliably even under minimal macOS GUI/launchd PATH environments."""
+        configured = self._npm_executable
+        resolved = shutil.which(configured, path=env.get("PATH"))
+        if resolved is None and configured == "npm":
+            candidates = [
+                pathlib.Path.home() / ".local" / "bin" / "npm",
+                pathlib.Path("/opt/homebrew/bin/npm"),
+                pathlib.Path("/usr/local/bin/npm"),
+            ]
+            for candidate in candidates:
+                if candidate.is_file() and os.access(candidate, os.X_OK):
+                    resolved = str(candidate)
+                    break
+        npm_cmd = resolved or configured
+        cmd_dir = str(pathlib.Path(npm_cmd).parent) if os.path.sep in npm_cmd else ""
+        if cmd_dir:
+            current_path = env.get("PATH", "")
+            parts = [p for p in current_path.split(os.pathsep) if p]
+            if cmd_dir not in parts:
+                env["PATH"] = f"{cmd_dir}{os.pathsep}{current_path}" if current_path else cmd_dir
+        return npm_cmd, env
+
     def _run_desktop_rebuild_sync(self, *, lockfile_changed: bool) -> None:
         desktop_dir = self._repo_root / "desktop"
         env = os.environ.copy()
         env["ELECTRON_SKIP_BINARY_DOWNLOAD"] = "1"
+        npm_cmd, env = self._resolve_npm_command(env)
         if lockfile_changed:
             ci_proc = subprocess.run(
-                [self._npm_executable, "ci", "--ignore-scripts"],
+                [npm_cmd, "ci", "--ignore-scripts"],
                 cwd=str(desktop_dir),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
@@ -1217,7 +1242,7 @@ class UpdateManager:
             if ci_proc.returncode != 0:
                 raise _DesktopBuildError("npm_ci_failed")
         build_proc = subprocess.run(
-            [self._npm_executable, "run", "build:web"],
+            [npm_cmd, "run", "build:web"],
             cwd=str(desktop_dir),
             stdin=subprocess.DEVNULL,
             capture_output=True,
