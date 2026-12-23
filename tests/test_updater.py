@@ -121,7 +121,7 @@ def _setup_origin_and_clone(
 ) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path, str]:
     """Create a bare `origin`, a `pusher` worktree, and a `local` client clone."""
     bare = tmp_path / "origin.git"
-    bare.mkdir()
+    bare.mkdir(parents=True, exist_ok=True)
     _git(bare, "init", "--bare", "-b", "main")
 
     pusher = tmp_path / "pusher"
@@ -651,7 +651,12 @@ async def test_desktop_change_triggers_npm_rebuild_and_rolls_back_on_failure(
     second_sha = _git(pusher, "rev-parse", "HEAD")
     _git(pusher, "push", "origin", "main")
 
-    # Case A: `npm run build:web` fails -> MUST roll back cleanly to `first_sha`!
+    # Case A: `npm run build:web` fails in isolated staging dir -> HEAD never moves and live
+    # `desktop/node_modules` stays untouched!
+    (local / "desktop" / "node_modules" / "electron").mkdir(parents=True, exist_ok=True)
+    (local / "desktop" / "node_modules" / "electron" / "path.txt").write_text(
+        "electron-bin\n", encoding="utf-8"
+    )
     fail_bin_dir = tmp_path / "fail_bin"
     fail_bin_dir.mkdir(exist_ok=True)
     npm_fail, fail_log = _write_fake_npm(fail_bin_dir, fail_on="build:web")
@@ -666,12 +671,15 @@ async def test_desktop_change_triggers_npm_rebuild_and_rolls_back_on_failure(
     assert res_fail.state == "error"
     assert res_fail.restart_required is False
     assert res_fail.error == "npm_build_failed"
-    assert "回滚" in res_fail.message
+    assert "保留" in res_fail.message
     assert _git(local, "rev-parse", "HEAD") == first_sha
     assert (local / "desktop" / "src" / "main.ts").read_text(encoding="utf-8") == (
         "export const ver = 1;\n"
     )
     assert (local / ".env").read_text(encoding="utf-8") == "MYSKY_SAFETY_MODE=supervised\n"
+    assert (local / "desktop" / "node_modules" / "electron" / "path.txt").read_text(
+        encoding="utf-8"
+    ) == "electron-bin\n"
     fail_calls = [json.loads(line) for line in fail_log.read_text(encoding="utf-8").splitlines()]
     assert [c["args"] for c in fail_calls] == [["ci", "--ignore-scripts"], ["run", "build:web"]]
     assert all(c["skip_electron"] == "1" for c in fail_calls)
@@ -1054,7 +1062,12 @@ def test_release_workflow_definition() -> None:
     assert "workflow_dispatch:" in text
     assert "force:" in text
     assert "prerelease:" in text
+    assert "contents: read" in text
     assert "contents: write" in text
+    assert "refs/heads/main" in text
+    assert "TAG_COMMIT" in text
+    assert "refusing to overwrite mismatched release" in text
+    assert "refusing --clobber" in text
     assert "fetch-depth: 0" in text
     assert "python scripts/check_hygiene.py --all" in text
     assert "npm ci --ignore-scripts" in text
@@ -1141,3 +1154,561 @@ def test_resolve_npm_command_falls_back_to_user_local_bin(
     cmd, env = mgr._resolve_npm_command({"PATH": "/nonexistent-empty-bin"})
     assert cmd == str(fake_npm)
     assert env["PATH"].split(os.pathsep)[0] == str(local_bin)
+
+
+async def test_local_path_collision_and_concurrent_edit_protection(
+    tmp_path: pathlib.Path,
+) -> None:
+    # 1. Upstream newly tracks files colliding with ignored local private files -> abort before HEAD moves.
+    base_dir = tmp_path / "collision"
+    _bare, pusher, local, first_sha = _setup_origin_and_clone(base_dir)
+    for rel, content in (
+        (".env", "SECRET=local\n"),
+        (".mysky/settings.json", '{"local": true}\n'),
+        (".venv/marker", "local-venv\n"),
+    ):
+        target = local / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        upstream = pusher / rel
+        upstream.parent.mkdir(parents=True, exist_ok=True)
+        upstream.write_text("upstream-overwrite\n", encoding="utf-8")
+        _git(pusher, "add", "-f", rel)
+    _git(pusher, "commit", "-m", "track private paths upstream")
+    _git(pusher, "push", "origin", "main")
+
+    mgr_col = UpdateManager(
+        UpdateSettings(channel="main"),
+        state_dir=tmp_path / "state_col",
+        repo_root=local,
+    )
+    res_col = await mgr_col.apply_update()
+    assert res_col.state == "error"
+    assert res_col.error == "local_file_collision"
+    assert _git(local, "rev-parse", "HEAD") == first_sha
+    assert (local / ".env").read_text(encoding="utf-8") == "SECRET=local\n"
+    assert (local / ".mysky/settings.json").read_text(encoding="utf-8") == '{"local": true}\n'
+    assert (local / ".venv/marker").read_text(encoding="utf-8") == "local-venv\n"
+
+    # 2. User edits/stages a file while desktop isolated build is running -> edit MUST NOT be reset.
+    edit_dir = tmp_path / "during_edit"
+    init_files = {
+        ".gitignore": ".env\ndesktop/node_modules/\ndesktop/dist/\n",
+        "README.md": "original\n",
+        "desktop/package.json": '{"name": "mysky-desktop"}\n',
+        "desktop/src/main.ts": "export const v = 1;\n",
+    }
+    _bare2, pusher2, local2, sha_orig = _setup_origin_and_clone(edit_dir, initial_files=init_files)
+    (local2 / "desktop" / "node_modules").mkdir(parents=True, exist_ok=True)
+    (pusher2 / "desktop" / "src" / "main.ts").write_text("export const v = 2;\n", encoding="utf-8")
+    _git(pusher2, "add", "-A")
+    _git(pusher2, "commit", "-m", "desktop change")
+    _git(pusher2, "push", "origin", "main")
+
+    started = edit_dir / "npm_started"
+    proceed = edit_dir / "npm_proceed"
+    pause_npm = edit_dir / "pause_npm.sh"
+    pause_npm.write_text(
+        f"#!/bin/sh\nset -eu\ntouch '{started}'\n"
+        f"for i in $(seq 1 200); do test -f '{proceed}' && break; sleep 0.02; done\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    pause_npm.chmod(0o755)
+
+    mgr_edit = UpdateManager(
+        UpdateSettings(channel="main"),
+        state_dir=tmp_path / "state_edit",
+        repo_root=local2,
+        npm_executable=str(pause_npm),
+    )
+    task = asyncio.create_task(mgr_edit.apply_update())
+    for _ in range(200):
+        if started.exists() or task.done():
+            break
+        await asyncio.sleep(0.02)
+    assert started.exists()
+    # HEAD has not moved while isolated build runs.
+    assert _git(local2, "rev-parse", "HEAD") == sha_orig
+    (local2 / "README.md").write_text("user-saved-during-build\n", encoding="utf-8")
+    _git(local2, "add", "README.md")
+    proceed.touch()
+
+    res_edit = await task
+    assert res_edit.state == "error"
+    assert res_edit.error == "dirty_working_tree"
+    assert _git(local2, "rev-parse", "HEAD") == sha_orig
+    assert (local2 / "README.md").read_text(encoding="utf-8") == "user-saved-during-build\n"
+
+
+async def test_desktop_electron_change_and_missing_node_modules_guards(
+    tmp_path: pathlib.Path,
+) -> None:
+    # 1. Electron dependency version change in lockfile requires manual update instead of live npm ci.
+    d1 = tmp_path / "electron_bump"
+    lock_v1 = json.dumps(
+        {
+            "lockfileVersion": 3,
+            "packages": {
+                "node_modules/electron": {
+                    "version": "45.8.2",
+                    "resolved": "https://registry.npmjs.org/electron/-/electron-45.8.2.tgz",
+                    "integrity": "sha512-aaa",
+                }
+            },
+        }
+    )
+    lock_v2 = json.dumps(
+        {
+            "lockfileVersion": 3,
+            "packages": {
+                "node_modules/electron": {
+                    "version": "46.0.0",
+                    "resolved": "https://registry.npmjs.org/electron/-/electron-46.0.0.tgz",
+                    "integrity": "sha512-bbb",
+                }
+            },
+        }
+    )
+    _bare, pusher, local, sha1 = _setup_origin_and_clone(
+        d1,
+        initial_files={
+            ".gitignore": "desktop/node_modules/\ndesktop/dist/\n",
+            "desktop/package.json": '{"name": "mysky-desktop"}\n',
+            "desktop/package-lock.json": lock_v1,
+        },
+    )
+    (local / "desktop" / "node_modules" / "electron").mkdir(parents=True, exist_ok=True)
+    (local / "desktop" / "node_modules" / "electron" / "path.txt").write_text(
+        "keep-me\n", encoding="utf-8"
+    )
+    (pusher / "desktop" / "package-lock.json").write_text(lock_v2, encoding="utf-8")
+    _git(pusher, "add", "-A")
+    _git(pusher, "commit", "-m", "bump electron")
+    _git(pusher, "push", "origin", "main")
+
+    mgr1 = UpdateManager(UpdateSettings(channel="main"), state_dir=d1 / "state", repo_root=local)
+    res1 = await mgr1.apply_update()
+    assert res1.state == "error"
+    assert res1.error == "manual_desktop_deps_required"
+    assert _git(local, "rev-parse", "HEAD") == sha1
+    assert (local / "desktop" / "node_modules" / "electron" / "path.txt").read_text(
+        encoding="utf-8"
+    ) == "keep-me\n"
+
+    # 2. Existing desktop/dist without desktop/node_modules refuses to silently skip rebuild.
+    d2 = tmp_path / "missing_nm"
+    _bare2, pusher2, local2, sha2 = _setup_origin_and_clone(
+        d2,
+        initial_files={
+            ".gitignore": "desktop/node_modules/\ndesktop/dist/\n",
+            "desktop/src/main.ts": "export const x = 1;\n",
+        },
+    )
+    (local2 / "desktop" / "dist").mkdir(parents=True, exist_ok=True)
+    (local2 / "desktop" / "dist" / "hud.html").write_text("<html>old</html>", encoding="utf-8")
+    (pusher2 / "desktop" / "src" / "main.ts").write_text("export const x = 2;\n", encoding="utf-8")
+    _git(pusher2, "add", "-A")
+    _git(pusher2, "commit", "-m", "ui update")
+    _git(pusher2, "push", "origin", "main")
+
+    mgr2 = UpdateManager(UpdateSettings(channel="main"), state_dir=d2 / "state", repo_root=local2)
+    res2 = await mgr2.apply_update()
+    assert res2.state == "error"
+    assert res2.error == "desktop_node_modules_missing"
+    assert _git(local2, "rev-parse", "HEAD") == sha2
+
+
+async def test_cross_process_lock_and_bidirectional_task_update_mutex(
+    tmp_path: pathlib.Path,
+) -> None:
+    import mysky.updater as updater_mod
+    from mysky.ui_server import MySkyController
+
+    # 1. Cross-process exclusive lock prevents concurrent UpdateManagers from clobbering HEAD.
+    d1 = tmp_path / "xproc"
+    _bare, pusher, local, sha1 = _setup_origin_and_clone(
+        d1,
+        initial_files={
+            ".gitignore": "desktop/node_modules/\ndesktop/dist/\n",
+            "desktop/src/main.ts": "export const v = 1;\n",
+        },
+    )
+    (local / "desktop" / "node_modules").mkdir(parents=True, exist_ok=True)
+    (pusher / "desktop" / "src" / "main.ts").write_text("export const v = 2;\n", encoding="utf-8")
+    _git(pusher, "add", "-A")
+    _git(pusher, "commit", "-m", "v2")
+    sha2 = _git(pusher, "rev-parse", "HEAD")
+    _git(pusher, "push", "origin", "main")
+
+    started = d1 / "started"
+    proceed = d1 / "proceed"
+    npm = d1 / "npm.sh"
+    npm.write_text(
+        f"#!/bin/sh\nset -eu\ntouch '{started}'\n"
+        f"for i in $(seq 1 200); do test -f '{proceed}' && break; sleep 0.02; done\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    npm.chmod(0o755)
+
+    m1 = UpdateManager(
+        UpdateSettings(channel="main"),
+        state_dir=d1 / "state",
+        repo_root=local,
+        npm_executable=str(npm),
+    )
+    m2 = UpdateManager(
+        UpdateSettings(channel="main"),
+        state_dir=d1 / "state",
+        repo_root=local,
+        npm_executable=str(npm),
+    )
+    t1 = asyncio.create_task(m1.apply_update())
+    for _ in range(200):
+        if started.exists() or t1.done():
+            break
+        await asyncio.sleep(0.02)
+    assert started.exists()
+    assert m1.is_updating() is True
+
+    r2 = await m2.apply_update()
+    assert r2.state == "error"
+    assert r2.error == "update_in_progress"
+    assert _git(local, "rev-parse", "HEAD") == sha1
+
+    proceed.touch()
+    r1 = await t1
+    assert r1.state == "restart_required"
+    assert _git(local, "rev-parse", "HEAD") == sha2
+
+    # 2. Bidirectional mutex: `hub.start_goal` is rejected while `hub.updater.is_updating()` is True.
+    d2 = tmp_path / "bidir"
+    _bare2, pusher2, local2, _sha_base = _setup_origin_and_clone(d2)
+    (pusher2 / "README.md").write_text("v2\n", encoding="utf-8")
+    _git(pusher2, "add", "README.md")
+    _git(pusher2, "commit", "-m", "v2")
+    sha_new = _git(pusher2, "rev-parse", "HEAD")
+    _git(pusher2, "push", "origin", "main")
+
+    fetched = threading.Event()
+    unblock = threading.Event()
+    real_run_git = updater_mod._run_git
+
+    def paused_run_git(repo_root: pathlib.Path, args: list[str], **kwargs: Any) -> Any:
+        res = real_run_git(repo_root, args, **kwargs)
+        if args and args[0] == "fetch":
+            fetched.set()
+            assert unblock.wait(8)
+        return res
+
+    async def noop_run_goal(*args: Any, **kwargs: Any) -> None:
+        await asyncio.Event().wait()
+
+    with (
+        patch.object(updater_mod, "default_repo_root", lambda: local2),
+        patch.object(updater_mod, "_run_git", paused_run_git),
+        patch.object(MySkyController, "run_goal", noop_run_goal),
+    ):
+        app = create_ui_app(
+            AppSettings(update=UpdateSettings(channel="main")),
+            state_dir=d2 / "state",
+            ui_token="tok-bidir",
+            virtual_runtime=True,
+            auto_update_background=False,
+        )
+        hub = app.state.mysky_ui_hub
+        with TestClient(app, headers={UI_TOKEN_HEADER: "tok-bidir"}) as client:
+            fut = client.portal.start_task_soon(hub.updater.apply_update)
+            try:
+                assert fetched.wait(4)
+                assert hub.updater.is_updating() is True
+                started_ok = client.portal.call(hub.start_goal, "blocked task")
+                assert started_ok is False
+                assert hub.is_active() is False
+            finally:
+                unblock.set()
+            res_apply = fut.result(5)
+            assert res_apply.state == "restart_required"
+            assert _git(local2, "rev-parse", "HEAD") == sha_new
+
+
+def test_settings_race_target_verification_branch_guard_and_shallow_clone(
+    tmp_path: pathlib.Path,
+) -> None:
+    # 1. Settings race (`off`, `manual`, `switch`, `manual_after_busy`) never installs disallowed targets.
+    def _run_race_case(case: str) -> None:
+        d = tmp_path / f"case_{case}"
+        _bare, pusher, local, base_sha = _setup_origin_and_clone(d)
+        (pusher / "README.md").write_text("stable\n", encoding="utf-8")
+        _git(pusher, "add", "README.md")
+        _git(pusher, "commit", "-m", "stable")
+        stable_sha = _git(pusher, "rev-parse", "HEAD")
+        (pusher / "README.md").write_text("newer main\n", encoding="utf-8")
+        _git(pusher, "add", "README.md")
+        _git(pusher, "commit", "-m", "main")
+        main_sha = _git(pusher, "rev-parse", "HEAD")
+        _git(pusher, "tag", "v0.1.2", main_sha if case == "tag_mismatch" else stable_sha)
+        _git(pusher, "push", "origin", "main", "refs/tags/v0.1.2")
+
+        seen = threading.Event()
+        release_ev = threading.Event()
+        if case in ("unchecked", "tag_mismatch"):
+            release_ev.set()
+
+        class _GatedHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                seen.set()
+                release_ev.wait(5)
+                if self.path.endswith("/commits/main"):
+                    body = json.dumps({"sha": main_sha}).encode("utf-8")
+                else:
+                    body = json.dumps(
+                        {
+                            "tag_name": "v0.1.2",
+                            "target_commitish": stable_sha,
+                            "body": "Stable build",
+                        }
+                    ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _GatedHandler)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        t.start()
+        try:
+            cfg = UpdateSettings(
+                channel="main" if case == "switch" else "release",
+                startup_delay_s=0.01,
+                api_base_url=f"http://127.0.0.1:{srv.server_port}",
+            )
+            busy_box = [case == "manual_after_busy"]
+            mgr = UpdateManager(
+                cfg,
+                state_dir=d / "state",
+                repo_root=local,
+                is_busy=lambda: busy_box[0],
+            )
+            app = create_ui_app(
+                AppSettings(update=cfg),
+                state_dir=d / "state",
+                update_manager=mgr,
+                ui_token="tok-race",
+                virtual_runtime=True,
+                auto_update_background=case not in ("unchecked", "tag_mismatch"),
+            )
+            with TestClient(app, headers={UI_TOKEN_HEADER: "tok-race"}) as client:
+                if case in ("unchecked", "tag_mismatch"):
+                    r = client.post("/api/update/apply")
+                    assert r.status_code == 200
+                    if case == "unchecked":
+                        assert _git(local, "rev-parse", "HEAD") == stable_sha
+                        assert r.json()["state"] == "restart_required"
+                    else:
+                        assert _git(local, "rev-parse", "HEAD") == base_sha
+                        assert r.json()["error"] == "target_commit_mismatch"
+                else:
+                    assert seen.wait(4)
+                    rev = client.get("/api/settings").json()["revision"]
+                    if case == "off":
+                        assert (
+                            client.put(
+                                "/api/settings",
+                                json={"expected_revision": rev, "auto_update_enabled": False},
+                            ).status_code
+                            == 200
+                        )
+                    elif case == "manual":
+                        assert (
+                            client.put(
+                                "/api/settings",
+                                json={"expected_revision": rev, "auto_update_interval_hours": 0},
+                            ).status_code
+                            == 200
+                        )
+                    elif case == "switch":
+                        assert (
+                            client.put(
+                                "/api/settings",
+                                json={"expected_revision": rev, "auto_update_channel": "release"},
+                            ).status_code
+                            == 200
+                        )
+                    release_ev.set()
+                    for _ in range(200):
+                        st = client.get("/api/update/status").json()
+                        if st["state"] not in ("checking", "updating"):
+                            break
+                        time.sleep(0.01)
+                    if case == "manual_after_busy":
+                        assert client.get("/api/update/status").json()["busy_deferred"] is True
+                        rev2 = client.get("/api/settings").json()["revision"]
+                        assert (
+                            client.put(
+                                "/api/settings",
+                                json={"expected_revision": rev2, "auto_update_interval_hours": 0},
+                            ).status_code
+                            == 200
+                        )
+                        busy_box[0] = False
+                        client.portal.call(mgr.notify_hub_idle)
+                        time.sleep(0.2)
+                    assert _git(local, "rev-parse", "HEAD") == base_sha
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    for case in ("off", "manual", "switch", "manual_after_busy", "unchecked", "tag_mismatch"):
+        _run_race_case(case)
+
+    # 2. Detached HEAD, non-main branch, and mismatched GitHub origin are rejected safely.
+    d_br = tmp_path / "branch_guard"
+    _bare_b, _pusher_b, local_b, sha_b = _setup_origin_and_clone(d_br)
+    _git(local_b, "checkout", "-q", "--detach")
+    mgr_det = UpdateManager(UpdateSettings(channel="main"), repo_root=local_b)
+    res_det = asyncio.run(mgr_det.apply_update())
+    assert res_det.state == "error"
+    assert res_det.error == "detached_head"
+    assert _git(local_b, "rev-parse", "HEAD") == sha_b
+
+    _git(local_b, "checkout", "-qb", "feature-x")
+    res_side = asyncio.run(mgr_det.apply_update())
+    assert res_side.state == "error"
+    assert res_side.error == "non_main_branch"
+    assert _git(local_b, "rev-parse", "HEAD") == sha_b
+
+    _git(local_b, "checkout", "-q", "main")
+    _git(local_b, "remote", "set-url", "origin", "https://github.com/other-org/other-repo.git")
+    res_orig = asyncio.run(mgr_det.apply_update())
+    assert res_orig.state == "error"
+    assert res_orig.error == "origin_repo_mismatch"
+
+    # 3. Shallow clone already on latest release commit returns `up_to_date` (no update loop).
+    d_sh = tmp_path / "shallow"
+    bare_s, pusher_s, _local_s, _ = _setup_origin_and_clone(d_sh)
+    (pusher_s / "README.md").write_text("v2\n", encoding="utf-8")
+    _git(pusher_s, "add", "README.md")
+    _git(pusher_s, "commit", "-m", "v2")
+    sha_v2 = _git(pusher_s, "rev-parse", "HEAD")
+    _git(pusher_s, "push", "origin", "main")
+    shallow_clone = d_sh / "shallow_client"
+    subprocess.run(
+        ["git", "clone", "-q", "--depth", "1", f"file://{bare_s}", str(shallow_clone)],
+        stdin=subprocess.DEVNULL,
+        check=True,
+    )
+    assert _git(shallow_clone, "rev-list", "--count", "HEAD") == "1"
+    routes_sh = {
+        "/repos/MINT-SJTU/MySky/releases/latest": (
+            200,
+            {
+                "tag_name": "v0.1.2",
+                "published_at": "2026-12-23T18:00:00Z",
+                "body": "v2",
+                "html_url": "https://github.com/MINT-SJTU/MySky/releases/tag/v0.1.2",
+                "target_commitish": sha_v2,
+            },
+            {},
+        ),
+    }
+    with _FakeGitHubServer(routes_sh) as srv_sh:
+        mgr_sh = UpdateManager(
+            UpdateSettings(api_base_url=srv_sh.base_url, channel="release"),
+            repo_root=shallow_clone,
+        )
+        snap_sh = asyncio.run(mgr_sh.check_for_updates(auto_apply=False))
+        assert snap_sh.state == "up_to_date"
+        assert snap_sh.update_available is False
+
+
+async def test_http_total_deadline_payload_cap_and_sanitized_subprocess_env(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mysky.updater import _git_env, _npm_env
+
+    # 1. Subprocess env allowlist strips unrelated secrets from git/npm invocations.
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-do-not-leak")
+    monkeypatch.setenv("MYSKY_GATEWAY_AUTH_TOKEN", "tok-secret-do-not-leak")
+    git_env = _git_env()
+    npm_env = _npm_env()
+    assert "OPENAI_API_KEY" not in git_env
+    assert "MYSKY_GATEWAY_AUTH_TOKEN" not in git_env
+    assert git_env["GIT_TERMINAL_PROMPT"] == "0"
+    assert "OPENAI_API_KEY" not in npm_env
+    assert "MYSKY_GATEWAY_AUTH_TOKEN" not in npm_env
+    assert npm_env["ELECTRON_SKIP_BINARY_DOWNLOAD"] == "1"
+
+    # 2. Trickling response exceeds total deadline (`timeout`) and 2 MiB JSON exceeds size cap.
+    class _EdgeHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if "trickle" in self.path:
+                payload = b'{"tag_name":"v0.1.99","body":"slow"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                for idx in range(0, len(payload), 4):
+                    try:
+                        self.wfile.write(payload[idx : idx + 4])
+                        self.wfile.flush()
+                    except OSError:
+                        return
+                    time.sleep(0.06)
+                return
+            big_body = json.dumps({"tag_name": "v0.1.99", "body": "x" * (600 * 1024)}).encode(
+                "utf-8"
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(big_body)))
+            self.end_headers()
+            try:
+                self.wfile.write(big_body)
+            except OSError:
+                return
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _EdgeHandler)
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+    t.start()
+    try:
+        repo = tmp_path / "edge_repo"
+        _init_git_repo(repo)
+        mgr_slow = UpdateManager(
+            UpdateSettings(
+                repo="test/trickle",
+                api_base_url=f"http://127.0.0.1:{srv.server_port}",
+                request_timeout_s=0.2,
+            ),
+            repo_root=repo,
+        )
+        t0 = time.monotonic()
+        slow_snap = await mgr_slow.check_for_updates(auto_apply=False)
+        elapsed = time.monotonic() - t0
+        assert slow_snap.state == "error"
+        assert slow_snap.error == "timeout"
+        assert elapsed < 1.0
+
+        mgr_big = UpdateManager(
+            UpdateSettings(
+                repo="test/large",
+                api_base_url=f"http://127.0.0.1:{srv.server_port}",
+                request_timeout_s=2.0,
+            ),
+            repo_root=repo,
+        )
+        big_snap = await mgr_big.check_for_updates(auto_apply=False)
+        assert big_snap.state == "error"
+        assert big_snap.error == "response_too_large"
+    finally:
+        srv.shutdown()
+        srv.server_close()

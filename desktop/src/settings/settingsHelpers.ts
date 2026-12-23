@@ -377,7 +377,7 @@ export function describeUpdateState(status: UpdateStatusSnapshot | null | undefi
     return {
       badgeText: "更新异常",
       badgeTone: "error",
-      summary: status.error || status.message || "检查或更新失败，请稍后重试",
+      summary: status.message || status.error || "检查或更新失败，请稍后重试",
     };
   }
   if (status.restart_required) {

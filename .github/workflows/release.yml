@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       force:
-        description: "Force release even if HEAD is already tagged with v0.1.*"
+        description: "Force release re-upload only when HEAD matches existing v0.1.* tag"
         required: false
         type: boolean
         default: false
@@ -18,29 +18,67 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: mysky-release
   cancel-in-progress: false
 
 jobs:
-  release:
-    name: Build & Publish Daily Release
+  build:
+    name: Build & Verify Release Artifacts
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      should_release: ${{ steps.meta.outputs.should_release }}
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      commit_full: ${{ steps.meta.outputs.commit_full }}
+      commit_short: ${{ steps.meta.outputs.commit_short }}
+      released_at: ${{ steps.meta.outputs.released_at }}
     steps:
+      - name: Enforce main branch release policy
+        env:
+          TARGET_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [ "${TARGET_REF}" != "refs/heads/main" ]; then
+            echo "Refusing release from non-main ref '${TARGET_REF}'. Official releases must run from refs/heads/main." >&2
+            exit 1
+          fi
+
       - name: Checkout full history and tags
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
           fetch-tags: true
 
-      - name: Determine release version and skip if HEAD already tagged
+      - name: Determine release version and verify tag integrity
         id: meta
         env:
           FORCE_RELEASE: ${{ inputs.force || false }}
+          TARGET_REF: ${{ github.ref }}
         run: |
           set -euo pipefail
+          if [ "${TARGET_REF}" != "refs/heads/main" ]; then
+            echo "Refusing release from non-main ref '${TARGET_REF}'." >&2
+            exit 1
+          fi
+
+          COMMIT_FULL="$(git rev-parse HEAD)"
+          COMMIT_SHORT="$(printf '%s' "${COMMIT_FULL}" | cut -c1-8)"
+          COMMIT_COUNT="$(git rev-list --count HEAD)"
+          VERSION="0.1.${COMMIT_COUNT}"
+          TAG="v${VERSION}"
+
+          if TAG_COMMIT="$(git rev-parse --verify --quiet "refs/tags/${TAG}^{commit}")"; then
+            if [ "${TAG_COMMIT}" != "${COMMIT_FULL}" ]; then
+              echo "Tag ${TAG} already exists on commit ${TAG_COMMIT}, which does not match HEAD ${COMMIT_FULL}; refusing to overwrite mismatched release." >&2
+              exit 1
+            fi
+          fi
+
           EXISTING_TAGS="$(git tag --points-at HEAD --list 'v0.1.*')"
           if [ -n "${EXISTING_TAGS}" ] && [ "${FORCE_RELEASE}" != "true" ]; then
             echo "HEAD is already tagged (${EXISTING_TAGS}); skipping release."
@@ -48,11 +86,6 @@ jobs:
             exit 0
           fi
 
-          COMMIT_COUNT="$(git rev-list --count HEAD)"
-          VERSION="0.1.${COMMIT_COUNT}"
-          TAG="v${VERSION}"
-          COMMIT_FULL="$(git rev-parse HEAD)"
-          COMMIT_SHORT="$(printf '%s' "${COMMIT_FULL}" | cut -c1-8)"
           RELEASED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
           echo "should_release=true" >> "${GITHUB_OUTPUT}"
@@ -133,21 +166,85 @@ jobs:
           )
           PY
 
-      - name: Publish GitHub Release
+      - name: Upload verified release artifacts
         if: steps.meta.outputs.should_release == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: mysky-release-assets
+          path: ${{ runner.temp }}/mysky-release
+          retention-days: 1
+
+  publish:
+    name: Publish Daily Release
+    needs: build
+    if: needs.build.outputs.should_release == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout tags for final release target verification
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Download verified release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: mysky-release-assets
+          path: ${{ runner.temp }}/mysky-release
+
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_DIR: ${{ runner.temp }}/mysky-release
-          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
-          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
-          COMMIT_FULL: ${{ steps.meta.outputs.commit_full }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          COMMIT_FULL: ${{ needs.build.outputs.commit_full }}
           IS_PRERELEASE: ${{ inputs.prerelease || false }}
+          TARGET_REF: ${{ github.ref }}
         run: |
           set -euo pipefail
+          if [ "${TARGET_REF}" != "refs/heads/main" ]; then
+            echo "Refusing publish from non-main ref '${TARGET_REF}'." >&2
+            exit 1
+          fi
+
           MANIFEST="${ARTIFACT_DIR}/release-manifest.json"
           ARCHIVE="${ARTIFACT_DIR}/desktop-dist.tar.gz"
 
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          import pathlib
+
+          out_dir = pathlib.Path(os.environ["ARTIFACT_DIR"])
+          manifest = json.loads((out_dir / "release-manifest.json").read_text(encoding="utf-8"))
+          archive = out_dir / "desktop-dist.tar.gz"
+          actual_sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+          expected_sha = manifest["assets"]["desktop-dist.tar.gz"]["sha256"]
+          if actual_sha != expected_sha:
+              raise SystemExit(f"Archive SHA-256 mismatch: {actual_sha} != {expected_sha}")
+          if manifest["tag"] != os.environ["RELEASE_TAG"]:
+              raise SystemExit(f"Manifest tag mismatch: {manifest['tag']} != {os.environ['RELEASE_TAG']}")
+          if manifest["commit_full"] != os.environ["COMMIT_FULL"]:
+              raise SystemExit(f"Manifest commit mismatch: {manifest['commit_full']} != {os.environ['COMMIT_FULL']}")
+          PY
+
+          if TAG_COMMIT="$(git rev-parse --verify --quiet "refs/tags/${RELEASE_TAG}^{commit}")"; then
+            if [ "${TAG_COMMIT}" != "${COMMIT_FULL}" ]; then
+              echo "Existing tag ${RELEASE_TAG} points to ${TAG_COMMIT}, expected ${COMMIT_FULL}; aborting release." >&2
+              exit 1
+            fi
+          fi
+
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            TAG_COMMIT="$(git rev-parse --verify --quiet "refs/tags/${RELEASE_TAG}^{commit}" || true)"
+            if [ -z "${TAG_COMMIT}" ] || [ "${TAG_COMMIT}" != "${COMMIT_FULL}" ]; then
+              echo "Existing release ${RELEASE_TAG} does not match commit ${COMMIT_FULL}; refusing --clobber." >&2
+              exit 1
+            fi
             gh release upload "${RELEASE_TAG}" "${MANIFEST}" "${ARCHIVE}" --clobber
           else
             ARGS=(

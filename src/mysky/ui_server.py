@@ -2088,6 +2088,15 @@ class UiControlHub:
         client_req_id: str | None = None,
         start_in_barge_in: bool = False,
     ) -> bool:
+        if self._updater.is_updating():
+            await self.broadcast(
+                {
+                    "type": "notice",
+                    "text": "MySky 正在应用更新，请等待更新完成后再启动任务。",
+                    "ok": False,
+                }
+            )
+            return False
         clean_goal = (goal or "").strip()
         if not clean_goal and not start_in_barge_in:
             return False
@@ -2930,6 +2939,14 @@ def _register_api_routes(app: FastAPI, ctx: _UiAppContext) -> None:
             return JSONResponse(
                 status_code=409,
                 content={"detail": str(exc), "status": exc.snapshot.to_dict()},
+            )
+        if snap.state == "error" and snap.error == "update_in_progress":
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": snap.message or "另一更新进程正在执行，请稍后再试。",
+                    "status": snap.to_dict(),
+                },
             )
         return JSONResponse(snap.to_dict())
 

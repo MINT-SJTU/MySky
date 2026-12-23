@@ -6842,6 +6842,14 @@ test("issue #6: auto-update helpers, draft round-trip, sparse patch, rebase, tim
   assert.equal(errDesc.badgeText, "更新异常");
   assert.equal(errDesc.badgeTone, "error");
   assert.equal(errDesc.summary, "网络连接超时");
+  // When both localized message and machine error code exist, prefer Chinese message.
+  const errDescLocalized = describeUpdateState({
+    ...baseSnapshot,
+    state: "error",
+    message: "已拦截跨主机或协议降级的更新重定向响应。",
+    error: "cross_host_redirect_blocked",
+  });
+  assert.equal(errDescLocalized.summary, "已拦截跨主机或协议降级的更新重定向响应。");
 });
 
 test("issue #6: Electron main.cjs enforces app:relaunch, shell:open-external security, and HUD update menu", async () => {
@@ -6852,6 +6860,7 @@ test("issue #6: Electron main.cjs enforces app:relaunch, shell:open-external sec
     const handlers = {};
     const windows = [];
     let lastMenuItems = [];
+    let daemonStatus = { active: false };
     let boot;
 
     const electron = {
@@ -6969,8 +6978,10 @@ test("issue #6: Electron main.cjs enforces app:relaunch, shell:open-external sec
             },
           };
         },
-        get(_u, _o, cb) {
-          const obj = { ok: true, service: "mysky-ui", runtime: "virtual" };
+        get(u, _o, cb) {
+          const obj = String(u).endsWith("/api/status")
+            ? daemonStatus
+            : { ok: true, service: "mysky-ui", runtime: "virtual" };
           cb({
             statusCode: 200,
             on(k, fn) {
@@ -7010,6 +7021,9 @@ test("issue #6: Electron main.cjs enforces app:relaunch, shell:open-external sec
       hudWin,
       hudEv,
       getLastMenuItems: () => lastMenuItems,
+      setDaemonStatus: (next) => {
+        daemonStatus = next;
+      },
     };
   }
 
@@ -7063,10 +7077,11 @@ test("issue #6: Electron main.cjs enforces app:relaunch, shell:open-external sec
     assert.deepEqual(trace, [["shell.openExternal", allowedUrl]]);
   }
 
-  // 2. app:relaunch from Settings stops daemon best-effort, calls app.relaunch(), then app.quit(),
-  //    and deduplicates rapid clicks.
+  // 2. app:relaunch from Settings refuses while a task is active, otherwise stops daemon
+  //    best-effort, calls app.relaunch(), then app.quit(), and deduplicates rapid clicks.
   {
-    const { trace, handlers, windows, hudEv, getLastMenuItems } = await bootMainHarness();
+    const { trace, handlers, windows, hudEv, getLastMenuItems, setDaemonStatus } =
+      await bootMainHarness();
     handlers["hud:show-menu"](hudEv, { recording: false, active: false });
     getLastMenuItems().find((it) => it.label === "偏好设置…").click();
     const settingsWin = windows[1];
@@ -7074,6 +7089,13 @@ test("issue #6: Electron main.cjs enforces app:relaunch, shell:open-external sec
       sender: settingsWin.webContents,
       senderFrame: settingsWin.webContents.mainFrame,
     };
+    setDaemonStatus({ active: true });
+    trace.length = 0;
+    const blocked = await handlers["app:relaunch"](settingsEv);
+    assert.equal(blocked, false);
+    assert.deepEqual(trace, []);
+
+    setDaemonStatus({ active: false });
     trace.length = 0;
     const ok = await handlers["app:relaunch"](settingsEv);
     assert.equal(ok, true);
@@ -7151,6 +7173,23 @@ test("issue #6: Electron main.cjs enforces app:relaunch, shell:open-external sec
       true,
     );
 
+    // 3d. When a task is active, HUD menu disables restart item instead of relaunching mid-task.
+    trace.length = 0;
+    handlers["hud:show-menu"](hudEv, {
+      recording: false,
+      active: true,
+      updateState: "restart_required",
+      currentVersion: "0.1.108",
+      latestVersion: "0.1.109",
+    });
+    const disabledRestart = getLastMenuItems().find((it) =>
+      it.label?.startsWith("重启生效"),
+    );
+    assert.ok(disabledRestart);
+    assert.equal(disabledRestart.label, "重启生效（请先停止当前任务）");
+    assert.equal(disabledRestart.enabled, false);
+    assert.equal(disabledRestart.click, undefined);
+
     // 3c. restart_required item shows fallback label when latestVersion omitted, and triggers relaunch.
     trace.length = 0;
     handlers["hud:show-menu"](hudEv, {
@@ -7226,6 +7265,10 @@ test("issue #6: preload.cjs, SettingsApp.tsx, and HudApp.tsx auto-update wiring 
   assert.ok(settingsTsx.includes("/api/update/apply"));
   assert.ok(settingsTsx.includes("res.status === 409"));
   assert.ok(settingsTsx.includes("updateCtrlRef"));
+  assert.ok(settingsTsx.includes("updatePollTimerRef"));
+  assert.ok(settingsTsx.includes("updateConfigDirty"));
+  assert.ok(settingsTsx.includes("updateStatus.message || updateStatus.error"));
+  assert.ok(settingsTsx.includes("disabled={Boolean(busy) || Boolean(updateBusy) || dirty}"));
   assert.ok(settingsTsx.includes("检查更新"));
   assert.ok(settingsTsx.includes("立即更新"));
   assert.ok(settingsTsx.includes("立即重启生效"));

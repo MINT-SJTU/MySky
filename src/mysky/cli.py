@@ -359,13 +359,20 @@ def main(argv: list[str] | None = None) -> int:
             else settings.update
         )
         manager = UpdateManager(upd_cfg, state_dir=_default_state_dir())
-        checked = asyncio.run(manager.check_for_updates(auto_apply=False))
-        if args.check or checked.state == "error" or not checked.update_available:
-            print(json.dumps(checked.to_dict(), ensure_ascii=False, indent=2))
-            return 0 if checked.state != "error" else 1
-        applied = asyncio.run(manager.apply_update())
-        print(json.dumps(applied.to_dict(), ensure_ascii=False, indent=2))
-        return 0 if applied.state in {"restart_required", "up_to_date"} else 1
+
+        async def _run_update_cmd() -> tuple[dict[str, object], int]:
+            checked = await manager.check_for_updates(auto_apply=False)
+            if args.check or checked.state == "error" or not checked.update_available:
+                return checked.to_dict(), (0 if checked.state != "error" else 1)
+            applied = await manager.apply_update()
+            return (
+                applied.to_dict(),
+                (0 if applied.state in {"restart_required", "up_to_date"} else 1),
+            )
+
+        payload, rc = asyncio.run(_run_update_cmd())
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return rc
 
     if args.command == "duplex-bench":
         if not math.isfinite(args.duplex_video_stream_fps) or not (
