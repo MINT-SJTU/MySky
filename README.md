@@ -16,7 +16,7 @@
   <a href="https://huggingface.co/syding9/MySky-9B-v2"><img src="https://img.shields.io/badge/Model-MySky--9B--v2-0ea5e9?style=flat-square&logo=huggingface&logoColor=white" alt="MySky-9B-v2"></a>
   <a href="#models"><img src="https://img.shields.io/badge/arXiv-Coming%20Soon-b31b1b?style=flat-square&logo=arxiv&logoColor=white" alt="Technical Report Coming Soon"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-334155?style=flat-square" alt="MIT License"></a>
-  <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Linux-475569?style=flat-square&logo=apple&logoColor=white" alt="macOS and Linux">
+  <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-475569?style=flat-square&logo=apple&logoColor=white" alt="macOS, Windows, and Linux">
 </p>
 
 <p>
@@ -183,7 +183,7 @@ Most open desktop agents wrap stateless cloud APIs with polling loops and extern
   </picture>
 </p>
 
-- **01 · Local Input**: Changed-frame vision capture (`Quartz` / `X11`) paired with default on-device FireRedASR2-CTC INT8 (`voice_channel=local`) and 5-layer anti-noise gating (`src/mysky/audio/pipeline.py`).
+- **01 · Local Input**: Changed-frame vision capture (`Quartz` / `DXGI` / `X11`) paired with default on-device FireRedASR2-CTC INT8 (`voice_channel=local`) and 5-layer anti-noise gating (`src/mysky/audio/pipeline.py`).
 - **02 · Local 9B Model**: Native `vllm serve` HTTP/SSE full-duplex planner (`src/mysky/duplex/vllm_duplex.py`, default `profile=vllm_mysky`) with KV prefix caching, batch image/AX eviction, native `<|silent|>` / `<|respond|>` gating, and instant HTTP stream cancellation on barge-in.
 - **03 · Guarded Action**: Deterministic local `SafetyGuard` (`src/mysky/safety.py`) verifies every `skydive_17` action before OS execution. On macOS, the independent emerald cursor activates supported Accessibility (`AXPress`) controls inside the verified foreground window without moving your macOS pointer, failing closed on secure/password fields and protected windows.
 
@@ -191,7 +191,7 @@ Deep dive: [Architecture Overview](docs/ARCHITECTURE.md) · [Full-Duplex Wire Pr
 
 ## Quick Start
 
-Requires **Python 3.10+** and **Node.js 22.12+** (24 recommended, matching Electron 45 & CI; **macOS Apple Silicon** verified end-to-end; **Linux X11** supported via virtual sandbox & mocked X11 CI tests — install `xdotool` for live X11 desktop input; Windows support is tracked separately in a draft PR, while the virtual sandbox runs everywhere).
+Requires **Python 3.10+** and **Node.js 22.12+** (24 recommended, matching Electron 45 & CI; **macOS Apple Silicon** primary; **Windows 10/11** native DXGI/Win32 supported; **Linux X11** supported via virtual sandbox & mocked X11 CI tests — install `xdotool` for live X11 desktop input; the virtual sandbox runs everywhere).
 
 ### 1. Install
 
@@ -296,7 +296,7 @@ mysky gateway --host 127.0.0.1 --port 8000 --provider openai_compat
 
 | Trigger / Setting | Default | Local Behavior |
 | :--- | :--- | :--- |
-| `Cmd+Shift+Esc` (`Ctrl+Shift+Esc`) | Always on | Global emergency kill switch |
+| `Cmd+Shift+Esc` (`Ctrl+Shift+Esc` / Win `Alt+Shift+Esc`) | Always on | Global emergency kill switch |
 | `Cmd+Shift+M` (`Ctrl+Shift+M`) | Always on | Mute or unmute microphone |
 | `Esc` | Always on | Stop active run or collapse panel |
 | `Y` / `N` | `supervised` | Confirm or deny destructive actions locally |
