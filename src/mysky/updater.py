@@ -50,6 +50,7 @@ import httpx
 from . import __version__
 from .config import (
     ALLOWED_AUTO_UPDATE_INTERVAL_HOURS,
+    DEFAULT_UPDATE_API_URL,
     DEFAULT_UPDATE_REPO,
     UpdateChannel,
     UpdateSettings,
@@ -161,8 +162,41 @@ _NPM_SUBPROCESS_ENV_KEYS: frozenset[str] = _COMMON_SUBPROCESS_ENV_KEYS | frozens
     }
 )
 
+
+class _ProcessRepoRWLock:
+    """In-process non-blocking shared (task) / exclusive (update) lock per repository."""
+
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._readers = 0
+        self._writer = False
+
+    def try_acquire_shared(self) -> bool:
+        with self._guard:
+            if self._writer:
+                return False
+            self._readers += 1
+            return True
+
+    def release_shared(self) -> None:
+        with self._guard:
+            if self._readers > 0:
+                self._readers -= 1
+
+    def try_acquire_exclusive(self) -> bool:
+        with self._guard:
+            if self._writer or self._readers > 0:
+                return False
+            self._writer = True
+            return True
+
+    def release_exclusive(self) -> None:
+        with self._guard:
+            self._writer = False
+
+
 _PROCESS_REPO_LOCKS_GUARD = threading.Lock()
-_PROCESS_REPO_LOCKS: dict[pathlib.Path, threading.Lock] = {}
+_PROCESS_REPO_LOCKS: dict[pathlib.Path, _ProcessRepoRWLock] = {}
 
 _MSG_BUSY = "当前有任务正在运行，请停止后再更新。"
 _MSG_DIRTY = "检测到本地有未提交改动，已跳过自动更新，请先提交或手动同步"
@@ -174,16 +208,18 @@ _MSG_TARGET_MISMATCH = "远端分支或标签指向的提交与检查结果不�
 _MSG_ORIGIN_MISMATCH = "本地 origin 仓库与更新配置仓库不一致，已中止自动更新。"
 _MSG_FF_FAILED = "无法自动快进合并（本地分支与远端已分叉），请手动同步。"
 _MSG_BUILD_FAILED_ABORTED = "桌面前端在隔离目录构建失败，已中止更新并保留更新前版本。"
-_MSG_ROLLBACK_FAILED = "更新切换失败且自动回滚未完成，已保留现场，请手动检查 git status。"
+_MSG_ROLLBACK_FAILED = (
+    "更新切换失败且自动回滚未完成，已保留现场与备份，请手动检查 git status 与 desktop 目录。"
+)
 _MSG_MANUAL_DESKTOP_DEPS = (
-    "本次更新包含 Electron 运行时依赖变更，请退出 MySky 后在 desktop 目录手动执行 "
+    "本次更新包含桌面端依赖变更（package-lock.json），请退出 MySky 后在 desktop 目录手动执行 "
     "npm ci && npm run build:web。"
 )
 _MSG_DESKTOP_DEPS_MISSING = (
     "检测到 desktop/node_modules 缺失，无法自动重建桌面前端，请先执行 "
     "cd desktop && npm ci && npm run build:web。"
 )
-_MSG_UPDATE_IN_PROGRESS = "另一更新进程正在执行，请稍后再试。"
+_MSG_UPDATE_IN_PROGRESS = "另一更新进程或桌面任务正在执行，请稍后再试。"
 _MSG_UP_TO_DATE = "当前已是最新版本"
 
 
@@ -192,12 +228,12 @@ def _chmod_best_effort(path: pathlib.Path, mode: int) -> None:
         os.chmod(path, mode)
 
 
-def _get_process_repo_lock(lock_path: pathlib.Path) -> threading.Lock:
+def _get_process_repo_lock(lock_path: pathlib.Path) -> _ProcessRepoRWLock:
     key = lock_path.resolve()
     with _PROCESS_REPO_LOCKS_GUARD:
         lock = _PROCESS_REPO_LOCKS.get(key)
         if lock is None:
-            lock = threading.Lock()
+            lock = _ProcessRepoRWLock()
             _PROCESS_REPO_LOCKS[key] = lock
         return lock
 
@@ -461,49 +497,6 @@ def _safe_extract_tar_bytes(raw_tar: bytes, dest_dir: pathlib.Path) -> None:
             tf.extractall(path=dest_resolved, members=members)
 
 
-def _extract_electron_lock_signature(raw_lock: str) -> tuple[str | None, str | None, str | None]:
-    data = json.loads(raw_lock)
-    if not isinstance(data, dict):
-        return (None, None, None)
-    packages = data.get("packages")
-    if isinstance(packages, dict):
-        entry = packages.get("node_modules/electron")
-        if isinstance(entry, dict):
-            return (
-                str(entry.get("version") or ""),
-                str(entry.get("resolved") or ""),
-                str(entry.get("integrity") or ""),
-            )
-    deps = data.get("dependencies")
-    if isinstance(deps, dict):
-        entry = deps.get("electron")
-        if isinstance(entry, dict):
-            return (
-                str(entry.get("version") or ""),
-                str(entry.get("resolved") or ""),
-                str(entry.get("integrity") or ""),
-            )
-    return (None, None, None)
-
-
-def _electron_dep_changed(repo_root: pathlib.Path, prev_head: str, fetched_head: str) -> bool:
-    prev_proc = _run_git(repo_root, ["show", f"{prev_head}:desktop/package-lock.json"])
-    next_proc = _run_git(repo_root, ["show", f"{fetched_head}:desktop/package-lock.json"])
-    if (
-        prev_proc is None
-        or next_proc is None
-        or prev_proc.returncode != 0
-        or next_proc.returncode != 0
-    ):
-        return False
-    try:
-        prev_sig = _extract_electron_lock_signature(prev_proc.stdout)
-        next_sig = _extract_electron_lock_signature(next_proc.stdout)
-    except ValueError:
-        return False
-    return prev_sig != next_sig
-
-
 def _list_tracked_paths(repo_root: pathlib.Path, commit_sha: str) -> set[str] | None:
     proc = _run_git(
         repo_root,
@@ -732,14 +725,30 @@ class _DesktopBuildError(RuntimeError):
         self.code = code
 
 
+class _DesktopSwapError(_DesktopBuildError):
+    def __init__(self, code: str, *, restored_ok: bool) -> None:
+        super().__init__(code)
+        self.restored_ok = restored_ok
+
+
 @dataclass(frozen=True)
 class _CheckedTarget:
     repo: str
     channel: UpdateChannel
-    config_gen: int
+    channel_gen: int
     target_ref: str
     expected_commit: str | None
     from_release_404_fallback: bool = False
+
+
+@dataclass(frozen=True)
+class _AutoApplyContext:
+    repo: str
+    channel: UpdateChannel
+    policy_gen: int
+    channel_gen: int
+    target_ref: str
+    expected_commit: str | None
 
 
 @dataclass(frozen=True)
@@ -747,6 +756,7 @@ class _GitApplyOutcome:
     kind: Literal[
         "updated",
         "already_up_to_date",
+        "cancelled_stale",
         "not_git",
         "dirty",
         "local_collision",
@@ -765,6 +775,27 @@ class _GitApplyOutcome:
     new_info: BuildInfo | None = None
     detail_code: str = ""
     detail_message: str = ""
+
+
+_ERROR_OUTCOME_SPECS: dict[str, tuple[bool, bool, str, str]] = {
+    "not_git": (False, False, _MSG_NOT_GIT, "not_a_git_repository"),
+    "unsupported_branch": (False, False, _MSG_DETACHED_HEAD, "unsupported_branch"),
+    "dirty": (True, True, _MSG_DIRTY, "dirty_working_tree"),
+    "local_collision": (True, True, _MSG_LOCAL_COLLISION, "local_file_collision"),
+    "origin_mismatch": (False, False, _MSG_ORIGIN_MISMATCH, "origin_repo_mismatch"),
+    "target_mismatch": (True, False, _MSG_TARGET_MISMATCH, "target_commit_mismatch"),
+    "fetch_failed": (True, False, _MSG_FETCH_FAILED, "git_fetch_failed"),
+    "ff_failed": (True, False, _MSG_FF_FAILED, "fast_forward_failed"),
+    "manual_desktop_deps": (False, False, _MSG_MANUAL_DESKTOP_DEPS, "manual_desktop_deps_required"),
+    "desktop_deps_missing": (
+        False,
+        False,
+        _MSG_DESKTOP_DEPS_MISSING,
+        "desktop_node_modules_missing",
+    ),
+    "build_failed_aborted": (True, False, _MSG_BUILD_FAILED_ABORTED, "desktop_build_failed"),
+    "rollback_failed": (False, False, _MSG_ROLLBACK_FAILED, "rollback_failed"),
+}
 
 
 class UpdateManager:
@@ -805,10 +836,16 @@ class UpdateManager:
         )
         self._state_lock = threading.Lock()
         self._op_lock = asyncio.Lock()
-        self._config_gen = 0
+        self._policy_gen = 0
+        self._channel_gen = 0
         self._checked_target: _CheckedTarget | None = None
         self._deferred_gen: int | None = None
         self._applying = False
+        self._last_state_stat: tuple[int, int] | None = None
+        self._cached_apply_lock_path: pathlib.Path | None = None
+        self._task_lock_guard = threading.Lock()
+        self._task_lock_fd: int | None = None
+        self._task_lock_rw: _ProcessRepoRWLock | None = None
         self._in_flight_checks: dict[
             tuple[str, UpdateChannel, int], asyncio.Task[UpdateStatusSnapshot]
         ] = {}
@@ -844,7 +881,24 @@ class UpdateManager:
         with self._state_lock:
             return self._applying or self._snapshot.state == "updating"
 
+    def _sync_external_state_if_newer(self) -> None:
+        if self._state_path is None:
+            return
+        with self._state_lock:
+            if self._applying or self._snapshot.state in {"checking", "updating"}:
+                return
+            last_stat = self._last_state_stat
+        try:
+            st = self._state_path.stat()
+        except OSError:
+            return
+        cur_stat = (st.st_mtime_ns, st.st_size)
+        if cur_stat == last_stat:
+            return
+        self._load_persisted_state()
+
     def snapshot(self) -> UpdateStatusSnapshot:
+        self._sync_external_state_if_newer()
         with self._state_lock:
             return self._snapshot
 
@@ -861,7 +915,11 @@ class UpdateManager:
         inside = _run_git(self._repo_root, ["rev-parse", "--is-inside-work-tree"], timeout_s=5.0)
         if inside is None or inside.returncode != 0 or inside.stdout.strip().lower() != "true":
             return False, False, None
-        status = _run_git(self._repo_root, ["status", "--porcelain"], timeout_s=10.0)
+        status = _run_git(
+            self._repo_root,
+            ["status", "--porcelain", "--untracked-files=normal"],
+            timeout_s=10.0,
+        )
         if status is None or status.returncode != 0:
             return False, False, None
         dirty = bool(status.stdout.strip())
@@ -888,6 +946,66 @@ class UpdateManager:
             timeout_s=5.0,
         )
         return proc is not None and proc.returncode == 0
+
+    def _is_tag_at_or_ancestor_of_head(self, tag: str) -> tuple[bool, str | None]:
+        """Check whether `tag` already points at or before `HEAD` (even in shallow clones)."""
+        if not _is_safe_tag(tag) or not self._detect_git_checkout_fast():
+            return False, None
+        pts = _run_git(
+            self._repo_root,
+            ["tag", "--points-at", "HEAD", "--list", tag],
+            timeout_s=5.0,
+        )
+        if pts is not None and pts.returncode == 0:
+            tags = {line.strip() for line in pts.stdout.splitlines() if line.strip()}
+            if tag in tags:
+                head_proc = _run_git(self._repo_root, ["rev-parse", "HEAD"], timeout_s=5.0)
+                head_sha = (
+                    head_proc.stdout.strip().lower()
+                    if head_proc is not None and head_proc.returncode == 0
+                    else None
+                )
+                return True, head_sha
+        local_tag_proc = _run_git(
+            self._repo_root,
+            ["rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}"],
+            timeout_s=5.0,
+        )
+        if local_tag_proc is not None and local_tag_proc.returncode == 0:
+            tag_sha = local_tag_proc.stdout.strip().lower()
+            if _HEX_SHA_RE.fullmatch(tag_sha):
+                cur_commit = self._build_info.commit.lower()
+                if (cur_commit and tag_sha.startswith(cur_commit)) or (
+                    self._is_commit_ancestor_of_head(tag_sha)
+                ):
+                    return True, tag_sha
+                return False, tag_sha
+        # Fallback for shallow `--no-tags` clones where tag is only on origin.
+        remote_proc = _run_git(
+            self._repo_root,
+            ["ls-remote", "--tags", "origin", f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}"],
+            timeout_s=8.0,
+        )
+        if remote_proc is not None and remote_proc.returncode == 0 and remote_proc.stdout.strip():
+            peeled: str | None = None
+            direct: str | None = None
+            for line in remote_proc.stdout.splitlines():
+                parts = line.split()
+                if len(parts) < 2 or not _HEX_SHA_RE.fullmatch(parts[0]):
+                    continue
+                if parts[1] == f"refs/tags/{tag}^{{}}":
+                    peeled = parts[0].lower()
+                elif parts[1] == f"refs/tags/{tag}":
+                    direct = parts[0].lower()
+            resolved_sha = peeled or direct
+            if resolved_sha:
+                cur_commit = self._build_info.commit.lower()
+                if (cur_commit and resolved_sha.startswith(cur_commit)) or (
+                    self._is_commit_ancestor_of_head(resolved_sha)
+                ):
+                    return True, resolved_sha
+                return False, resolved_sha
+        return False, None
 
     def _compute_next_check_at(self, ref_time: datetime | None) -> str | None:
         if not self._enabled or self._interval_hours <= 0:
@@ -927,20 +1045,85 @@ class UpdateManager:
             os.close(fd)
 
     def _resolve_apply_lock_path(self) -> pathlib.Path | None:
-        common_proc = _run_git(self._repo_root, ["rev-parse", "--git-common-dir"], timeout_s=5.0)
-        if common_proc is not None and common_proc.returncode == 0:
-            raw = common_proc.stdout.strip()
-            if raw:
-                common_dir = pathlib.Path(raw)
-                if not common_dir.is_absolute():
-                    common_dir = (self._repo_root / common_dir).resolve()
-                if common_dir.is_dir():
-                    return common_dir / "mysky-update-apply.lock"
+        if self._cached_apply_lock_path is not None:
+            return self._cached_apply_lock_path
+        dot_git = self._repo_root / ".git"
+        if dot_git.is_dir():
+            self._cached_apply_lock_path = dot_git / "mysky-update-apply.lock"
+            return self._cached_apply_lock_path
+        if dot_git.exists():
+            common_proc = _run_git(
+                self._repo_root, ["rev-parse", "--git-common-dir"], timeout_s=5.0
+            )
+            if common_proc is not None and common_proc.returncode == 0:
+                raw = common_proc.stdout.strip()
+                if raw:
+                    common_dir = pathlib.Path(raw)
+                    if not common_dir.is_absolute():
+                        common_dir = (self._repo_root / common_dir).resolve()
+                    if common_dir.is_dir():
+                        self._cached_apply_lock_path = common_dir / "mysky-update-apply.lock"
+                        return self._cached_apply_lock_path
         if self._state_dir is not None:
             self._state_dir.mkdir(parents=True, exist_ok=True)
             _chmod_best_effort(self._state_dir, 0o700)
-            return self._state_dir / ".update_apply.lock"
+            self._cached_apply_lock_path = self._state_dir / ".update_apply.lock"
+            return self._cached_apply_lock_path
         return None
+
+    def acquire_task_lock(self) -> bool:
+        """Acquire a non-blocking shared lock while a desktop task is running (cross-process)."""
+        if self.is_updating():
+            return False
+        with self._task_lock_guard:
+            if self._task_lock_fd is not None or self._task_lock_rw is not None:
+                return True
+            lock_path = self._resolve_apply_lock_path()
+            if lock_path is None:
+                return True
+            rw = _get_process_repo_lock(lock_path)
+            if not rw.try_acquire_shared():
+                return False
+            fd: int | None = None
+            try:
+                lock_path.parent.mkdir(parents=True, exist_ok=True)
+                if fcntl is not None:
+                    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+                    _chmod_best_effort(lock_path, 0o600)
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    except OSError as exc:
+                        if exc.errno in (errno.EACCES, errno.EAGAIN):
+                            with contextlib.suppress(OSError):
+                                os.close(fd)
+                            rw.release_shared()
+                            return False
+                        raise
+            except OSError:
+                if fd is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+                rw.release_shared()
+                return True
+            self._task_lock_fd = fd
+            self._task_lock_rw = rw
+            return True
+
+    def release_task_lock(self) -> None:
+        """Release the shared task lock once the desktop task transitions back to idle."""
+        with self._task_lock_guard:
+            fd = self._task_lock_fd
+            rw = self._task_lock_rw
+            self._task_lock_fd = None
+            self._task_lock_rw = None
+        if fd is not None:
+            if fcntl is not None:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        if rw is not None:
+            rw.release_shared()
 
     @contextlib.contextmanager
     def _apply_repo_lock(self) -> Iterator[bool]:
@@ -949,8 +1132,8 @@ class UpdateManager:
         if lock_path is None:
             yield True
             return
-        proc_lock = _get_process_repo_lock(lock_path)
-        if not proc_lock.acquire(blocking=False):
+        rw = _get_process_repo_lock(lock_path)
+        if not rw.try_acquire_exclusive():
             yield False
             return
         fd: int | None = None
@@ -976,7 +1159,7 @@ class UpdateManager:
             if fd is not None:
                 with contextlib.suppress(OSError):
                     os.close(fd)
-            proc_lock.release()
+            rw.release_exclusive()
 
     def _persist_snapshot_best_effort(self, snap: UpdateStatusSnapshot) -> None:
         if self._state_dir is None or self._state_path is None:
@@ -1002,6 +1185,10 @@ class UpdateManager:
                     _chmod_best_effort(tmp_path, 0o600)
                     os.replace(tmp_path, self._state_path)
                     _chmod_best_effort(self._state_path, 0o600)
+                    with contextlib.suppress(OSError):
+                        st = self._state_path.stat()
+                        with self._state_lock:
+                            self._last_state_stat = (st.st_mtime_ns, st.st_size)
                 except BaseException:
                     with contextlib.suppress(OSError):
                         tmp_path.unlink(missing_ok=True)
@@ -1032,11 +1219,13 @@ class UpdateManager:
         if self._state_path is None or not self._state_path.is_file():
             return
         try:
+            st = self._state_path.stat()
             raw = json.loads(self._state_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return
         if not isinstance(raw, dict):
             return
+        stat_key = (st.st_mtime_ns, st.st_size)
 
         persisted_repo = raw.get("repo")
         persisted_channel = raw.get("channel")
@@ -1110,6 +1299,7 @@ class UpdateManager:
 
         next_check_at = self._compute_next_check_at(parse_iso_utc(last_checked_at))
         with self._state_lock:
+            self._last_state_stat = stat_key
             self._snapshot = replace(
                 self._snapshot,
                 state=state,
@@ -1156,7 +1346,9 @@ class UpdateManager:
                 or channel_changed
             )
             if policy_changed:
-                self._config_gen += 1
+                self._policy_gen += 1
+            if channel_changed:
+                self._channel_gen += 1
             self._enabled = new_enabled
             self._interval_hours = new_interval
             self._channel = channel
@@ -1392,12 +1584,26 @@ class UpdateManager:
         )
         release_url = _sanitize_release_url(payload.get("html_url"))
 
-        # Check commit identity FIRST so shallow clones (`rev-list --count HEAD == 1`) that are
-        # already sitting on the latest release commit never loop on `update_available`.
+        # Check commit/tag identity FIRST so shallow clones (`rev-list --count HEAD == 1`) that
+        # are already sitting on the latest release never loop on `update_available`.
         cur_commit = self._build_info.commit.lower()
-        if (latest_commit and cur_commit and latest_commit == cur_commit) or (
-            expected_commit
-            and await asyncio.to_thread(self._is_commit_ancestor_of_head, expected_commit)
+        tag_resolved_commit: str | None = None
+        tag_already_here = False
+        if expected_commit is None:
+            tag_already_here, tag_resolved_commit = await asyncio.to_thread(
+                self._is_tag_at_or_ancestor_of_head, raw_tag
+            )
+            if tag_resolved_commit:
+                expected_commit = tag_resolved_commit
+                latest_commit = tag_resolved_commit[:8]
+
+        if (
+            tag_already_here
+            or (latest_commit and cur_commit and latest_commit == cur_commit)
+            or (
+                expected_commit
+                and await asyncio.to_thread(self._is_commit_ancestor_of_head, expected_commit)
+            )
         ):
             update_available = False
         else:
@@ -1445,7 +1651,7 @@ class UpdateManager:
             if exc.status_code == 403:
                 return "http_403", "检查更新失败：GitHub API 返回 HTTP 403（可能触发速率限制）。"
             return f"http_{exc.status_code}", f"检查更新失败：远端接口返回 HTTP {exc.status_code}。"
-        if isinstance(exc, (httpx.TimeoutException, asyncio.TimeoutError, TimeoutError)):
+        if isinstance(exc, httpx.TimeoutException | asyncio.TimeoutError | TimeoutError):
             return "timeout", "检查更新超时，请稍后重试。"
         if isinstance(exc, httpx.ConnectError):
             return "network_unreachable", "无法连接更新服务器，请检查网络状态。"
@@ -1472,7 +1678,7 @@ class UpdateManager:
             self._checked_target = _CheckedTarget(
                 repo=repo,
                 channel=channel,
-                config_gen=self._config_gen,
+                channel_gen=self._channel_gen,
                 target_ref=str(remote["target_ref"]),
                 expected_commit=cast(str | None, remote.get("expected_commit")),
                 from_release_404_fallback=bool(remote.get("from_release_404_fallback", False)),
@@ -1588,10 +1794,23 @@ class UpdateManager:
                 dirty=dirty,
             )
 
+    def _is_auto_ctx_still_valid(self, ctx: _AutoApplyContext) -> bool:
+        with self._state_lock:
+            return (
+                not self._closed
+                and self._enabled
+                and self._interval_hours > 0
+                and self._repo == ctx.repo
+                and self._channel == ctx.channel
+                and self._policy_gen == ctx.policy_gen
+                and self._channel_gen == ctx.channel_gen
+            )
+
     async def check_for_updates(self, *, auto_apply: bool = False) -> UpdateStatusSnapshot:
         """Query GitHub Releases / main commit; optionally auto-apply when idle and clean."""
         with self._state_lock:
-            key = (self._repo, self._channel, self._config_gen)
+            start_policy_gen = self._policy_gen
+            key = (self._repo, self._channel, self._channel_gen)
         existing = self._in_flight_checks.get(key)
         if existing is not None and not existing.done():
             snap = await asyncio.shield(existing)
@@ -1606,7 +1825,7 @@ class UpdateManager:
 
         if auto_apply and snap.update_available and not snap.restart_required:
             return await self._auto_apply_if_eligible(
-                expected_gen=key[2],
+                expected_policy_gen=start_policy_gen,
                 expected_channel=key[1],
             )
         return snap
@@ -1614,7 +1833,7 @@ class UpdateManager:
     async def _auto_apply_if_eligible(
         self,
         *,
-        expected_gen: int | None = None,
+        expected_policy_gen: int | None = None,
         expected_channel: UpdateChannel | None = None,
     ) -> UpdateStatusSnapshot:
         async with self._op_lock:
@@ -1624,22 +1843,39 @@ class UpdateManager:
                     return cur
                 if not self._enabled or self._interval_hours <= 0:
                     return cur
-                if expected_gen is not None and self._config_gen != expected_gen:
+                if expected_policy_gen is not None and self._policy_gen != expected_policy_gen:
                     return cur
                 if expected_channel is not None and self._channel != expected_channel:
                     return cur
                 if cur.channel != self._channel:
                     return cur
-                active_gen = self._config_gen
+                checked = self._checked_target
+                if (
+                    checked is None
+                    or checked.repo != self._repo
+                    or checked.channel != self._channel
+                    or checked.channel_gen != self._channel_gen
+                ):
+                    return cur
+                auto_ctx = _AutoApplyContext(
+                    repo=self._repo,
+                    channel=self._channel,
+                    policy_gen=self._policy_gen,
+                    channel_gen=self._channel_gen,
+                    target_ref=checked.target_ref,
+                    expected_commit=checked.expected_commit,
+                )
+
             if self._is_busy_cb():
                 with self._state_lock:
-                    if (
-                        not self._enabled
-                        or self._interval_hours <= 0
-                        or self._config_gen != active_gen
+                    if not (
+                        self._enabled
+                        and self._interval_hours > 0
+                        and self._policy_gen == auto_ctx.policy_gen
+                        and self._channel_gen == auto_ctx.channel_gen
                     ):
                         return self._snapshot
-                    self._deferred_gen = active_gen
+                    self._deferred_gen = auto_ctx.policy_gen
                     deferred_snap = replace(
                         self._snapshot,
                         state="update_available",
@@ -1652,6 +1888,8 @@ class UpdateManager:
                 return deferred_snap
 
             is_git, dirty, branch = await asyncio.to_thread(self._inspect_local_repo_detailed)
+            if not self._is_auto_ctx_still_valid(auto_ctx):
+                return self.snapshot()
             if not is_git:
                 return self._set_snapshot(
                     replace(
@@ -1693,7 +1931,7 @@ class UpdateManager:
                     ),
                     persist=True,
                 )
-            return await self._apply_update_locked(target_ref=None, is_auto=True)
+            return await self._apply_update_locked(target_ref=None, auto_ctx=auto_ctx)
 
     def _resolve_npm_command(self, env: dict[str, str]) -> tuple[str, dict[str, str]]:
         """Resolve `npm` reliably even under minimal macOS GUI/launchd PATH environments."""
@@ -1718,27 +1956,9 @@ class UpdateManager:
                 env["PATH"] = f"{cmd_dir}{os.pathsep}{current_path}" if current_path else cmd_dir
         return npm_cmd, env
 
-    def _run_desktop_rebuild_sync(
-        self,
-        desktop_dir: pathlib.Path,
-        *,
-        lockfile_changed: bool,
-    ) -> None:
+    def _run_desktop_rebuild_sync(self, desktop_dir: pathlib.Path) -> None:
         env = _npm_env()
         npm_cmd, env = self._resolve_npm_command(env)
-        if lockfile_changed:
-            ci_proc = subprocess.run(
-                [npm_cmd, "ci", "--ignore-scripts"],
-                cwd=str(desktop_dir),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=300.0,
-                env=env,
-                check=False,
-            )
-            if ci_proc.returncode != 0:
-                raise _DesktopBuildError("npm_ci_failed")
         build_proc = subprocess.run(
             [npm_cmd, "run", "build:web"],
             cwd=str(desktop_dir),
@@ -1755,14 +1975,15 @@ class UpdateManager:
     def _stage_and_build_desktop_sync(
         self,
         *,
-        fetched_head: str,
-        lockfile_changed: bool,
+        target_commit: str,
         stage_root: pathlib.Path,
+        had_live_dist: bool,
+        had_live_hud: bool,
     ) -> pathlib.Path | None:
-        """Extract target `desktop/` into an isolated temp directory and build there."""
+        """Extract target `desktop/` into an isolated temp directory, build, and validate output."""
         archive_proc = _run_git_bytes(
             self._repo_root,
-            ["archive", "--format=tar", fetched_head, "--", "desktop"],
+            ["archive", "--format=tar", target_commit, "--", "desktop"],
             timeout_s=30.0,
         )
         if archive_proc is None or archive_proc.returncode != 0 or not archive_proc.stdout:
@@ -1771,21 +1992,39 @@ class UpdateManager:
         staged_desktop = stage_root / "desktop"
         if not staged_desktop.is_dir():
             raise _DesktopBuildError("desktop_stage_missing_dir")
-        if not lockfile_changed:
-            live_nm = self._repo_root / "desktop" / "node_modules"
-            staged_nm = staged_desktop / "node_modules"
-            if staged_nm.exists() or staged_nm.is_symlink():
-                if staged_nm.is_symlink() or staged_nm.is_file():
-                    staged_nm.unlink()
-                else:
-                    shutil.rmtree(staged_nm)
-            os.symlink(live_nm, staged_nm)
-        self._run_desktop_rebuild_sync(staged_desktop, lockfile_changed=lockfile_changed)
+        live_nm = self._repo_root / "desktop" / "node_modules"
+        staged_nm = staged_desktop / "node_modules"
+        if staged_nm.exists() or staged_nm.is_symlink():
+            if staged_nm.is_symlink() or staged_nm.is_file():
+                staged_nm.unlink()
+            else:
+                shutil.rmtree(staged_nm)
+        os.symlink(live_nm, staged_nm)
+        self._run_desktop_rebuild_sync(staged_desktop)
+
         staged_dist = staged_desktop / "dist"
+        expected_entries = [
+            name
+            for name in ("hud.html", "settings.html", "trace.html", "overlay.html")
+            if (staged_desktop / name).is_file()
+        ]
+        if expected_entries:
+            if not staged_dist.is_dir() or not all(
+                (staged_dist / entry).is_file() and (staged_dist / entry).stat().st_size > 0
+                for entry in expected_entries
+            ):
+                raise _DesktopBuildError("desktop_build_output_missing")
+            return staged_dist
+        if had_live_dist:
+            if not staged_dist.is_dir() or (
+                had_live_hud and not (staged_dist / "hud.html").is_file()
+            ):
+                raise _DesktopBuildError("desktop_build_output_missing")
+            return staged_dist
         return staged_dist if staged_dist.is_dir() else None
 
     def _swap_desktop_dist_sync(self, staged_dist: pathlib.Path) -> None:
-        """Atomically swap `staged_dist` into `desktop/dist`, restoring previous `dist` on error."""
+        """Atomically swap `staged_dist` into `desktop/dist`, explicitly verifying any restore."""
         desktop_dir = self._repo_root / "desktop"
         live_dist = desktop_dir / "dist"
         suffix = f"{os.getpid()}_{int(time.time() * 1000)}"
@@ -1799,19 +2038,34 @@ class UpdateManager:
                 moved_live = True
             os.replace(incoming_dist, live_dist)
         except Exception as exc:
-            if moved_live and backup_dist.exists() and not live_dist.exists():
-                with contextlib.suppress(OSError):
-                    os.replace(backup_dist, live_dist)
             shutil.rmtree(incoming_dist, ignore_errors=True)
-            raise _DesktopBuildError("desktop_dist_swap_failed") from exc
+            if not moved_live:
+                restored_ok = True
+            elif live_dist.exists():
+                # Another writer recreated `desktop/dist`; preserve backup without clobbering it.
+                restored_ok = False
+            else:
+                try:
+                    os.replace(backup_dist, live_dist)
+                    restored_ok = live_dist.is_dir() and not backup_dist.exists()
+                except OSError:
+                    restored_ok = False
+            raise _DesktopSwapError("desktop_dist_swap_failed", restored_ok=restored_ok) from exc
         else:
             if backup_dist.exists():
                 shutil.rmtree(backup_dist, ignore_errors=True)
 
-    def _verify_clean_rollback_sync(self, prev_head: str) -> bool:
-        """Attempt git rollback only when working tree is clean, verifying `HEAD == prev_head`."""
-        is_git, dirty, _branch = self._inspect_local_repo_detailed()
-        if not is_git or dirty:
+    def _verify_clean_rollback_sync(self, prev_head: str, expected_current_head: str) -> bool:
+        """Roll back Git ONLY if branch/HEAD still belong exclusively to this update and are clean."""
+        is_git, dirty, branch = self._inspect_local_repo_detailed()
+        if not is_git or dirty or branch != "main":
+            return False
+        cur_proc = _run_git(self._repo_root, ["rev-parse", "HEAD"], timeout_s=5.0)
+        if (
+            cur_proc is None
+            or cur_proc.returncode != 0
+            or cur_proc.stdout.strip() != expected_current_head
+        ):
             return False
         reset_proc = _run_git(self._repo_root, ["reset", "--hard", prev_head], timeout_s=15.0)
         if reset_proc is None or reset_proc.returncode != 0:
@@ -1823,11 +2077,14 @@ class UpdateManager:
             and head_proc.stdout.strip() == prev_head
         )
 
-    def _check_origin_matches_repo(self) -> bool:
+    def _origin_github_slug(self) -> str | None:
         origin_proc = _run_git(self._repo_root, ["remote", "get-url", "origin"], timeout_s=5.0)
         if origin_proc is None or origin_proc.returncode != 0:
-            return True
-        slug = _extract_github_repo_slug(origin_proc.stdout.strip())
+            return None
+        return _extract_github_repo_slug(origin_proc.stdout.strip())
+
+    def _check_origin_matches_repo(self) -> bool:
+        slug = self._origin_github_slug()
         if slug is None:
             return True
         return slug.lower() == self._repo.lower()
@@ -1837,6 +2094,7 @@ class UpdateManager:
         fetch_ref: str,
         *,
         expected_commit: str | None = None,
+        still_valid: Callable[[], bool] | None = None,
     ) -> _GitApplyOutcome:
         with self._apply_repo_lock() as acquired:
             if not acquired:
@@ -1844,6 +2102,9 @@ class UpdateManager:
                     kind="busy_other_process",
                     detail_code="update_in_progress",
                 )
+
+            if still_valid is not None and not still_valid():
+                return _GitApplyOutcome(kind="cancelled_stale")
 
             is_git, dirty, branch = self._inspect_local_repo_detailed()
             if not is_git:
@@ -1895,23 +2156,56 @@ class UpdateManager:
             if not _HEX_SHA_RE.fullmatch(fetched_head):
                 return _GitApplyOutcome(kind="fetch_failed", detail_code="git_fetch_head_invalid")
 
-            if expected_commit and not fetched_head.lower().startswith(expected_commit.lower()):
-                return _GitApplyOutcome(
-                    kind="target_mismatch",
-                    detail_code="target_commit_mismatch",
-                )
-            if fetched_head == prev_head:
+            target_commit = fetched_head
+            if expected_commit:
+                if fetched_head.lower().startswith(expected_commit.lower()):
+                    target_commit = fetched_head
+                elif fetch_ref == "refs/heads/main":
+                    # Main branch advanced normally after check: pin to exact checked ancestor commit
+                    # if it is still a legitimate ancestor of fetched `origin/main`.
+                    exp_proc = _run_git(
+                        self._repo_root,
+                        ["rev-parse", "--verify", "--quiet", f"{expected_commit}^{{commit}}"],
+                        timeout_s=5.0,
+                    )
+                    resolved_expected = (
+                        exp_proc.stdout.strip()
+                        if exp_proc is not None and exp_proc.returncode == 0
+                        else ""
+                    )
+                    anc_ok = False
+                    if _HEX_SHA_RE.fullmatch(resolved_expected):
+                        anc_proc = _run_git(
+                            self._repo_root,
+                            ["merge-base", "--is-ancestor", resolved_expected, fetched_head],
+                            timeout_s=10.0,
+                        )
+                        anc_ok = anc_proc is not None and anc_proc.returncode == 0
+                    if anc_ok:
+                        target_commit = resolved_expected
+                    else:
+                        return _GitApplyOutcome(
+                            kind="target_mismatch",
+                            detail_code="target_commit_mismatch",
+                        )
+                else:
+                    return _GitApplyOutcome(
+                        kind="target_mismatch",
+                        detail_code="target_commit_mismatch",
+                    )
+
+            if target_commit == prev_head:
                 return _GitApplyOutcome(kind="already_up_to_date")
 
             ancestor_proc = _run_git(
                 self._repo_root,
-                ["merge-base", "--is-ancestor", prev_head, fetched_head],
+                ["merge-base", "--is-ancestor", prev_head, target_commit],
                 timeout_s=10.0,
             )
             if ancestor_proc is None or ancestor_proc.returncode != 0:
                 return _GitApplyOutcome(kind="ff_failed", detail_code="fast_forward_failed")
 
-            if _has_local_path_collision(self._repo_root, prev_head, fetched_head):
+            if _has_local_path_collision(self._repo_root, prev_head, target_commit):
                 return _GitApplyOutcome(
                     kind="local_collision",
                     detail_code="local_file_collision",
@@ -1924,7 +2218,7 @@ class UpdateManager:
                     "core.quotepath=false",
                     "diff",
                     "--name-only",
-                    f"{prev_head}..{fetched_head}",
+                    f"{prev_head}..{target_commit}",
                 ],
                 timeout_s=15.0,
             )
@@ -1938,6 +2232,8 @@ class UpdateManager:
             )
             desktop_node_modules = self._repo_root / "desktop" / "node_modules"
             desktop_dist = self._repo_root / "desktop" / "dist"
+            had_live_dist = desktop_dist.is_dir()
+            had_live_hud = (desktop_dist / "hud.html").is_file()
             electron_path_txt = desktop_node_modules / "electron" / "path.txt"
             had_electron_path_txt = electron_path_txt.is_file()
 
@@ -1951,19 +2247,17 @@ class UpdateManager:
                                 detail_code="desktop_node_modules_missing",
                             )
                     else:
-                        lockfile_changed = "desktop/package-lock.json" in changed_files
-                        if lockfile_changed and _electron_dep_changed(
-                            self._repo_root, prev_head, fetched_head
-                        ):
+                        if "desktop/package-lock.json" in changed_files:
                             return _GitApplyOutcome(
                                 kind="manual_desktop_deps",
                                 detail_code="manual_desktop_deps_required",
                             )
                         try:
                             staged_dist = self._stage_and_build_desktop_sync(
-                                fetched_head=fetched_head,
-                                lockfile_changed=lockfile_changed,
+                                target_commit=target_commit,
                                 stage_root=pathlib.Path(stage_tmp),
+                                had_live_dist=had_live_dist,
+                                had_live_hud=had_live_hud,
                             )
                         except (_DesktopBuildError, OSError, subprocess.TimeoutExpired) as exc:
                             code = (
@@ -1977,6 +2271,8 @@ class UpdateManager:
                             )
 
                 # Re-verify every safety precondition right before mutating HEAD / dist.
+                if still_valid is not None and not still_valid():
+                    return _GitApplyOutcome(kind="cancelled_stale")
                 if self._is_busy_cb():
                     return _GitApplyOutcome(kind="busy_task", detail_code="task_active")
                 re_git, re_dirty, re_branch = self._inspect_local_repo_detailed()
@@ -2005,7 +2301,7 @@ class UpdateManager:
                     return _GitApplyOutcome(
                         kind="ff_failed", detail_code="head_changed_concurrently"
                     )
-                if _has_local_path_collision(self._repo_root, prev_head, fetched_head):
+                if _has_local_path_collision(self._repo_root, prev_head, target_commit):
                     return _GitApplyOutcome(
                         kind="local_collision",
                         detail_code="local_file_collision",
@@ -2013,7 +2309,7 @@ class UpdateManager:
 
                 merge_proc = _run_git(
                     self._repo_root,
-                    ["merge", "--ff-only", fetched_head],
+                    ["merge", "--ff-only", target_commit],
                     timeout_s=15.0,
                 )
                 if merge_proc is None or merge_proc.returncode != 0:
@@ -2025,7 +2321,7 @@ class UpdateManager:
                 new_head = new_head_proc.stdout.strip()
                 if new_head == prev_head:
                     return _GitApplyOutcome(kind="already_up_to_date")
-                if new_head != fetched_head:
+                if new_head != target_commit:
                     return _GitApplyOutcome(
                         kind="target_mismatch",
                         detail_code="target_commit_mismatch",
@@ -2034,8 +2330,13 @@ class UpdateManager:
                 if staged_dist is not None:
                     try:
                         self._swap_desktop_dist_sync(staged_dist)
-                    except _DesktopBuildError as exc:
-                        rolled_back = self._verify_clean_rollback_sync(prev_head)
+                    except _DesktopSwapError as exc:
+                        if not exc.restored_ok:
+                            return _GitApplyOutcome(
+                                kind="rollback_failed",
+                                detail_code="dist_swap_rollback_failed",
+                            )
+                        rolled_back = self._verify_clean_rollback_sync(prev_head, target_commit)
                         if rolled_back:
                             return _GitApplyOutcome(
                                 kind="build_failed_aborted",
@@ -2059,13 +2360,17 @@ class UpdateManager:
         self,
         *,
         target_ref: str | None = None,
-        is_auto: bool = False,
+        auto_ctx: _AutoApplyContext | None = None,
     ) -> UpdateStatusSnapshot:
         cur = self.snapshot()
         if cur.restart_required:
             return cur
+        if auto_ctx is not None and not self._is_auto_ctx_still_valid(auto_ctx):
+            return cur
 
         is_git, dirty, branch = await asyncio.to_thread(self._inspect_local_repo_detailed)
+        if auto_ctx is not None and not self._is_auto_ctx_still_valid(auto_ctx):
+            return self.snapshot()
         if not is_git:
             return self._set_snapshot(
                 replace(
@@ -2134,22 +2439,38 @@ class UpdateManager:
                     persist=True,
                 )
             fetch_ref = cleaned
+        elif auto_ctx is not None:
+            fetch_ref = auto_ctx.target_ref
+            expected_commit = auto_ctx.expected_commit
         else:
             with self._state_lock:
                 channel = self._channel
                 repo = self._repo
-                cur_gen = self._config_gen
+                cur_ch_gen = self._channel_gen
                 checked = self._checked_target
+                displayed_commit = (
+                    self._snapshot.latest_commit
+                    if self._snapshot.state == "update_available"
+                    else None
+                )
 
-            if channel == "release":
-                if (
-                    checked is None
-                    or checked.repo != repo
-                    or checked.channel != "release"
-                    or checked.config_gen != cur_gen
-                ):
+            has_valid_checked = (
+                checked is not None
+                and checked.repo == repo
+                and checked.channel == channel
+                and checked.channel_gen == cur_ch_gen
+            )
+            if has_valid_checked and checked is not None:
+                fetch_ref = checked.target_ref
+                expected_commit = checked.expected_commit
+            else:
+                need_remote_check = channel == "release" or (
+                    self._api_base_url != DEFAULT_UPDATE_API_URL
+                    or await asyncio.to_thread(self._origin_github_slug) is not None
+                )
+                if need_remote_check:
                     try:
-                        remote = await self._fetch_remote_release_info(repo=repo, channel="release")
+                        remote = await self._fetch_remote_release_info(repo=repo, channel=channel)
                     except Exception as exc:
                         err_code, err_msg = self._classify_check_error(exc)
                         now = self._now_fn()
@@ -2169,33 +2490,33 @@ class UpdateManager:
                         )
                     cur = self._record_checked_result(
                         repo=repo,
-                        channel="release",
+                        channel=channel,
                         remote=remote,
                         can_apply=True,
                         dirty=False,
                     )
                     if not cur.update_available:
                         return cur
+                    if (
+                        displayed_commit
+                        and cur.latest_commit
+                        and cur.latest_commit != displayed_commit
+                    ):
+                        # Remote target changed since the previously displayed version; refresh
+                        # snapshot and let the user confirm before installing the newer commit.
+                        return cur
                     with self._state_lock:
                         checked = self._checked_target
-                if checked is None or checked.channel != "release" or checked.repo != repo:
-                    return self.snapshot()
-                fetch_ref = checked.target_ref
-                expected_commit = checked.expected_commit
-            else:
-                fetch_ref = "refs/heads/main"
-                if (
-                    checked is not None
-                    and checked.repo == repo
-                    and checked.channel == "main"
-                    and checked.config_gen == cur_gen
-                ):
+                    if checked is None or checked.channel != channel or checked.repo != repo:
+                        return self.snapshot()
+                    fetch_ref = checked.target_ref
                     expected_commit = checked.expected_commit
+                else:
+                    fetch_ref = "refs/heads/main"
+                    expected_commit = displayed_commit
 
-        if is_auto:
-            with self._state_lock:
-                if not self._enabled or self._interval_hours <= 0:
-                    return self._snapshot
+        if auto_ctx is not None and not self._is_auto_ctx_still_valid(auto_ctx):
+            return self.snapshot()
 
         if self._is_busy_cb():
             cur = self.snapshot()
@@ -2205,8 +2526,9 @@ class UpdateManager:
 
         with self._state_lock:
             self._applying = True
+            cur = self._snapshot
             updating_snap = replace(
-                self._snapshot,
+                cur,
                 state="updating",
                 can_auto_apply=True,
                 dirty_working_tree=False,
@@ -2216,11 +2538,15 @@ class UpdateManager:
             )
             self._snapshot = updating_snap
 
+        still_valid_cb = (
+            (lambda: self._is_auto_ctx_still_valid(auto_ctx)) if auto_ctx is not None else None
+        )
         try:
             outcome = await asyncio.to_thread(
                 self._execute_git_apply_sync,
                 fetch_ref,
                 expected_commit=expected_commit,
+                still_valid=still_valid_cb,
             )
         except asyncio.CancelledError:
             with self._state_lock:
@@ -2235,9 +2561,16 @@ class UpdateManager:
             with self._state_lock:
                 self._applying = False
 
-        base_snap = self.snapshot()
+        if outcome.kind == "cancelled_stale":
+            with self._state_lock:
+                if self._snapshot.state == "updating":
+                    self._snapshot = cur
+                return self._snapshot
+
         if outcome.kind == "busy_other_process":
-            # Do NOT overwrite update_state.json owned by the active update process.
+            # Restore in-memory snapshot immediately so this process is never stuck in `updating`,
+            # while avoiding any write to `update_state.json` owned by the active lock holder.
+            self._set_snapshot(cur, persist=False)
             return replace(
                 cur,
                 state="error",
@@ -2245,6 +2578,7 @@ class UpdateManager:
                 message=_MSG_UPDATE_IN_PROGRESS,
                 error=outcome.detail_code or "update_in_progress",
             )
+
         if outcome.kind == "busy_task":
             deferred = self._set_snapshot(
                 replace(
@@ -2257,166 +2591,29 @@ class UpdateManager:
                 persist=True,
             )
             raise UpdateBusyError(deferred)
-        if outcome.kind == "not_git":
-            return self._set_snapshot(
-                replace(
-                    base_snap,
-                    state="error",
-                    can_auto_apply=False,
-                    dirty_working_tree=False,
-                    busy_deferred=False,
-                    message=_MSG_NOT_GIT,
-                    error=outcome.detail_code or "not_a_git_repository",
-                ),
-                persist=True,
-            )
-        if outcome.kind == "unsupported_branch":
-            return self._set_snapshot(
-                replace(
-                    base_snap,
-                    state="error",
-                    can_auto_apply=False,
-                    dirty_working_tree=False,
-                    busy_deferred=False,
-                    message=outcome.detail_message or _MSG_DETACHED_HEAD,
-                    error=outcome.detail_code or "unsupported_branch",
-                ),
-                persist=True,
-            )
-        if outcome.kind == "dirty":
-            return self._set_snapshot(
-                replace(
-                    base_snap,
-                    state="error",
-                    can_auto_apply=True,
-                    dirty_working_tree=True,
-                    busy_deferred=False,
-                    message=_MSG_DIRTY,
-                    error="dirty_working_tree",
-                ),
-                persist=True,
-            )
-        if outcome.kind == "local_collision":
-            return self._set_snapshot(
-                replace(
-                    base_snap,
-                    state="error",
-                    can_auto_apply=True,
-                    dirty_working_tree=True,
-                    busy_deferred=False,
-                    message=_MSG_LOCAL_COLLISION,
-                    error=outcome.detail_code or "local_file_collision",
-                ),
-                persist=True,
-            )
-        if outcome.kind == "origin_mismatch":
-            return self._set_snapshot(
-                replace(
-                    base_snap,
-                    state="error",
-                    can_auto_apply=False,
-                    dirty_working_tree=False,
-                    busy_deferred=False,
-                    message=_MSG_ORIGIN_MISMATCH,
-                    error=outcome.detail_code or "origin_repo_mismatch",
-                ),
-                persist=True,
-            )
+
+        base_snap = self.snapshot()
         if outcome.kind == "target_mismatch":
+            with self._state_lock:
+                self._checked_target = None
+
+        err_spec = _ERROR_OUTCOME_SPECS.get(outcome.kind)
+        if err_spec is not None:
+            can_apply_flag, dirty_flag, default_msg, default_err = err_spec
             return self._set_snapshot(
                 replace(
                     base_snap,
                     state="error",
-                    can_auto_apply=True,
-                    dirty_working_tree=False,
-                    busy_deferred=False,
-                    message=_MSG_TARGET_MISMATCH,
-                    error=outcome.detail_code or "target_commit_mismatch",
-                ),
-                persist=True,
-            )
-        if outcome.kind == "fetch_failed":
-            return self._set_snapshot(
-                replace(
-                    base_snap,
-                    state="error",
-                    can_auto_apply=True,
-                    dirty_working_tree=False,
-                    busy_deferred=False,
-                    message=_MSG_FETCH_FAILED,
-                    error=outcome.detail_code or "git_fetch_failed",
-                ),
-                persist=True,
-            )
-        if outcome.kind == "ff_failed":
-            return self._set_snapshot(
-                replace(
-                    base_snap,
-                    state="error",
-                    can_auto_apply=True,
-                    dirty_working_tree=False,
-                    busy_deferred=False,
-                    message=_MSG_FF_FAILED,
-                    error=outcome.detail_code or "fast_forward_failed",
-                ),
-                persist=True,
-            )
-        if outcome.kind == "manual_desktop_deps":
-            return self._set_snapshot(
-                replace(
-                    base_snap,
-                    state="error",
-                    can_auto_apply=False,
-                    dirty_working_tree=False,
+                    can_auto_apply=can_apply_flag,
+                    dirty_working_tree=dirty_flag,
                     restart_required=False,
                     busy_deferred=False,
-                    message=_MSG_MANUAL_DESKTOP_DEPS,
-                    error=outcome.detail_code or "manual_desktop_deps_required",
+                    message=outcome.detail_message or default_msg,
+                    error=outcome.detail_code or default_err,
                 ),
                 persist=True,
             )
-        if outcome.kind == "desktop_deps_missing":
-            return self._set_snapshot(
-                replace(
-                    base_snap,
-                    state="error",
-                    can_auto_apply=False,
-                    dirty_working_tree=False,
-                    restart_required=False,
-                    busy_deferred=False,
-                    message=_MSG_DESKTOP_DEPS_MISSING,
-                    error=outcome.detail_code or "desktop_node_modules_missing",
-                ),
-                persist=True,
-            )
-        if outcome.kind == "build_failed_aborted":
-            return self._set_snapshot(
-                replace(
-                    base_snap,
-                    state="error",
-                    can_auto_apply=True,
-                    dirty_working_tree=False,
-                    restart_required=False,
-                    busy_deferred=False,
-                    message=_MSG_BUILD_FAILED_ABORTED,
-                    error=outcome.detail_code or "desktop_build_failed",
-                ),
-                persist=True,
-            )
-        if outcome.kind == "rollback_failed":
-            return self._set_snapshot(
-                replace(
-                    base_snap,
-                    state="error",
-                    can_auto_apply=False,
-                    dirty_working_tree=False,
-                    restart_required=False,
-                    busy_deferred=False,
-                    message=_MSG_ROLLBACK_FAILED,
-                    error=outcome.detail_code or "rollback_failed",
-                ),
-                persist=True,
-            )
+
         if outcome.kind == "already_up_to_date":
             return self._set_snapshot(
                 replace(
@@ -2471,7 +2668,7 @@ class UpdateManager:
                 if cur.update_available and not cur.busy_deferred:
                     cur = self._set_snapshot(replace(cur, busy_deferred=True), persist=True)
                 raise UpdateBusyError(cur)
-            return await self._apply_update_locked(target_ref=target_ref, is_auto=False)
+            return await self._apply_update_locked(target_ref=target_ref, auto_ctx=None)
 
     def start_background(self) -> None:
         """Start the periodic update scheduler on the running event loop (idempotent)."""
@@ -2493,7 +2690,7 @@ class UpdateManager:
             enabled = self._enabled
             interval_hours = self._interval_hours
             channel = self._channel
-            cur_gen = self._config_gen
+            cur_gen = self._policy_gen
             deferred_gen = self._deferred_gen
         if (
             not snap.busy_deferred
@@ -2516,7 +2713,7 @@ class UpdateManager:
         async def _run_deferred() -> None:
             try:
                 await self._auto_apply_if_eligible(
-                    expected_gen=cur_gen,
+                    expected_policy_gen=cur_gen,
                     expected_channel=channel,
                 )
             except asyncio.CancelledError:

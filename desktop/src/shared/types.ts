@@ -325,6 +325,7 @@ export interface MySkyDesktopBridge {
   openTrace: () => void;
   closeSettings: () => void;
   minimizeSettings: () => void;
+  setSettingsDirty?: (dirty: boolean) => void;
   closeTrace: () => void;
   minimizeTrace: () => void;
   setTracePinned: (pinned: boolean) => Promise<boolean>;

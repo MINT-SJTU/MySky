@@ -73,6 +73,7 @@ const shell = {
   captureExclusionsInFlight: false,
   shuttingDown: false,
   relaunchInFlight: null,
+  settingsDirty: false,
 };
 
 function parseSafeExternalHttpsUrl(rawUrl) {
@@ -130,15 +131,27 @@ function queryDaemonStatus(origin, token) {
 
 async function relaunchMySkyApp() {
   if (shell.relaunchInFlight) return shell.relaunchInFlight;
-  shell.relaunchInFlight = (async () => {
+  if (shell.settingsDirty && shell.settings && !shell.settings.isDestroyed()) {
+    openPreferencesWindow();
+    return false;
+  }
+  let finishedEarly = false;
+  const pending = (async () => {
     try {
       const status = await queryDaemonStatus(shell.daemonOrigin, shell.uiToken);
       if (status && status.active === true) {
+        finishedEarly = true;
         shell.relaunchInFlight = null;
         return false;
       }
     } catch (_err) {
       // Fall through if status query is unavailable
+    }
+    if (shell.settingsDirty && shell.settings && !shell.settings.isDestroyed()) {
+      openPreferencesWindow();
+      finishedEarly = true;
+      shell.relaunchInFlight = null;
+      return false;
     }
     try {
       await postDaemonStop(shell.daemonOrigin, shell.uiToken);
@@ -155,11 +168,15 @@ async function relaunchMySkyApp() {
       }
       return true;
     } catch (_err) {
+      finishedEarly = true;
       shell.relaunchInFlight = null;
       return false;
     }
   })();
-  return shell.relaunchInFlight;
+  if (!finishedEarly) {
+    shell.relaunchInFlight = pending;
+  }
+  return pending;
 }
 
 function clampNumber(val, lo, hi) {
@@ -841,6 +858,7 @@ function openPreferencesWindow() {
   });
   win.on("closed", () => {
     shell.settings = null;
+    shell.settingsDirty = false;
   });
 
   shell.settings = win;
@@ -1558,6 +1576,11 @@ function registerIpcEndpoints() {
           label: "重启生效（请先停止当前任务）",
           enabled: false,
         });
+      } else if (shell.settingsDirty && shell.settings && !shell.settings.isDestroyed()) {
+        items.push({
+          label: "重启生效（请先保存偏好设置）",
+          enabled: false,
+        });
       } else {
         items.push({
           label: latestVersionLabel
@@ -1627,6 +1650,11 @@ function registerIpcEndpoints() {
   ipcMain.on("settings:minimize", (event) => {
     if (!isAuthorizedIpc(event, shell.settings)) return;
     shell.settings.minimize();
+  });
+
+  ipcMain.on("settings:set-dirty", (event, dirty) => {
+    if (!isAuthorizedIpc(event, shell.settings)) return;
+    shell.settingsDirty = Boolean(dirty);
   });
 
   ipcMain.on("trace:close", (event) => {

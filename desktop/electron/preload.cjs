@@ -25,6 +25,7 @@ contextBridge.exposeInMainWorld("myskyDesktop", {
   openTrace: () => ipcRenderer.send("hud:open-trace"),
   closeSettings: () => ipcRenderer.send("settings:close"),
   minimizeSettings: () => ipcRenderer.send("settings:minimize"),
+  setSettingsDirty: (dirty) => ipcRenderer.send("settings:set-dirty", Boolean(dirty)),
   closeTrace: () => ipcRenderer.send("trace:close"),
   minimizeTrace: () => ipcRenderer.send("trace:minimize"),
   setTracePinned: (pinned) => ipcRenderer.invoke("trace:set-pinned", pinned),

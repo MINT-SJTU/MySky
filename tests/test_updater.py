@@ -641,13 +641,10 @@ async def test_desktop_change_triggers_npm_rebuild_and_rolls_back_on_failure(
     (local / ".env").write_text("MYSKY_SAFETY_MODE=supervised\n", encoding="utf-8")
     (local / "desktop" / "node_modules").mkdir(parents=True, exist_ok=True)
 
-    # Upstream commit 2: changes desktop/src/main.ts + desktop/package-lock.json.
+    # Upstream commit 2: changes desktop/src/main.ts (lockfile unchanged -> isolated rebuild).
     (pusher / "desktop" / "src" / "main.ts").write_text("export const ver = 2;\n", encoding="utf-8")
-    (pusher / "desktop" / "package-lock.json").write_text(
-        '{"lockfileVersion": 3, "rev": 2}\n', encoding="utf-8"
-    )
     _git(pusher, "add", "-A")
-    _git(pusher, "commit", "-m", "update desktop UI and lockfile")
+    _git(pusher, "commit", "-m", "update desktop UI")
     second_sha = _git(pusher, "rev-parse", "HEAD")
     _git(pusher, "push", "origin", "main")
 
@@ -681,7 +678,7 @@ async def test_desktop_change_triggers_npm_rebuild_and_rolls_back_on_failure(
         encoding="utf-8"
     ) == "electron-bin\n"
     fail_calls = [json.loads(line) for line in fail_log.read_text(encoding="utf-8").splitlines()]
-    assert [c["args"] for c in fail_calls] == [["ci", "--ignore-scripts"], ["run", "build:web"]]
+    assert [c["args"] for c in fail_calls] == [["run", "build:web"]]
     assert all(c["skip_electron"] == "1" for c in fail_calls)
 
     # Case B: `npm` succeeds -> update completes and sets `restart_required=True`.
@@ -703,7 +700,7 @@ async def test_desktop_change_triggers_npm_rebuild_and_rolls_back_on_failure(
         "export const ver = 2;\n"
     )
     ok_calls = [json.loads(line) for line in ok_log.read_text(encoding="utf-8").splitlines()]
-    assert [c["args"] for c in ok_calls] == [["ci", "--ignore-scripts"], ["run", "build:web"]]
+    assert [c["args"] for c in ok_calls] == [["run", "build:web"]]
 
 
 async def test_single_flight_concurrency_and_busy_deferral(tmp_path: pathlib.Path) -> None:
@@ -1068,6 +1065,8 @@ def test_release_workflow_definition() -> None:
     assert "TAG_COMMIT" in text
     assert "refusing to overwrite mismatched release" in text
     assert "refusing --clobber" in text
+    assert "Manifest version mismatch" in text
+    assert "Manifest repository mismatch" in text
     assert "fetch-depth: 0" in text
     assert "python scripts/check_hygiene.py --all" in text
     assert "npm ci --ignore-scripts" in text
@@ -1375,12 +1374,18 @@ async def test_cross_process_lock_and_bidirectional_task_update_mutex(
     r2 = await m2.apply_update()
     assert r2.state == "error"
     assert r2.error == "update_in_progress"
+    assert m2.is_updating() is False
+    assert m2.snapshot().state != "updating"
     assert _git(local, "rev-parse", "HEAD") == sha1
 
     proceed.touch()
     r1 = await t1
     assert r1.state == "restart_required"
     assert _git(local, "rev-parse", "HEAD") == sha2
+    # External update_state.json written by m1 is picked up automatically by m2.
+    assert m2.snapshot().state == "restart_required"
+    assert m2.acquire_task_lock() is True
+    m2.release_task_lock()
 
     # 2. Bidirectional mutex: `hub.start_goal` is rejected while `hub.updater.is_updating()` is True.
     d2 = tmp_path / "bidir"
@@ -1712,3 +1717,212 @@ async def test_http_total_deadline_payload_cap_and_sanitized_subprocess_env(
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+async def test_rev3_swap_rollback_ownership_output_validation_and_shallow_branch_target(
+    tmp_path: pathlib.Path,
+) -> None:
+    import mysky.updater as updater_mod
+
+    # 1. Missing dist output from build refuses BEFORE moving HEAD (`desktop_build_output_missing`).
+    d_out = tmp_path / "no_dist"
+    _bare, pusher, local, sha1 = _setup_origin_and_clone(
+        d_out,
+        initial_files={
+            ".gitignore": "desktop/node_modules/\ndesktop/dist/\n",
+            "desktop/page": "v1\n",
+        },
+    )
+    (local / "desktop" / "node_modules").mkdir(parents=True)
+    (local / "desktop" / "dist").mkdir(parents=True)
+    (local / "desktop" / "dist" / "hud.html").write_text("old-hud", encoding="utf-8")
+    (pusher / "desktop" / "page").write_text("v2\n", encoding="utf-8")
+    _git(pusher, "add", "-A")
+    _git(pusher, "commit", "-m", "v2")
+    _git(pusher, "push", "origin", "main")
+
+    noop_npm = d_out / "noop_npm.sh"
+    noop_npm.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    noop_npm.chmod(0o755)
+    mgr_out = UpdateManager(
+        UpdateSettings(channel="main"),
+        state_dir=d_out / "state",
+        repo_root=local,
+        npm_executable=str(noop_npm),
+    )
+    res_out = await mgr_out.apply_update()
+    assert res_out.state == "error"
+    assert res_out.error == "desktop_build_output_missing"
+    assert _git(local, "rev-parse", "HEAD") == sha1
+    assert (local / "desktop" / "dist" / "hud.html").read_text(encoding="utf-8") == "old-hud"
+
+    # 2. User commit or branch switch during dist swap MUST NOT be wiped by rollback.
+    for swap_case in ("commit", "switch", "restore_fail"):
+        d_sw = tmp_path / f"swap_{swap_case}"
+        _b, p, dst, _base = _setup_origin_and_clone(
+            d_sw,
+            initial_files={
+                ".gitignore": "desktop/node_modules/\ndesktop/dist/\n",
+                "README.md": "orig\n",
+                "desktop/page": "v1\n",
+            },
+        )
+        (dst / "desktop" / "node_modules").mkdir(parents=True)
+        dist_dir = dst / "desktop" / "dist"
+        dist_dir.mkdir(parents=True)
+        (dist_dir / "hud.html").write_text("old", encoding="utf-8")
+        (p / "desktop" / "page").write_text("v2\n", encoding="utf-8")
+        _git(p, "add", "-A")
+        _git(p, "commit", "-m", "v2")
+        _git(p, "push", "origin", "main")
+
+        good_npm = d_sw / "good_npm.sh"
+        good_npm.write_text(
+            "#!/bin/sh\nmkdir -p dist && printf new > dist/hud.html\n", encoding="utf-8"
+        )
+        good_npm.chmod(0o755)
+        real_replace = os.replace
+        user_sha_box: list[str] = []
+
+        def fake_replace(
+            src: Any,
+            target: Any,
+            *,
+            _case: str = swap_case,
+            _dst: pathlib.Path = dst,
+            _dist: pathlib.Path = dist_dir,
+            _box: list[str] = user_sha_box,
+            _real_replace: Any = real_replace,
+        ) -> None:
+            sp, tp = pathlib.Path(src), pathlib.Path(target)
+            if tp == _dist and sp.name.startswith(".dist_incoming_"):
+                if _case in ("commit", "switch"):
+                    if _case == "switch":
+                        _git(_dst, "checkout", "-qb", "work")
+                    (_dst / "README.md").write_text("user-edit\n", encoding="utf-8")
+                    _git(_dst, "add", "README.md")
+                    _git(_dst, "commit", "-m", "user commit")
+                    _box.append(_git(_dst, "rev-parse", "HEAD"))
+                raise PermissionError("simulated swap failure")
+            if tp == _dist and sp.name.startswith(".dist_backup_") and _case == "restore_fail":
+                raise PermissionError("simulated restore failure")
+            _real_replace(src, target)
+
+        mgr_sw = UpdateManager(
+            UpdateSettings(channel="main"),
+            state_dir=d_sw / "state",
+            repo_root=dst,
+            npm_executable=str(good_npm),
+        )
+        with patch.object(updater_mod.os, "replace", fake_replace):
+            r_sw = await mgr_sw.apply_update()
+        assert r_sw.state == "error"
+        assert r_sw.error == "dist_swap_rollback_failed"
+        if swap_case in ("commit", "switch"):
+            assert _git(dst, "rev-parse", "HEAD") == user_sha_box[0]
+            assert (dst / "README.md").read_text(encoding="utf-8") == "user-edit\n"
+            if swap_case == "switch":
+                assert _git(dst, "symbolic-ref", "--short", "HEAD") == "work"
+        else:
+            assert list((dst / "desktop").glob(".dist_backup_*/hud.html"))
+
+    # 3. Shallow clone on tagged commit with branch `target_commitish="main"` returns `up_to_date`.
+    d_sh = tmp_path / "shallow_branch_target"
+    bare_s, pusher_s, _local_s, _ = _setup_origin_and_clone(d_sh)
+    (pusher_s / "README.md").write_text("stable\n", encoding="utf-8")
+    _git(pusher_s, "add", "README.md")
+    _git(pusher_s, "commit", "-m", "stable")
+    _git(pusher_s, "tag", "v0.1.2")
+    _git(pusher_s, "push", "origin", "main", "refs/tags/v0.1.2")
+    shallow_dir = d_sh / "shallow_repo"
+    subprocess.run(
+        ["git", "clone", "-q", "--depth", "1", f"file://{bare_s}", str(shallow_dir)],
+        stdin=subprocess.DEVNULL,
+        check=True,
+    )
+    routes = {
+        "/repos/MINT-SJTU/MySky/releases/latest": (
+            200,
+            {"tag_name": "v0.1.2", "target_commitish": "main"},
+            {},
+        ),
+    }
+    with _FakeGitHubServer(routes) as srv:
+        mgr_sh = UpdateManager(
+            UpdateSettings(api_base_url=srv.base_url, channel="release"),
+            repo_root=shallow_dir,
+        )
+        s1 = await mgr_sh.check_for_updates(auto_apply=False)
+        assert s1.state == "up_to_date"
+        assert s1.update_available is False
+
+
+def test_rev3_main_channel_pinning_and_auto_switch_generation_guard(
+    tmp_path: pathlib.Path,
+) -> None:
+    # 1. Checked main commit A stays pinned even if origin/main advances to B, across off/interval/restart.
+    d = tmp_path / "pin_main"
+    _bare, pusher, local, _base = _setup_origin_and_clone(d)
+    (pusher / "README.md").write_text("commit A\n", encoding="utf-8")
+    _git(pusher, "add", "README.md")
+    _git(pusher, "commit", "-m", "commit A")
+    sha_a = _git(pusher, "rev-parse", "HEAD")
+    _git(pusher, "push", "origin", "main")
+
+    routes = {
+        "/repos/MINT-SJTU/MySky/commits/main": (
+            200,
+            {
+                "sha": sha_a,
+                "html_url": f"https://github.com/MINT-SJTU/MySky/commit/{sha_a}",
+                "commit": {
+                    "message": "commit A",
+                    "committer": {"date": "2026-12-23T20:00:00Z"},
+                },
+            },
+            {},
+        ),
+    }
+    with _FakeGitHubServer(routes) as srv:
+        cfg = UpdateSettings(api_base_url=srv.base_url, channel="main")
+        mgr = UpdateManager(cfg, state_dir=d / "state", repo_root=local)
+        chk = asyncio.run(mgr.check_for_updates(auto_apply=False))
+        assert chk.latest_commit == sha_a[:8]
+
+        # Advance origin/main to commit B (child of A) while API still reports A.
+        (pusher / "README.md").write_text("commit B\n", encoding="utf-8")
+        _git(pusher, "add", "README.md")
+        _git(pusher, "commit", "-m", "commit B")
+        _git(pusher, "push", "origin", "main")
+
+        # Changing enabled/interval preserves checked target A and installs exact A (not B).
+        mgr.configure(enabled=False, interval_hours=12, channel="main")
+        applied = asyncio.run(mgr.apply_update())
+        assert applied.state == "restart_required"
+        assert _git(local, "rev-parse", "HEAD") == sha_a
+
+    # 2. Unchecked main apply queries `/commits/main` first when custom API URL is configured.
+    d2 = tmp_path / "pin_unchecked"
+    _bare2, pusher2, local2, _base2 = _setup_origin_and_clone(d2)
+    (pusher2 / "README.md").write_text("commit A2\n", encoding="utf-8")
+    _git(pusher2, "add", "README.md")
+    _git(pusher2, "commit", "-m", "commit A2")
+    sha_a2 = _git(pusher2, "rev-parse", "HEAD")
+    _git(pusher2, "push", "origin", "main")
+    routes2 = {
+        "/repos/MINT-SJTU/MySky/commits/main": (
+            200,
+            {"sha": sha_a2, "commit": {"committer": {"date": "2026-12-23T20:00:00Z"}}},
+            {},
+        ),
+    }
+    with _FakeGitHubServer(routes2) as srv2:
+        mgr2 = UpdateManager(
+            UpdateSettings(api_base_url=srv2.base_url, channel="main"),
+            state_dir=d2 / "state",
+            repo_root=local2,
+        )
+        res2 = asyncio.run(mgr2.apply_update())
+        assert res2.state == "restart_required"
+        assert _git(local2, "rev-parse", "HEAD") == sha_a2
+        assert len(srv2.requests) == 1
