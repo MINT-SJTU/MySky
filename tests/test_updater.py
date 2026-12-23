@@ -1124,3 +1124,20 @@ def test_default_hub_wiring_and_real_is_active_busy_guard(tmp_path: pathlib.Path
             assert set(body["status"].keys()) == EXPECTED_SNAPSHOT_KEYS
         finally:
             hub._state = "idle"
+
+
+def test_resolve_npm_command_falls_back_to_user_local_bin(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_home = tmp_path / "fake_home"
+    local_bin = fake_home / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    fake_npm = local_bin / "npm"
+    fake_npm.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_npm.chmod(0o755)
+
+    monkeypatch.setattr(pathlib.Path, "home", classmethod(lambda cls: fake_home))
+    mgr = UpdateManager(UpdateSettings(), repo_root=tmp_path)
+    cmd, env = mgr._resolve_npm_command({"PATH": "/nonexistent-empty-bin"})
+    assert cmd == str(fake_npm)
+    assert env["PATH"].split(os.pathsep)[0] == str(local_bin)
