@@ -6,6 +6,8 @@ import type {
   GatewayProbeResult,
   SafetyMode,
   UiSettings,
+  UpdateChannel,
+  UpdateStatusSnapshot,
   VoiceChannel,
   VoiceDenoiseMode,
   VoiceSensitivity,
@@ -13,9 +15,16 @@ import type {
 import {
   buildSparsePatch,
   describeLocalAudioCapabilities,
+  describeUpdateState,
   describeVoiceDenoiseMode,
   describeVoiceSensitivity,
+  formatShortCommit,
+  formatUpdateTimestamp,
+  formatUpdateVersion,
+  isSafeExternalHttpsUrl,
   normalizeGatewayOrigin,
+  normalizeUpdateChannel,
+  normalizeUpdateIntervalHours,
   rebaseDraftOnRemote,
   shouldApplyRemoteSnapshot,
   toDraft,
@@ -116,6 +125,10 @@ function SettingsEditor({
   const [draft, setDraft] = useState(() => toDraft(initial));
   const [dirtyKeys, setDirtyKeys] = useState<Set<DraftKey>>(() => new Set());
   const [busy, setBusy] = useState<"save" | "probe" | null>(null);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatusSnapshot | null>(null);
+  const [updateStatusLoaded, setUpdateStatusLoaded] = useState(false);
+  const [updateBusy, setUpdateBusy] = useState<"check" | "apply" | "relaunch" | null>(null);
+  const [updateFeedback, setUpdateFeedback] = useState<Notice | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [confirmRetryExhausted, setConfirmRetryExhausted] = useState(false);
   const [probeMsg, setProbeMsg] = useState<Notice | null>(null);
@@ -141,6 +154,7 @@ function SettingsEditor({
   const draftRef = useRef(draft);
   const dirtyKeysRef = useRef(dirtyKeys);
   const busyRef = useRef(busy);
+  const updateBusyRef = useRef(updateBusy);
   const latestRevisionRef = useRef<number>(initial.revision);
   const fetchGenRef = useRef<number>(0);
   const inFlightGetGenRef = useRef<number>(0);
@@ -149,12 +163,15 @@ function SettingsEditor({
   const confirmRetryAttemptRef = useRef<number>(0);
   const syncFromDaemonRef = useRef<(() => Promise<void>) | null>(null);
   const healthCtrlRef = useRef<AbortController | null>(null);
+  const updateCtrlRef = useRef<AbortController | null>(null);
+  const updateGenRef = useRef<number>(0);
 
   savedRef.current = saved;
   baseDraftRef.current = baseDraft;
   draftRef.current = draft;
   dirtyKeysRef.current = dirtyKeys;
   busyRef.current = busy;
+  updateBusyRef.current = updateBusy;
 
   const dirty = dirtyKeys.size > 0;
 
@@ -218,16 +235,85 @@ function SettingsEditor({
       });
   };
 
+  // Fetch `/api/update/status` independently (single-flight) so slow update metadata never
+  // blocks `/api/settings`, and passive focus refreshes never overwrite active check/apply actions.
+  const refreshUpdateStatus = (parentSignal?: AbortSignal) => {
+    if (updateBusyRef.current !== null) return;
+    updateCtrlRef.current?.abort();
+    const updateCtrl = new AbortController();
+    updateCtrlRef.current = updateCtrl;
+    const reqGen = ++updateGenRef.current;
+    const timer = window.setTimeout(() => updateCtrl.abort(), 4500);
+    const onParentAbort = () => updateCtrl.abort();
+    parentSignal?.addEventListener("abort", onParentAbort, { once: true });
+    void fetch(`${http}/api/update/status`, {
+      cache: "no-store",
+      signal: updateCtrl.signal,
+      headers: buildUiAuthHeaders(uiToken),
+    })
+      .then(async (res) => {
+        if (
+          !res.ok ||
+          updateCtrl.signal.aborted ||
+          updateCtrlRef.current !== updateCtrl ||
+          reqGen !== updateGenRef.current ||
+          updateBusyRef.current !== null
+        ) {
+          return;
+        }
+        const snapshot = (await res.json()) as UpdateStatusSnapshot;
+        if (
+          !updateCtrl.signal.aborted &&
+          updateCtrlRef.current === updateCtrl &&
+          reqGen === updateGenRef.current &&
+          snapshot &&
+          typeof snapshot.state === "string"
+        ) {
+          setUpdateStatus(snapshot);
+        }
+      })
+      .catch(() => {
+        // Ignore slow/failed/malformed /api/update/status responses so Settings stays responsive.
+      })
+      .finally(() => {
+        window.clearTimeout(timer);
+        parentSignal?.removeEventListener("abort", onParentAbort);
+        if (updateCtrlRef.current === updateCtrl) {
+          updateCtrlRef.current = null;
+          if (!updateCtrl.signal.aborted || !parentSignal?.aborted) {
+            setUpdateStatusLoaded(true);
+          }
+        }
+      });
+  };
+
   useEffect(() => {
     const mountCtrl = new AbortController();
     refreshAudioCapabilities(mountCtrl.signal);
+    refreshUpdateStatus(mountCtrl.signal);
     return () => {
       mountCtrl.abort();
       healthCtrlRef.current?.abort();
       healthCtrlRef.current = null;
+      updateCtrlRef.current?.abort();
+      updateCtrlRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [http, uiToken]);
+
+  useEffect(() => {
+    if (
+      updateBusy !== null ||
+      (updateStatus?.state !== "checking" && updateStatus?.state !== "updating")
+    ) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      refreshUpdateStatus();
+    }, 2500);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [updateBusy, updateStatus?.state, http, uiToken]);
 
   // Keep a hidden Settings window fresh whenever reopened or focused, rebasing safely.
   useEffect(() => {
@@ -278,6 +364,7 @@ function SettingsEditor({
       const reqGen = ++fetchGenRef.current;
       inFlightGetGenRef.current = reqGen;
       refreshAudioCapabilities();
+      refreshUpdateStatus();
       try {
         const res = await fetch(`${http}/api/settings`, {
           cache: "no-store",
@@ -519,6 +606,7 @@ function SettingsEditor({
       if (!res.ok) throw new Error(data?.detail || "保存失败。");
       reset(data as UiSettings);
       setNotice({ ok: true, text: "已保存并生效" });
+      refreshUpdateStatus();
     } catch (err) {
       setNotice({ ok: false, text: err instanceof Error ? err.message : "无法连接本地服务。" });
     } finally {
@@ -527,9 +615,222 @@ function SettingsEditor({
     }
   };
 
+  const checkUpdates = async () => {
+    if (busyRef.current || updateBusyRef.current) return;
+    updateCtrlRef.current?.abort();
+    updateCtrlRef.current = null;
+    const reqGen = ++updateGenRef.current;
+    updateBusyRef.current = "check";
+    setUpdateBusy("check");
+    setUpdateFeedback(null);
+    try {
+      const res = await fetch(`${http}/api/update/check`, {
+        method: "POST",
+        headers: buildUiAuthHeaders(uiToken, { "Content-Type": "application/json" }),
+        body: JSON.stringify({ auto_apply: false }),
+      });
+      const data = (await res.json().catch(() => null)) as
+        | (UpdateStatusSnapshot & { detail?: string; status?: UpdateStatusSnapshot })
+        | null;
+      if (reqGen !== updateGenRef.current) return;
+      const snapshot =
+        data && typeof data.state === "string"
+          ? data
+          : data?.status && typeof data.status.state === "string"
+            ? data.status
+            : null;
+      if (snapshot) {
+        setUpdateStatus(snapshot);
+        setUpdateStatusLoaded(true);
+      }
+      if (!res.ok) {
+        setUpdateFeedback({
+          ok: false,
+          text: data?.detail || data?.error || `检查更新失败（HTTP ${res.status}）。`,
+        });
+        return;
+      }
+      if (snapshot?.state === "error") {
+        setUpdateFeedback(null);
+      } else if (snapshot?.restart_required || snapshot?.state === "restart_required") {
+        setUpdateFeedback({ ok: true, text: "新版本已就绪，请点击立即重启生效。" });
+      } else if (snapshot?.update_available || snapshot?.state === "update_available") {
+        const latestVer = formatUpdateVersion(snapshot.latest_version || snapshot.latest_tag);
+        setUpdateFeedback({ ok: true, text: `发现新版本 ${latestVer}。` });
+      } else {
+        setUpdateFeedback({ ok: true, text: snapshot?.message || "当前已是最新版本。" });
+      }
+    } catch (err) {
+      if (reqGen === updateGenRef.current) {
+        setUpdateFeedback({
+          ok: false,
+          text: err instanceof Error ? err.message : "无法连接本地服务，检查更新失败。",
+        });
+      }
+    } finally {
+      if (updateBusyRef.current === "check") {
+        updateBusyRef.current = null;
+        setUpdateBusy(null);
+      }
+    }
+  };
+
+  const applyUpdate = async () => {
+    if (busyRef.current || updateBusyRef.current) return;
+    updateCtrlRef.current?.abort();
+    updateCtrlRef.current = null;
+    const reqGen = ++updateGenRef.current;
+    updateBusyRef.current = "apply";
+    setUpdateBusy("apply");
+    setUpdateFeedback(null);
+    try {
+      const res = await fetch(`${http}/api/update/apply`, {
+        method: "POST",
+        headers: buildUiAuthHeaders(uiToken),
+      });
+      const data = (await res.json().catch(() => null)) as
+        | (UpdateStatusSnapshot & { detail?: string; status?: UpdateStatusSnapshot })
+        | null;
+      if (reqGen !== updateGenRef.current) return;
+      const snapshot =
+        data && typeof data.state === "string"
+          ? data
+          : data?.status && typeof data.status.state === "string"
+            ? data.status
+            : null;
+      if (snapshot) {
+        setUpdateStatus(snapshot);
+        setUpdateStatusLoaded(true);
+      }
+      if (res.status === 409) {
+        setUpdateFeedback({
+          ok: false,
+          text: data?.detail || "当前有任务正在执行，已延后更新，请等待任务结束后重试。",
+        });
+        return;
+      }
+      if (!res.ok) {
+        setUpdateFeedback({
+          ok: false,
+          text: data?.detail || data?.error || `更新失败（HTTP ${res.status}）。`,
+        });
+        return;
+      }
+      if (snapshot?.state === "error") {
+        setUpdateFeedback(null);
+      } else if (snapshot?.restart_required || snapshot?.state === "restart_required") {
+        setUpdateFeedback({ ok: true, text: "更新已完成，点击「立即重启生效」启用新版本。" });
+      } else {
+        setUpdateFeedback({ ok: true, text: snapshot?.message || "已同步最新版本。" });
+      }
+    } catch (err) {
+      if (reqGen === updateGenRef.current) {
+        setUpdateFeedback({
+          ok: false,
+          text: err instanceof Error ? err.message : "无法连接本地服务，更新失败。",
+        });
+      }
+    } finally {
+      if (updateBusyRef.current === "apply") {
+        updateBusyRef.current = null;
+        setUpdateBusy(null);
+      }
+    }
+  };
+
+  const relaunchForUpdate = async () => {
+    if (busyRef.current || updateBusyRef.current) return;
+    const relaunch = window.myskyDesktop?.relaunchApp;
+    if (!relaunch) {
+      setUpdateFeedback({
+        ok: false,
+        text: "当前运行在浏览器模式，请手动重启 MySky 应用以生效。",
+      });
+      return;
+    }
+    updateBusyRef.current = "relaunch";
+    setUpdateBusy("relaunch");
+    setUpdateFeedback({ ok: true, text: "正在重启 MySky…" });
+    try {
+      const ok = await relaunch();
+      if (!ok) {
+        setUpdateFeedback({ ok: false, text: "自动重启未完成，请手动重启 MySky。" });
+        updateBusyRef.current = null;
+        setUpdateBusy(null);
+      }
+    } catch {
+      setUpdateFeedback({ ok: false, text: "自动重启失败，请手动重启 MySky。" });
+      updateBusyRef.current = null;
+      setUpdateBusy(null);
+    }
+  };
+
+  const openReleaseNotesUrl = async (url: string) => {
+    if (!isSafeExternalHttpsUrl(url)) return;
+    const openExternal = window.myskyDesktop?.openExternalUrl;
+    if (!openExternal) {
+      setUpdateFeedback({ ok: false, text: "当前环境不支持直接打开外部链接。" });
+      return;
+    }
+    const ok = await openExternal(url).catch(() => false);
+    if (!ok) {
+      setUpdateFeedback({ ok: false, text: "无法打开更新日志链接，请稍后重试。" });
+    }
+  };
+
   const isContinuous = draft.work_mode === "continuous";
   const voiceEnabled = draft.voice_channel !== "off";
   const audioStatus = describeLocalAudioCapabilities(audioCapabilities, draft.voice_denoise_mode);
+  const updateDesc = updateStatus
+    ? describeUpdateState(updateStatus)
+    : updateStatusLoaded
+      ? { badgeText: "待检查", badgeTone: "info" as const, summary: "尚未获取版本状态" }
+      : describeUpdateState(null);
+  const restartRequired = Boolean(
+    updateStatus && (updateStatus.restart_required || updateStatus.state === "restart_required"),
+  );
+  const updateAvailable = Boolean(
+    updateStatus &&
+      !restartRequired &&
+      (updateStatus.update_available || updateStatus.state === "update_available"),
+  );
+  const currentVersionLabel = updateStatus
+    ? formatUpdateVersion(updateStatus.current_version)
+    : updateStatusLoaded
+      ? "未知版本"
+      : "读取中";
+  const currentCommitShort = formatShortCommit(updateStatus?.current_commit);
+  const currentReleasedText = updateStatus
+    ? formatUpdateTimestamp(updateStatus.current_released_at)
+    : updateStatusLoaded
+      ? "未知"
+      : "读取中";
+  const latestVersionLabel = formatUpdateVersion(
+    updateStatus?.latest_version || updateStatus?.latest_tag,
+  );
+  const latestReleasedText = formatUpdateTimestamp(updateStatus?.latest_released_at);
+  const latestCommitShort = formatShortCommit(updateStatus?.latest_commit);
+  const safeReleaseUrl =
+    updateStatus?.release_url && isSafeExternalHttpsUrl(updateStatus.release_url)
+      ? updateStatus.release_url
+      : null;
+  const showNextCheckTime = Boolean(
+    (updateStatus ? updateStatus.auto_update_enabled : draft.auto_update_enabled) &&
+      (updateStatus ? updateStatus.auto_update_interval_hours : draft.auto_update_interval_hours) >
+        0,
+  );
+  const canClickApplyUpdate = Boolean(
+    updateAvailable &&
+      !busy &&
+      !updateBusy &&
+      updateStatus?.state !== "updating" &&
+      !updateStatus?.dirty_working_tree &&
+      updateStatus?.can_auto_apply,
+  );
+  const updateErrorDetail =
+    updateStatus?.state === "error"
+      ? updateStatus.error || updateStatus.message || "检查或更新失败，请稍后重试。"
+      : "";
   const isConfigured = Boolean(saved.gateway_url);
   const draftMatchesSavedOrigin =
     Boolean(draft.gateway_url.trim()) &&
@@ -761,7 +1062,247 @@ function SettingsEditor({
             </div>
           </section>
 
-          {/* 4. Developer / Connection Drawer (collapsed by default) */}
+          {/* 4. Version & Auto-Update */}
+          <section className="pref-group">
+            <h2>版本与自动更新</h2>
+            <div className="pref-list">
+              <div className="pref-row">
+                <span className="pref-copy">
+                  <span className="pref-title-row">
+                    <span className="pref-title">当前版本 {currentVersionLabel}</span>
+                    {currentCommitShort && (
+                      <code className="update-commit">{currentCommitShort}</code>
+                    )}
+                  </span>
+                  <span className="pref-desc">
+                    发布时间：{currentReleasedText}
+                    {updateStatus?.channel === "main" ? " · 主干通道" : ""}
+                  </span>
+                </span>
+                <span
+                  className={`pref-badge${
+                    updateDesc.badgeTone === "ok" ? "" : ` ${updateDesc.badgeTone}`
+                  }`}
+                >
+                  {updateDesc.badgeText}
+                </span>
+              </div>
+
+              <SwitchRow
+                title="自动检查并更新"
+                desc="按设定周期在空闲时自动同步新版本，不打断运行中任务，也不覆盖本地未提交改动"
+                checked={draft.auto_update_enabled}
+                onChange={(auto_update_enabled) => update({ auto_update_enabled })}
+              />
+
+              {draft.auto_update_enabled && (
+                <>
+                  <div className="pref-row conditional">
+                    <span className="pref-copy">
+                      <span className="pref-title">检查与更新周期</span>
+                      <span className="pref-desc">控制后台定时检查更新的频率，设为仅手动时不自动拉取</span>
+                    </span>
+                    <select
+                      className="pref-select"
+                      aria-label="检查与更新周期"
+                      value={String(draft.auto_update_interval_hours)}
+                      onChange={(e) =>
+                        update({
+                          auto_update_interval_hours: normalizeUpdateIntervalHours(
+                            Number(e.target.value),
+                          ),
+                        })
+                      }
+                    >
+                      <option value="24">每天（默认）</option>
+                      <option value="12">每 12 小时</option>
+                      <option value="6">每 6 小时</option>
+                      <option value="0">仅手动检查</option>
+                    </select>
+                  </div>
+                  <div className="pref-row conditional">
+                    <span className="pref-copy">
+                      <span className="pref-title">更新通道</span>
+                      <span className="pref-desc">正式发版更稳定，主干通道可第一时间同步最新提交</span>
+                    </span>
+                    <select
+                      className="pref-select"
+                      aria-label="更新通道"
+                      value={draft.auto_update_channel}
+                      onChange={(e) =>
+                        update({
+                          auto_update_channel: normalizeUpdateChannel(
+                            e.target.value as UpdateChannel,
+                          ),
+                        })
+                      }
+                    >
+                      <option value="release">正式发版（默认）</option>
+                      <option value="main">主干最新提交</option>
+                    </select>
+                  </div>
+                </>
+              )}
+
+              {restartRequired && (
+                <div className="pref-row pref-alert ok conditional" role="status">
+                  <span className="pref-alert-dot" aria-hidden="true" />
+                  <span className="pref-alert-text">
+                    {updateStatus?.latest_version || updateStatus?.latest_tag
+                      ? `已同步新版本 ${latestVersionLabel}，重启 MySky 后即可生效。`
+                      : "新版本已同步完成，重启 MySky 后即可生效。"}
+                  </span>
+                </div>
+              )}
+
+              {updateStatus?.dirty_working_tree && (
+                <div className="pref-row pref-alert conditional" role="alert">
+                  <span className="pref-alert-dot" aria-hidden="true" />
+                  <span className="pref-alert-text">
+                    检测到本地存在未提交改动，已阻止自动更新以免覆盖你的修改；请先提交或清理工作区后再更新。
+                  </span>
+                </div>
+              )}
+
+              {updateStatus?.busy_deferred && (
+                <div className="pref-row pref-alert conditional" role="status">
+                  <span className="pref-alert-dot" aria-hidden="true" />
+                  <span className="pref-alert-text">
+                    当前有任务正在执行，更新已延后；任务结束后可自动或在下方手动完成更新。
+                  </span>
+                </div>
+              )}
+
+              {updateAvailable && !updateStatus?.dirty_working_tree && !updateStatus?.can_auto_apply && (
+                <div className="pref-row pref-alert conditional" role="status">
+                  <span className="pref-alert-dot" aria-hidden="true" />
+                  <span className="pref-alert-text">
+                    {updateStatus?.message || "当前安装方式不支持自动更新，请查看更新日志手动升级。"}
+                  </span>
+                </div>
+              )}
+
+              {updateErrorDetail && (
+                <div className="pref-row pref-alert error conditional" role="alert">
+                  <span className="pref-alert-dot" aria-hidden="true" />
+                  <span className="pref-alert-text">{updateErrorDetail}</span>
+                </div>
+              )}
+
+              <div className="pref-row update-panel">
+                <div className="update-times">
+                  <span>
+                    上次检查：
+                    {updateStatus
+                      ? updateStatus.last_checked_at
+                        ? formatUpdateTimestamp(updateStatus.last_checked_at)
+                        : "尚未检查"
+                      : updateStatusLoaded
+                        ? "未知"
+                        : "读取中"}
+                  </span>
+                  {showNextCheckTime && (
+                    <span>
+                      下次自动检查：
+                      {updateStatus?.next_check_at
+                        ? formatUpdateTimestamp(updateStatus.next_check_at)
+                        : "未知"}
+                    </span>
+                  )}
+                </div>
+
+                {updateAvailable && (
+                  <div className="update-release-card">
+                    <div className="update-release-head">
+                      <strong>最新版本 {latestVersionLabel}</strong>
+                      {latestCommitShort && (
+                        <code className="update-commit">{latestCommitShort}</code>
+                      )}
+                      <span className="update-release-time">发布时间：{latestReleasedText}</span>
+                    </div>
+                    {updateStatus?.release_notes?.trim() && (
+                      <div className="update-notes">{updateStatus.release_notes.trim()}</div>
+                    )}
+                  </div>
+                )}
+
+                <div className="update-actions">
+                  {restartRequired && (
+                    <button
+                      type="button"
+                      className="btn primary"
+                      disabled={Boolean(busy) || Boolean(updateBusy)}
+                      onClick={() => void relaunchForUpdate()}
+                    >
+                      {updateBusy === "relaunch" && (
+                        <span className="btn-spinner dark" aria-hidden="true" />
+                      )}
+                      <span>{updateBusy === "relaunch" ? "正在重启…" : "立即重启生效"}</span>
+                    </button>
+                  )}
+                  {updateAvailable && (
+                    <button
+                      type="button"
+                      className="btn primary"
+                      disabled={!canClickApplyUpdate}
+                      onClick={() => void applyUpdate()}
+                    >
+                      {(updateBusy === "apply" || updateStatus?.state === "updating") && (
+                        <span className="btn-spinner dark" aria-hidden="true" />
+                      )}
+                      <span>
+                        {updateBusy === "apply" || updateStatus?.state === "updating"
+                          ? "更新中…"
+                          : "立即更新"}
+                      </span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={
+                      Boolean(busy) ||
+                      Boolean(updateBusy) ||
+                      updateStatus?.state === "checking" ||
+                      updateStatus?.state === "updating"
+                    }
+                    onClick={() => void checkUpdates()}
+                  >
+                    {(updateBusy === "check" || updateStatus?.state === "checking") && (
+                      <span className="btn-spinner" aria-hidden="true" />
+                    )}
+                    <span>
+                      {updateBusy === "check" || updateStatus?.state === "checking"
+                        ? "检查中…"
+                        : "检查更新"}
+                    </span>
+                  </button>
+                  {safeReleaseUrl && (
+                    <button
+                      type="button"
+                      className="btn subtle"
+                      disabled={Boolean(busy) || updateBusy === "relaunch"}
+                      onClick={() => void openReleaseNotesUrl(safeReleaseUrl)}
+                    >
+                      查看更新日志
+                    </button>
+                  )}
+                  {updateFeedback && updateFeedback.text !== updateErrorDetail && (
+                    <span
+                      key={`${updateFeedback.ok}-${updateFeedback.text}`}
+                      role="status"
+                      className={`status-feedback ${updateFeedback.ok ? "ok" : "error"}`}
+                    >
+                      <i aria-hidden="true" />
+                      <span>{updateFeedback.text}</span>
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+          </section>
+
+          {/* 5. Developer / Connection Drawer (collapsed by default) */}
           <section ref={devDrawerRef} className={`dev-drawer ${devOpen ? "open" : ""}`}>
             <button
               type="button"

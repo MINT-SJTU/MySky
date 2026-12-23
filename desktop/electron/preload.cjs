@@ -11,6 +11,8 @@ function bindChannel(channel, listener) {
 contextBridge.exposeInMainWorld("myskyDesktop", {
   getConfig: () => ipcRenderer.invoke("shell:get-config"),
   copyText: (text) => ipcRenderer.invoke("shell:copy-text", String(text ?? "")),
+  relaunchApp: () => ipcRenderer.invoke("app:relaunch"),
+  openExternalUrl: (url) => ipcRenderer.invoke("shell:open-external", String(url ?? "")),
   setHudLayout: (layout) => ipcRenderer.sendSync("hud:set-layout", layout),
   setHudLayoutAsync: (layout) => ipcRenderer.invoke("hud:set-layout-async", layout),
   setHudIgnoreMouse: (ignore) => ipcRenderer.send("hud:set-ignore-mouse", Boolean(ignore)),
