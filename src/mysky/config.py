@@ -18,6 +18,13 @@ DuplexProfile = Literal["aura_silent", "minicpm_tdm"]
 ActionFormat = Literal["skydive_17", "json"]
 DenoiseMode = Literal["off", "balanced", "neural"]
 VoiceSensitivity = Literal["high", "balanced", "strict"]
+UpdateChannel = Literal["release", "main"]
+
+ALLOWED_AUTO_UPDATE_INTERVAL_HOURS: tuple[int, ...] = (0, 6, 12, 24)
+DEFAULT_UPDATE_REPO = "MINT-SJTU/MySky"
+DEFAULT_UPDATE_API_URL = "https://api.github.com"
+_UPDATE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_UPDATE_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 _SENSITIVE_QUERY_KEYS = frozenset(
     {
@@ -97,6 +104,51 @@ def same_gateway_origin(url_a: str, url_b: str) -> bool:
         return gateway_origin_key(url_a) == gateway_origin_key(url_b)
     except ValueError:
         return False
+
+
+def validate_update_repo(raw_repo: str) -> str:
+    """Validate an `owner/repo` GitHub repository slug for auto-update checks."""
+    cleaned = (raw_repo or "").strip()
+    if not cleaned or not _UPDATE_REPO_RE.fullmatch(cleaned) or ".." in cleaned:
+        raise ValueError(f"Invalid update repository {raw_repo!r}; expected 'owner/repo'")
+    owner, name = cleaned.split("/", 1)
+    if owner in {".", ".."} or name in {".", ".."}:
+        raise ValueError(f"Invalid update repository {raw_repo!r}; expected 'owner/repo'")
+    return cleaned
+
+
+def validate_update_api_url(raw_url: str) -> str:
+    """Validate update API base URL: HTTPS only (or loopback HTTP for tests), zero credentials."""
+    cleaned = (raw_url or "").strip()
+    if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise ValueError("Update API URL must be non-empty without whitespace or control chars")
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError as exc:
+        raise ValueError("Update API URL is malformed") from exc
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in {"https", "http"}:
+        raise ValueError(f"Unsupported update API URL scheme: {scheme!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Update API URL must not contain embedded credentials")
+    if parsed.query or parsed.fragment:
+        raise ValueError("Update API URL must not contain query parameters or fragments")
+    if not parsed.hostname:
+        raise ValueError("Update API URL must include a hostname")
+    try:
+        explicit_port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Update API URL contains an invalid port") from exc
+    host = parsed.hostname.lower()
+    if scheme == "http" and host not in _UPDATE_LOOPBACK_HOSTS:
+        raise ValueError("Plain HTTP update API URL is allowed only for loopback hosts")
+    port = explicit_port if explicit_port is not None else (443 if scheme == "https" else 80)
+    if not (1 <= port <= 65535):
+        raise ValueError("Update API URL port out of range")
+    netloc_host = f"[{host}]" if ":" in host else host
+    netloc = f"{netloc_host}:{explicit_port}" if explicit_port is not None else netloc_host
+    path = (parsed.path or "").rstrip("/")
+    return urlunsplit((scheme, netloc, path, "", ""))
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -440,6 +492,70 @@ class DuplexSettings:
 
 
 @dataclass(frozen=True)
+class UpdateSettings:
+    """Environment-driven settings for MySky version checks and safe automatic updates."""
+
+    enabled: bool = True
+    interval_hours: int = 24
+    channel: UpdateChannel = "release"
+    repo: str = DEFAULT_UPDATE_REPO
+    api_base_url: str = DEFAULT_UPDATE_API_URL
+    startup_delay_s: float = 30.0
+    request_timeout_s: float = 10.0
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.interval_hours, bool)
+            or self.interval_hours not in ALLOWED_AUTO_UPDATE_INTERVAL_HOURS
+        ):
+            raise ValueError(
+                f"Invalid auto_update_interval_hours={self.interval_hours!r}; "
+                "expected one of 0, 6, 12, 24"
+            )
+        if self.channel not in ("release", "main"):
+            raise ValueError(
+                f"Invalid auto_update_channel={self.channel!r}; expected 'release' or 'main'"
+            )
+        validate_update_repo(self.repo)
+        validate_update_api_url(self.api_base_url)
+        if not math.isfinite(self.startup_delay_s) or self.startup_delay_s < 0.0:
+            raise ValueError("startup_delay_s must be a non-negative finite number")
+        if not math.isfinite(self.request_timeout_s) or self.request_timeout_s <= 0.0:
+            raise ValueError("request_timeout_s must be a positive finite number")
+
+    @classmethod
+    def from_env(cls) -> UpdateSettings:
+        interval = _env_int("MYSKY_AUTO_UPDATE_INTERVAL_HOURS", 24)
+        channel = cast(
+            UpdateChannel,
+            _env_choice("MYSKY_AUTO_UPDATE_CHANNEL", ("release", "main"), "release"),
+        )
+        repo = validate_update_repo(
+            _env_str("MYSKY_UPDATE_REPO", DEFAULT_UPDATE_REPO) or DEFAULT_UPDATE_REPO
+        )
+        api_base_url = validate_update_api_url(
+            _env_str("MYSKY_UPDATE_API_URL", DEFAULT_UPDATE_API_URL) or DEFAULT_UPDATE_API_URL
+        )
+        startup_delay = _env_float("MYSKY_AUTO_UPDATE_STARTUP_DELAY_S", 30.0)
+        if not math.isfinite(startup_delay) or startup_delay < 0.0:
+            raise ValueError(
+                "MYSKY_AUTO_UPDATE_STARTUP_DELAY_S must be a non-negative finite number"
+            )
+        timeout_s = _env_float("MYSKY_UPDATE_TIMEOUT_S", 10.0)
+        if not math.isfinite(timeout_s) or timeout_s <= 0.0:
+            raise ValueError("MYSKY_UPDATE_TIMEOUT_S must be a positive finite number")
+        return cls(
+            enabled=_env_bool("MYSKY_AUTO_UPDATE_ENABLED", True),
+            interval_hours=interval,
+            channel=channel,
+            repo=repo,
+            api_base_url=api_base_url,
+            startup_delay_s=startup_delay,
+            request_timeout_s=min(60.0, max(1.0, timeout_s)),
+        )
+
+
+@dataclass(frozen=True)
 class AppSettings:
     gateway: GatewaySettings = field(default_factory=GatewaySettings)
     model: ModelSettings = field(default_factory=ModelSettings)
@@ -448,6 +564,7 @@ class AppSettings:
     ax_tree: AxTreeSettings = field(default_factory=AxTreeSettings)
     duplex: DuplexSettings = field(default_factory=DuplexSettings)
     gateway_url: str = "ws://127.0.0.1:8000/ws/session"
+    update: UpdateSettings = field(default_factory=UpdateSettings)
 
     @classmethod
     def from_env(cls) -> AppSettings:
@@ -461,4 +578,5 @@ class AppSettings:
             ax_tree=AxTreeSettings.from_env(),
             duplex=DuplexSettings.from_env(),
             gateway_url=_env_str("MYSKY_GATEWAY_URL", default_url),
+            update=UpdateSettings.from_env(),
         )

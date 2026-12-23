@@ -1,0 +1,165 @@
+name: MySky Release
+run-name: "MySky Release · ${{ github.event_name }}"
+
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Force release even if HEAD is already tagged with v0.1.*"
+        required: false
+        type: boolean
+        default: false
+      prerelease:
+        description: "Mark the GitHub Release as a prerelease"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mysky-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build & Publish Daily Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full history and tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Determine release version and skip if HEAD already tagged
+        id: meta
+        env:
+          FORCE_RELEASE: ${{ inputs.force || false }}
+        run: |
+          set -euo pipefail
+          EXISTING_TAGS="$(git tag --points-at HEAD --list 'v0.1.*')"
+          if [ -n "${EXISTING_TAGS}" ] && [ "${FORCE_RELEASE}" != "true" ]; then
+            echo "HEAD is already tagged (${EXISTING_TAGS}); skipping release."
+            echo "should_release=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          COMMIT_COUNT="$(git rev-list --count HEAD)"
+          VERSION="0.1.${COMMIT_COUNT}"
+          TAG="v${VERSION}"
+          COMMIT_FULL="$(git rev-parse HEAD)"
+          COMMIT_SHORT="$(printf '%s' "${COMMIT_FULL}" | cut -c1-8)"
+          RELEASED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+          echo "should_release=true" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "commit_full=${COMMIT_FULL}" >> "${GITHUB_OUTPUT}"
+          echo "commit_short=${COMMIT_SHORT}" >> "${GITHUB_OUTPUT}"
+          echo "released_at=${RELEASED_AT}" >> "${GITHUB_OUTPUT}"
+
+      - name: Set up Python 3.12
+        if: steps.meta.outputs.should_release == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify repository hygiene and full git history
+        if: steps.meta.outputs.should_release == 'true'
+        run: python scripts/check_hygiene.py --all
+
+      - name: Set up Node 24
+        if: steps.meta.outputs.should_release == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Install desktop dependencies (reproducible lockfile, skip Electron binary)
+        if: steps.meta.outputs.should_release == 'true'
+        working-directory: desktop
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+        run: npm ci --ignore-scripts
+
+      - name: Build desktop web bundle
+        if: steps.meta.outputs.should_release == 'true'
+        working-directory: desktop
+        run: npm run build:web
+
+      - name: Package desktop dist archive and release manifest
+        if: steps.meta.outputs.should_release == 'true'
+        env:
+          ARTIFACT_DIR: ${{ runner.temp }}/mysky-release
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          COMMIT_FULL: ${{ steps.meta.outputs.commit_full }}
+          COMMIT_SHORT: ${{ steps.meta.outputs.commit_short }}
+          RELEASED_AT: ${{ steps.meta.outputs.released_at }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${ARTIFACT_DIR}"
+          tar -czf "${ARTIFACT_DIR}/desktop-dist.tar.gz" -C desktop dist
+          DIST_SHA256="$(sha256sum "${ARTIFACT_DIR}/desktop-dist.tar.gz" | awk '{print $1}')"
+          export DIST_SHA256
+          python - <<'PY'
+          import json
+          import os
+          import pathlib
+
+          out_dir = pathlib.Path(os.environ["ARTIFACT_DIR"])
+          manifest = {
+              "version": os.environ["RELEASE_VERSION"],
+              "tag": os.environ["RELEASE_TAG"],
+              "commit": os.environ["COMMIT_SHORT"],
+              "commit_full": os.environ["COMMIT_FULL"],
+              "released_at": os.environ["RELEASED_AT"],
+              "repository": os.environ["REPO_SLUG"],
+              "assets": {
+                  "desktop-dist.tar.gz": {
+                      "sha256": os.environ["DIST_SHA256"],
+                  }
+              },
+          }
+          (out_dir / "release-manifest.json").write_text(
+              json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+              encoding="utf-8",
+          )
+          PY
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_DIR: ${{ runner.temp }}/mysky-release
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          COMMIT_FULL: ${{ steps.meta.outputs.commit_full }}
+          IS_PRERELEASE: ${{ inputs.prerelease || false }}
+        run: |
+          set -euo pipefail
+          MANIFEST="${ARTIFACT_DIR}/release-manifest.json"
+          ARCHIVE="${ARTIFACT_DIR}/desktop-dist.tar.gz"
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" "${MANIFEST}" "${ARCHIVE}" --clobber
+          else
+            ARGS=(
+              "${RELEASE_TAG}"
+              "${MANIFEST}"
+              "${ARCHIVE}"
+              --title "MySky ${RELEASE_TAG}"
+              --target "${COMMIT_FULL}"
+              --generate-notes
+            )
+            if [ "${IS_PRERELEASE}" = "true" ]; then
+              ARGS+=(--prerelease)
+            fi
+            gh release create "${ARGS[@]}"
+          fi
