@@ -5,6 +5,7 @@ import type {
   NoticeItem,
   TraceEvent,
   UiSettings,
+  VoiceChannel,
 } from "./types";
 
 export const UI_TOKEN_HEADER = "X-MySky-UI-Token";
@@ -135,6 +136,13 @@ export interface AudioCloseInfo {
 }
 
 export type AudioErrorSource = "audio.error" | "transcript.error";
+
+export interface AudioStreamOpenOptions {
+  expectedVoiceChannel?: VoiceChannel;
+  expectedGatewayUrl?: string;
+  expectedSettingsRevision?: number;
+  expectedEndpointEpoch?: number;
+}
 
 export interface AudioStreamCallbacks {
   onReady: () => void;
@@ -777,9 +785,40 @@ export class MySkyHudClient {
     return this.sendJson({ type: "recording.set", enabled: Boolean(enabled) });
   }
 
-  openAudioStream(callbacks: AudioStreamCallbacks): AudioStreamHandle {
+  openAudioStream(
+    callbacks: AudioStreamCallbacks,
+    opts?: AudioStreamOpenOptions,
+  ): AudioStreamHandle {
     const wsBase = this.httpBase.replace(/^http/, "ws").replace(/\/+$/, "");
-    const audioWs = wsBase ? `${wsBase}/ws/hud-audio` : "/ws/hud-audio";
+    let audioWs = wsBase ? `${wsBase}/ws/hud-audio` : "/ws/hud-audio";
+    if (opts) {
+      const params = new URLSearchParams();
+      if (opts.expectedVoiceChannel) {
+        params.set("expected_voice_channel", opts.expectedVoiceChannel);
+      }
+      const cleanGw = (opts.expectedGatewayUrl || "").trim();
+      if (cleanGw) {
+        params.set("expected_gateway_url", cleanGw);
+      }
+      if (
+        typeof opts.expectedSettingsRevision === "number" &&
+        Number.isInteger(opts.expectedSettingsRevision) &&
+        opts.expectedSettingsRevision >= 0
+      ) {
+        params.set("expected_settings_revision", String(opts.expectedSettingsRevision));
+      }
+      if (
+        typeof opts.expectedEndpointEpoch === "number" &&
+        Number.isInteger(opts.expectedEndpointEpoch) &&
+        opts.expectedEndpointEpoch >= 1
+      ) {
+        params.set("expected_endpoint_epoch", String(opts.expectedEndpointEpoch));
+      }
+      const qs = params.toString();
+      if (qs) {
+        audioWs = `${audioWs}?${qs}`;
+      }
+    }
     return new AudioStreamHandle(this.httpBase, audioWs, callbacks, this.uiToken);
   }
 }

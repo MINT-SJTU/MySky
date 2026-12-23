@@ -276,32 +276,46 @@ export type VoiceSettingsChangeAction =
   | "defer_reopen_off";
 
 /**
- * Pure transition policy when `settings.voice_channel` or `settings.gateway_url` updates
- * while the HUD is running. Decouples microphone capture/routing from active barge-in pause
- * so old capture stops immediately while any in-flight utterance drains safely and any
- * barge-in pause or editable draft stays intact.
+ * Pure transition policy when `settings.voice_channel`, `settings.voice_denoise_mode`,
+ * `settings.voice_sensitivity`, or `settings.gateway_url` updates while the HUD is running.
+ * Decouples microphone capture/routing from active barge-in pause so old capture stops
+ * immediately while any in-flight utterance drains safely and any barge-in pause or editable
+ * draft stays intact.
  */
 export function decideVoiceSettingsChangeAction(params: {
   prevChannel: VoiceChannel;
   nextChannel: VoiceChannel;
   gatewayChanged: boolean;
+  audioConfigChanged?: boolean;
   micOn: boolean;
   micStarting: boolean;
   drainingReopen: boolean;
 }): VoiceSettingsChangeAction {
   const channelChanged = params.prevChannel !== params.nextChannel;
+  const audioConfigChanged = Boolean(params.audioConfigChanged);
   const affectsLiveAudio =
-    channelChanged || (params.gatewayChanged && params.nextChannel === "gateway");
+    channelChanged ||
+    (audioConfigChanged && params.nextChannel !== "off") ||
+    (params.gatewayChanged && params.nextChannel === "gateway");
   if (!affectsLiveAudio || (!params.micOn && !params.micStarting)) {
     return "none";
   }
   if (params.drainingReopen) {
-    return params.nextChannel === "off" ? "defer_reopen_off" : "defer_reopen_switch";
+    if (
+      params.nextChannel === "off" ||
+      (params.gatewayChanged && params.nextChannel === "gateway")
+    ) {
+      return "defer_reopen_off";
+    }
+    return "defer_reopen_switch";
   }
   if (params.nextChannel === "off") {
     return params.micOn ? "teardown_graceful" : "teardown_immediate";
   }
-  if (channelChanged) {
+  if (params.gatewayChanged && params.nextChannel === "gateway" && !channelChanged) {
+    return params.micOn ? "teardown_graceful" : "teardown_immediate";
+  }
+  if (channelChanged || audioConfigChanged) {
     return params.micOn ? "reconnect_graceful" : "reconnect_immediate";
   }
   return params.micOn ? "teardown_graceful" : "teardown_immediate";
@@ -366,11 +380,12 @@ export function decideVoiceFinalRoute(params: {
   originRunId?: number | null;
   staleAfterStop?: boolean;
   stopPreviewConflict?: boolean;
+  holdAsDraft?: boolean;
 }): VoiceFinalRoute {
   if (params.isStop) {
     return "stop";
   }
-  if (params.audioError || params.stopPreviewConflict) {
+  if (params.audioError) {
     return "ignore";
   }
   const staleFromEndedRun =
@@ -379,6 +394,9 @@ export function decideVoiceFinalRoute(params: {
       (!params.statusActive || params.currentRunId !== params.originRunId));
   if (staleFromEndedRun) {
     return "ignore";
+  }
+  if (params.stopPreviewConflict) {
+    return params.holdAsDraft && params.text.trim() && !params.isNoise ? "draft" : "ignore";
   }
   const canResumeBargeIn =
     params.statusActive &&
@@ -404,7 +422,7 @@ export function decideVoiceFinalRoute(params: {
   if (params.hasNewerActiveSpeech) {
     return "defer";
   }
-  if (!params.voiceAutoSend) {
+  if (!params.voiceAutoSend || params.holdAsDraft) {
     return "draft";
   }
   return params.statusActive ? "steer" : "start";

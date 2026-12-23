@@ -727,6 +727,10 @@ async def test_audio_relay_teardown_leaves_no_pending_tasks_on_cancel(
             self.waiting = asyncio.Event()
             self.end = asyncio.Event()
             self.closed = False
+            self.sent: list[Any] = []
+
+        async def send(self, msg: Any) -> None:
+            self.sent.append(msg)
 
         async def __aenter__(self) -> _FakeUpstream:
             return self
@@ -2480,7 +2484,7 @@ async def test_ui_local_asr_prewarm_on_settings_switch_clean_close_and_error_red
         ui_token="tok-prewarm-default",
     )
     with (
-        patch("mysky.ui_server.SenseVoiceLocalASRBackend", _FakeLocalBackend),
+        patch("mysky.ui_server.FireRedLocalASRBackend", _FakeLocalBackend),
         TestClient(app_default),
     ):
         for _ in range(50):
@@ -2502,7 +2506,7 @@ async def test_ui_local_asr_prewarm_on_settings_switch_clean_close_and_error_red
         ui_token="tok-prewarm",
     )
     with (
-        patch("mysky.ui_server.SenseVoiceLocalASRBackend", _FakeLocalBackend),
+        patch("mysky.ui_server.FireRedLocalASRBackend", _FakeLocalBackend),
         TestClient(app) as client,
     ):
         assert created == []
@@ -2549,7 +2553,7 @@ async def test_ui_local_asr_prewarm_on_settings_switch_clean_close_and_error_red
         ui_token="tok-close",
     )
     hub2 = app2.state.mysky_ui_hub
-    with patch("mysky.ui_server.SenseVoiceLocalASRBackend", _SlowLocalBackend):
+    with patch("mysky.ui_server.FireRedLocalASRBackend", _SlowLocalBackend):
         hub2.prewarm_local_asr_background()
         await asyncio.wait_for(started.wait(), timeout=1.0)
         await hub2.close()
@@ -5402,3 +5406,728 @@ async def test_two_tier_window_protection_settings_api_persistence_and_live_hot_
     finally:
         gw_server.should_exit = True
         await gw_task
+
+
+def test_ui_denoise_modes_sensitivity_health_capabilities_and_audio_ready(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "empty_xdg"))
+    cfg = replace(
+        AppSettings(),
+        audio=replace(
+            AppSettings().audio,
+            local_asr_model_dir=str(tmp_path / "missing_models"),
+            vad_model_path=str(tmp_path / "missing_vad.onnx"),
+            denoiser_model_path=str(tmp_path / "missing_gtcrn.onnx"),
+        ),
+    )
+    app = create_ui_app(
+        cfg,
+        virtual_runtime=True,
+        state_dir=tmp_path / "state_denoise",
+        ui_token="tok-denoise",
+        local_asr=MockASRBackend(["打开设置"]),
+    )
+    headers = {UI_TOKEN_HEADER: "tok-denoise"}
+
+    with TestClient(app) as client:
+        # 1. Defaults & /api/health capability probe (never leaks raw local filesystem paths).
+        s0 = client.get("/api/settings", headers=headers).json()
+        assert s0["voice_channel"] == "local"
+        assert s0["voice_denoise_mode"] == "balanced"
+        assert s0["voice_sensitivity"] == "balanced"
+
+        health = client.get("/api/health", headers=headers)
+        assert health.status_code == 200
+        hdata = health.json()
+        assert isinstance(hdata["audio_capabilities"], dict)
+        assert hdata["silero_vad_ready"] is False
+        assert hdata["gtcrn_denoiser_ready"] is False
+        assert hdata["audio_capabilities"]["vad_backend"] == "energy"
+        assert str(tmp_path) not in health.text
+
+        # 2. Invalid denoise_mode or sensitivity rejected with 422; valid updates persist.
+        bad = client.put(
+            "/api/settings",
+            headers=headers,
+            json={"expected_revision": s0["revision"], "voice_denoise_mode": "turbo"},
+        )
+        assert bad.status_code == 422
+
+        upd_neural = client.put(
+            "/api/settings",
+            headers=headers,
+            json={
+                "expected_revision": s0["revision"],
+                "voice_denoise_mode": "neural",
+                "voice_sensitivity": "high",
+            },
+        )
+        assert upd_neural.status_code == 200
+        s1 = upd_neural.json()
+        assert s1["voice_denoise_mode"] == "neural"
+        assert s1["voice_sensitivity"] == "high"
+
+        # 3. /ws/hud-audio reports requested vs effective denoise fallback and handles live config.
+        tk = client.post("/api/ws-ticket", headers=headers, json={"scope": "audio"}).json()[
+            "ticket"
+        ]
+        with client.websocket_connect(
+            "/ws/hud-audio",
+            subprotocols=[WS_SUBPROTOCOL, f"{WS_TICKET_PREFIX}{tk}"],
+        ) as ws:
+            ready = ws.receive_json()
+            assert ready["type"] == "audio.ready"
+            assert ready["asr_mode"] == "local"
+            assert ready["asr_backend"] == "firered"
+            assert ready["denoise_mode"] == "neural"
+            assert ready["effective_denoise_mode"] == "balanced"
+            assert ready["vad_backend"] == "energy"
+            assert ready["voice_sensitivity"] == "high"
+            # Live runtime config control frame switches cleanly without tearing down socket.
+            ws.send_json({"type": "config", "denoise_mode": "off", "voice_sensitivity": "strict"})
+            pcm = (np.sin(2 * np.pi * 440 * np.arange(8000) / 16000) * 6500).astype("<i2").tobytes()
+            ws.send_bytes(pcm)
+            ws.send_json({"type": "flush", "ack": True})
+            seen_final = False
+            for _ in range(6):
+                ev = ws.receive_json()
+                if ev.get("type") == "transcript.final":
+                    assert ev["text"] == "打开设置"
+                    seen_final = True
+                if ev.get("type") == "audio.flushed":
+                    break
+            assert seen_final is True
+
+
+@pytest.mark.asyncio
+async def test_review_p1_gateway_config_propagation_truthful_ready_and_monotonic_reconfig(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mysky.gateway.server import create_gateway_app
+    from mysky.ui_server import (
+        _relay_audio_streams,
+        _run_native_audio_loop,
+        _UiAppContext,
+        _WsTicketStore,
+    )
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "empty_xdg"))
+    base_audio = replace(
+        AppSettings().audio,
+        local_asr_model_dir=str(tmp_path / "missing_models"),
+        vad_model_path=str(tmp_path / "missing_vad.onnx"),
+        denoiser_model_path=str(tmp_path / "missing_gtcrn.onnx"),
+        partial_interval_ms=250,
+    )
+
+    # 1. [P1-2] Monotonic utterance_id + non-dropped partials + clean utt_origin_run across `config`
+    #    on local /ws/hud-audio.
+    app_local = create_ui_app(
+        replace(AppSettings(), audio=base_audio),
+        virtual_runtime=True,
+        state_dir=tmp_path / "state_reconfig_local",
+        ui_token="tok-reconfig",
+        local_asr=MockASRBackend(["第一句部分", "第一句结束", "第二句部分", "第二句结束"]),
+    )
+    headers = {UI_TOKEN_HEADER: "tok-reconfig"}
+    pcm_500ms = (np.sin(2 * np.pi * 440 * np.arange(8000) / 16000) * 6500).astype("<i2").tobytes()
+
+    with TestClient(app_local) as client:
+        hub = app_local.state.mysky_ui_hub
+        tk = client.post("/api/ws-ticket", headers=headers, json={"scope": "audio"}).json()[
+            "ticket"
+        ]
+        with client.websocket_connect(
+            "/ws/hud-audio",
+            subprotocols=[WS_SUBPROTOCOL, f"{WS_TICKET_PREFIX}{tk}"],
+        ) as ws:
+            ready = ws.receive_json()
+            assert ready["type"] == "audio.ready"
+
+            # Utterance #1 occurs while a task run is active (run_id=42).
+            hub._state = "running"
+            hub._run_id = 42
+            ws.send_json({"type": "state", "active": True, "partial_interval_ms": 250})
+            ws.send_bytes(pcm_500ms)
+            ws.send_json({"type": "flush", "ack": True})
+            msgs1: list[dict[str, Any]] = []
+            for _ in range(8):
+                ev = ws.receive_json()
+                msgs1.append(ev)
+                if ev.get("type") == "audio.flushed":
+                    break
+            finals1 = [m for m in msgs1 if m.get("type") == "transcript.final"]
+            assert len(finals1) == 1
+            assert finals1[0]["utterance_id"] == 1
+
+            # Task finishes (run_id advances to 43 / idle), then live `config` rebuilds gate.
+            hub._state = "idle"
+            hub._run_id = 43
+            ws.send_json({"type": "state", "active": False, "partial_interval_ms": 250})
+            ws.send_json({"type": "config", "denoise_mode": "off", "voice_sensitivity": "high"})
+            ws.send_bytes(pcm_500ms)
+            ws.send_json({"type": "flush", "ack": True})
+            msgs2: list[dict[str, Any]] = []
+            for _ in range(8):
+                ev = ws.receive_json()
+                msgs2.append(ev)
+                if ev.get("type") == "audio.flushed":
+                    break
+            partials2 = [m for m in msgs2 if m.get("type") == "transcript.partial"]
+            finals2 = [m for m in msgs2 if m.get("type") == "transcript.final"]
+            assert partials2, "utterance #2 partials must NOT be dropped after config rebuild"
+            assert partials2[0]["utterance_id"] == 2
+            assert len(finals2) == 1
+            assert finals2[0]["utterance_id"] == 2
+            assert finals2[0].get("stale_after_stop") is not True
+
+            # Unflushed mid-run utterance (#3 during run_id=44) followed by stop + `config`:
+            # `config` must cancel in-flight partials and clear `utt_origin_run` cleanly.
+            hub._state = "running"
+            hub._run_id = 44
+            ws.send_json({"type": "state", "active": True, "partial_interval_ms": 250})
+            ws.send_bytes(pcm_500ms)
+            # Drain speech_start/barge_in without flushing utterance #3.
+            ev_mid = ws.receive_json()
+            assert ev_mid["type"] == "barge_in" and ev_mid["utterance_id"] == 3
+            hub._state = "idle"
+            hub._run_id = 45
+            ws.send_json({"type": "state", "active": False, "partial_interval_ms": 250})
+            ws.send_json(
+                {"type": "config", "denoise_mode": "balanced", "voice_sensitivity": "balanced"}
+            )
+            ws.send_bytes(pcm_500ms)
+            ws.send_json({"type": "flush", "ack": True})
+            msgs4: list[dict[str, Any]] = []
+            for _ in range(10):
+                ev = ws.receive_json()
+                msgs4.append(ev)
+                if ev.get("type") == "audio.flushed":
+                    break
+            finals4 = [m for m in msgs4 if m.get("type") == "transcript.final"]
+            assert len(finals4) == 1
+            assert finals4[0]["utterance_id"] == 4
+            assert finals4[0].get("stale_after_stop") is not True
+
+    # 2. [P1-2] Gateway /ws/audio also keeps utterance_id monotonic and emits partials after `config`.
+    gw_app = create_gateway_app(
+        replace(AppSettings(), audio=base_audio),
+        asr=MockASRBackend(["p1", "f1", "p2", "f2"]),
+    )
+    with (
+        TestClient(gw_app) as gw_client,
+        gw_client.websocket_connect("/ws/audio") as gw_ws,
+    ):
+        gw_ws.send_json({"type": "state", "active": False, "partial_interval_ms": 250})
+        gw_ws.send_bytes(pcm_500ms)
+        gw_ws.send_json({"type": "flush", "ack": True})
+        gw_msgs1: list[dict[str, Any]] = []
+        for _ in range(8):
+            ev = gw_ws.receive_json()
+            gw_msgs1.append(ev)
+            if ev.get("type") == "audio.flushed":
+                break
+        gw_f1 = [m for m in gw_msgs1 if m.get("type") == "transcript.final"]
+        assert len(gw_f1) == 1 and gw_f1[0]["utterance_id"] == 1
+
+        gw_ws.send_json({"type": "config", "denoise_mode": "off", "voice_sensitivity": "high"})
+        gw_ws.send_bytes(pcm_500ms)
+        gw_ws.send_json({"type": "flush", "ack": True})
+        gw_msgs2: list[dict[str, Any]] = []
+        for _ in range(8):
+            ev = gw_ws.receive_json()
+            gw_msgs2.append(ev)
+            if ev.get("type") == "audio.flushed":
+                break
+        gw_p2 = [m for m in gw_msgs2 if m.get("type") == "transcript.partial"]
+        gw_f2 = [m for m in gw_msgs2 if m.get("type") == "transcript.final"]
+        assert gw_p2 and gw_p2[0]["utterance_id"] == 2
+        assert len(gw_f2) == 1 and gw_f2[0]["utterance_id"] == 2
+
+    # 3. [P1-1] Remote gateway /ws/hud-audio sends initial config to upstream and reports truthful
+    #    audio.ready (no fabricated local effective_denoise_mode/vad_backend).
+    upstream_sent: list[bytes | str] = []
+
+    class _FakeUpstreamWs:
+        def __init__(self) -> None:
+            self._done = asyncio.Event()
+
+        async def __aenter__(self) -> _FakeUpstreamWs:
+            return self
+
+        async def __aexit__(self, *_a: object) -> None:
+            self._done.set()
+
+        async def send(self, payload: bytes | str) -> None:
+            upstream_sent.append(payload)
+
+        def __aiter__(self) -> _FakeUpstreamWs:
+            return self
+
+        async def __anext__(self) -> str:
+            await self._done.wait()
+            raise StopAsyncIteration
+
+    app_gw = create_ui_app(
+        replace(AppSettings(), audio=base_audio),
+        virtual_runtime=True,
+        state_dir=tmp_path / "state_gw_cfg",
+        ui_token="tok-gw-cfg",
+    )
+    cur_gw = app_gw.state.mysky_ui_store.get()
+    app_gw.state.mysky_ui_store.update(
+        UiSettingsPatch(
+            expected_revision=cur_gw.revision,
+            voice_channel="gateway",
+            voice_denoise_mode="neural",
+            voice_sensitivity="high",
+        )
+    )
+    with (
+        patch("mysky.ui_server._build_upstream_audio_conn", return_value=_FakeUpstreamWs()),
+        TestClient(app_gw) as client,
+    ):
+        tk_gw = client.post(
+            "/api/ws-ticket",
+            headers={UI_TOKEN_HEADER: "tok-gw-cfg"},
+            json={"scope": "audio"},
+        ).json()["ticket"]
+        with client.websocket_connect(
+            "/ws/hud-audio",
+            subprotocols=[WS_SUBPROTOCOL, f"{WS_TICKET_PREFIX}{tk_gw}"],
+        ) as ws:
+            ready_gw = ws.receive_json()
+            assert ready_gw["type"] == "audio.ready"
+            assert ready_gw["denoise_mode"] == "neural"
+            assert ready_gw["voice_sensitivity"] == "high"
+            assert "effective_denoise_mode" not in ready_gw
+            assert "vad_backend" not in ready_gw
+    assert upstream_sent
+    assert json.loads(str(upstream_sent[0])) == {
+        "type": "config",
+        "denoise_mode": "neural",
+        "voice_sensitivity": "high",
+    }
+
+    # 4. [P1-1] Native-mode `config` in `_relay_audio_streams` & on-demand reconnect in
+    #    `_run_native_audio_loop` both propagate `config` to upstream cleanly.
+    class _ScriptedWs:
+        def __init__(self, steps: list[Any]) -> None:
+            self._steps = list(steps)
+            self.sent: list[dict[str, Any]] = []
+
+        async def receive(self) -> dict[str, Any]:
+            while self._steps:
+                nxt = self._steps.pop(0)
+                if callable(nxt):
+                    nxt()
+                    continue
+                return nxt
+            return {"type": "websocket.disconnect"}
+
+        async def send_json(self, payload: dict[str, Any]) -> None:
+            self.sent.append(payload)
+
+    class _CapUp:
+        def __init__(self) -> None:
+            self.sent: list[bytes | str] = []
+            self._done = asyncio.Event()
+
+        async def __aenter__(self) -> _CapUp:
+            return self
+
+        async def __aexit__(self, *_a: object) -> None:
+            self._done.set()
+
+        async def send(self, payload: bytes | str) -> None:
+            self.sent.append(payload)
+
+        def __aiter__(self) -> _CapUp:
+            return self
+
+        async def __anext__(self) -> str:
+            await self._done.wait()
+            raise StopAsyncIteration
+
+    ctx_r = _UiAppContext(
+        store=app_gw.state.mysky_ui_store,
+        hub=app_gw.state.mysky_ui_hub,
+        tickets=_WsTicketStore(),
+        ui_token="tok-gw-cfg",
+        instance_id="inst-relay-cfg",
+        virtual_runtime=True,
+        dist_dir=tmp_path / "dist",
+    )
+    native_flag = [True]
+    up_relay = _CapUp()
+    ws_relay = _ScriptedWs(
+        [
+            {
+                "type": "websocket.receive",
+                "text": json.dumps(
+                    {"type": "config", "denoise_mode": "off", "voice_sensitivity": "strict"}
+                ),
+            },
+            lambda: native_flag.__setitem__(0, False),
+            {"type": "websocket.receive", "bytes": pcm_500ms},
+        ]
+    )
+    with patch.object(ctx_r.hub, "native_audio_active", side_effect=lambda: native_flag[0]):
+        await _relay_audio_streams(
+            ws_relay,  # type: ignore[arg-type]
+            up_relay,
+            ctx=ctx_r,
+            send_lock=asyncio.Lock(),
+        )
+    relay_cfgs = [
+        json.loads(item)
+        for item in up_relay.sent
+        if isinstance(item, str) and json.loads(item).get("type") == "config"
+    ]
+    assert relay_cfgs == [{"type": "config", "denoise_mode": "off", "voice_sensitivity": "strict"}]
+
+    up_reconn = _CapUp()
+    ws_reconn = _ScriptedWs(
+        [
+            {
+                "type": "websocket.receive",
+                "text": json.dumps(
+                    {"type": "config", "denoise_mode": "off", "voice_sensitivity": "strict"}
+                ),
+            },
+            {"type": "websocket.receive", "bytes": pcm_500ms},
+            {"type": "websocket.receive", "text": json.dumps({"type": "flush"})},
+        ]
+    )
+    with (
+        patch.object(ctx_r.hub, "submit_native_audio", return_value=False),
+        patch("mysky.ui_server._build_upstream_audio_conn", return_value=up_reconn),
+    ):
+        await _run_native_audio_loop(
+            ws_reconn,  # type: ignore[arg-type]
+            asyncio.Lock(),
+            ctx_r,
+        )
+    reconn_cfgs = [
+        json.loads(item)
+        for item in up_reconn.sent
+        if isinstance(item, str) and json.loads(item).get("type") == "config"
+    ]
+    assert reconn_cfgs == [{"type": "config", "denoise_mode": "off", "voice_sensitivity": "strict"}]
+
+
+@pytest.mark.asyncio
+async def test_rev4_hud_audio_endpoint_revision_guard_and_offline_gtcrn_reconfig_offloop(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rev 4 P1-2 + P2-2: reject stale gateway/revision before upstream connect; keep deferred GTCRN."""
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import numpy as np
+
+    from mysky.audio import GtcrnOnnxDenoiser, build_audio_gate_pipeline
+    from mysky.config import AppSettings, AudioSettings
+    from mysky.ui_server import (
+        UiSettingsPatch,
+        _relay_audio_streams,
+        _run_ws_hud_audio,
+        _UiAppContext,
+        _WsTicketStore,
+        create_ui_app,
+    )
+
+    monkeypatch.setenv("MYSKY_VOICE_CHANNEL", "gateway")
+    gtcrn_file = tmp_path / "gtcrn_simple.onnx"
+    gtcrn_file.write_bytes(b"g" * 60_000)
+    gw1 = "ws://127.0.0.1:8000/ws/session"
+    gw2 = "ws://localhost:8000/ws/session"
+    app = create_ui_app(
+        AppSettings(gateway_url=gw1, audio=AudioSettings(denoiser_model_path=str(gtcrn_file))),
+        virtual_runtime=True,
+        state_dir=tmp_path / "state",
+        dist_dir=tmp_path / "dist",
+    )
+    store = app.state.mysky_ui_store
+    ctx = _UiAppContext(
+        store=store,
+        hub=app.state.mysky_ui_hub,
+        tickets=_WsTicketStore(),
+        ui_token="tok-rev4",
+        instance_id="inst-rev4",
+        virtual_runtime=True,
+        dist_dir=tmp_path / "dist",
+    )
+
+    class _FakeAudioWs:
+        def __init__(self, query_params: dict[str, str]) -> None:
+            self.query_params = query_params
+            self.headers = {
+                "host": "127.0.0.1:8000",
+                "x-mysky-ui-token": "tok-rev4",
+            }
+            self.url = SimpleNamespace(scheme="ws")
+            self.client = SimpleNamespace(host="127.0.0.1")
+            self.accepted = False
+            self.sent: list[dict[str, Any]] = []
+            self.closed_code: int | None = None
+
+        async def accept(self, subprotocol: str | None = None) -> None:
+            _ = subprotocol
+            self.accepted = True
+
+        async def send_json(self, payload: dict[str, Any]) -> None:
+            self.sent.append(payload)
+
+        async def close(self, code: int = 1000) -> None:
+            self.closed_code = code
+
+        async def receive(self) -> dict[str, Any]:
+            return {"type": "websocket.disconnect"}
+
+    # Step 1: Same-gateway denoise update (rev 1 -> 2) does NOT bump gateway_endpoint_revision.
+    cfg2 = store.update(UiSettingsPatch(voice_denoise_mode="off", voice_sensitivity="high"))
+    assert cfg2.revision == 2
+    assert store.get_with_endpoint_revision()[1] == 1
+
+    # Step 2: Switching gateway_url (rev 2 -> 3) bumps gateway_endpoint_revision to 3.
+    cfg3 = store.update(UiSettingsPatch(gateway_url=gw2))
+    assert cfg3.revision == 3
+    assert store.get_with_endpoint_revision()[1] == 3
+
+    upstream_calls = 0
+
+    def _forbid_upstream(_cfg: Any) -> Any:
+        nonlocal upstream_calls
+        upstream_calls += 1
+        raise AssertionError("upstream gateway audio socket must not be opened on stale auth")
+
+    # 1a. Delayed HUD reconnect carrying old gw1 + old rev 2 is rejected with 4409 (0 upstream calls).
+    ws_old_gw = _FakeAudioWs(
+        {
+            "expected_voice_channel": "gateway",
+            "expected_gateway_url": gw1,
+            "expected_settings_revision": "2",
+        }
+    )
+    with patch("mysky.ui_server._build_upstream_audio_conn", side_effect=_forbid_upstream):
+        await _run_ws_hud_audio(ws_old_gw, ctx)  # type: ignore[arg-type]
+    assert upstream_calls == 0
+    assert ws_old_gw.closed_code == 4409
+    assert ws_old_gw.sent and ws_old_gw.sent[0]["type"] == "audio.error"
+    assert ws_old_gw.sent[0]["code"] == "gateway_changed"
+
+    # 1b. Switching gw2 -> gw1 (rev 4) still rejects rev 2 even though URL matches gw1 again.
+    cfg4 = store.update(UiSettingsPatch(gateway_url=gw1))
+    assert cfg4.revision == 4
+    assert store.get_with_endpoint_revision()[1] == 4
+    ws_stale_rev = _FakeAudioWs(
+        {
+            "expected_voice_channel": "gateway",
+            "expected_gateway_url": gw1,
+            "expected_settings_revision": "2",
+        }
+    )
+    with patch("mysky.ui_server._build_upstream_audio_conn", side_effect=_forbid_upstream):
+        await _run_ws_hud_audio(ws_stale_rev, ctx)  # type: ignore[arg-type]
+    assert upstream_calls == 0
+    assert ws_stale_rev.closed_code == 4409
+
+    # 1c. Channel mismatch (local expected while server is gateway) is rejected before upstream.
+    ws_bad_chan = _FakeAudioWs({"expected_voice_channel": "local"})
+    with patch("mysky.ui_server._build_upstream_audio_conn", side_effect=_forbid_upstream):
+        await _run_ws_hud_audio(ws_bad_chan, ctx)  # type: ignore[arg-type]
+    assert upstream_calls == 0
+    assert ws_bad_chan.closed_code == 4409
+    assert ws_bad_chan.sent[0]["code"] == "settings_mismatch"
+
+    # 1d. Same-gateway denoise change (rev 4 -> 5) STILL permits rev 4 + gw1 hot-switch!
+    cfg5 = store.update(UiSettingsPatch(voice_denoise_mode="neural"))
+    assert cfg5.revision == 5
+    assert store.get_with_endpoint_revision()[1] == 4
+
+    class _OkUpstream:
+        def __init__(self) -> None:
+            self.sent: list[bytes | str] = []
+            self._done = asyncio.Event()
+
+        async def __aenter__(self) -> _OkUpstream:
+            return self
+
+        async def __aexit__(self, *_a: object) -> None:
+            self._done.set()
+
+        async def send(self, payload: bytes | str) -> None:
+            self.sent.append(payload)
+
+        def __aiter__(self) -> _OkUpstream:
+            return self
+
+        async def __anext__(self) -> str:
+            await self._done.wait()
+            raise StopAsyncIteration
+
+    ws_same_gw = _FakeAudioWs(
+        {
+            "expected_voice_channel": "gateway",
+            "expected_gateway_url": gw1,
+            "expected_settings_revision": "4",
+        }
+    )
+    ok_up = _OkUpstream()
+    with patch("mysky.ui_server._build_upstream_audio_conn", return_value=ok_up):
+        await _run_ws_hud_audio(ws_same_gw, ctx)  # type: ignore[arg-type]
+    assert ws_same_gw.closed_code != 4409
+    assert any(m.get("type") == "audio.ready" for m in ws_same_gw.sent)
+
+    # 2. [P2-2 Rev 4] Reconfiguring upstream_gate (neural -> balanced -> neural) in
+    #    _relay_audio_streams preserves defer_utterance_enhance=True so offline GTCRN
+    #    NEVER runs synchronously on the UI event loop.
+    offline_calls = 0
+
+    def _offline_factory(**_kw: object) -> Any:
+        def _run(samples: np.ndarray, _sr: int) -> SimpleNamespace:
+            nonlocal offline_calls
+            offline_calls += 1
+            return SimpleNamespace(samples=samples.copy(), sample_rate=16000)
+
+        return _run
+
+    offline_denoiser = GtcrnOnnxDenoiser(gtcrn_file, denoiser_factory=_offline_factory)
+    assert offline_denoiser.mode == "offline"
+
+    t = np.arange(8000, dtype=np.float32) / 16000.0
+    speech_pcm = (0.25 * np.sin(2.0 * np.pi * 440.0 * t) * 32767.0).astype("<i2").tobytes()
+    silence_pcm = bytes(32000)
+    utterance_pcm = speech_pcm + silence_pcm
+
+    built_defers: list[bool] = []
+    real_build = build_audio_gate_pipeline
+
+    def _wrapped_build(*args: Any, **kwargs: Any) -> Any:
+        gate, meta = real_build(*args, **kwargs)
+        built_defers.append(gate.defer_utterance_enhance)
+        if kwargs.get("denoise_mode") == "neural":
+            gate.denoiser = offline_denoiser
+        return gate, meta
+
+    class _RelayWs:
+        def __init__(self, items: list[dict[str, Any]]) -> None:
+            self._items = list(items)
+            self.sent: list[dict[str, Any]] = []
+
+        async def receive(self) -> dict[str, Any]:
+            if self._items:
+                return self._items.pop(0)
+            return {"type": "websocket.disconnect"}
+
+        async def send_json(self, payload: dict[str, Any]) -> None:
+            self.sent.append(payload)
+
+    ws_hot = _RelayWs(
+        [
+            {"type": "websocket.receive", "text": json.dumps({"type": "state", "active": True})},
+            {"type": "websocket.receive", "bytes": utterance_pcm},
+            {"type": "websocket.receive", "text": json.dumps({"type": "flush"})},
+            {
+                "type": "websocket.receive",
+                "text": json.dumps(
+                    {"type": "config", "denoise_mode": "balanced", "voice_sensitivity": "balanced"}
+                ),
+            },
+            {"type": "websocket.receive", "bytes": utterance_pcm},
+            {"type": "websocket.receive", "text": json.dumps({"type": "flush"})},
+            {
+                "type": "websocket.receive",
+                "text": json.dumps(
+                    {"type": "config", "denoise_mode": "neural", "voice_sensitivity": "high"}
+                ),
+            },
+            {"type": "websocket.receive", "bytes": utterance_pcm},
+            {"type": "websocket.receive", "text": json.dumps({"type": "flush"})},
+        ]
+    )
+    hot_up = _OkUpstream()
+    with (
+        patch("mysky.ui_server.build_audio_gate_pipeline", side_effect=_wrapped_build),
+        patch.object(ctx.hub, "native_audio_active", return_value=False),
+    ):
+        await _relay_audio_streams(
+            ws_hot,  # type: ignore[arg-type]
+            hot_up,
+            ctx=ctx,
+            send_lock=asyncio.Lock(),
+        )
+    assert built_defers == [True, True, True]
+    assert offline_calls == 0
+
+    # 3. [P2-3 Rev 5] External deletion/reset of ui_settings.json keeps `gateway_endpoint_epoch`
+    #    strictly monotonic while resyncing generation revision so brand-new HUDs succeed with
+    #    `audio.ready` AND pre-reset stale HUD views are still rejected with 4409.
+    cur_before_reset = store.get()
+    epoch_before_reset = cur_before_reset.gateway_endpoint_epoch
+    assert epoch_before_reset >= 2
+    store.file_path.unlink()
+    fresh_after_reset = store.get()
+    assert fresh_after_reset.gateway_url == gw1
+    assert fresh_after_reset.revision == 1
+    assert fresh_after_reset.gateway_endpoint_epoch == epoch_before_reset + 1
+
+    # Fresh HUD reading post-reset settings succeeds (both with and without explicit epoch).
+    ws_fresh_with_epoch = _FakeAudioWs(
+        {
+            "expected_voice_channel": "gateway",
+            "expected_gateway_url": gw1,
+            "expected_settings_revision": str(fresh_after_reset.revision),
+            "expected_endpoint_epoch": str(fresh_after_reset.gateway_endpoint_epoch),
+        }
+    )
+    ws_fresh_rev_only = _FakeAudioWs(
+        {
+            "expected_voice_channel": "gateway",
+            "expected_gateway_url": gw1,
+            "expected_settings_revision": str(fresh_after_reset.revision),
+        }
+    )
+    # Stale pre-reset HUD holding initial (rev=1, epoch=1) or rolled-back rev=2 is rejected!
+    ws_stale_epoch = _FakeAudioWs(
+        {
+            "expected_voice_channel": "gateway",
+            "expected_gateway_url": gw1,
+            "expected_settings_revision": "1",
+            "expected_endpoint_epoch": "1",
+        }
+    )
+    ws_stale_higher_rev = _FakeAudioWs(
+        {
+            "expected_voice_channel": "gateway",
+            "expected_gateway_url": gw1,
+            "expected_settings_revision": "2",
+        }
+    )
+    dials_post_reset = 0
+
+    def _dial_post_reset(_cfg: Any) -> _OkUpstream:
+        nonlocal dials_post_reset
+        dials_post_reset += 1
+        return _OkUpstream()
+
+    with patch("mysky.ui_server._build_upstream_audio_conn", side_effect=_dial_post_reset):
+        await _run_ws_hud_audio(ws_stale_epoch, ctx)  # type: ignore[arg-type]
+        await _run_ws_hud_audio(ws_stale_higher_rev, ctx)  # type: ignore[arg-type]
+        assert dials_post_reset == 0
+        await _run_ws_hud_audio(ws_fresh_with_epoch, ctx)  # type: ignore[arg-type]
+        await _run_ws_hud_audio(ws_fresh_rev_only, ctx)  # type: ignore[arg-type]
+
+    assert ws_stale_epoch.closed_code == 4409
+    assert ws_stale_epoch.sent[-1]["code"] == "gateway_changed"
+    assert ws_stale_higher_rev.closed_code == 4409
+    assert ws_stale_higher_rev.sent[-1]["code"] == "gateway_changed"
+    assert dials_post_reset == 2
+    assert ws_fresh_with_epoch.closed_code != 4409
+    assert ws_fresh_rev_only.closed_code != 4409

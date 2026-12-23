@@ -16,6 +16,8 @@ SafetyMode = Literal["supervised", "guide", "autonomous"]
 ProviderKind = Literal["openai_compat", "mock", "duplex"]
 DuplexProfile = Literal["aura_silent", "minicpm_tdm"]
 ActionFormat = Literal["skydive_17", "json"]
+DenoiseMode = Literal["off", "balanced", "neural"]
+VoiceSensitivity = Literal["high", "balanced", "strict"]
 
 _SENSITIVE_QUERY_KEYS = frozenset(
     {
@@ -213,7 +215,7 @@ class AudioSettings:
     active_rms_multiplier: float = 1.35
     min_snr_ratio: float = 2.6
     noise_floor_cap: float = 0.010
-    pre_roll_frames: int = 6
+    pre_roll_frames: int = 12
     onset_frames_idle: int = 3
     onset_frames_active: int = 4
     silence_release_frames: int = 22
@@ -227,6 +229,10 @@ class AudioSettings:
     local_asr_language: str = "auto"
     local_asr_threads: int = 0
     act_while_speaking: bool = True
+    denoise_mode: DenoiseMode = field(default="balanced", kw_only=True)
+    voice_sensitivity: VoiceSensitivity = field(default="balanced", kw_only=True)
+    vad_model_path: str = field(default="", kw_only=True)
+    denoiser_model_path: str = field(default="", kw_only=True)
 
     @property
     def frame_samples(self) -> int:
@@ -243,7 +249,7 @@ class AudioSettings:
             active_rms_multiplier=_env_float("MYSKY_ACTIVE_RMS_MULTIPLIER", 1.35),
             min_snr_ratio=_env_float("MYSKY_MIN_SNR_RATIO", 2.6),
             noise_floor_cap=_env_float("MYSKY_NOISE_FLOOR_CAP", 0.010),
-            pre_roll_frames=max(0, _env_int("MYSKY_PRE_ROLL_FRAMES", 6)),
+            pre_roll_frames=max(0, _env_int("MYSKY_PRE_ROLL_FRAMES", 12)),
             onset_frames_idle=max(1, _env_int("MYSKY_ONSET_FRAMES_IDLE", 3)),
             onset_frames_active=max(1, _env_int("MYSKY_ONSET_FRAMES_ACTIVE", 4)),
             silence_release_frames=max(2, _env_int("MYSKY_SILENCE_RELEASE_FRAMES", 22)),
@@ -265,6 +271,16 @@ class AudioSettings:
             ),
             local_asr_threads=max(0, min(8, _env_int("MYSKY_LOCAL_ASR_THREADS", 0))),
             act_while_speaking=_env_bool("MYSKY_ACT_WHILE_SPEAKING", True),
+            denoise_mode=cast(
+                DenoiseMode,
+                _env_choice("MYSKY_AUDIO_DENOISE_MODE", ("off", "balanced", "neural"), "balanced"),
+            ),
+            voice_sensitivity=cast(
+                VoiceSensitivity,
+                _env_choice("MYSKY_VOICE_SENSITIVITY", ("high", "balanced", "strict"), "balanced"),
+            ),
+            vad_model_path=_env_str("MYSKY_VAD_MODEL_PATH", ""),
+            denoiser_model_path=_env_str("MYSKY_DENOISER_MODEL_PATH", ""),
         )
 
 

@@ -29,7 +29,7 @@ from typing import Any, NamedTuple
 
 from PIL import Image
 
-from ..audio import probe_local_asr_status
+from ..audio import probe_local_asr_status, public_local_audio_capabilities
 from ..protocol import (
     DEFAULT_AX_MAX_DEPTH,
     ActionKind,
@@ -665,11 +665,15 @@ def doctor_checks() -> dict[str, Any]:
     sherpa_installed = _has_module("sherpa_onnx")
     local_asr_dir = os.environ.get("MYSKY_LOCAL_ASR_MODEL_DIR", "").strip()
     local_asr_ready, local_asr_detail = probe_local_asr_status(local_asr_dir)
-    if not sherpa_installed and local_asr_ready:
-        local_asr_ready = False
-        local_asr_detail = (
-            "未安装 sherpa-onnx（运行 pip install 'mysky[local-asr]'，或在设置里切回远端网关识别）"
-        )
+    audio_caps = public_local_audio_capabilities()
+    if not sherpa_installed:
+        audio_caps["silero_vad_ready"] = False
+        audio_caps["neural_vad_ready"] = False
+        audio_caps["gtcrn_denoiser_ready"] = False
+        audio_caps["vad_backend"] = "energy"
+        if local_asr_ready:
+            local_asr_ready = False
+            local_asr_detail = "未安装 sherpa-onnx（运行 pip install 'mysky[local-asr]'，或在设置里切回远端网关识别）"
     checks: dict[str, Any] = {
         "platform": system,
         "python": sys.version.split()[0],
@@ -679,6 +683,10 @@ def doctor_checks() -> dict[str, Any]:
         "local_asr_files_present": bool(local_asr_ready),
         "local_asr_verified": False,
         "local_asr_detail": str(local_asr_detail),
+        "silero_vad_ready": bool(audio_caps["silero_vad_ready"]),
+        "neural_vad_ready": bool(audio_caps["neural_vad_ready"]),
+        "gtcrn_denoiser_ready": bool(audio_caps["gtcrn_denoiser_ready"]),
+        "vad_backend": str(audio_caps["vad_backend"]),
     }
     if not checks["mss_installed"]:
         warnings.append(

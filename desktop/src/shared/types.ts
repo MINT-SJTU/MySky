@@ -1,8 +1,23 @@
 export type WorkMode = "continuous" | "step";
 export type VoiceChannel = "local" | "gateway" | "off";
+export type VoiceDenoiseMode = "off" | "balanced" | "neural";
+export type VoiceSensitivity = "high" | "balanced" | "strict";
+export type VadBackendKind = "silero" | "fire_red" | "energy";
 export type SafetyMode = "supervised" | "guide" | "autonomous";
 export type EngineState = "idle" | "running" | "waiting_user";
 export type ActionFormat = "skydive_17" | "json";
+
+export interface AudioCapabilities {
+  sherpa_onnx_installed: boolean;
+  local_asr_ready: boolean;
+  silero_vad_ready: boolean;
+  neural_vad_ready: boolean;
+  gtcrn_denoiser_ready: boolean;
+  vad_backend: VadBackendKind;
+  silero_vad_hint?: string;
+  gtcrn_denoiser_hint?: string;
+  local_asr_hint?: string;
+}
 
 export interface ConfirmRequest {
   request_id: string;
@@ -34,6 +49,8 @@ export interface HudStatus {
 export interface UiSettings {
   work_mode: WorkMode;
   voice_channel: VoiceChannel;
+  voice_denoise_mode: VoiceDenoiseMode;
+  voice_sensitivity: VoiceSensitivity;
   voice_auto_send: boolean;
   act_while_speaking?: boolean;
   voice_tts: boolean;
@@ -49,6 +66,7 @@ export interface UiSettings {
   max_steps: number;
   protected_titles: string[];
   revision: number;
+  gateway_endpoint_epoch?: number;
 }
 
 export interface UiSettingsPatch {
@@ -56,6 +74,8 @@ export interface UiSettingsPatch {
   expected_gateway_url?: string;
   work_mode?: WorkMode;
   voice_channel?: VoiceChannel;
+  voice_denoise_mode?: VoiceDenoiseMode;
+  voice_sensitivity?: VoiceSensitivity;
   voice_auto_send?: boolean;
   act_while_speaking?: boolean;
   voice_tts?: boolean;

@@ -22,6 +22,7 @@ from .asr import ASRBackend
 from .pipeline import AudioEvent, is_asr_hallucination, is_stop_phrase, should_suppress_transcript
 
 SendJsonFn = Callable[[dict[str, Any]], Awaitable[None]]
+UtteranceEnhancerFn = Callable[[bytes, int], bytes]
 _FinalQueueItem = tuple[AudioEvent, bool, int] | tuple[Literal["flush_ack"], int] | None
 
 
@@ -35,11 +36,13 @@ class AudioStreamSession:
         asr: ASRBackend | None,
         sample_rate: int,
         prompt_hints: tuple[str, ...] = (),
+        utterance_enhancer: UtteranceEnhancerFn | None = None,
     ) -> None:
         self._send_json = send_json
         self._asr = asr
         self._sample_rate = max(8000, int(sample_rate))
         self._prompt_hints: tuple[str, ...] = tuple(prompt_hints)
+        self._utterance_enhancer: UtteranceEnhancerFn | None = utterance_enhancer
         self._generation: int = 0
         self._closed: bool = False
         self._partial_task: asyncio.Task[None] | None = None
@@ -96,6 +99,10 @@ class AudioStreamSession:
     def _ensure_final_worker(self) -> None:
         if self._final_worker is None or self._final_worker.done():
             self._final_worker = asyncio.create_task(self._final_worker_loop())
+
+    def set_utterance_enhancer(self, enhancer: UtteranceEnhancerFn | None) -> None:
+        """Update the optional off-loop utterance enhancer (e.g. offline GTCRN) on config changes."""
+        self._utterance_enhancer = enhancer
 
     def on_reset(self) -> None:
         """Invalidate in-flight and queued partials and finals when the audio pipeline resets."""
@@ -289,9 +296,18 @@ class AudioStreamSession:
         if self._closed or gen != self._generation:
             return
         transcript = ""
-        if self._asr is not None and ev.pcm16:
+        pcm_for_asr = ev.pcm16
+        enhancer = self._utterance_enhancer
+        if enhancer is not None and pcm_for_asr:
             try:
-                transcript = await self._asr.transcribe(ev.pcm16, sample_rate=self._sample_rate)
+                pcm_for_asr = await asyncio.to_thread(enhancer, pcm_for_asr, self._sample_rate)
+            except Exception:
+                pcm_for_asr = ev.pcm16
+            if self._closed or gen != self._generation:
+                return
+        if self._asr is not None and pcm_for_asr:
+            try:
+                transcript = await self._asr.transcribe(pcm_for_asr, sample_rate=self._sample_rate)
             except WebSocketDisconnect:
                 self._closed = True
                 raise

@@ -1,14 +1,19 @@
 import type {
+  AudioCapabilities,
   SafetyMode,
   UiSettings,
   UiSettingsPatch,
   VoiceChannel,
+  VoiceDenoiseMode,
+  VoiceSensitivity,
   WorkMode,
 } from "../shared/types";
 
 export interface SettingsDraft {
   work_mode: WorkMode;
   voice_channel: VoiceChannel;
+  voice_denoise_mode: VoiceDenoiseMode;
+  voice_sensitivity: VoiceSensitivity;
   voice_auto_send: boolean;
   act_while_speaking: boolean;
   voice_tts: boolean;
@@ -63,6 +68,8 @@ export function toDraft(s: UiSettings): SettingsDraft {
   return {
     work_mode: s.work_mode,
     voice_channel: s.voice_channel,
+    voice_denoise_mode: s.voice_denoise_mode ?? "balanced",
+    voice_sensitivity: s.voice_sensitivity ?? "balanced",
     voice_auto_send: s.voice_auto_send,
     act_while_speaking: s.act_while_speaking !== false,
     voice_tts: s.voice_tts,
@@ -161,6 +168,8 @@ export function buildSparsePatch(
   const patch: UiSettingsPatch = { expected_revision: saved.revision };
   if (dirtyKeys.has("work_mode")) patch.work_mode = draft.work_mode;
   if (dirtyKeys.has("voice_channel")) patch.voice_channel = draft.voice_channel;
+  if (dirtyKeys.has("voice_denoise_mode")) patch.voice_denoise_mode = draft.voice_denoise_mode;
+  if (dirtyKeys.has("voice_sensitivity")) patch.voice_sensitivity = draft.voice_sensitivity;
   if (dirtyKeys.has("voice_auto_send")) patch.voice_auto_send = draft.voice_auto_send;
   if (dirtyKeys.has("act_while_speaking")) patch.act_while_speaking = draft.act_while_speaking;
   if (dirtyKeys.has("voice_tts")) patch.voice_tts = draft.voice_tts;
@@ -200,4 +209,59 @@ export function buildSparsePatch(
       .filter(Boolean);
   }
   return patch;
+}
+
+export function describeVoiceDenoiseMode(mode: VoiceDenoiseMode): string {
+  if (mode === "off") {
+    return "关闭浏览器与后端降噪，仅保留 80 Hz 低频滤除，适合安静房间或已开启系统语音突显";
+  }
+  if (mode === "neural") {
+    return "启用 GTCRN 轻量神经降噪并同步增强识别音频，适合风扇、空调、开放办公等持续噪声环境";
+  }
+  return "默认 · 启用轻量频谱降噪与浏览器抑噪，兼顾空调/键盘底噪抑制与自然人声清晰度";
+}
+
+export function describeVoiceSensitivity(sensitivity: VoiceSensitivity): string {
+  if (sensitivity === "high") {
+    return "更易捕获轻声或较远距离口述，适合安静环境";
+  }
+  if (sensitivity === "strict") {
+    return "提高起音与能量门槛，减少嘈杂环境旁人说话或键盘声误触发";
+  }
+  return "默认 · 平衡近场正常音量触发率与环境底噪抗干扰能力";
+}
+
+export function describeLocalAudioCapabilities(
+  caps: AudioCapabilities | null,
+  denoiseMode: VoiceDenoiseMode,
+): {
+  vadLabel: string;
+  vadReady: boolean;
+  denoiserWarning: string;
+  asrHint: string;
+} {
+  if (!caps) {
+    return {
+      vadLabel: "检测中",
+      vadReady: true,
+      denoiserWarning: "",
+      asrHint: "",
+    };
+  }
+  const vadLabel =
+    caps.vad_backend === "silero"
+      ? "Silero 神经 VAD"
+      : caps.vad_backend === "fire_red"
+        ? "FireRedVAD 神经检测"
+        : "能量频谱 VAD 回退";
+  const vadReady = caps.vad_backend !== "energy";
+  const denoiserWarning =
+    denoiseMode === "neural" && !caps.gtcrn_denoiser_ready
+      ? caps.gtcrn_denoiser_hint ||
+        "未检测到 gtcrn_simple.onnx，当前将自动回退到标准降噪；运行 mysky setup-voice 可一键下载"
+      : "";
+  const asrHint = !caps.local_asr_ready
+    ? caps.local_asr_hint || "运行 mysky setup-voice 可一键下载 FireRedASR2-CTC + VAD + GTCRN 本地模型包"
+    : "";
+  return { vadLabel, vadReady, denoiserWarning, asrHint };
 }

@@ -1,4 +1,4 @@
-"""Unified CLI entry point for MySky (`mysky gateway|run|ui|demo|doctor`)."""
+"""Unified CLI entry point for MySky (`mysky gateway|run|ui|demo|doctor|setup-voice`)."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from dataclasses import replace
 import uvicorn
 
 from . import __version__
+from .audio import setup_local_voice_models
 from .client import MySkyController
 from .config import AppSettings, same_gateway_origin
 from .duplex.bench import run_duplex_bench
@@ -208,6 +209,31 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser(
         "doctor", help="Inspect OS display and input runtime readiness", allow_abbrev=False
     )
+    setup_voice = sub.add_parser(
+        "setup-voice",
+        help="Download default on-device FireRedASR2-CTC + Silero VAD + GTCRN denoiser models",
+        allow_abbrev=False,
+    )
+    setup_voice.add_argument(
+        "--models-dir",
+        default="",
+        help="Target directory for local voice models (default: ~/.cache/mysky/models)",
+    )
+    setup_voice.add_argument(
+        "--skip-vad",
+        action="store_true",
+        help="Skip downloading silero_vad.onnx",
+    )
+    setup_voice.add_argument(
+        "--skip-denoiser",
+        action="store_true",
+        help="Skip downloading gtcrn_simple.onnx",
+    )
+    setup_voice.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-download and overwrite existing local voice model files",
+    )
     return parser
 
 
@@ -255,6 +281,20 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "doctor":
         print(json.dumps(doctor_checks(), ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "setup-voice":
+        try:
+            voice_summary = setup_local_voice_models(
+                models_dir=args.models_dir,
+                skip_vad=bool(args.skip_vad),
+                skip_denoiser=bool(args.skip_denoiser),
+                force=bool(args.force),
+            )
+        except Exception as exc:
+            print(f"Local voice model setup failed: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(voice_summary, ensure_ascii=False, indent=2))
         return 0
 
     try:
