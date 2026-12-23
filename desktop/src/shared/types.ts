@@ -38,6 +38,8 @@ export interface UiSettings {
   act_while_speaking?: boolean;
   voice_tts: boolean;
   safety_mode: SafetyMode;
+  protect_sensitive_windows: boolean;
+  protect_system_settings: boolean;
   takeover_guard: boolean;
   use_ax_tree: boolean;
   record_session: boolean;
@@ -58,6 +60,8 @@ export interface UiSettingsPatch {
   act_while_speaking?: boolean;
   voice_tts?: boolean;
   safety_mode?: SafetyMode;
+  protect_sensitive_windows?: boolean;
+  protect_system_settings?: boolean;
   takeover_guard?: boolean;
   use_ax_tree?: boolean;
   record_session?: boolean;

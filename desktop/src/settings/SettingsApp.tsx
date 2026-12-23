@@ -11,6 +11,7 @@ import {
   buildSparsePatch,
   normalizeGatewayOrigin,
   rebaseDraftOnRemote,
+  shouldApplyRemoteSnapshot,
   toDraft,
   type DraftKey,
   type SettingsDraft,
@@ -54,6 +55,7 @@ function SwitchRow({
   desc,
   checked,
   onChange,
+  disabled = false,
   className,
 }: {
   title: string;
@@ -61,10 +63,13 @@ function SwitchRow({
   desc?: string;
   checked: boolean;
   onChange: (next: boolean) => void;
+  disabled?: boolean;
   className?: string;
 }) {
   return (
-    <label className={`pref-row${className ? ` ${className}` : ""}`}>
+    <label
+      className={`pref-row${disabled ? " is-disabled" : ""}${className ? ` ${className}` : ""}`}
+    >
       <span className="pref-copy">
         <span className="pref-title-row">
           <span className="pref-title">{title}</span>
@@ -73,7 +78,12 @@ function SwitchRow({
         {desc && <span className="pref-desc">{desc}</span>}
       </span>
       <span className="ios-switch">
-        <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} />
+        <input
+          type="checkbox"
+          checked={checked}
+          disabled={disabled}
+          onChange={(e) => onChange(e.target.checked)}
+        />
         <span className="ios-track" />
       </span>
     </label>
@@ -95,6 +105,7 @@ function SettingsEditor({
   const [dirtyKeys, setDirtyKeys] = useState<Set<DraftKey>>(() => new Set());
   const [busy, setBusy] = useState<"save" | "probe" | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
+  const [confirmRetryExhausted, setConfirmRetryExhausted] = useState(false);
   const [probeMsg, setProbeMsg] = useState<Notice | null>(null);
   const [devOpen, setDevOpen] = useState(false);
   const devDrawerRef = useRef<HTMLElement | null>(null);
@@ -118,7 +129,13 @@ function SettingsEditor({
   const draftRef = useRef(draft);
   const dirtyKeysRef = useRef(dirtyKeys);
   const busyRef = useRef(busy);
-  const refreshingRef = useRef(false);
+  const latestRevisionRef = useRef<number>(initial.revision);
+  const fetchGenRef = useRef<number>(0);
+  const inFlightGetGenRef = useRef<number>(0);
+  const confirmRetryTimerRef = useRef<number | null>(null);
+  const pendingResetConfirmRef = useRef<boolean>(false);
+  const confirmRetryAttemptRef = useRef<number>(0);
+  const syncFromDaemonRef = useRef<(() => Promise<void>) | null>(null);
 
   savedRef.current = saved;
   baseDraftRef.current = baseDraft;
@@ -129,6 +146,7 @@ function SettingsEditor({
   const dirty = dirtyKeys.size > 0;
 
   const applyRemoteRebase = (remote: UiSettings) => {
+    latestRevisionRef.current = remote.revision;
     const result = rebaseDraftOnRemote(
       draftRef.current,
       baseDraftRef.current,
@@ -148,18 +166,104 @@ function SettingsEditor({
 
   // Keep a hidden Settings window fresh whenever reopened or focused, rebasing safely.
   useEffect(() => {
+    const CONFIRM_RETRY_DELAYS_MS = [350, 700, 1200, 2000];
+    const clearConfirmRetry = () => {
+      if (confirmRetryTimerRef.current !== null) {
+        window.clearTimeout(confirmRetryTimerRef.current);
+        confirmRetryTimerRef.current = null;
+      }
+    };
+    const clearResetConfirmState = () => {
+      clearConfirmRetry();
+      pendingResetConfirmRef.current = false;
+      confirmRetryAttemptRef.current = 0;
+      setConfirmRetryExhausted(false);
+    };
+    const scheduleConfirmRetry = () => {
+      clearConfirmRetry();
+      pendingResetConfirmRef.current = true;
+      const attempt = confirmRetryAttemptRef.current;
+      if (attempt >= CONFIRM_RETRY_DELAYS_MS.length) {
+        setConfirmRetryExhausted(true);
+        setNotice({
+          ok: false,
+          text: "无法确认本地保护配置（连接中断），当前开关状态可能已过时，请点击重新确认。",
+        });
+        return;
+      }
+      confirmRetryAttemptRef.current = attempt + 1;
+      setConfirmRetryExhausted(false);
+      setNotice({
+        ok: false,
+        text: "检测到本地配置可能已重置，正在重新确认最新保护状态…",
+      });
+      const delayMs = CONFIRM_RETRY_DELAYS_MS[attempt];
+      confirmRetryTimerRef.current = window.setTimeout(() => {
+        confirmRetryTimerRef.current = null;
+        void syncFromDaemon();
+      }, delayMs);
+    };
+    const isSaving = () => busyRef.current === "save";
     const syncFromDaemon = async () => {
-      if (refreshingRef.current || busyRef.current) return;
-      refreshingRef.current = true;
+      if (isSaving()) return;
+      if (inFlightGetGenRef.current !== 0 && inFlightGetGenRef.current === fetchGenRef.current) {
+        return;
+      }
+      clearConfirmRetry();
+      const reqGen = ++fetchGenRef.current;
+      inFlightGetGenRef.current = reqGen;
       try {
         const res = await fetch(`${http}/api/settings`, {
           cache: "no-store",
           headers: buildUiAuthHeaders(uiToken),
         });
-        if (!res.ok) return;
-        const fresh = (await res.json()) as UiSettings;
-        if (busyRef.current) return;
-        if (JSON.stringify(fresh) === JSON.stringify(savedRef.current)) return;
+        if (!res.ok) {
+          if (pendingResetConfirmRef.current && reqGen === fetchGenRef.current && !isSaving()) {
+            scheduleConfirmRetry();
+          }
+          return;
+        }
+        let fresh = (await res.json()) as UiSettings;
+        if (isSaving()) return;
+        if (reqGen !== fetchGenRef.current) return;
+        if (!shouldApplyRemoteSnapshot(fresh.revision, latestRevisionRef.current)) {
+          // A lower revision on the newest generation may indicate an external settings reset
+          // (e.g. settings file deleted on disk -> revision 1). Confirm with one fresh no-store GET
+          // so genuine resets recover immediately while stale responses can never revert newer saves.
+          let confirmed: UiSettings | null = null;
+          try {
+            const confirmRes = await fetch(`${http}/api/settings`, {
+              cache: "no-store",
+              headers: buildUiAuthHeaders(uiToken),
+            });
+            if (confirmRes.ok) {
+              confirmed = (await confirmRes.json()) as UiSettings;
+            }
+          } catch {
+            confirmed = null;
+          }
+          if (isSaving()) return;
+          if (reqGen !== fetchGenRef.current) return;
+          if (confirmed === null) {
+            scheduleConfirmRetry();
+            return;
+          }
+          if (
+            !shouldApplyRemoteSnapshot(confirmed.revision, latestRevisionRef.current) &&
+            confirmed.revision !== fresh.revision
+          ) {
+            clearResetConfirmState();
+            return;
+          }
+          fresh = confirmed;
+        }
+        const wasPendingReset = pendingResetConfirmRef.current;
+        clearResetConfirmState();
+        latestRevisionRef.current = fresh.revision;
+        if (JSON.stringify(fresh) === JSON.stringify(savedRef.current)) {
+          if (wasPendingReset) setNotice(null);
+          return;
+        }
 
         const { nextDirty, safetyConflict, originTokenDropped, otherConflict } =
           applyRemoteRebase(fresh);
@@ -182,15 +286,33 @@ function SettingsEditor({
           setNotice(null);
         }
       } catch {
-        // Ignore transient background refresh errors.
+        if (pendingResetConfirmRef.current && reqGen === fetchGenRef.current && !isSaving()) {
+          scheduleConfirmRetry();
+        }
       } finally {
-        refreshingRef.current = false;
+        if (inFlightGetGenRef.current === reqGen) {
+          inFlightGetGenRef.current = 0;
+        }
       }
     };
-    const onFocus = () => void syncFromDaemon();
+    syncFromDaemonRef.current = syncFromDaemon;
+    const onFocus = () => {
+      if (pendingResetConfirmRef.current) {
+        confirmRetryAttemptRef.current = 0;
+      }
+      void syncFromDaemon();
+    };
     window.addEventListener("focus", onFocus);
-    const offRefresh = window.myskyDesktop?.onSettingsRefresh?.(() => void syncFromDaemon());
+    const offRefresh = window.myskyDesktop?.onSettingsRefresh?.(() => {
+      if (pendingResetConfirmRef.current) {
+        confirmRetryAttemptRef.current = 0;
+      }
+      void syncFromDaemon();
+    });
     return () => {
+      fetchGenRef.current += 1;
+      syncFromDaemonRef.current = null;
+      clearConfirmRetry();
       window.removeEventListener("focus", onFocus);
       offRefresh?.();
     };
@@ -227,6 +349,7 @@ function SettingsEditor({
   };
 
   const reset = (next: UiSettings) => {
+    latestRevisionRef.current = next.revision;
     const freshDraft = toDraft(next);
     const emptyDirty = new Set<DraftKey>();
     savedRef.current = next;
@@ -242,22 +365,23 @@ function SettingsEditor({
   };
 
   const probe = async () => {
-    if (busy) return;
-    if (!draft.gateway_url.trim()) {
+    if (busyRef.current) return;
+    if (!draftRef.current.gateway_url.trim()) {
       setProbeMsg({ ok: false, text: "请先填写网关地址。" });
       return;
     }
+    busyRef.current = "probe";
     setBusy("probe");
     setProbeMsg(null);
     try {
-      const explicitToken = draft.clear_auth_token
+      const explicitToken = draftRef.current.clear_auth_token
         ? ""
-        : draft.gateway_auth_token.trim() || undefined;
+        : draftRef.current.gateway_auth_token.trim() || undefined;
       const res = await fetch(`${http}/api/gateway/probe`, {
         method: "POST",
         headers: buildUiAuthHeaders(uiToken, { "Content-Type": "application/json" }),
         body: JSON.stringify({
-          gateway_url: draft.gateway_url.trim(),
+          gateway_url: draftRef.current.gateway_url.trim(),
           gateway_auth_token: explicitToken,
         }),
       });
@@ -276,12 +400,24 @@ function SettingsEditor({
         text: humanizeProbeError(err instanceof Error ? err.message : "连接失败。"),
       });
     } finally {
-      setBusy(null);
+      if (busyRef.current === "probe") {
+        busyRef.current = null;
+        setBusy(null);
+      }
     }
   };
 
   const save = async () => {
-    if (busy || dirtyKeysRef.current.size === 0) return;
+    if (busyRef.current || dirtyKeysRef.current.size === 0) return;
+    if (confirmRetryTimerRef.current !== null) {
+      window.clearTimeout(confirmRetryTimerRef.current);
+      confirmRetryTimerRef.current = null;
+    }
+    pendingResetConfirmRef.current = false;
+    confirmRetryAttemptRef.current = 0;
+    setConfirmRetryExhausted(false);
+    fetchGenRef.current += 1;
+    busyRef.current = "save";
     setBusy("save");
     setNotice(null);
     try {
@@ -295,9 +431,12 @@ function SettingsEditor({
       if (res.status === 409) {
         if (data?.current) {
           const remote = data.current as UiSettings;
-          const { safetyConflict, originTokenDropped, otherConflict } = applyRemoteRebase(remote);
+          const { safetyConflict, originTokenDropped, otherConflict } =
+            applyRemoteRebase(remote);
           if (originTokenDropped || data?.code === "gateway_origin_mismatch") {
-            throw new Error("其他窗口修改了网关地址，已清空未保存的鉴权令牌，请核对新地址后重新输入。");
+            throw new Error(
+              "其他窗口修改了网关地址，已清空未保存的鉴权令牌，请核对新地址后重新输入。",
+            );
           }
           if (safetyConflict) {
             throw new Error("其他窗口修改了安全项，已同步最新安全状态，请核对后再保存。");
@@ -305,7 +444,9 @@ function SettingsEditor({
           if (otherConflict) {
             throw new Error("其他窗口同时修改了你正在编辑的配置项，请核对后再保存。");
           }
-          throw new Error("其他配置已更新，已保留你的未冲突修改并同步最新版本，请再次点击保存。");
+          throw new Error(
+            "其他配置已更新，已保留你的未冲突修改并同步最新版本，请再次点击保存。",
+          );
         }
         throw new Error("配置已被其他操作更新，请重试。");
       }
@@ -315,6 +456,7 @@ function SettingsEditor({
     } catch (err) {
       setNotice({ ok: false, text: err instanceof Error ? err.message : "无法连接本地服务。" });
     } finally {
+      busyRef.current = null;
       setBusy(null);
     }
   };
@@ -415,7 +557,7 @@ function SettingsEditor({
 
           {/* 3. Safety & Controls */}
           <section className="pref-group">
-            <h2>安全与操作</h2>
+            <h2>安全与保护</h2>
             <div className="pref-list">
               <div className="pref-row">
                 <span className="pref-copy">
@@ -443,6 +585,31 @@ function SettingsEditor({
                   <span className="pref-badge">已启用</span>
                 </div>
               )}
+              <SwitchRow
+                title="敏感窗口强制保护"
+                desc="默认开启；开启后将拦截密码管理器、钥匙串及受保护窗口，避免自动操作或采集敏感画面"
+                checked={draft.protect_sensitive_windows}
+                onChange={(protect_sensitive_windows) => update({ protect_sensitive_windows })}
+              />
+              {!draft.protect_sensitive_windows && (
+                <div className="pref-row pref-alert conditional" role="alert">
+                  <span className="pref-alert-dot" aria-hidden="true" />
+                  <span className="pref-alert-text">
+                    已关闭全部敏感窗口保护，MySky 将可在包括密码管理器与系统设置在内的任意窗口执行操作，请注意操作风险。
+                  </span>
+                </div>
+              )}
+              <SwitchRow
+                title="保护「系统设置」窗口"
+                desc={
+                  draft.protect_sensitive_windows
+                    ? "默认开启；关闭后允许 MySky 自动操作 macOS / 系统设置（如系统偏好、权限与常规配置），同时仍默认保护 1Password、钥匙串等密码窗口"
+                    : "已随「敏感窗口强制保护」总开关一并关闭，重新开启总开关后可单独控制"
+                }
+                checked={draft.protect_system_settings}
+                disabled={!draft.protect_sensitive_windows}
+                onChange={(protect_system_settings) => update({ protect_system_settings })}
+              />
               <SwitchRow
                 title="我动鼠标时自动暂停"
                 desc="默认关闭；开启后，检测到移动鼠标将立即暂停并交还控制权"
@@ -560,10 +727,18 @@ function SettingsEditor({
                         />
                       </label>
                     </div>
-                    <label className="field">
-                      受保护窗口关键词（英文逗号分隔）
+                    <label
+                      className={`field${!draft.protect_sensitive_windows ? " is-dimmed" : ""}`}
+                    >
+                      <span>
+                        受保护窗口关键词（英文逗号分隔）
+                        {!draft.protect_sensitive_windows && (
+                          <small className="field-warn">总开关已关闭，当前不生效</small>
+                        )}
+                      </span>
                       <input
                         value={draft.protected_titles}
+                        disabled={!draft.protect_sensitive_windows}
                         placeholder="1password, bitwarden, keychain"
                         onChange={(e) => update({ protected_titles: e.target.value })}
                       />
@@ -585,6 +760,20 @@ function SettingsEditor({
           {notice && <i aria-hidden="true" />}
           <span>{notice?.text || (dirty ? "有未保存的更改" : "")}</span>
         </span>
+        {confirmRetryExhausted && (
+          <button
+            className="btn subtle"
+            type="button"
+            disabled={Boolean(busy)}
+            onClick={() => {
+              confirmRetryAttemptRef.current = 0;
+              setConfirmRetryExhausted(false);
+              void syncFromDaemonRef.current?.();
+            }}
+          >
+            重新确认
+          </button>
+        )}
         {dirty && (
           <button
             className="btn subtle"

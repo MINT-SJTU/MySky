@@ -13,6 +13,8 @@ export interface SettingsDraft {
   act_while_speaking: boolean;
   voice_tts: boolean;
   safety_mode: SafetyMode;
+  protect_sensitive_windows: boolean;
+  protect_system_settings: boolean;
   takeover_guard: boolean;
   use_ax_tree: boolean;
   record_session: boolean;
@@ -26,8 +28,10 @@ export interface SettingsDraft {
 
 export type DraftKey = keyof SettingsDraft;
 
-const SAFETY_KEYS: ReadonlySet<DraftKey> = new Set([
+export const SAFETY_KEYS: ReadonlySet<DraftKey> = new Set([
   "safety_mode",
+  "protect_sensitive_windows",
+  "protect_system_settings",
   "takeover_guard",
   "protected_titles",
 ]);
@@ -63,6 +67,8 @@ export function toDraft(s: UiSettings): SettingsDraft {
     act_while_speaking: s.act_while_speaking !== false,
     voice_tts: s.voice_tts,
     safety_mode: s.safety_mode,
+    protect_sensitive_windows: s.protect_sensitive_windows ?? true,
+    protect_system_settings: s.protect_system_settings ?? true,
     takeover_guard: s.takeover_guard,
     use_ax_tree: Boolean(s.use_ax_tree),
     record_session: s.record_session,
@@ -73,6 +79,17 @@ export function toDraft(s: UiSettings): SettingsDraft {
     max_steps: String(s.max_steps),
     protected_titles: s.protected_titles.join(", "),
   };
+}
+
+/**
+ * Accept a remote settings snapshot only if its revision is at least as fresh as
+ * the latest revision already accepted by the editor (prevents out-of-order focus
+ * GET responses from overwriting a newer PUT save or 409 conflict sync).
+ */
+export function shouldApplyRemoteSnapshot(incomingRev: number, latestRev: number): boolean {
+  if (!Number.isFinite(incomingRev)) return false;
+  if (!Number.isFinite(latestRev) || latestRev <= 0) return true;
+  return incomingRev >= latestRev;
 }
 
 /**
@@ -148,6 +165,12 @@ export function buildSparsePatch(
   if (dirtyKeys.has("act_while_speaking")) patch.act_while_speaking = draft.act_while_speaking;
   if (dirtyKeys.has("voice_tts")) patch.voice_tts = draft.voice_tts;
   if (dirtyKeys.has("safety_mode")) patch.safety_mode = draft.safety_mode;
+  if (dirtyKeys.has("protect_sensitive_windows")) {
+    patch.protect_sensitive_windows = draft.protect_sensitive_windows;
+  }
+  if (dirtyKeys.has("protect_system_settings")) {
+    patch.protect_system_settings = draft.protect_system_settings;
+  }
   if (dirtyKeys.has("takeover_guard")) patch.takeover_guard = draft.takeover_guard;
   if (dirtyKeys.has("use_ax_tree")) patch.use_ax_tree = draft.use_ax_tree;
   if (dirtyKeys.has("record_session")) patch.record_session = draft.record_session;

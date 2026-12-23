@@ -14,7 +14,7 @@ import re
 import threading
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from subprocess import (
     CalledProcessError as _SubprocessCalledProcessError,
@@ -26,7 +26,7 @@ from typing import Any, Literal
 
 import websockets
 
-from ..config import AppSettings, same_gateway_origin
+from ..config import AppSettings, SafetySettings, same_gateway_origin
 from ..protocol import (
     READ_ONLY_ACTIONS,
     SPECULATIVE_PARTIAL_ALLOWED_KINDS,
@@ -118,6 +118,7 @@ class _RunToken:
         self.barge_in_active: bool = False
         self.barge_in_hold: bool = False
         self.awaiting_confirmation: bool = False
+        self.protection_reset_pending: bool = False
         self.native_steer_text: str | None = None
         self.steering_queue: list[str] = []
         self.partial_seq: int = 0
@@ -283,6 +284,7 @@ class _RunToken:
                 or not self.act_while_speaking_enabled
                 or bool(self.steering_queue)
                 or self.native_steer_text is not None
+                or self.protection_reset_pending
             ):
                 return None
             seq, uid, clean = item
@@ -297,6 +299,7 @@ class _RunToken:
                 or not self.act_while_speaking_enabled
                 or bool(self.steering_queue)
                 or self.native_steer_text is not None
+                or self.protection_reset_pending
             )
 
     def has_final_interrupt(self) -> bool:
@@ -321,6 +324,35 @@ class _RunToken:
                 self.barge_in_active
                 or bool(self.steering_queue)
                 or self.native_steer_text is not None
+            )
+
+    def request_protection_reset(self, *, notify: bool = True) -> bool:
+        with self._state_lock:
+            if self.flag.is_set():
+                return False
+            self.protection_reset_pending = True
+            self.partial_epoch += 1
+        if notify:
+            self._signal_steer_wakeup()
+        return True
+
+    def has_protection_reset(self) -> bool:
+        with self._state_lock:
+            return self.protection_reset_pending
+
+    def consume_protection_reset(self) -> bool:
+        with self._state_lock:
+            was = self.protection_reset_pending
+            self.protection_reset_pending = False
+            return was
+
+    def has_live_interrupt(self) -> bool:
+        with self._state_lock:
+            return (
+                self.barge_in_active
+                or bool(self.steering_queue)
+                or self.native_steer_text is not None
+                or self.protection_reset_pending
             )
 
     def notify_transcript_update(self) -> None:
@@ -400,6 +432,8 @@ class _GoalLoopState:
     post_open_app_settle: bool = False
     last_frame_digest: str = ""
     last_pushed_digest: str = ""
+    pushed_frames_on_rev: bool = False
+    needs_post_reset_frame: bool = False
     barge_in_sent_to_gateway: bool = False
     reobserve_identity: tuple[str, str, str] | None = None
     prefetched_proposal: tuple[FrameRecord, str, DesktopAction] | None = None
@@ -415,6 +449,7 @@ class _GoalLoopState:
     ws_reader_exc: Exception | None = None
     native_draft_pending: bool = False
     native_audio_error: str | None = None
+    native_audio_seq: int = 0
 
     @property
     def revision(self) -> int:
@@ -681,6 +716,60 @@ class MySkyController:
             return token.get_active_partial_utterance_id()
         return pre_partial[1] if pre_partial is not None else ""
 
+    @staticmethod
+    def _is_window_protection_tightened(old: SafetySettings, new: SafetySettings) -> bool:
+        """Return True whenever `new` protects any window that `old` permitted."""
+        if not old.protect_sensitive_windows and new.protect_sensitive_windows:
+            return True
+        if not new.protect_sensitive_windows:
+            return False
+        if not old.protect_system_settings and new.protect_system_settings:
+            return True
+        old_titles = {t.strip().lower() for t in old.protected_titles if t and t.strip()}
+        new_titles = {t.strip().lower() for t in new.protected_titles if t and t.strip()}
+        return bool(new_titles - old_titles)
+
+    def set_window_protection(
+        self,
+        *,
+        protect_sensitive_windows: bool,
+        protect_system_settings: bool,
+        protected_titles: tuple[str, ...] | None = None,
+    ) -> None:
+        """Hot-update protected-window policy on the controller and any active `SafetyGuard`."""
+        notify_tok: _RunToken | None = None
+        with self._lock:
+            old_safety = self.settings.safety
+            next_titles = old_safety.protected_titles
+            if protected_titles is not None:
+                cleaned = tuple(t.strip().lower() for t in protected_titles if t and t.strip())
+                if cleaned:
+                    next_titles = cleaned
+            next_safety = replace(
+                old_safety,
+                protect_sensitive_windows=bool(protect_sensitive_windows),
+                protect_system_settings=bool(protect_system_settings),
+                protected_titles=next_titles,
+            )
+            tightened = self._is_window_protection_tightened(old_safety, next_safety)
+            self.settings = replace(self.settings, safety=next_safety)
+            guards: list[SafetyGuard] = [self.guard]
+            tok = self._active_token
+            if tok is not None and tok.guard is not None and tok.guard is not self.guard:
+                guards.append(tok.guard)
+            # Mark reset pending BEFORE swapping guard settings so no concurrent send can slip
+            # through on the old revision, then wake the run loop after guards are updated.
+            if tightened and tok is not None and tok.request_protection_reset(notify=False):
+                notify_tok = tok
+            for guard in guards:
+                guard.update_window_protection(
+                    protect_sensitive_windows=next_safety.protect_sensitive_windows,
+                    protect_system_settings=next_safety.protect_system_settings,
+                    protected_titles=next_safety.protected_titles,
+                )
+        if notify_tok is not None:
+            notify_tok.notify_transcript_update()
+
     def _new_guard(
         self, confirm_callback: Callable[[DesktopAction, str], bool] | None = None
     ) -> SafetyGuard:
@@ -830,6 +919,40 @@ class MySkyController:
         err = msg.get("error")
         return isinstance(err, str) and bool(err.strip())
 
+    async def _send_protection_reset_locked(
+        self,
+        ws: Any,
+        state: _GoalLoopState,
+        *,
+        send_barge_in: bool = False,
+    ) -> int | None:
+        """Under `ws_send_lock`, bump revision and send `goal.set` to evict server frames/KV cache.
+
+        Reuses the gateway's existing revision-reset path (`_reset_session` + `on_revision_reset`),
+        clearing cached video frames, audio buffers, and any persistent upstream model session.
+        """
+        consumed = state.token.consume_protection_reset()
+        if not (consumed and state.pushed_frames_on_rev) or state.token.is_cancelled():
+            return None
+        state.dropped_passive_frame_seqs.clear()
+        state.prefetched_proposal = None
+        state.last_pushed_digest = ""
+        state.pushed_frames_on_rev = False
+        state.needs_post_reset_frame = True
+        state.barge_in_sent_to_gateway = False
+        state.force_reobserve = True
+        state.drain_stale_wire = True
+        state.wait_screen_changed = False
+        state.consecutive_static_waits = 0
+        state.last_static_wait_digest = ""
+        state.native_audio_error = None
+        next_rev = self._bump_token_revision(state.token)
+        await ws.send(json.dumps(self._build_goal_set_payload(state)))
+        if send_barge_in and state.supports_live_steering and state.token.is_barge_in_active():
+            await ws.send(json.dumps({"type": "goal.barge_in", "revision": next_rev}))
+            state.barge_in_sent_to_gateway = True
+        return next_rev
+
     async def submit_native_audio(
         self,
         pcm16: bytes,
@@ -863,44 +986,95 @@ class MySkyController:
         sr = max(8000, int(sample_rate))
         raw_chunk_bytes = int(sr * 0.4) * 2
         chunk_bytes = max(2, raw_chunk_bytes - (raw_chunk_bytes % 2))
-        utt_str = str(utterance_id or "")
+        utt_str = str(utterance_id or "").strip()
+        state.native_audio_seq += 1
+        submit_seq = state.native_audio_seq
 
         try:
-            async with state.ws_send_lock:
-                if token.is_cancelled():
-                    return False
-                if state.supports_live_steering and not state.barge_in_sent_to_gateway:
-                    await ws.send(json.dumps({"type": "goal.barge_in", "revision": state.revision}))
-                    state.barge_in_sent_to_gateway = True
-                for off in range(0, len(pcm16), chunk_bytes):
-                    chunk = pcm16[off : off + chunk_bytes]
-                    await ws.send(
-                        json.dumps(
-                            {
-                                "type": "audio.chunk",
-                                "revision": state.revision,
-                                "sample_rate": sr,
-                                "utterance_id": utt_str,
-                                "pcm16_b64": base64.b64encode(chunk).decode("ascii"),
-                            }
+            for _attempt in range(3):
+                need_context_frame = False
+                async with state.ws_send_lock:
+                    if token.is_cancelled() or state.native_audio_seq != submit_seq:
+                        return False
+                    if token.has_protection_reset():
+                        await self._send_protection_reset_locked(ws, state, send_barge_in=True)
+                        if token.is_cancelled() or state.native_audio_seq != submit_seq:
+                            return False
+                    if state.needs_post_reset_frame and not state.last_pushed_digest:
+                        need_context_frame = True
+                    else:
+                        expected_rev = state.revision
+                        if state.supports_live_steering and not state.barge_in_sent_to_gateway:
+                            await ws.send(
+                                json.dumps({"type": "goal.barge_in", "revision": expected_rev})
+                            )
+                            state.barge_in_sent_to_gateway = True
+                        for off in range(0, len(pcm16), chunk_bytes):
+                            if (
+                                token.is_cancelled()
+                                or state.native_audio_seq != submit_seq
+                                or expected_rev != state.revision
+                            ):
+                                return False
+                            if token.has_protection_reset():
+                                await self._send_protection_reset_locked(
+                                    ws, state, send_barge_in=True
+                                )
+                                return False
+                            chunk = pcm16[off : off + chunk_bytes]
+                            await ws.send(
+                                json.dumps(
+                                    {
+                                        "type": "audio.chunk",
+                                        "revision": expected_rev,
+                                        "sample_rate": sr,
+                                        "utterance_id": utt_str,
+                                        "pcm16_b64": base64.b64encode(chunk).decode("ascii"),
+                                    }
+                                )
+                            )
+                        if (
+                            token.is_cancelled()
+                            or state.native_audio_seq != submit_seq
+                            or expected_rev != state.revision
+                        ):
+                            return False
+                        if token.has_protection_reset():
+                            await self._send_protection_reset_locked(ws, state, send_barge_in=True)
+                            return False
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "audio.commit",
+                                    "revision": expected_rev,
+                                    "utterance_id": utt_str,
+                                    "platform_os": state.platform_os,
+                                    "sample_rate": sr,
+                                    "auto_steer": bool(auto_steer),
+                                    "auto_plan": False,
+                                }
+                            )
                         )
-                    )
-                await ws.send(
-                    json.dumps(
-                        {
-                            "type": "audio.commit",
-                            "revision": state.revision,
-                            "utterance_id": utt_str,
-                            "platform_os": state.platform_os,
-                            "sample_rate": sr,
-                            "auto_steer": bool(auto_steer),
-                            "auto_plan": False,
-                        }
-                    )
-                )
+                        return True
+                if need_context_frame:
+                    if _attempt == 2:
+                        return False
+                    pushed = await self._push_initial_context_frame_if_safe(ws, state, None)
+                    if (
+                        (not pushed and not state.last_pushed_digest)
+                        or token.is_cancelled()
+                        or state.native_audio_seq != submit_seq
+                    ):
+                        if token.has_protection_reset() and state.native_audio_seq == submit_seq:
+                            async with state.ws_send_lock:
+                                if state.native_audio_seq == submit_seq:
+                                    await self._send_protection_reset_locked(
+                                        ws, state, send_barge_in=True
+                                    )
+                        return False
         except Exception:
             return False
-        return True
+        return False
 
     def _bump_token_revision(self, token: _RunToken) -> int:
         with self._lock:
@@ -935,26 +1109,26 @@ class MySkyController:
                     task.cancel()
 
     async def _sleep_or_cancel(self, seconds: float) -> bool:
-        """Sleep up to `seconds`, returning True immediately on cancel or live barge-in/steer."""
+        """Sleep up to `seconds`, returning True immediately on cancel or live interrupt."""
         tok = _CURRENT_RUN_TOKEN.get()
         if seconds <= 0.0:
-            return tok is not None and (tok.is_cancelled() or tok.has_barge_in_or_steer())
+            return tok is not None and (tok.is_cancelled() or tok.has_live_interrupt())
         if tok is None:
             await asyncio.sleep(seconds)
             return False
 
         deadline = asyncio.get_running_loop().time() + seconds
         while True:
-            if tok.is_cancelled() or tok.has_barge_in_or_steer():
+            if tok.is_cancelled() or tok.has_live_interrupt():
                 return True
             tok.steer_wakeup.clear()
-            if tok.is_cancelled() or tok.has_barge_in_or_steer():
+            if tok.is_cancelled() or tok.has_live_interrupt():
                 return True
             remaining = deadline - asyncio.get_running_loop().time()
             if remaining <= 0.0:
-                return tok.is_cancelled() or tok.has_barge_in_or_steer()
+                return tok.is_cancelled() or tok.has_live_interrupt()
             fired = await self._await_token_events(tok, remaining)
-            if tok.is_cancelled() or tok.has_barge_in_or_steer():
+            if tok.is_cancelled() or tok.has_live_interrupt():
                 return True
             if not fired:
                 return False
@@ -974,13 +1148,21 @@ class MySkyController:
             self._reset_barge_in_ephemeral_state(state)
             state.token.cancel()
             return
+        raw_rev = msg.get("revision")
+        is_stale_rev = (
+            isinstance(raw_rev, int) and not isinstance(raw_rev, bool) and raw_rev < state.revision
+        )
         if self._has_transcript_error(msg):
+            if is_stale_rev:
+                return
             if state.token.is_barge_in_active():
                 state.native_audio_error = str(msg.get("error") or "").strip()
                 state.native_draft_pending = False
                 state.token.notify_transcript_update()
             return
         if msg.get("suppressed") is True:
+            if is_stale_rev:
+                return
             if state.native_draft_pending or state.native_audio_error is not None:
                 state.barge_in_sent_to_gateway = False
                 return
@@ -995,7 +1177,12 @@ class MySkyController:
         if msg.get("applied_steer") is True:
             state.native_draft_pending = False
             state.native_audio_error = None
-            state.token.mark_native_steer_applied(str(msg.get("text") or ""))
+            text = str(msg.get("text") or "")
+            if is_stale_rev and text.strip():
+                # Gateway revision was reset after this transcript ran; re-apply on current revision.
+                state.token.enqueue_steer(text)
+                return
+            state.token.mark_native_steer_applied(text)
             return
         if state.token.is_barge_in_active() and str(msg.get("text") or "").strip():
             state.native_draft_pending = True
@@ -1159,7 +1346,7 @@ class MySkyController:
                 return None
             if preempt_on_steer:
                 token.steer_wakeup.clear()
-                if token.has_barge_in_or_steer():
+                if token.has_live_interrupt():
                     return None
             remaining: float | None = None
             if deadline is not None:
@@ -1179,15 +1366,15 @@ class MySkyController:
                 try:
                     parsed = json.loads(raw_msg)
                 except (ValueError, TypeError):
-                    if preempt_on_steer and token.has_barge_in_or_steer():
+                    if preempt_on_steer and token.has_live_interrupt():
                         return None
                     return {"type": "error", "detail": "malformed gateway JSON"}
                 parsed_dict = parsed if isinstance(parsed, dict) else {}
-                if preempt_on_steer and token.has_barge_in_or_steer():
+                if preempt_on_steer and token.has_live_interrupt():
                     return None
                 return parsed_dict
             if kind == "steer":
-                if token.has_barge_in_or_steer():
+                if token.has_live_interrupt():
                     return None
                 continue
             return None
@@ -1199,18 +1386,18 @@ class MySkyController:
         tok = _CURRENT_RUN_TOKEN.get()
         monitor = (tok.monitor if tok is not None else None) or self.monitor
         if step == 1 and not force:
-            if tok is not None and tok.has_barge_in_or_steer():
+            if tok is not None and tok.has_live_interrupt():
                 return None
             return await asyncio.to_thread(monitor.capture_now)
         while not self._is_cancelled(active_rev):
-            if tok is not None and tok.has_barge_in_or_steer():
+            if tok is not None and tok.has_live_interrupt():
                 return None
             wait_s = monitor.time_until_next_poll()
             if wait_s > 0.0:
                 if await self._sleep_or_cancel(wait_s):
                     return None
                 continue
-            if self._is_cancelled(active_rev) or (tok is not None and tok.has_barge_in_or_steer()):
+            if self._is_cancelled(active_rev) or (tok is not None and tok.has_live_interrupt()):
                 return None
             if force:
                 return await asyncio.to_thread(monitor.capture_now)
@@ -1222,6 +1409,85 @@ class MySkyController:
     async def _ws_send_json(self, ws: Any, state: _GoalLoopState, payload: dict[str, Any]) -> None:
         async with state.ws_send_lock:
             await ws.send(json.dumps(payload))
+
+    async def _ws_send_frame_push(
+        self,
+        ws: Any,
+        state: _GoalLoopState,
+        frame: FrameRecord,
+        *,
+        trigger: str | None = None,
+        revision: int | None = None,
+        expected_revision: int | None = None,
+        mark_wait_changed: bool = False,
+        dedupe_same_digest: bool = False,
+        only_if_unpushed: bool = False,
+        skip_when_paused: bool = False,
+    ) -> str | None:
+        """Atomically re-verify active window protection under `ws_send_lock` before `frame.push`.
+
+        Returns `None` when sent, a violation reason string when blocked by
+        `_frame_window_violation`, `"preempted"` when a live protection reset or revision change
+        must run first, or `"skipped"` when cancelled/deduped/paused without sending.
+        """
+        async with state.ws_send_lock:
+            if state.token.is_cancelled():
+                frame.ax_tree = ""
+                return "skipped"
+            frame_err = self._frame_window_violation(state.guard, frame)
+            if frame_err is not None:
+                frame.ax_tree = ""
+                return frame_err
+            check_rev = revision if revision is not None else expected_revision
+            if state.token.has_protection_reset() or (
+                check_rev is not None and check_rev != state.revision
+            ):
+                frame.ax_tree = ""
+                return "preempted"
+            if skip_when_paused and (
+                state.token.is_barge_in_active() or state.token.is_awaiting_confirmation()
+            ):
+                return "skipped"
+            if only_if_unpushed and state.last_pushed_digest:
+                return "skipped"
+            if dedupe_same_digest and frame.digest == state.last_pushed_digest:
+                return "skipped"
+            payload = self._build_frame_push_payload(frame, trigger=trigger, revision=revision)
+            raw = json.dumps(payload)
+            state.pushed_frames_on_rev = True
+            state.needs_post_reset_frame = False
+            state.last_pushed_digest = frame.digest
+            if mark_wait_changed:
+                state.wait_screen_changed = True
+            await ws.send(raw)
+        return None
+
+    async def _ws_send_turn_request(
+        self,
+        ws: Any,
+        state: _GoalLoopState,
+        frame: FrameRecord,
+        payload: dict[str, Any],
+    ) -> str | None:
+        """Atomically re-verify active window protection under `ws_send_lock` before `turn.request`."""
+        async with state.ws_send_lock:
+            if state.token.is_cancelled():
+                frame.ax_tree = ""
+                return "skipped"
+            frame_err = self._frame_window_violation(state.guard, frame)
+            if frame_err is not None:
+                frame.ax_tree = ""
+                return frame_err
+            req_rev = payload.get("revision")
+            if state.token.has_protection_reset() or (
+                isinstance(req_rev, int)
+                and not isinstance(req_rev, bool)
+                and req_rev != state.revision
+            ):
+                frame.ax_tree = ""
+                return "preempted"
+            await ws.send(json.dumps(payload))
+        return None
 
     async def _send_cancel_best_effort(
         self,
@@ -1394,14 +1660,19 @@ class MySkyController:
             "frame.ack",
             "audio.ack",
             "audio.chunk.ack",
+            "audio.ignored",
             "turn.silent",
             "action.proposal",
             "turn.ignored",
+            "goal.ack",
             "goal.barge_in.ack",
+            "barge_in.ignored",
             "goal.resumed",
+            "resume.ignored",
             "goal.steered",
             "partial.hold",
             "partial.ignored",
+            "steer.ignored",
         }
     )
 
@@ -1436,15 +1707,15 @@ class MySkyController:
         while True:
             if token.is_cancelled():
                 return _DispatchOutcome.CANCELLED, "cancelled"
-            if token.has_barge_in_or_steer():
+            if token.has_live_interrupt():
                 return _DispatchOutcome.PREEMPTED, "preempted"
             fg = self.runtime.foreground_window()
             if token.is_cancelled():
                 return _DispatchOutcome.CANCELLED, "cancelled"
-            if token.has_barge_in_or_steer():
-                return _DispatchOutcome.PREEMPTED, "preempted"
             if self._window_is_protected(guard, fg) is not None:
                 return _DispatchOutcome.BLOCKED, self._PROTECTED_FOREGROUND
+            if token.has_live_interrupt():
+                return _DispatchOutcome.PREEMPTED, "preempted"
             if fg.readable and bool(fg.window_id or fg.title or fg.app_name or fg.owner_name):
                 return _DispatchOutcome.DISPATCHED, ""
             remaining = deadline - time.monotonic()
@@ -2213,8 +2484,10 @@ class MySkyController:
             state.last_pushed_digest
             or not state.supports_native_audio_stream
             or state.token.is_cancelled()
+            or state.token.has_protection_reset()
         ):
             return False
+        capture_rev = state.revision
         cand = frame
         if cand is None:
             monitor = state.token.monitor or self.monitor
@@ -2248,13 +2521,15 @@ class MySkyController:
             or self._frame_window_violation(state.guard, cand) is not None
         ):
             return False
-        state.last_pushed_digest = cand.digest
-        await self._ws_send_json(
+        push_err = await self._ws_send_frame_push(
             ws,
             state,
-            self._build_frame_push_payload(cand, trigger="stream", revision=state.revision),
+            cand,
+            trigger="stream",
+            revision=capture_rev,
+            only_if_unpushed=True,
         )
-        return True
+        return push_err is None
 
     def _parse_proposal_msg(
         self,
@@ -2349,6 +2624,15 @@ class MySkyController:
                 return f"timeout waiting for {expected_type}"
             mtype = msg.get("type")
             if mtype == expected_type:
+                raw_rev = msg.get("revision")
+                if (
+                    state.drain_stale_wire
+                    and expected_type in self._STALE_PREEMPT_WIRE_TYPES
+                    and isinstance(raw_rev, int)
+                    and not isinstance(raw_rev, bool)
+                    and raw_rev < revision
+                ):
+                    continue
                 check_sid = (
                     state.session_id
                     if require_session_id or msg.get("session_id") is not None
@@ -2421,6 +2705,18 @@ class MySkyController:
             if native_steer is not None:
                 self._apply_native_steer_state(state, native_steer)
                 return "native_steered", ""
+            if token.has_protection_reset() and ws is not None:
+                async with state.ws_send_lock:
+                    reset_rev = await self._send_protection_reset_locked(
+                        ws, state, send_barge_in=True
+                    )
+                if (
+                    reset_rev is not None
+                    and state.supports_native_audio_stream
+                    and not token.is_cancelled()
+                ):
+                    await self._push_initial_context_frame_if_safe(ws, state, None)
+                continue
             reason = self._barge_in_exit_reason(token)
             if reason is not None:
                 return reason, ""
@@ -2436,6 +2732,8 @@ class MySkyController:
             if native_steer is not None:
                 self._apply_native_steer_state(state, native_steer)
                 return "native_steered", ""
+            if token.has_protection_reset() and ws is not None:
+                continue
             reason = self._barge_in_exit_reason(token)
             if reason is not None:
                 return reason, ""
@@ -2691,8 +2989,11 @@ class MySkyController:
 
         if state.token.is_partial_aborted(expected_epoch):
             return None
-        state.last_pushed_digest = frame.digest
-        await self._ws_send_json(ws, state, self._build_frame_push_payload(frame, trigger="active"))
+        push_err = await self._ws_send_frame_push(
+            ws, state, frame, trigger="active", expected_revision=state.revision
+        )
+        if push_err is not None:
+            return None
         _fack, ack_status = await self._recv_partial_wire_msg(
             state,
             expected_types=frozenset({"frame.ack"}),
@@ -2967,18 +3268,18 @@ class MySkyController:
         """Notify gateway of barge-in pause, await steer/resume/cancel, and resume cleanly."""
         try:
             if state.supports_live_steering:
+                barge_rev = state.revision
                 async with state.ws_send_lock:
                     need_send = not state.barge_in_sent_to_gateway
                     if need_send:
-                        await ws.send(
-                            json.dumps({"type": "goal.barge_in", "revision": state.revision})
-                        )
+                        barge_rev = state.revision
+                        await ws.send(json.dumps({"type": "goal.barge_in", "revision": barge_rev}))
                         state.barge_in_sent_to_gateway = True
                 if need_send:
                     ack_err = await self._recv_expected_ack(
                         state,
                         "goal.barge_in.ack",
-                        revision=state.revision,
+                        revision=barge_rev,
                         ws=ws,
                     )
                     if ack_err == "cancelled":
@@ -2987,7 +3288,8 @@ class MySkyController:
                         return state.fail(
                             steps_done, f"gateway_error: invalid goal.barge_in.ack: {ack_err}"
                         )
-                    state.drain_stale_wire = False
+                    if state.revision == barge_rev:
+                        state.drain_stale_wire = False
 
             if (
                 not state.last_pushed_digest
@@ -3050,15 +3352,23 @@ class MySkyController:
 
             if state.supports_live_steering:
                 self._drain_audio_errors_before(state, state.last_transcript_wire_seq)
-                err = await self._send_control_and_ack(
-                    ws,
+                async with state.ws_send_lock:
+                    if state.token.has_protection_reset():
+                        await self._send_protection_reset_locked(ws, state)
+                    resume_rev = state.revision
+                    await ws.send(json.dumps({"type": "goal.resume", "revision": resume_rev}))
+                ack_err = await self._recv_expected_ack(
                     state,
-                    {"type": "goal.resume", "revision": state.revision},
                     "goal.resumed",
-                    cur_steps,
+                    revision=resume_rev,
+                    ws=ws,
                 )
-                if err is not None:
-                    return err
+                if ack_err == "cancelled":
+                    return await self._cancel_run(ws, state, cur_steps)
+                if ack_err is not None:
+                    return state.fail(cur_steps, f"gateway_error: invalid goal.resumed: {ack_err}")
+                if state.revision == resume_rev:
+                    state.drain_stale_wire = False
             state.force_reobserve = True
             return None
         finally:
@@ -3117,10 +3427,35 @@ class MySkyController:
             require_session_id=True,
         )
 
+    async def _apply_protection_reset(
+        self, ws: Any, state: _GoalLoopState, steps_done: int
+    ) -> ControllerRunSummary | None:
+        """Evict server frames, audio buffers, and model KV cache via `goal.set(revision + 1)`."""
+        async with state.ws_send_lock:
+            next_rev = await self._send_protection_reset_locked(ws, state)
+        if next_rev is None:
+            if state.token.is_cancelled():
+                return await self._cancel_run(ws, state, steps_done)
+            return None
+        ack_err = await self._recv_expected_ack(
+            state,
+            "goal.ack",
+            revision=next_rev,
+            require_session_id=True,
+            ws=ws,
+        )
+        if ack_err == "cancelled":
+            return await self._cancel_run(ws, state, steps_done)
+        if ack_err is not None:
+            return state.fail(steps_done, f"gateway_error: invalid goal.ack: {ack_err}")
+        if state.revision == next_rev:
+            state.drain_stale_wire = False
+        return None
+
     async def _handle_live_interrupt(
         self, ws: Any, state: _GoalLoopState, steps_done: int
     ) -> ControllerRunSummary | None:
-        """Process any pending barge-in pause and/or live steering updates before continuing."""
+        """Process any pending protection reset, barge-in pause, and/or live steering updates."""
         state.prefetched_proposal = None
         state.consecutive_static_waits = 0
         state.last_static_wait_digest = ""
@@ -3132,6 +3467,11 @@ class MySkyController:
                 self._reset_barge_in_ephemeral_state(state)
                 state.drain_stale_wire = True
                 self._drain_inbox_before(state, state.last_transcript_wire_seq)
+                continue
+            if state.token.has_protection_reset():
+                err_summary = await self._apply_protection_reset(ws, state, steps_done)
+                if err_summary is not None:
+                    return err_summary
                 continue
             if state.token.is_barge_in_active():
                 err_summary = await self._handle_barge_in_pause(ws, state, steps_done)
@@ -3235,11 +3575,12 @@ class MySkyController:
             if state.token.is_cancelled():
                 state.post_open_app_settle = False
                 return None, await self._cancel_run(ws, state, step - 1), False
-            if state.token.has_barge_in_or_steer():
+            if state.token.has_live_interrupt():
                 if (
                     cand is not None
                     and not state.last_pushed_digest
                     and state.token.is_barge_in_active()
+                    and not state.token.has_protection_reset()
                 ):
                     await self._push_initial_context_frame_if_safe(ws, state, cand)
                 return None, None, True
@@ -3347,8 +3688,16 @@ class MySkyController:
             ax_tree = await asyncio.to_thread(self._capture_ax_tree_safe, state.guard, frame)
             if state.token.is_cancelled():
                 return None, await self._cancel_run(ws, state, step - 1), False
-            if state.token.has_barge_in_or_steer():
-                if not state.last_pushed_digest and state.token.is_barge_in_active():
+            post_ax_err = self._frame_window_violation(state.guard, frame)
+            if post_ax_err is not None:
+                frame.ax_tree = ""
+                return None, state.fail(step - 1, post_ax_err), False
+            if state.token.has_live_interrupt():
+                if (
+                    not state.last_pushed_digest
+                    and state.token.is_barge_in_active()
+                    and not state.token.has_protection_reset()
+                ):
                     await self._push_initial_context_frame_if_safe(ws, state, frame)
                 return None, None, True
             frame.ax_tree = ax_tree if self.ax_tree_enabled else ""
@@ -3375,8 +3724,10 @@ class MySkyController:
                     not state.last_pushed_digest
                     or state.token.is_barge_in_active()
                     or state.token.is_awaiting_confirmation()
+                    or state.token.has_protection_reset()
                 ):
                     continue
+                pump_rev = state.revision
                 last_digest = state.last_pushed_digest
                 seq = monitor.allocate_frame_seq()
                 try:
@@ -3397,6 +3748,8 @@ class MySkyController:
                     state.token.is_cancelled()
                     or state.token.is_barge_in_active()
                     or state.token.is_awaiting_confirmation()
+                    or state.token.has_protection_reset()
+                    or pump_rev != state.revision
                 ):
                     continue
                 # Post-capture double-check: never upload pixels from protected or unverified windows.
@@ -3407,14 +3760,15 @@ class MySkyController:
                     continue
                 if frame.digest == state.last_pushed_digest:
                     continue
-                state.last_pushed_digest = frame.digest
-                state.wait_screen_changed = True
-                await self._ws_send_json(
+                await self._ws_send_frame_push(
                     ws,
                     state,
-                    self._build_frame_push_payload(
-                        frame, trigger="stream", revision=state.revision
-                    ),
+                    frame,
+                    trigger="stream",
+                    revision=pump_rev,
+                    mark_wait_changed=True,
+                    dedupe_same_digest=True,
+                    skip_when_paused=True,
                 )
         except asyncio.CancelledError:
             raise
@@ -3434,7 +3788,7 @@ class MySkyController:
             msg = await self._recv_or_cancel(state, preempt_on_steer=True)
             if state.token.is_cancelled():
                 return None, "cancelled"
-            if msg is None or state.token.has_barge_in_or_steer():
+            if msg is None or state.token.has_live_interrupt():
                 state.drain_stale_wire = True
                 return None, "preempted"
             mtype = msg.get("type")
@@ -3500,15 +3854,25 @@ class MySkyController:
             )
         except Exception:
             return ""
+        if not self.ax_tree_enabled or self._frame_window_violation(guard, frame) is not None:
+            return ""
         return truncate_ax_tree(raw, max_chars=ax_cfg.max_chars)
 
     async def _request_step_proposal(
         self, ws: Any, state: _GoalLoopState, step: int, frame: FrameRecord
     ) -> tuple[tuple[str, DesktopAction] | None, ControllerRunSummary | None, bool]:
         """Push the captured frame and validate the gateway's proposed action."""
+        step_rev = state.revision
         trigger = "active" if state.supports_duplex_streaming else None
-        state.last_pushed_digest = frame.digest
-        await self._ws_send_json(ws, state, self._build_frame_push_payload(frame, trigger=trigger))
+        push_err = await self._ws_send_frame_push(
+            ws, state, frame, trigger=trigger, expected_revision=step_rev
+        )
+        if push_err is not None:
+            if push_err == "preempted":
+                return None, None, True
+            if push_err == "skipped" or state.token.is_cancelled():
+                return None, await self._cancel_run(ws, state, step - 1), False
+            return None, state.fail(step - 1, push_err), False
         frame_ack, status = await self._recv_step_wire_msg(
             state, expected_type="frame.ack", frame_seq=frame.frame_seq, ws=ws
         )
@@ -3525,16 +3889,24 @@ class MySkyController:
                 False,
             )
 
-        await self._ws_send_json(
+        turn_err = await self._ws_send_turn_request(
             ws,
             state,
+            frame,
             {
                 "type": "turn.request",
-                "revision": state.revision,
+                "revision": step_rev,
                 "frame_seq": frame.frame_seq,
                 "platform_os": state.platform_os,
             },
         )
+        if turn_err is not None:
+            if turn_err == "preempted":
+                state.drain_stale_wire = True
+                return None, None, True
+            if turn_err == "skipped" or state.token.is_cancelled():
+                return None, await self._cancel_run(ws, state, step - 1), False
+            return None, state.fail(step - 1, turn_err), False
         reply, status = await self._recv_step_wire_msg(
             state, expected_type="action.proposal", frame_seq=frame.frame_seq, ws=ws
         )
@@ -3584,12 +3956,25 @@ class MySkyController:
         step: int,
         frame: FrameRecord,
         deadline: float,
+        *,
+        mark_wait_changed: bool = False,
     ) -> str | ControllerRunSummary:
         """Push one passive frame during WAIT; buffer proactive proposal or continue on silent."""
-        state.last_pushed_digest = frame.digest
-        await self._ws_send_json(
-            ws, state, self._build_frame_push_payload(frame, trigger="passive")
+        push_err = await self._ws_send_frame_push(
+            ws,
+            state,
+            frame,
+            trigger="passive",
+            expected_revision=state.revision,
+            mark_wait_changed=mark_wait_changed,
         )
+        if push_err is not None:
+            if push_err == "preempted":
+                state.drain_stale_wire = True
+                return "preempted"
+            if push_err == "skipped" or state.token.is_cancelled():
+                return "cancelled"
+            return push_err
         while True:
             remaining = deadline - asyncio.get_running_loop().time()
             if remaining <= 0.0:
@@ -3599,7 +3984,7 @@ class MySkyController:
             msg = await self._recv_or_cancel(state, preempt_on_steer=True, timeout=remaining)
             if state.token.is_cancelled():
                 return "cancelled"
-            if state.token.has_barge_in_or_steer():
+            if state.token.has_live_interrupt():
                 state.drain_stale_wire = True
                 return "preempted"
             if msg is None:
@@ -3661,7 +4046,7 @@ class MySkyController:
             return None
         if state.token.is_cancelled():
             return _StepDispatchResult(summary=await self._cancel_run(ws, state, step - 1))
-        if state.token.has_barge_in_or_steer():
+        if state.token.has_live_interrupt():
             return _StepDispatchResult(preempted=True)
         return _StepDispatchResult(summary=await self._cancel_run(ws, state, step - 1))
 
@@ -3680,7 +4065,7 @@ class MySkyController:
         while True:
             if state.token.is_cancelled():
                 return _StepDispatchResult(summary=await self._cancel_run(ws, state, step - 1))
-            if state.token.has_barge_in_or_steer():
+            if state.token.has_live_interrupt():
                 return _StepDispatchResult(preempted=True)
             remaining = deadline - asyncio.get_running_loop().time()
             if remaining <= 0.0:
@@ -3697,14 +4082,14 @@ class MySkyController:
                         return _StepDispatchResult(
                             summary=await self._cancel_run(ws, state, step - 1)
                         )
-                    if state.token.has_barge_in_or_steer():
+                    if state.token.has_live_interrupt():
                         return _StepDispatchResult(preempted=True)
                 continue
 
             frame = await asyncio.to_thread(monitor.poll_changed)
             if state.token.is_cancelled():
                 return _StepDispatchResult(summary=await self._cancel_run(ws, state, step - 1))
-            if state.token.has_barge_in_or_steer():
+            if state.token.has_live_interrupt():
                 return _StepDispatchResult(preempted=True)
             if frame is None:
                 continue
@@ -3717,15 +4102,23 @@ class MySkyController:
             if frame_err is not None or not frame.window_stable:
                 continue
 
-            if wait_start_digest and frame.digest != wait_start_digest:
-                state.wait_screen_changed = True
-
+            screen_changed = bool(wait_start_digest and frame.digest != wait_start_digest)
             if (deadline - asyncio.get_running_loop().time()) < self._MIN_PASSIVE_WAIT_BUDGET_S:
+                if screen_changed:
+                    state.wait_screen_changed = True
                 continue
 
-            outcome = await self._send_passive_frame_and_wait(ws, state, step, frame, deadline)
+            outcome = await self._send_passive_frame_and_wait(
+                ws, state, step, frame, deadline, mark_wait_changed=screen_changed
+            )
             if isinstance(outcome, ControllerRunSummary):
                 return _StepDispatchResult(summary=outcome)
+            if outcome == self._PROTECTED_FOREGROUND:
+                return _StepDispatchResult(
+                    summary=await self._reject_action(ws, state, step, action_id, outcome)
+                )
+            if outcome == self._UNVERIFIED_FOREGROUND:
+                continue
             if outcome in {"proposal", "timeout"}:
                 return None
             if outcome == "cancelled":
@@ -3760,7 +4153,7 @@ class MySkyController:
         if post_status is _DispatchOutcome.CANCELLED:
             state.prefetched_proposal = None
             return _StepDispatchResult(summary=await self._cancel_run(ws, state, step - 1))
-        if post_status is _DispatchOutcome.PREEMPTED or state.token.has_barge_in_or_steer():
+        if post_status is _DispatchOutcome.PREEMPTED or state.token.has_live_interrupt():
             state.prefetched_proposal = None
             return _StepDispatchResult(preempted=True)
         if post_status is _DispatchOutcome.BLOCKED:
@@ -3792,7 +4185,7 @@ class MySkyController:
         """Check live window/pointer/safety policy, confirm if needed, and execute one action."""
         if state.token.is_cancelled():
             return _StepDispatchResult(summary=await self._cancel_run(ws, state, step - 1))
-        if state.token.has_barge_in_or_steer():
+        if state.token.has_live_interrupt():
             return _StepDispatchResult(preempted=True)
 
         live_ptr = await asyncio.to_thread(self.runtime.pointer_position)
@@ -3828,6 +4221,8 @@ class MySkyController:
             return _StepDispatchResult(
                 summary=await self._reject_action(ws, state, step, action_id, live_err)
             )
+        if state.token.has_protection_reset():
+            return _StepDispatchResult(preempted=True)
 
         live_title = live_fg.title or live_fg.app_name or frame.window_title
         loop_snapshot = state.guard.snapshot_loop_state()
@@ -3844,7 +4239,7 @@ class MySkyController:
         )
         if state.token.is_cancelled():
             return _StepDispatchResult(summary=await self._cancel_run(ws, state, step - 1))
-        if state.token.has_barge_in_or_steer():
+        if state.token.has_live_interrupt():
             state.guard.restore_loop_state(loop_snapshot)
             return _StepDispatchResult(preempted=True)
         if not verdict.allowed:
@@ -4169,7 +4564,7 @@ class MySkyController:
                         state.steps_done = max(state.steps_done, step - 1)
                         if token.is_cancelled():
                             return await self._cancel_run(ws, state, step - 1)
-                        if token.has_barge_in_or_steer():
+                        if token.has_live_interrupt():
                             int_summary = await self._handle_live_interrupt(ws, state, step - 1)
                             if int_summary is not None:
                                 return int_summary

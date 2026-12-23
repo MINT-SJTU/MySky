@@ -63,11 +63,6 @@ import {
   updateUtteranceStopPreview,
 } from "../src/hud/hudHelpers.ts";
 import {
-  buildSparsePatch,
-  rebaseDraftOnRemote,
-  toDraft,
-} from "../src/settings/settingsHelpers.ts";
-import {
   deriveOverlayCaption,
   extractOverlayActionFromTrace,
   formatOverlayActionLabel,
@@ -75,6 +70,13 @@ import {
   normToViewportPoint,
   overlayCaptionsEqual,
 } from "../src/overlay/overlayHelpers.ts";
+import {
+  buildSparsePatch,
+  rebaseDraftOnRemote,
+  SAFETY_KEYS,
+  shouldApplyRemoteSnapshot,
+  toDraft,
+} from "../src/settings/settingsHelpers.ts";
 
 test("isEmergencyStopUtterance distinguishes standalone stops from normal commands", () => {
   assert.equal(isEmergencyStopUtterance("停下"), true);
@@ -5902,4 +5904,128 @@ test("Speculative act-while-speaking badges render in overlay, trace atomic log,
   assert.match(traceSrc, /ev\.reason === "discarded"/);
   assert.match(traceSrc, /ev\.reason === "streaming_utterance_discarded"/);
   assert.match(traceSrc, /run\.steps\.length === 0/);
+});
+
+test("two-tier sensitive-window protection settings draft, sparse patch, conflict guard, and UI wiring", () => {
+  const baseSettings = {
+    work_mode: "continuous",
+    voice_channel: "local",
+    voice_auto_send: true,
+    act_while_speaking: true,
+    voice_tts: false,
+    safety_mode: "supervised",
+    protect_sensitive_windows: true,
+    protect_system_settings: true,
+    takeover_guard: false,
+    use_ax_tree: false,
+    record_session: false,
+    gateway_url: "ws://127.0.0.1:8000/ws/session",
+    has_auth_token: false,
+    max_fps: 4,
+    max_steps: 20,
+    protected_titles: ["1password", "system settings"],
+    revision: 5,
+  };
+
+  // 1. toDraft preserves both protection toggles and defaults gracefully to true on legacy snapshots.
+  const draft = toDraft(baseSettings);
+  assert.equal(draft.protect_sensitive_windows, true);
+  assert.equal(draft.protect_system_settings, true);
+
+  const legacySnapshot = { ...baseSettings };
+  delete legacySnapshot.protect_sensitive_windows;
+  delete legacySnapshot.protect_system_settings;
+  const legacyDraft = toDraft(legacySnapshot);
+  assert.equal(legacyDraft.protect_sensitive_windows, true);
+  assert.equal(legacyDraft.protect_system_settings, true);
+
+  // 2. buildSparsePatch emits ONLY dirty protection toggles.
+  const patchSysOnly = buildSparsePatch(
+    { ...draft, protect_system_settings: false },
+    baseSettings,
+    new Set(["protect_system_settings"]),
+  );
+  assert.deepEqual(patchSysOnly, {
+    expected_revision: 5,
+    protect_system_settings: false,
+  });
+
+  const patchMasterOnly = buildSparsePatch(
+    { ...draft, protect_sensitive_windows: false },
+    baseSettings,
+    new Set(["protect_sensitive_windows"]),
+  );
+  assert.deepEqual(patchMasterOnly, {
+    expected_revision: 5,
+    protect_sensitive_windows: false,
+  });
+
+  // 3. SAFETY_KEYS protects both toggles against silent stale-draft reversion during remote rebase.
+  assert.equal(SAFETY_KEYS.has("protect_sensitive_windows"), true);
+  assert.equal(SAFETY_KEYS.has("protect_system_settings"), true);
+
+  const rebased = rebaseDraftOnRemote(
+    { ...draft, protect_system_settings: false },
+    draft,
+    new Set(["protect_system_settings"]),
+    { ...baseSettings, protect_system_settings: false, revision: 6 },
+  );
+  assert.equal(rebased.safetyConflict, true);
+  assert.equal(rebased.nextDirty.has("protect_system_settings"), false);
+
+  const rebasedMaster = rebaseDraftOnRemote(
+    { ...draft, protect_sensitive_windows: false, max_steps: "30" },
+    draft,
+    new Set(["protect_sensitive_windows", "max_steps"]),
+    { ...baseSettings, protect_sensitive_windows: false, revision: 7 },
+  );
+  assert.equal(rebasedMaster.safetyConflict, true);
+  assert.equal(rebasedMaster.nextDirty.has("protect_sensitive_windows"), false);
+  assert.equal(rebasedMaster.nextDirty.has("max_steps"), true);
+  assert.equal(rebasedMaster.nextDraft.max_steps, "30");
+
+  // 4. SettingsApp.tsx and styles.css wire both toggles, amber warning, sub-switch disable,
+  //    and dimmed/annotated protected_titles field when master toggle is OFF.
+  const settingsTsx = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../src/settings/SettingsApp.tsx"),
+    "utf8",
+  );
+  const settingsCss = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../src/settings/styles.css"),
+    "utf8",
+  );
+  assert.ok(settingsTsx.includes('title="敏感窗口强制保护"'));
+  assert.ok(settingsTsx.includes('title="保护「系统设置」窗口"'));
+  assert.ok(settingsTsx.includes("draft.protect_sensitive_windows"));
+  assert.ok(settingsTsx.includes("draft.protect_system_settings"));
+  assert.ok(settingsTsx.includes("disabled={!draft.protect_sensitive_windows}"));
+  assert.ok(settingsTsx.includes('className="pref-row pref-alert conditional" role="alert"'));
+  assert.ok(settingsTsx.includes("已关闭全部敏感窗口保护"));
+  assert.ok(settingsTsx.includes("is-dimmed"));
+  assert.ok(settingsTsx.includes("field-warn"));
+  assert.ok(settingsCss.includes(".pref-row.is-disabled"));
+  assert.ok(settingsCss.includes(".pref-row.pref-alert"));
+  assert.ok(settingsCss.includes(".field.is-dimmed"));
+
+  // 5. P2 regression: stale older-revision GET snapshots arriving after PUT 200 are ignored.
+  assert.equal(shouldApplyRemoteSnapshot(5, 5), true);
+  assert.equal(shouldApplyRemoteSnapshot(6, 5), true);
+  assert.equal(shouldApplyRemoteSnapshot(4, 5), false);
+  assert.equal(shouldApplyRemoteSnapshot(1, 0), true);
+  assert.equal(shouldApplyRemoteSnapshot(Number.NaN, 5), false);
+
+  // Verify SettingsApp.tsx invalidates in-flight focus GETs on save(), rejects older revisions,
+  // and confirms genuine external disk-reset revision rollbacks via a second no-store GET.
+  assert.ok(settingsTsx.includes("latestRevisionRef"));
+  assert.ok(settingsTsx.includes("fetchGenRef"));
+  assert.ok(settingsTsx.includes("shouldApplyRemoteSnapshot(fresh.revision, latestRevisionRef.current)"));
+  assert.ok(settingsTsx.includes("confirmed.revision !== fresh.revision"));
+  assert.ok(settingsTsx.includes("scheduleConfirmRetry"));
+  assert.ok(settingsTsx.includes("CONFIRM_RETRY_DELAYS_MS"));
+  assert.ok(settingsTsx.includes("pendingResetConfirmRef"));
+  assert.ok(settingsTsx.includes("confirmRetryExhausted"));
+  assert.ok(settingsTsx.includes("重新确认"));
+  assert.ok(settingsTsx.includes("检测到本地配置可能已重置"));
+  assert.ok(settingsTsx.includes("reqGen !== fetchGenRef.current"));
+  assert.ok(settingsTsx.includes("fetchGenRef.current += 1"));
 });
