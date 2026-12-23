@@ -97,9 +97,49 @@ function formatMenuVersion(raw) {
   return /^\d/.test(clean) ? `v${clean}` : clean;
 }
 
+function queryDaemonStatus(origin, token) {
+  return new Promise((resolve) => {
+    if (!origin || !token) {
+      resolve(null);
+      return;
+    }
+    const headers = { [UI_TOKEN_HEADER]: token };
+    const req = http.get(`${origin}/api/status`, { timeout: 1000, headers }, (res) => {
+      const chunks = [];
+      res.on("data", (chunk) => chunks.push(chunk));
+      res.on("end", () => {
+        if (res.statusCode !== 200) {
+          resolve(null);
+          return;
+        }
+        try {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          resolve(parsed && typeof parsed === "object" ? parsed : null);
+        } catch (_err) {
+          resolve(null);
+        }
+      });
+    });
+    req.on("error", () => resolve(null));
+    req.on("timeout", () => {
+      if (typeof req.destroy === "function") req.destroy();
+      resolve(null);
+    });
+  });
+}
+
 async function relaunchMySkyApp() {
   if (shell.relaunchInFlight) return shell.relaunchInFlight;
   shell.relaunchInFlight = (async () => {
+    try {
+      const status = await queryDaemonStatus(shell.daemonOrigin, shell.uiToken);
+      if (status && status.active === true) {
+        shell.relaunchInFlight = null;
+        return false;
+      }
+    } catch (_err) {
+      // Fall through if status query is unavailable
+    }
     try {
       await postDaemonStop(shell.daemonOrigin, shell.uiToken);
     } catch (_err) {
@@ -1513,14 +1553,21 @@ function registerIpcEndpoints() {
       },
     );
     if (updateState === "restart_required") {
-      items.push({
-        label: latestVersionLabel
-          ? `重启生效（已更新至 ${latestVersionLabel}）`
-          : "重启生效（已更新至新版本）",
-        click: () => {
-          void relaunchMySkyApp();
-        },
-      });
+      if (activeNow) {
+        items.push({
+          label: "重启生效（请先停止当前任务）",
+          enabled: false,
+        });
+      } else {
+        items.push({
+          label: latestVersionLabel
+            ? `重启生效（已更新至 ${latestVersionLabel}）`
+            : "重启生效（已更新至新版本）",
+          click: () => {
+            void relaunchMySkyApp();
+          },
+        });
+      }
     } else if (updateState === "update_available") {
       items.push({
         label: latestVersionLabel

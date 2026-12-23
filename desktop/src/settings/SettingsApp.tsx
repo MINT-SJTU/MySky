@@ -127,6 +127,7 @@ function SettingsEditor({
   const [busy, setBusy] = useState<"save" | "probe" | null>(null);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatusSnapshot | null>(null);
   const [updateStatusLoaded, setUpdateStatusLoaded] = useState(false);
+  const [updatePollTick, setUpdatePollTick] = useState(0);
   const [updateBusy, setUpdateBusy] = useState<"check" | "apply" | "relaunch" | null>(null);
   const [updateFeedback, setUpdateFeedback] = useState<Notice | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
@@ -164,7 +165,16 @@ function SettingsEditor({
   const syncFromDaemonRef = useRef<(() => Promise<void>) | null>(null);
   const healthCtrlRef = useRef<AbortController | null>(null);
   const updateCtrlRef = useRef<AbortController | null>(null);
+  const updatePollTimerRef = useRef<number | null>(null);
+  const unmountedRef = useRef<boolean>(false);
   const updateGenRef = useRef<number>(0);
+
+  const clearUpdatePollTimer = () => {
+    if (updatePollTimerRef.current !== null) {
+      window.clearTimeout(updatePollTimerRef.current);
+      updatePollTimerRef.current = null;
+    }
+  };
 
   savedRef.current = saved;
   baseDraftRef.current = baseDraft;
@@ -238,7 +248,8 @@ function SettingsEditor({
   // Fetch `/api/update/status` independently (single-flight) so slow update metadata never
   // blocks `/api/settings`, and passive focus refreshes never overwrite active check/apply actions.
   const refreshUpdateStatus = (parentSignal?: AbortSignal) => {
-    if (updateBusyRef.current !== null) return;
+    if (updateBusyRef.current !== null || unmountedRef.current) return;
+    clearUpdatePollTimer();
     updateCtrlRef.current?.abort();
     const updateCtrl = new AbortController();
     updateCtrlRef.current = updateCtrl;
@@ -246,6 +257,7 @@ function SettingsEditor({
     const timer = window.setTimeout(() => updateCtrl.abort(), 4500);
     const onParentAbort = () => updateCtrl.abort();
     parentSignal?.addEventListener("abort", onParentAbort, { once: true });
+    let snapshotApplied = false;
     void fetch(`${http}/api/update/status`, {
       cache: "no-store",
       signal: updateCtrl.signal,
@@ -254,6 +266,7 @@ function SettingsEditor({
       .then(async (res) => {
         if (
           !res.ok ||
+          unmountedRef.current ||
           updateCtrl.signal.aborted ||
           updateCtrlRef.current !== updateCtrl ||
           reqGen !== updateGenRef.current ||
@@ -263,12 +276,14 @@ function SettingsEditor({
         }
         const snapshot = (await res.json()) as UpdateStatusSnapshot;
         if (
+          !unmountedRef.current &&
           !updateCtrl.signal.aborted &&
           updateCtrlRef.current === updateCtrl &&
           reqGen === updateGenRef.current &&
           snapshot &&
           typeof snapshot.state === "string"
         ) {
+          snapshotApplied = true;
           setUpdateStatus(snapshot);
         }
       })
@@ -280,18 +295,24 @@ function SettingsEditor({
         parentSignal?.removeEventListener("abort", onParentAbort);
         if (updateCtrlRef.current === updateCtrl) {
           updateCtrlRef.current = null;
-          if (!updateCtrl.signal.aborted || !parentSignal?.aborted) {
+          if (!unmountedRef.current && (!updateCtrl.signal.aborted || !parentSignal?.aborted)) {
             setUpdateStatusLoaded(true);
+            if (!snapshotApplied && updateBusyRef.current === null && !parentSignal?.aborted) {
+              setUpdatePollTick((t) => t + 1);
+            }
           }
         }
       });
   };
 
   useEffect(() => {
+    unmountedRef.current = false;
     const mountCtrl = new AbortController();
     refreshAudioCapabilities(mountCtrl.signal);
     refreshUpdateStatus(mountCtrl.signal);
     return () => {
+      unmountedRef.current = true;
+      clearUpdatePollTimer();
       mountCtrl.abort();
       healthCtrlRef.current?.abort();
       healthCtrlRef.current = null;
@@ -302,18 +323,20 @@ function SettingsEditor({
   }, [http, uiToken]);
 
   useEffect(() => {
+    clearUpdatePollTimer();
     if (
       updateBusy !== null ||
       (updateStatus?.state !== "checking" && updateStatus?.state !== "updating")
     ) {
       return;
     }
-    const timer = window.setTimeout(() => {
+    updatePollTimerRef.current = window.setTimeout(() => {
+      updatePollTimerRef.current = null;
       refreshUpdateStatus();
-    }, 2500);
-    return () => window.clearTimeout(timer);
+    }, 1500);
+    return () => clearUpdatePollTimer();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [updateBusy, updateStatus?.state, http, uiToken]);
+  }, [updateBusy, updateStatus, updatePollTick, http, uiToken]);
 
   // Keep a hidden Settings window fresh whenever reopened or focused, rebasing safely.
   useEffect(() => {
@@ -615,8 +638,18 @@ function SettingsEditor({
     }
   };
 
+  const hasUnsavedUpdateConfig = () =>
+    dirtyKeysRef.current.has("auto_update_enabled") ||
+    dirtyKeysRef.current.has("auto_update_interval_hours") ||
+    dirtyKeysRef.current.has("auto_update_channel");
+
   const checkUpdates = async () => {
     if (busyRef.current || updateBusyRef.current) return;
+    if (hasUnsavedUpdateConfig()) {
+      setUpdateFeedback({ ok: false, text: "自动更新设置尚未保存，请先保存后再检查更新。" });
+      return;
+    }
+    clearUpdatePollTimer();
     updateCtrlRef.current?.abort();
     updateCtrlRef.current = null;
     const reqGen = ++updateGenRef.current;
@@ -646,7 +679,11 @@ function SettingsEditor({
       if (!res.ok) {
         setUpdateFeedback({
           ok: false,
-          text: data?.detail || data?.error || `检查更新失败（HTTP ${res.status}）。`,
+          text:
+            data?.detail ||
+            data?.message ||
+            data?.error ||
+            `检查更新失败（HTTP ${res.status}）。`,
         });
         return;
       }
@@ -677,6 +714,11 @@ function SettingsEditor({
 
   const applyUpdate = async () => {
     if (busyRef.current || updateBusyRef.current) return;
+    if (hasUnsavedUpdateConfig()) {
+      setUpdateFeedback({ ok: false, text: "自动更新设置尚未保存，请先保存后再立即更新。" });
+      return;
+    }
+    clearUpdatePollTimer();
     updateCtrlRef.current?.abort();
     updateCtrlRef.current = null;
     const reqGen = ++updateGenRef.current;
@@ -712,7 +754,7 @@ function SettingsEditor({
       if (!res.ok) {
         setUpdateFeedback({
           ok: false,
-          text: data?.detail || data?.error || `更新失败（HTTP ${res.status}）。`,
+          text: data?.detail || data?.message || data?.error || `更新失败（HTTP ${res.status}）。`,
         });
         return;
       }
@@ -740,6 +782,13 @@ function SettingsEditor({
 
   const relaunchForUpdate = async () => {
     if (busyRef.current || updateBusyRef.current) return;
+    if (dirtyKeysRef.current.size > 0) {
+      setUpdateFeedback({
+        ok: false,
+        text: "当前有未保存的设置更改，请先保存或还原后再重启生效。",
+      });
+      return;
+    }
     const relaunch = window.myskyDesktop?.relaunchApp;
     if (!relaunch) {
       setUpdateFeedback({
@@ -748,13 +797,17 @@ function SettingsEditor({
       });
       return;
     }
+    clearUpdatePollTimer();
     updateBusyRef.current = "relaunch";
     setUpdateBusy("relaunch");
     setUpdateFeedback({ ok: true, text: "正在重启 MySky…" });
     try {
       const ok = await relaunch();
       if (!ok) {
-        setUpdateFeedback({ ok: false, text: "自动重启未完成，请手动重启 MySky。" });
+        setUpdateFeedback({
+          ok: false,
+          text: "当前可能有任务正在执行或自动重启未完成，请先停止任务再手动重启 MySky。",
+        });
         updateBusyRef.current = null;
         setUpdateBusy(null);
       }
@@ -819,17 +872,24 @@ function SettingsEditor({
       (updateStatus ? updateStatus.auto_update_interval_hours : draft.auto_update_interval_hours) >
         0,
   );
+  const updateConfigDirty =
+    dirtyKeys.has("auto_update_enabled") ||
+    dirtyKeys.has("auto_update_interval_hours") ||
+    dirtyKeys.has("auto_update_channel");
+  const activeSavedChannelLabel =
+    saved.auto_update_channel === "main" ? "主干最新提交" : "正式发版";
   const canClickApplyUpdate = Boolean(
     updateAvailable &&
       !busy &&
       !updateBusy &&
+      !updateConfigDirty &&
       updateStatus?.state !== "updating" &&
       !updateStatus?.dirty_working_tree &&
       updateStatus?.can_auto_apply,
   );
   const updateErrorDetail =
     updateStatus?.state === "error"
-      ? updateStatus.error || updateStatus.message || "检查或更新失败，请稍后重试。"
+      ? updateStatus.message || updateStatus.error || "检查或更新失败，请稍后重试。"
       : "";
   const isConfigured = Boolean(saved.gateway_url);
   const draftMatchesSavedOrigin =
@@ -1075,8 +1135,7 @@ function SettingsEditor({
                     )}
                   </span>
                   <span className="pref-desc">
-                    发布时间：{currentReleasedText}
-                    {updateStatus?.channel === "main" ? " · 主干通道" : ""}
+                    发布时间：{currentReleasedText} · 生效通道：{activeSavedChannelLabel}
                   </span>
                 </span>
                 <span
@@ -1142,6 +1201,24 @@ function SettingsEditor({
                     </select>
                   </div>
                 </>
+              )}
+
+              {updateConfigDirty && (
+                <div className="pref-row pref-alert conditional" role="status">
+                  <span className="pref-alert-dot" aria-hidden="true" />
+                  <span className="pref-alert-text">
+                    自动更新配置有未保存的更改（当前生效通道：{activeSavedChannelLabel}），请先点击底部「保存」后再检查或更新。
+                  </span>
+                </div>
+              )}
+
+              {restartRequired && dirty && (
+                <div className="pref-row pref-alert conditional" role="alert">
+                  <span className="pref-alert-dot" aria-hidden="true" />
+                  <span className="pref-alert-text">
+                    当前存在未保存的设置更改，请先保存或还原后再重启生效，以免丢失修改。
+                  </span>
+                </div>
               )}
 
               {restartRequired && (
@@ -1231,7 +1308,7 @@ function SettingsEditor({
                     <button
                       type="button"
                       className="btn primary"
-                      disabled={Boolean(busy) || Boolean(updateBusy)}
+                      disabled={Boolean(busy) || Boolean(updateBusy) || dirty}
                       onClick={() => void relaunchForUpdate()}
                     >
                       {updateBusy === "relaunch" && (
@@ -1263,6 +1340,7 @@ function SettingsEditor({
                     disabled={
                       Boolean(busy) ||
                       Boolean(updateBusy) ||
+                      updateConfigDirty ||
                       updateStatus?.state === "checking" ||
                       updateStatus?.state === "updating"
                     }
