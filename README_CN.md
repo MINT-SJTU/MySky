@@ -16,7 +16,7 @@
   <a href="https://huggingface.co/syding9/MySky-9B-v2"><img src="https://img.shields.io/badge/Model-MySky--9B--v2-0ea5e9?style=flat-square&logo=huggingface&logoColor=white" alt="MySky-9B-v2"></a>
   <a href="#开源模型"><img src="https://img.shields.io/badge/arXiv-Coming%20Soon-b31b1b?style=flat-square&logo=arxiv&logoColor=white" alt="技术报告即将发布"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-334155?style=flat-square" alt="MIT 协议"></a>
-  <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Linux-475569?style=flat-square&logo=apple&logoColor=white" alt="支持 macOS 与 Linux">
+  <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-475569?style=flat-square&logo=apple&logoColor=white" alt="支持 macOS、Windows 与 Linux">
 </p>
 
 <p>
@@ -183,7 +183,7 @@
   </picture>
 </p>
 
-- **01 · 本地输入**：仅推变化帧的纯视觉抓屏（`Quartz` / `X11`）+ 默认本机 FireRedASR2-CTC INT8 语音识别（`voice_channel=local`）与 5 层抗噪门控（`src/mysky/audio/pipeline.py`）。
+- **01 · 本地输入**：仅推变化帧的纯视觉抓屏（`Quartz` / `DXGI` / `X11`）+ 默认本机 FireRedASR2-CTC INT8 语音识别（`voice_channel=local`）与 5 层抗噪门控（`src/mysky/audio/pipeline.py`）。
 - **02 · 本地 9B 模型**：默认直连标准 `vllm serve` 的 HTTP/SSE 原生全双工规划器（`src/mysky/duplex/vllm_duplex.py`，默认 `profile=vllm_mysky`），具备热 KV 前缀缓存、图像/AX 批量淘汰、原生 `<|silent|>` / `<|respond|>` 门控与在途 HTTP 流毫秒级中断。
 - **03 · 安全执行**：确定性本地 `SafetyGuard`（`src/mysky/safety.py`）在真正触发系统键鼠前完成受保护窗口屏蔽、防死循环与高危确认；在 macOS 上支持翡翠绿独立光标通过辅助功能（`AXPress`）直接点击当前已校验前台窗口内的受支持控件而不移动系统鼠标，遇到密码输入框或受保护窗口时严格 fail-closed 暂停。
 
@@ -191,7 +191,7 @@
 
 ## 快速开始
 
-环境要求：**Python 3.10+** 与 **Node.js 22.12+**（推荐 24，匹配 Electron 45 与 CI；**macOS Apple Silicon** 已端到端实机验证；**Linux X11** 已支持并通过虚拟沙盒与模拟 X11 CI 测试，实机桌面输入需安装 `xdotool`；Windows 支持正在独立 Draft PR 推进中，虚拟沙盒可跨平台运行）。
+环境要求：**Python 3.10+** 与 **Node.js 22.12+**（推荐 24，匹配 Electron 45 与 CI；优先支持 **macOS Apple Silicon**，同时支持 **Windows 10/11** 原生 DXGI/Win32 与 **Linux X11** —— 实机 Linux 桌面输入需安装 `xdotool`，虚拟沙盒可跨平台运行）。
 
 ### 1. 安装依赖
 
@@ -296,7 +296,7 @@ mysky gateway --host 127.0.0.1 --port 8000 --provider openai_compat
 
 | 触发方式 / 配置 | 默认态 | 本地行为 |
 | :--- | :--- | :--- |
-| `Cmd+Shift+Esc`（Linux `Ctrl+Shift+Esc`） | 始终生效 | 全局急停，立刻终止任务 |
+| `Cmd+Shift+Esc`（Linux `Ctrl+Shift+Esc` / Win `Alt+Shift+Esc`） | 始终生效 | 全局急停，立刻终止任务 |
 | `Cmd+Shift+M`（Linux `Ctrl+Shift+M`） | 始终生效 | 一键静音或恢复麦克风 |
 | `Esc` | 始终生效 | 运行中立即停手，空闲时收起面板 |
 | `Y` / `N` | `supervised` | 删除与高危操作本地二次确认 |

@@ -391,8 +391,17 @@ DEFAULT_CREDENTIAL_PROTECTED_BUNDLE_IDS: tuple[str, ...] = (
     "com.agilebits.onepassword",
     "com.agilebits.onepassword7",
     "com.bitwarden.",
+    "1password.exe",
+    "bitwarden.exe",
+    "keepass.exe",
+    "keepassxc.exe",
+    "credentialuibroker.exe",
+    "consent.exe",
 )
-DEFAULT_SYSTEM_SETTINGS_PROTECTED_BUNDLE_IDS: tuple[str, ...] = ("com.apple.systempreferences",)
+DEFAULT_SYSTEM_SETTINGS_PROTECTED_BUNDLE_IDS: tuple[str, ...] = (
+    "com.apple.systempreferences",
+    "systemsettings.exe",
+)
 
 
 @dataclass(frozen=True)
