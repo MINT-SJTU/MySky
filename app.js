@@ -19,8 +19,10 @@
       'nav.setup': 'Quick Start',
       'nav.github': 'GitHub',
 
+      'hero.eyebrow': 'ADAPTED 9B VISION BACKBONE · LOCAL FULL-DUPLEX · MIT OPEN SOURCE',
       'hero.taglineLead': 'An adapted 9B local full-duplex desktop model.',
       'hero.taglineAccent': 'Not a cloud API wrapper. Not trained from scratch.',
+      'hero.desc': 'Post-trained 9B vision model with native full-duplex over a persistent local WebSocket.',
       'hero.videoSubLead': 'Acts before you finish speaking',
       'hero.videoSubNote': '1x real-device demo — clicks mid-sentence (+3.92s early)',
       'hero.ctaDemo': 'More Demos',
@@ -234,8 +236,10 @@
       'nav.setup': '快速上手',
       'nav.github': 'GitHub',
 
+      'hero.eyebrow': '9B 视觉基模改造 · 本地真全双工 · MIT 开源',
       'hero.taglineLead': '把开源 9B 视觉基模改造成本地真全双工',
       'hero.taglineAccent': '不套云端 API，也不从头硬训。',
+      'hero.desc': '基于 9B 视觉基模后训练，通过本地持久化 WebSocket 实现原生全双工。',
       'hero.videoSubLead': '话音未落，先行出手',
       'hero.videoSubNote': '真机 1x 实录 — 开口中途即抢先落点（提前 3.92s）',
       'hero.ctaDemo': '更多真机实录',
