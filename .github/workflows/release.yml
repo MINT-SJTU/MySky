@@ -201,6 +201,7 @@ jobs:
           RELEASE_VERSION: ${{ needs.build.outputs.version }}
           RELEASE_TAG: ${{ needs.build.outputs.tag }}
           COMMIT_FULL: ${{ needs.build.outputs.commit_full }}
+          REPO_SLUG: ${{ github.repository }}
           IS_PRERELEASE: ${{ inputs.prerelease || false }}
           TARGET_REF: ${{ github.ref }}
         run: |
@@ -228,6 +229,10 @@ jobs:
               raise SystemExit(f"Archive SHA-256 mismatch: {actual_sha} != {expected_sha}")
           if manifest["tag"] != os.environ["RELEASE_TAG"]:
               raise SystemExit(f"Manifest tag mismatch: {manifest['tag']} != {os.environ['RELEASE_TAG']}")
+          if manifest["version"] != os.environ["RELEASE_VERSION"]:
+              raise SystemExit(f"Manifest version mismatch: {manifest['version']} != {os.environ['RELEASE_VERSION']}")
+          if manifest["repository"] != os.environ["REPO_SLUG"]:
+              raise SystemExit(f"Manifest repository mismatch: {manifest['repository']} != {os.environ['REPO_SLUG']}")
           if manifest["commit_full"] != os.environ["COMMIT_FULL"]:
               raise SystemExit(f"Manifest commit mismatch: {manifest['commit_full']} != {os.environ['COMMIT_FULL']}")
           PY

@@ -185,6 +185,16 @@ function SettingsEditor({
 
   const dirty = dirtyKeys.size > 0;
 
+  useEffect(() => {
+    window.myskyDesktop?.setSettingsDirty?.(dirty);
+  }, [dirty]);
+
+  useEffect(() => {
+    return () => {
+      window.myskyDesktop?.setSettingsDirty?.(false);
+    };
+  }, []);
+
   const applyRemoteRebase = (remote: UiSettings) => {
     latestRevisionRef.current = remote.revision;
     const result = rebaseDraftOnRemote(

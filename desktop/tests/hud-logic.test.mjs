@@ -7112,7 +7112,7 @@ test("issue #6: Electron main.cjs enforces app:relaunch, shell:open-external sec
 
   // 3. hud:show-menu renders version / update_available / restart_required items and wires actions.
   {
-    const { trace, handlers, hudEv, getLastMenuItems } = await bootMainHarness();
+    const { trace, handlers, windows, hudEv, getLastMenuItems } = await bootMainHarness();
 
     // 3a. Regular version item opens Preferences.
     trace.length = 0;
@@ -7190,6 +7190,34 @@ test("issue #6: Electron main.cjs enforces app:relaunch, shell:open-external sec
     assert.equal(disabledRestart.enabled, false);
     assert.equal(disabledRestart.click, undefined);
 
+    // 3e. When Settings has unsaved edits, idle HUD menu disables restart and app:relaunch blocks.
+    const settingsWin = windows[1];
+    const settingsEv = {
+      sender: settingsWin.webContents,
+      senderFrame: settingsWin.webContents.mainFrame,
+    };
+    handlers["settings:set-dirty"](settingsEv, true);
+    trace.length = 0;
+    handlers["hud:show-menu"](hudEv, {
+      recording: false,
+      active: false,
+      updateState: "restart_required",
+      currentVersion: "0.1.108",
+      latestVersion: "0.1.109",
+    });
+    const dirtyRestart = getLastMenuItems().find((it) => it.label?.startsWith("重启生效"));
+    assert.ok(dirtyRestart);
+    assert.equal(dirtyRestart.label, "重启生效（请先保存偏好设置）");
+    assert.equal(dirtyRestart.enabled, false);
+    trace.length = 0;
+    const blockedByDirty = await handlers["app:relaunch"](hudEv);
+    assert.equal(blockedByDirty, false);
+    assert.equal(
+      trace.some((e) => e[0] === "app.relaunch" || e[0] === "app.quit"),
+      false,
+    );
+    handlers["settings:set-dirty"](settingsEv, false);
+
     // 3c. restart_required item shows fallback label when latestVersion omitted, and triggers relaunch.
     trace.length = 0;
     handlers["hud:show-menu"](hudEv, {
@@ -7245,6 +7273,11 @@ test("issue #6: preload.cjs, SettingsApp.tsx, and HudApp.tsx auto-update wiring 
   assert.ok(preloadSrc.includes('relaunchApp: () => ipcRenderer.invoke("app:relaunch")'));
   assert.ok(
     preloadSrc.includes(
+      'setSettingsDirty: (dirty) => ipcRenderer.send("settings:set-dirty", Boolean(dirty))',
+    ),
+  );
+  assert.ok(
+    preloadSrc.includes(
       'openExternalUrl: (url) => ipcRenderer.invoke("shell:open-external", String(url ?? ""))',
     ),
   );
@@ -7274,6 +7307,7 @@ test("issue #6: preload.cjs, SettingsApp.tsx, and HudApp.tsx auto-update wiring 
   assert.ok(settingsTsx.includes("立即重启生效"));
   assert.ok(settingsTsx.includes("查看更新日志"));
   assert.ok(settingsTsx.includes("window.myskyDesktop?.relaunchApp"));
+  assert.ok(settingsTsx.includes("window.myskyDesktop?.setSettingsDirty"));
   assert.ok(settingsTsx.includes("window.myskyDesktop?.openExternalUrl"));
   assert.ok(!settingsTsx.includes("Promise.all(["));
 

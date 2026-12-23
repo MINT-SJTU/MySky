@@ -1883,6 +1883,8 @@ class UiControlHub:
 
     def _invalidate_active_sync(
         self,
+        *,
+        release_task_lock: bool = True,
     ) -> tuple[asyncio.Task[None] | None, bool, str | None]:
         """Synchronously cancel active controller/task and bump generation on the event loop."""
         had_active = (self._task is not None and not self._task.done()) or self._state != "idle"
@@ -1918,6 +1920,8 @@ class UiControlHub:
             self._draining_tasks.add(task)
             task.add_done_callback(self._draining_tasks.discard)
             task.cancel()
+        if release_task_lock:
+            self._updater.release_task_lock()
         return task, had_active, (denied[0] if denied else None)
 
     def resolve_confirm(self, request_id: Any, approved: Any) -> bool:
@@ -2088,7 +2092,7 @@ class UiControlHub:
         client_req_id: str | None = None,
         start_in_barge_in: bool = False,
     ) -> bool:
-        if self._updater.is_updating():
+        if not self._updater.acquire_task_lock():
             await self.broadcast(
                 {
                     "type": "notice",
@@ -2099,9 +2103,13 @@ class UiControlHub:
             return False
         clean_goal = (goal or "").strip()
         if not clean_goal and not start_in_barge_in:
+            if not self.is_active():
+                self._updater.release_task_lock()
             return False
         clean_req_id = self._normalize_req_id(client_req_id)
         if clean_req_id is not None and clean_req_id in self._cancelled_req_ids:
+            if not self.is_active():
+                self._updater.release_task_lock()
             return False
 
         if (
@@ -2119,7 +2127,7 @@ class UiControlHub:
             if await self.steer_goal(clean_goal):
                 return True
 
-        prev_task, _, denied_req = self._invalidate_active_sync()
+        prev_task, _, denied_req = self._invalidate_active_sync(release_task_lock=False)
         prev_tasks = tuple(
             t for t in ({prev_task} | self._draining_tasks) if t is not None and not t.done()
         )
@@ -2543,6 +2551,7 @@ class UiControlHub:
         self._ready_event = None
         if self._active_recorder is not None and self._active_recorder[0] == run_id:
             self._active_recorder = None
+        self._updater.release_task_lock()
         self._bump_status_seq()
         if denied is not None:
             await self._broadcast_confirm_resolved(denied[0], False)
@@ -2687,6 +2696,7 @@ class UiControlHub:
             with contextlib.suppress(BaseException):
                 await prewarm
         await self.stop_goal("shutdown")
+        self._updater.release_task_lock()
         draining = [t for t in self._draining_tasks if not t.done()]
         if draining:
             with contextlib.suppress(BaseException):
