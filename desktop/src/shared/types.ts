@@ -6,6 +6,43 @@ export type VadBackendKind = "silero" | "fire_red" | "energy";
 export type SafetyMode = "supervised" | "guide" | "autonomous";
 export type EngineState = "idle" | "running" | "waiting_user";
 export type ActionFormat = "skydive_17" | "json";
+export type UpdateChannel = "release" | "main";
+export type UpdateIntervalHours = 0 | 6 | 12 | 24;
+export type UpdateStateKind =
+  | "idle"
+  | "checking"
+  | "up_to_date"
+  | "update_available"
+  | "updating"
+  | "restart_required"
+  | "error";
+
+export interface UpdateStatusSnapshot {
+  state: UpdateStateKind;
+  repo: string;
+  channel: UpdateChannel;
+  auto_update_enabled: boolean;
+  auto_update_interval_hours: UpdateIntervalHours;
+  current_version: string;
+  current_commit: string;
+  current_released_at: string | null;
+  latest_version: string | null;
+  latest_tag: string | null;
+  latest_commit: string | null;
+  latest_released_at: string | null;
+  release_notes: string;
+  release_url: string | null;
+  update_available: boolean;
+  restart_required: boolean;
+  can_auto_apply: boolean;
+  dirty_working_tree: boolean;
+  busy_deferred: boolean;
+  last_checked_at: string | null;
+  next_check_at: string | null;
+  last_updated_at: string | null;
+  message: string;
+  error: string;
+}
 
 export interface AudioCapabilities {
   sherpa_onnx_installed: boolean;
@@ -65,6 +102,9 @@ export interface UiSettings {
   max_fps: number;
   max_steps: number;
   protected_titles: string[];
+  auto_update_enabled?: boolean;
+  auto_update_interval_hours?: UpdateIntervalHours;
+  auto_update_channel?: UpdateChannel;
   revision: number;
   gateway_endpoint_epoch?: number;
 }
@@ -91,6 +131,9 @@ export interface UiSettingsPatch {
   max_fps?: number;
   max_steps?: number;
   protected_titles?: string[];
+  auto_update_enabled?: boolean;
+  auto_update_interval_hours?: UpdateIntervalHours;
+  auto_update_channel?: UpdateChannel;
 }
 
 export interface GatewayProbeResult {
@@ -197,6 +240,9 @@ export interface HudLayout {
 export interface HudMenuState {
   recording: boolean;
   active: boolean;
+  updateState?: UpdateStateKind;
+  currentVersion?: string;
+  latestVersion?: string | null;
 }
 
 export type OverlayActionKind =
@@ -261,6 +307,8 @@ export type OverlayEvent =
 export interface MySkyDesktopBridge {
   getConfig: () => Promise<ShellConfig>;
   copyText?: (text: string) => Promise<boolean>;
+  relaunchApp?: () => Promise<boolean>;
+  openExternalUrl?: (url: string) => Promise<boolean>;
   setHudLayout: (layout: HudLayout) => boolean;
   setHudLayoutAsync?: (layout: HudLayout) => Promise<boolean>;
   setHudIgnoreMouse?: (ignore: boolean) => void;

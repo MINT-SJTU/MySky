@@ -72,7 +72,55 @@ const shell = {
   captureExclusionsSentJson: "",
   captureExclusionsInFlight: false,
   shuttingDown: false,
+  relaunchInFlight: null,
 };
+
+function parseSafeExternalHttpsUrl(rawUrl) {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:") return null;
+    if (!parsed.hostname) return null;
+    if (parsed.username || parsed.password) return null;
+    return parsed.toString();
+  } catch (_err) {
+    return null;
+  }
+}
+
+function formatMenuVersion(raw) {
+  const clean = typeof raw === "string" ? raw.trim() : "";
+  if (!clean) return "";
+  if (/^v/i.test(clean)) return `v${clean.slice(1)}`;
+  return /^\d/.test(clean) ? `v${clean}` : clean;
+}
+
+async function relaunchMySkyApp() {
+  if (shell.relaunchInFlight) return shell.relaunchInFlight;
+  shell.relaunchInFlight = (async () => {
+    try {
+      await postDaemonStop(shell.daemonOrigin, shell.uiToken);
+    } catch (_err) {
+      // Best-effort stop before relaunch
+    }
+    try {
+      if (typeof app.relaunch === "function") {
+        app.relaunch();
+      }
+      shell.shuttingDown = true;
+      if (typeof app.quit === "function") {
+        app.quit();
+      }
+      return true;
+    } catch (_err) {
+      shell.relaunchInFlight = null;
+      return false;
+    }
+  })();
+  return shell.relaunchInFlight;
+}
 
 function clampNumber(val, lo, hi) {
   return Math.max(lo, Math.min(hi, val));
@@ -1316,6 +1364,32 @@ function registerIpcEndpoints() {
     return true;
   });
 
+  ipcMain.handle("app:relaunch", async (event) => {
+    if (!isAnyShellWindow(event)) {
+      throw new Error("Unauthorized IPC sender");
+    }
+    return relaunchMySkyApp();
+  });
+
+  ipcMain.handle("shell:open-external", async (event, rawUrl) => {
+    if (!isAnyShellWindow(event)) {
+      throw new Error("Unauthorized IPC sender");
+    }
+    const safeUrl = parseSafeExternalHttpsUrl(rawUrl);
+    if (!safeUrl) {
+      return false;
+    }
+    if (!electron.shell || typeof electron.shell.openExternal !== "function") {
+      return false;
+    }
+    try {
+      await electron.shell.openExternal(safeUrl);
+      return true;
+    } catch (_err) {
+      return false;
+    }
+  });
+
   ipcMain.on("hud:set-layout", (event, layout) => {
     if (!isAuthorizedIpc(event, shell.hud) || !layout || typeof layout !== "object") {
       event.returnValue = false;
@@ -1399,6 +1473,10 @@ function registerIpcEndpoints() {
     if (!isAuthorizedIpc(event, shell.hud)) return;
     const recordingNow = Boolean(state && state.recording);
     const activeNow = Boolean(state && state.active);
+    const updateState =
+      state && typeof state.updateState === "string" ? state.updateState.trim() : "";
+    const currentVersionLabel = formatMenuVersion(state && state.currentVersion);
+    const latestVersionLabel = formatMenuVersion(state && state.latestVersion);
 
     const items = [];
     if (activeNow) {
@@ -1433,6 +1511,30 @@ function registerIpcEndpoints() {
         label: "偏好设置…",
         click: () => openPreferencesWindow(),
       },
+    );
+    if (updateState === "restart_required") {
+      items.push({
+        label: latestVersionLabel
+          ? `重启生效（已更新至 ${latestVersionLabel}）`
+          : "重启生效（已更新至新版本）",
+        click: () => {
+          void relaunchMySkyApp();
+        },
+      });
+    } else if (updateState === "update_available") {
+      items.push({
+        label: latestVersionLabel
+          ? `发现新版本 ${latestVersionLabel} · 查看更新…`
+          : "发现新版本 · 查看更新…",
+        click: () => openPreferencesWindow(),
+      });
+    } else if (currentVersionLabel) {
+      items.push({
+        label: `版本 ${currentVersionLabel}`,
+        click: () => openPreferencesWindow(),
+      });
+    }
+    items.push(
       { type: "separator" },
       {
         label: "退出 MySky",

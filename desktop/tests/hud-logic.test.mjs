@@ -9,6 +9,13 @@ import { buildMicAudioConstraints } from "../src/shared/audio.ts";
 import {
   buildSparsePatch,
   describeLocalAudioCapabilities,
+  describeUpdateState,
+  formatShortCommit,
+  formatUpdateTimestamp,
+  formatUpdateVersion,
+  isSafeExternalHttpsUrl,
+  normalizeUpdateChannel,
+  normalizeUpdateIntervalHours,
   rebaseDraftOnRemote,
   SAFETY_KEYS,
   shouldApplyRemoteSnapshot,
@@ -6618,4 +6625,621 @@ test("issue #32: selectable denoise modes, sensitivity controls, FireRedASR2 sin
   } finally {
     globalThis.WebSocket = origWsOpen;
   }
+});
+
+test("issue #6: auto-update helpers, draft round-trip, sparse patch, rebase, timestamp & state formatting", () => {
+  const baseSettings = {
+    work_mode: "continuous",
+    voice_channel: "local",
+    voice_denoise_mode: "balanced",
+    voice_sensitivity: "balanced",
+    voice_auto_send: true,
+    act_while_speaking: true,
+    voice_tts: false,
+    safety_mode: "supervised",
+    protect_sensitive_windows: true,
+    protect_system_settings: true,
+    takeover_guard: false,
+    use_ax_tree: false,
+    record_session: false,
+    gateway_url: "ws://127.0.0.1:8000/ws/session",
+    has_auth_token: false,
+    max_fps: 4,
+    max_steps: 20,
+    protected_titles: ["1password"],
+    revision: 8,
+  };
+
+  // 1. Legacy snapshots without auto_update_* default to enabled=true, interval=24, channel="release".
+  const legacyDraft = toDraft(baseSettings);
+  assert.equal(legacyDraft.auto_update_enabled, true);
+  assert.equal(legacyDraft.auto_update_interval_hours, 24);
+  assert.equal(legacyDraft.auto_update_channel, "release");
+
+  // Explicit falsy values (false / 0 / "main") round-trip accurately without falling back to defaults.
+  const explicitSettings = {
+    ...baseSettings,
+    auto_update_enabled: false,
+    auto_update_interval_hours: 0,
+    auto_update_channel: "main",
+  };
+  const explicitDraft = toDraft(explicitSettings);
+  assert.equal(explicitDraft.auto_update_enabled, false);
+  assert.equal(explicitDraft.auto_update_interval_hours, 0);
+  assert.equal(explicitDraft.auto_update_channel, "main");
+
+  assert.equal(normalizeUpdateIntervalHours(0), 0);
+  assert.equal(normalizeUpdateIntervalHours(6), 6);
+  assert.equal(normalizeUpdateIntervalHours(12), 12);
+  assert.equal(normalizeUpdateIntervalHours(24), 24);
+  assert.equal(normalizeUpdateIntervalHours(99), 24);
+  assert.equal(normalizeUpdateIntervalHours(undefined), 24);
+  assert.equal(normalizeUpdateChannel("main"), "main");
+  assert.equal(normalizeUpdateChannel("release"), "release");
+  assert.equal(normalizeUpdateChannel("nightly"), "release");
+
+  // 2. buildSparsePatch emits ONLY dirty auto-update fields.
+  const editedDraft = {
+    ...legacyDraft,
+    auto_update_enabled: false,
+    auto_update_interval_hours: 0,
+    auto_update_channel: "main",
+  };
+  assert.deepEqual(
+    buildSparsePatch(
+      editedDraft,
+      baseSettings,
+      new Set(["auto_update_enabled", "auto_update_interval_hours", "auto_update_channel"]),
+    ),
+    {
+      expected_revision: 8,
+      auto_update_enabled: false,
+      auto_update_interval_hours: 0,
+      auto_update_channel: "main",
+    },
+  );
+  assert.deepEqual(
+    buildSparsePatch(
+      { ...legacyDraft, auto_update_interval_hours: 6 },
+      baseSettings,
+      new Set(["auto_update_interval_hours"]),
+    ),
+    {
+      expected_revision: 8,
+      auto_update_interval_hours: 6,
+    },
+  );
+
+  // 3. rebaseDraftOnRemote preserves non-conflicting local update edits and flags true conflicts.
+  const dirtyUpdateKeys = new Set(["auto_update_interval_hours", "auto_update_channel"]);
+  const localDraft = {
+    ...legacyDraft,
+    auto_update_interval_hours: 12,
+    auto_update_channel: "main",
+  };
+  const unrelatedRemote = {
+    ...baseSettings,
+    auto_update_enabled: true,
+    auto_update_interval_hours: 24,
+    auto_update_channel: "release",
+    voice_tts: true,
+    revision: 9,
+  };
+  const rebasedClean = rebaseDraftOnRemote(localDraft, legacyDraft, dirtyUpdateKeys, unrelatedRemote);
+  assert.equal(rebasedClean.otherConflict, false);
+  assert.equal(rebasedClean.safetyConflict, false);
+  assert.equal(rebasedClean.nextDraft.auto_update_interval_hours, 12);
+  assert.equal(rebasedClean.nextDraft.auto_update_channel, "main");
+  assert.equal(rebasedClean.nextDraft.voice_tts, true);
+
+  const conflictingRemote = {
+    ...baseSettings,
+    auto_update_enabled: true,
+    auto_update_interval_hours: 6,
+    auto_update_channel: "release",
+    revision: 10,
+  };
+  const rebasedConflict = rebaseDraftOnRemote(
+    localDraft,
+    legacyDraft,
+    dirtyUpdateKeys,
+    conflictingRemote,
+  );
+  assert.equal(rebasedConflict.otherConflict, true);
+  assert.equal(rebasedConflict.nextDraft.auto_update_interval_hours, 12);
+  assert.equal(rebasedConflict.nextDirty.has("auto_update_interval_hours"), true);
+
+  // 4. formatUpdateTimestamp formats valid ISO strings in local time and falls back to 未知.
+  const isoSample = "2026-12-23T08:25:00.000Z";
+  const d = new Date(isoSample);
+  const pad2 = (n) => String(n).padStart(2, "0");
+  const expectedLocal = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(
+    d.getHours(),
+  )}:${pad2(d.getMinutes())}`;
+  assert.equal(formatUpdateTimestamp(isoSample), expectedLocal);
+  assert.equal(formatUpdateTimestamp(null), "未知");
+  assert.equal(formatUpdateTimestamp(undefined), "未知");
+  assert.equal(formatUpdateTimestamp(""), "未知");
+  assert.equal(formatUpdateTimestamp("not-a-timestamp"), "未知");
+
+  // 5. Version, commit, and external HTTPS URL helpers.
+  assert.equal(formatUpdateVersion("0.1.108"), "v0.1.108");
+  assert.equal(formatUpdateVersion("v0.1.108"), "v0.1.108");
+  assert.equal(formatUpdateVersion("V0.1.108"), "v0.1.108");
+  assert.equal(formatUpdateVersion(""), "未知版本");
+  assert.equal(formatShortCommit("90e4d891deadbeef"), "90e4d891");
+  assert.equal(formatShortCommit(""), "");
+  assert.equal(
+    isSafeExternalHttpsUrl("https://github.com/MINT-SJTU/MySky/releases/tag/v0.1.108"),
+    true,
+  );
+  assert.equal(isSafeExternalHttpsUrl("http://github.com/MINT-SJTU/MySky"), false);
+  assert.equal(isSafeExternalHttpsUrl("file:///tmp/release.html"), false);
+  assert.equal(isSafeExternalHttpsUrl("javascript:alert(1)"), false);
+  assert.equal(isSafeExternalHttpsUrl("smb://example.com/share"), false);
+  assert.equal(isSafeExternalHttpsUrl("https://user:pass@github.com/MINT-SJTU/MySky"), false);
+
+  // 6. describeUpdateState covers every UpdateStateKind and restart_required precedence.
+  const baseSnapshot = {
+    state: "idle",
+    repo: "MINT-SJTU/MySky",
+    channel: "release",
+    auto_update_enabled: true,
+    auto_update_interval_hours: 24,
+    current_version: "0.1.108",
+    current_commit: "90e4d891",
+    current_released_at: isoSample,
+    latest_version: null,
+    latest_tag: null,
+    latest_commit: null,
+    latest_released_at: null,
+    release_notes: "",
+    release_url: null,
+    update_available: false,
+    restart_required: false,
+    can_auto_apply: true,
+    dirty_working_tree: false,
+    busy_deferred: false,
+    last_checked_at: null,
+    next_check_at: null,
+    last_updated_at: null,
+    message: "",
+    error: "",
+  };
+  assert.equal(describeUpdateState(null).badgeText, "读取中");
+  assert.equal(describeUpdateState({ ...baseSnapshot, state: "idle" }).badgeText, "待检查");
+  assert.equal(describeUpdateState({ ...baseSnapshot, state: "checking" }).badgeText, "检查中");
+  assert.equal(describeUpdateState({ ...baseSnapshot, state: "up_to_date" }).badgeText, "已是最新");
+  assert.equal(
+    describeUpdateState({ ...baseSnapshot, state: "update_available", update_available: true })
+      .badgeText,
+    "发现新版本",
+  );
+  assert.match(
+    describeUpdateState({
+      ...baseSnapshot,
+      state: "update_available",
+      update_available: true,
+      busy_deferred: true,
+    }).summary,
+    /任务正在执行/,
+  );
+  assert.equal(describeUpdateState({ ...baseSnapshot, state: "updating" }).badgeText, "更新中");
+  assert.equal(
+    describeUpdateState({ ...baseSnapshot, state: "restart_required", restart_required: true })
+      .badgeText,
+    "待重启生效",
+  );
+  assert.equal(
+    describeUpdateState({ ...baseSnapshot, state: "up_to_date", restart_required: true }).badgeText,
+    "待重启生效",
+  );
+  const errDesc = describeUpdateState({
+    ...baseSnapshot,
+    state: "error",
+    error: "网络连接超时",
+  });
+  assert.equal(errDesc.badgeText, "更新异常");
+  assert.equal(errDesc.badgeTone, "error");
+  assert.equal(errDesc.summary, "网络连接超时");
+});
+
+test("issue #6: Electron main.cjs enforces app:relaunch, shell:open-external security, and HUD update menu", async () => {
+  const source = fs.readFileSync(new URL("../electron/main.cjs", import.meta.url), "utf8");
+
+  async function bootMainHarness() {
+    const trace = [];
+    const handlers = {};
+    const windows = [];
+    let lastMenuItems = [];
+    let boot;
+
+    const electron = {
+      app: {
+        setPath() {},
+        focus() {},
+        hide() {},
+        relaunch() {
+          trace.push(["app.relaunch"]);
+        },
+        whenReady() {
+          return {
+            then(fn) {
+              return {
+                catch(err) {
+                  boot = fn().catch(err);
+                },
+              };
+            },
+          };
+        },
+        on() {},
+        quit() {
+          trace.push(["app.quit"]);
+        },
+      },
+      shell: {
+        async openExternal(targetUrl) {
+          trace.push(["shell.openExternal", targetUrl]);
+        },
+      },
+      screen: {
+        getPrimaryDisplay: () => ({ workArea: { width: 1280, height: 720, x: 0, y: 0 } }),
+      },
+      dialog: { showErrorBox() {} },
+      globalShortcut: { register: () => true },
+      Menu: {
+        buildFromTemplate(items) {
+          lastMenuItems = items;
+          trace.push(["menu.build", items.map((it) => it.label || it.type)]);
+          return { popup() {} };
+        },
+      },
+      ipcMain: {
+        handle(k, fn) {
+          handlers[k] = fn;
+        },
+        on(k, fn) {
+          handlers[k] = fn;
+        },
+      },
+      BrowserWindow: class {
+        constructor() {
+          windows.push(this);
+          this.webContents = {
+            mainFrame: {},
+            send(ch, payload) {
+              trace.push(["wc.send", ch, payload]);
+            },
+            focus() {},
+            setWindowOpenHandler() {},
+            on() {},
+          };
+        }
+        isDestroyed() {
+          return false;
+        }
+        isMinimized() {
+          return false;
+        }
+        restore() {}
+        show() {
+          trace.push(["win.show", this.webContents.mainFrame.url]);
+        }
+        showInactive() {}
+        focus() {}
+        setAlwaysOnTop() {}
+        setVisibleOnAllWorkspaces() {}
+        setContentProtection() {}
+        loadURL(u) {
+          this.webContents.mainFrame.url = u;
+          trace.push(["win.loadURL", u]);
+        }
+        once() {}
+        on() {}
+      },
+    };
+
+    const modules = {
+      electron,
+      "node:path": path,
+      "node:crypto": { randomBytes: () => Buffer.from("0123456789abcdef0123456789abcdef") },
+      "node:child_process": { spawn: () => ({ once() {}, kill() {} }) },
+      "node:net": {
+        createServer: () => ({
+          unref() {},
+          on() {},
+          listen(_p, _h, cb) {
+            cb();
+          },
+          address: () => ({ port: 8000 }),
+          close: (cb) => cb?.(),
+        }),
+      },
+      "node:fs": { mkdirSync() {}, existsSync: () => false },
+      "node:http": {
+        request(opts, cb) {
+          trace.push(["http.request", opts.method, opts.path, opts.headers?.["x-mysky-ui-token"]]);
+          return {
+            on() {},
+            end() {
+              if (typeof cb === "function") {
+                cb({ statusCode: 200, resume() {} });
+              }
+            },
+          };
+        },
+        get(_u, _o, cb) {
+          const obj = { ok: true, service: "mysky-ui", runtime: "virtual" };
+          cb({
+            statusCode: 200,
+            on(k, fn) {
+              if (k === "data") fn(Buffer.from(JSON.stringify(obj)));
+              if (k === "end") fn();
+            },
+          });
+          return { on() {} };
+        },
+      },
+    };
+
+    vm.runInNewContext(source, {
+      require: (k) => modules[k],
+      process: {
+        env: {
+          MYSKY_VIRTUAL: "1",
+          MYSKY_UI_HTTP: "http://127.0.0.1:8000",
+          MYSKY_UI_TOKEN: "tok-update",
+          MYSKY_ELECTRON_DATA: "/tmp/mysky-update-test",
+        },
+        platform: "darwin",
+      },
+      console: { log() {}, error() {} },
+      __dirname: "/fixture/desktop/electron",
+      URL,
+      Buffer,
+      setTimeout,
+    });
+    await boot;
+    const hudWin = windows[0];
+    const hudEv = { sender: hudWin.webContents, senderFrame: hudWin.webContents.mainFrame };
+    return {
+      trace,
+      handlers,
+      windows,
+      hudWin,
+      hudEv,
+      getLastMenuItems: () => lastMenuItems,
+    };
+  }
+
+  // 1. shell:open-external rejects unauthorized senders and unsafe URLs, allows clean HTTPS URLs
+  //    from both HUD and Settings windows.
+  {
+    const { trace, handlers, windows, hudEv, getLastMenuItems } = await bootMainHarness();
+    const rogueEv = {
+      sender: {},
+      senderFrame: { url: "https://untrusted.example/index.html" },
+    };
+    await assert.rejects(
+      () => handlers["shell:open-external"](rogueEv, "https://github.com/MINT-SJTU/MySky"),
+      /Unauthorized IPC sender/,
+    );
+    await assert.rejects(() => handlers["app:relaunch"](rogueEv), /Unauthorized IPC sender/);
+
+    trace.length = 0;
+    for (const badUrl of [
+      "file:///tmp/secret.txt",
+      "http://github.com/MINT-SJTU/MySky",
+      "javascript:alert(1)",
+      "smb://example.com/share",
+      "https://user:pass@github.com/MINT-SJTU/MySky",
+      "https://token@github.com/MINT-SJTU/MySky",
+      "https://github.com/MINT-SJTU/MySky\n--flag",
+      "",
+      "not-a-url",
+    ]) {
+      const ok = await handlers["shell:open-external"](hudEv, badUrl);
+      assert.equal(ok, false, `expected rejected external URL: ${badUrl}`);
+    }
+    assert.equal(
+      trace.some((entry) => entry[0] === "shell.openExternal"),
+      false,
+      "unsafe URLs must never reach electron.shell.openExternal",
+    );
+
+    // Open Settings window and verify Settings renderer can open release notes HTTPS URLs.
+    handlers["hud:show-menu"](hudEv, { recording: false, active: false });
+    getLastMenuItems().find((it) => it.label === "偏好设置…").click();
+    const settingsWin = windows[1];
+    const settingsEv = {
+      sender: settingsWin.webContents,
+      senderFrame: settingsWin.webContents.mainFrame,
+    };
+    trace.length = 0;
+    const allowedUrl = "https://github.com/MINT-SJTU/MySky/releases/tag/v0.1.108";
+    const allowedOk = await handlers["shell:open-external"](settingsEv, allowedUrl);
+    assert.equal(allowedOk, true);
+    assert.deepEqual(trace, [["shell.openExternal", allowedUrl]]);
+  }
+
+  // 2. app:relaunch from Settings stops daemon best-effort, calls app.relaunch(), then app.quit(),
+  //    and deduplicates rapid clicks.
+  {
+    const { trace, handlers, windows, hudEv, getLastMenuItems } = await bootMainHarness();
+    handlers["hud:show-menu"](hudEv, { recording: false, active: false });
+    getLastMenuItems().find((it) => it.label === "偏好设置…").click();
+    const settingsWin = windows[1];
+    const settingsEv = {
+      sender: settingsWin.webContents,
+      senderFrame: settingsWin.webContents.mainFrame,
+    };
+    trace.length = 0;
+    const ok = await handlers["app:relaunch"](settingsEv);
+    assert.equal(ok, true);
+    assert.deepEqual(trace, [
+      ["http.request", "POST", "/api/stop", "tok-update"],
+      ["app.relaunch"],
+      ["app.quit"],
+    ]);
+    // Duplicate invocation while relaunch is in flight must not double-spawn Electron.
+    const ok2 = await handlers["app:relaunch"](settingsEv);
+    assert.equal(ok2, true);
+    assert.equal(trace.filter((entry) => entry[0] === "app.relaunch").length, 1);
+  }
+
+  // 3. hud:show-menu renders version / update_available / restart_required items and wires actions.
+  {
+    const { trace, handlers, hudEv, getLastMenuItems } = await bootMainHarness();
+
+    // 3a. Regular version item opens Preferences.
+    trace.length = 0;
+    handlers["hud:show-menu"](hudEv, {
+      recording: false,
+      active: false,
+      updateState: "up_to_date",
+      currentVersion: "0.1.108",
+    });
+    assert.deepEqual(
+      Array.from(getLastMenuItems(), (it) => it.label || it.type),
+      [
+        "✓ 置顶悬浮",
+        "✓ 屏幕跟随动效与字幕",
+        "开始录制本次会话",
+        "separator",
+        "模型返回日志…",
+        "偏好设置…",
+        "版本 v0.1.108",
+        "separator",
+        "退出 MySky",
+      ],
+    );
+    trace.length = 0;
+    getLastMenuItems().find((it) => it.label === "版本 v0.1.108").click();
+    assert.equal(
+      trace.some((e) => e[0] === "win.loadURL" && e[1] === "http://127.0.0.1:8000/settings.html"),
+      true,
+    );
+
+    // 3b. update_available item shows latest version and opens Preferences.
+    trace.length = 0;
+    handlers["hud:show-menu"](hudEv, {
+      recording: false,
+      active: false,
+      updateState: "update_available",
+      currentVersion: "0.1.108",
+      latestVersion: "0.1.109",
+    });
+    assert.deepEqual(
+      Array.from(getLastMenuItems(), (it) => it.label || it.type),
+      [
+        "✓ 置顶悬浮",
+        "✓ 屏幕跟随动效与字幕",
+        "开始录制本次会话",
+        "separator",
+        "模型返回日志…",
+        "偏好设置…",
+        "发现新版本 v0.1.109 · 查看更新…",
+        "separator",
+        "退出 MySky",
+      ],
+    );
+    trace.length = 0;
+    getLastMenuItems().find((it) => it.label === "发现新版本 v0.1.109 · 查看更新…").click();
+    assert.equal(
+      trace.some((e) => e[0] === "win.show" && e[1] === "http://127.0.0.1:8000/settings.html"),
+      true,
+    );
+
+    // 3c. restart_required item shows fallback label when latestVersion omitted, and triggers relaunch.
+    trace.length = 0;
+    handlers["hud:show-menu"](hudEv, {
+      recording: false,
+      active: false,
+      updateState: "restart_required",
+      currentVersion: "0.1.108",
+      latestVersion: null,
+    });
+    assert.ok(
+      getLastMenuItems().some((it) => it.label === "重启生效（已更新至新版本）"),
+      "expected fallback restart label when latestVersion is null",
+    );
+
+    trace.length = 0;
+    handlers["hud:show-menu"](hudEv, {
+      recording: false,
+      active: false,
+      updateState: "restart_required",
+      currentVersion: "0.1.108",
+      latestVersion: "0.1.109",
+    });
+    assert.deepEqual(
+      Array.from(getLastMenuItems(), (it) => it.label || it.type),
+      [
+        "✓ 置顶悬浮",
+        "✓ 屏幕跟随动效与字幕",
+        "开始录制本次会话",
+        "separator",
+        "模型返回日志…",
+        "偏好设置…",
+        "重启生效（已更新至 v0.1.109）",
+        "separator",
+        "退出 MySky",
+      ],
+    );
+    trace.length = 0;
+    getLastMenuItems().find((it) => it.label === "重启生效（已更新至 v0.1.109）").click();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(trace, [
+      ["http.request", "POST", "/api/stop", "tok-update"],
+      ["app.relaunch"],
+      ["app.quit"],
+    ]);
+  }
+});
+
+test("issue #6: preload.cjs, SettingsApp.tsx, and HudApp.tsx auto-update wiring checks", () => {
+  const preloadSrc = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../electron/preload.cjs"),
+    "utf8",
+  );
+  assert.ok(preloadSrc.includes('relaunchApp: () => ipcRenderer.invoke("app:relaunch")'));
+  assert.ok(
+    preloadSrc.includes(
+      'openExternalUrl: (url) => ipcRenderer.invoke("shell:open-external", String(url ?? ""))',
+    ),
+  );
+
+  const settingsTsx = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../src/settings/SettingsApp.tsx"),
+    "utf8",
+  );
+  const safetyPos = settingsTsx.indexOf("<h2>安全与保护</h2>");
+  const updatePos = settingsTsx.indexOf("<h2>版本与自动更新</h2>");
+  const devPos = settingsTsx.indexOf("<span>开发者与连接配置</span>");
+  assert.ok(safetyPos > 0 && updatePos > safetyPos && devPos > updatePos);
+  assert.ok(settingsTsx.includes('title="自动检查并更新"'));
+  assert.ok(settingsTsx.includes('aria-label="检查与更新周期"'));
+  assert.ok(settingsTsx.includes('aria-label="更新通道"'));
+  assert.ok(settingsTsx.includes("/api/update/status"));
+  assert.ok(settingsTsx.includes("/api/update/check"));
+  assert.ok(settingsTsx.includes("/api/update/apply"));
+  assert.ok(settingsTsx.includes("res.status === 409"));
+  assert.ok(settingsTsx.includes("updateCtrlRef"));
+  assert.ok(settingsTsx.includes("检查更新"));
+  assert.ok(settingsTsx.includes("立即更新"));
+  assert.ok(settingsTsx.includes("立即重启生效"));
+  assert.ok(settingsTsx.includes("查看更新日志"));
+  assert.ok(settingsTsx.includes("window.myskyDesktop?.relaunchApp"));
+  assert.ok(settingsTsx.includes("window.myskyDesktop?.openExternalUrl"));
+  assert.ok(!settingsTsx.includes("Promise.all(["));
+
+  const hudTsx = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../src/hud/HudApp.tsx"),
+    "utf8",
+  );
+  assert.ok(hudTsx.includes("/api/update/status"));
+  assert.ok(hudTsx.includes("updateState:"));
+  assert.ok(hudTsx.includes("currentVersion:"));
+  assert.ok(hudTsx.includes("latestVersion:"));
 });

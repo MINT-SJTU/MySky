@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { cancelSpeech, speakText } from "../shared/audio";
-import { MySkyHudClient, resolveBrowserDaemonConfig } from "../shared/client";
+import { buildUiAuthHeaders, MySkyHudClient, resolveBrowserDaemonConfig } from "../shared/client";
 import {
   BARGE_IN_DRAFT_HINT,
   BARGE_IN_VOICE_HINT,
@@ -14,6 +14,7 @@ import type {
   OverlayCaptionPayload,
   TraceEvent,
   UiSettings,
+  UpdateStatusSnapshot,
 } from "../shared/types";
 import {
   deriveOverlayCaption,
@@ -80,6 +81,9 @@ export function HudApp() {
 
   const statusRef = useRef(status);
   const settingsRef = useRef(settings);
+  const updateStatusRef = useRef<UpdateStatusSnapshot | null>(null);
+  const daemonConnRef = useRef<{ http: string; uiToken: string } | null>(null);
+  const updateFetchCtrlRef = useRef<AbortController | null>(null);
   const confirmReqRef = useRef(confirmReq);
   const expandedRef = useRef(expanded);
   const hasCollapsedActiveRef = useRef(false);
@@ -826,6 +830,49 @@ export function HudApp() {
   useEffect(() => {
     let mounted = true;
     let client: MySkyHudClient | null = null;
+    let updatePollTimer: number | null = null;
+    let lastUpdateFetchAt = 0;
+
+    const refreshUpdateStatus = (force = false) => {
+      const conn = daemonConnRef.current;
+      if (!mounted || !conn?.http || typeof fetch !== "function") return;
+      const now = Date.now();
+      if (!force && now - lastUpdateFetchAt < 2000) return;
+      lastUpdateFetchAt = now;
+      updateFetchCtrlRef.current?.abort();
+      const ctrl = new AbortController();
+      updateFetchCtrlRef.current = ctrl;
+      const timeoutId = window.setTimeout(() => ctrl.abort(), 4500);
+      void fetch(`${conn.http}/api/update/status`, {
+        cache: "no-store",
+        signal: ctrl.signal,
+        headers: buildUiAuthHeaders(conn.uiToken),
+      })
+        .then(async (res) => {
+          if (!res.ok || !mounted || ctrl.signal.aborted || updateFetchCtrlRef.current !== ctrl) {
+            return;
+          }
+          const data = (await res.json()) as UpdateStatusSnapshot;
+          if (
+            mounted &&
+            !ctrl.signal.aborted &&
+            updateFetchCtrlRef.current === ctrl &&
+            data &&
+            typeof data.state === "string"
+          ) {
+            updateStatusRef.current = data;
+          }
+        })
+        .catch(() => {
+          // Ignore non-fatal update status errors so HUD stays unaffected.
+        })
+        .finally(() => {
+          window.clearTimeout(timeoutId);
+          if (updateFetchCtrlRef.current === ctrl) {
+            updateFetchCtrlRef.current = null;
+          }
+        });
+    };
 
     const clearConfirmUi = () => {
       clearPendingConfirmTimer();
@@ -844,6 +891,7 @@ export function HudApp() {
       const daemonHttp = (shellCfg?.daemonHttp || fallback.daemonHttp).replace(/\/+$/, "");
       const daemonWs = shellCfg?.daemonWs || fallback.daemonWs;
       const uiToken = shellCfg?.uiToken || fallback.uiToken;
+      daemonConnRef.current = { http: daemonHttp, uiToken };
 
       client = new MySkyHudClient(
         daemonHttp,
@@ -851,7 +899,9 @@ export function HudApp() {
         {
           onConnectionChange: (ok) => {
             setConnected(ok);
-            if (!ok) {
+            if (ok) {
+              refreshUpdateStatus();
+            } else {
               lastStatusVersionRef.current = null;
               clearPendingStart();
               clearConfirmUi();
@@ -868,6 +918,7 @@ export function HudApp() {
             settingsRef.current = cfgSettings;
             setSettings(cfgSettings);
             if (!st.confirmation) clearConfirmUi();
+            refreshUpdateStatus();
           },
           onStatus: (st) => {
             if (st.confirmation && resolvedConfirmIdsRef.current.has(st.confirmation.request_id)) {
@@ -883,6 +934,7 @@ export function HudApp() {
             if (prev) {
               handleVoiceSettingsChangeRef.current(prev, next);
             }
+            refreshUpdateStatus(true);
             if (
               pendingRecChangeRef.current !== null &&
               next.record_session === pendingRecChangeRef.current
@@ -972,6 +1024,12 @@ export function HudApp() {
       );
       clientRef.current = client;
       client.connect();
+      refreshUpdateStatus(true);
+      if (typeof window.setInterval === "function") {
+        updatePollTimer = window.setInterval(() => {
+          refreshUpdateStatus(true);
+        }, 60_000);
+      }
     }
 
     void init();
@@ -998,6 +1056,13 @@ export function HudApp() {
 
     return () => {
       mounted = false;
+      if (updatePollTimer !== null) {
+        window.clearInterval(updatePollTimer);
+        updatePollTimer = null;
+      }
+      updateFetchCtrlRef.current?.abort();
+      updateFetchCtrlRef.current = null;
+      daemonConnRef.current = null;
       offRec?.();
       offStop?.();
       offToggleVoice?.();
@@ -1075,9 +1140,17 @@ export function HudApp() {
     // Native menu dismissal can restore click-through in main.cjs while pointer is outside;
     // force the next pointer event to re-sync authoritative state.
     hudIgnoreMouseRef.current = null;
+    const upd = updateStatusRef.current;
     window.myskyDesktop?.showHudMenu({
       recording: Boolean(settings?.record_session),
       active: canStopTask,
+      ...(upd
+        ? {
+            updateState: upd.restart_required ? "restart_required" : upd.state,
+            currentVersion: upd.current_version,
+            latestVersion: upd.latest_version ?? upd.latest_tag,
+          }
+        : {}),
     });
   };
 

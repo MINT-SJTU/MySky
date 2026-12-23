@@ -3,6 +3,9 @@ import type {
   SafetyMode,
   UiSettings,
   UiSettingsPatch,
+  UpdateChannel,
+  UpdateIntervalHours,
+  UpdateStatusSnapshot,
   VoiceChannel,
   VoiceDenoiseMode,
   VoiceSensitivity,
@@ -29,6 +32,9 @@ export interface SettingsDraft {
   max_fps: string;
   max_steps: string;
   protected_titles: string;
+  auto_update_enabled: boolean;
+  auto_update_interval_hours: UpdateIntervalHours;
+  auto_update_channel: UpdateChannel;
 }
 
 export type DraftKey = keyof SettingsDraft;
@@ -64,6 +70,18 @@ export function normalizeGatewayOrigin(rawUrl: string): string {
   }
 }
 
+export function normalizeUpdateIntervalHours(raw: unknown): UpdateIntervalHours {
+  const num = typeof raw === "number" ? raw : Number(raw);
+  if (num === 0 || num === 6 || num === 12 || num === 24) {
+    return num;
+  }
+  return 24;
+}
+
+export function normalizeUpdateChannel(raw: unknown): UpdateChannel {
+  return raw === "main" ? "main" : "release";
+}
+
 export function toDraft(s: UiSettings): SettingsDraft {
   return {
     work_mode: s.work_mode,
@@ -85,6 +103,9 @@ export function toDraft(s: UiSettings): SettingsDraft {
     max_fps: String(s.max_fps),
     max_steps: String(s.max_steps),
     protected_titles: s.protected_titles.join(", "),
+    auto_update_enabled: s.auto_update_enabled !== false,
+    auto_update_interval_hours: normalizeUpdateIntervalHours(s.auto_update_interval_hours),
+    auto_update_channel: normalizeUpdateChannel(s.auto_update_channel),
   };
 }
 
@@ -208,6 +229,17 @@ export function buildSparsePatch(
       .map((t) => t.trim().toLowerCase())
       .filter(Boolean);
   }
+  if (dirtyKeys.has("auto_update_enabled")) {
+    patch.auto_update_enabled = draft.auto_update_enabled;
+  }
+  if (dirtyKeys.has("auto_update_interval_hours")) {
+    patch.auto_update_interval_hours = normalizeUpdateIntervalHours(
+      draft.auto_update_interval_hours,
+    );
+  }
+  if (dirtyKeys.has("auto_update_channel")) {
+    patch.auto_update_channel = normalizeUpdateChannel(draft.auto_update_channel);
+  }
   return patch;
 }
 
@@ -264,4 +296,118 @@ export function describeLocalAudioCapabilities(
     ? caps.local_asr_hint || "运行 mysky setup-voice 可一键下载 FireRedASR2-CTC + VAD + GTCRN 本地模型包"
     : "";
   return { vadLabel, vadReady, denoiserWarning, asrHint };
+}
+
+export function formatUpdateTimestamp(raw: string | null | undefined): string {
+  const clean = typeof raw === "string" ? raw.trim() : "";
+  if (!clean) return "未知";
+  const date = new Date(clean);
+  if (Number.isNaN(date.getTime())) return "未知";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(
+    date.getHours(),
+  )}:${pad(date.getMinutes())}`;
+}
+
+export function formatUpdateVersion(raw: string | null | undefined): string {
+  const clean = typeof raw === "string" ? raw.trim() : "";
+  if (!clean) return "未知版本";
+  if (/^v/i.test(clean)) return `v${clean.slice(1)}`;
+  return /^\d/.test(clean) ? `v${clean}` : clean;
+}
+
+export function formatShortCommit(raw: string | null | undefined): string {
+  const clean = typeof raw === "string" ? raw.trim() : "";
+  if (!clean) return "";
+  return clean.slice(0, 8);
+}
+
+export function isSafeExternalHttpsUrl(raw: string | null | undefined): boolean {
+  const clean = typeof raw === "string" ? raw.trim() : "";
+  if (!clean || /[\u0000-\u001f\u007f]/.test(clean)) return false;
+  try {
+    const parsed = new URL(clean);
+    return (
+      parsed.protocol === "https:" &&
+      Boolean(parsed.hostname) &&
+      !parsed.username &&
+      !parsed.password
+    );
+  } catch {
+    return false;
+  }
+}
+
+export type UpdateBadgeTone = "ok" | "info" | "warn" | "error";
+
+export function describeUpdateState(status: UpdateStatusSnapshot | null | undefined): {
+  badgeText: string;
+  badgeTone: UpdateBadgeTone;
+  summary: string;
+} {
+  if (!status) {
+    return {
+      badgeText: "读取中",
+      badgeTone: "info",
+      summary: "正在读取本地版本与更新状态",
+    };
+  }
+  if (status.state === "updating") {
+    return {
+      badgeText: "更新中",
+      badgeTone: "info",
+      summary: status.message || "正在同步并安装新版本，请稍候",
+    };
+  }
+  if (status.state === "checking") {
+    return {
+      badgeText: "检查中",
+      badgeTone: "info",
+      summary: status.message || "正在检查远程最新版本",
+    };
+  }
+  if (status.state === "restart_required") {
+    return {
+      badgeText: "待重启生效",
+      badgeTone: "ok",
+      summary: status.message || "新版本已安装完成，重启 MySky 后生效",
+    };
+  }
+  if (status.state === "error") {
+    return {
+      badgeText: "更新异常",
+      badgeTone: "error",
+      summary: status.error || status.message || "检查或更新失败，请稍后重试",
+    };
+  }
+  if (status.restart_required) {
+    return {
+      badgeText: "待重启生效",
+      badgeTone: "ok",
+      summary: status.message || "新版本已安装完成，重启 MySky 后生效",
+    };
+  }
+  if (status.state === "update_available" || status.update_available) {
+    return {
+      badgeText: "发现新版本",
+      badgeTone: "info",
+      summary:
+        status.message ||
+        (status.busy_deferred
+          ? "发现新版本，当前有任务正在执行，将在空闲后自动更新"
+          : "发现新版本，可点击立即更新"),
+    };
+  }
+  if (status.state === "up_to_date") {
+    return {
+      badgeText: "已是最新",
+      badgeTone: "ok",
+      summary: status.message || "当前已是最新版本",
+    };
+  }
+  return {
+    badgeText: "待检查",
+    badgeTone: "info",
+    summary: status.message || "尚未检查更新",
+  };
 }
