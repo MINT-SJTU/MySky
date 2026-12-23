@@ -28,6 +28,10 @@ from ..audio import (
     AudioGatePipeline,
     AudioStreamSession,
     HttpASRBackend,
+    build_audio_gate_pipeline,
+    coerce_denoise_mode,
+    coerce_voice_sensitivity,
+    extract_utterance_enhancer,
     is_asr_hallucination,
     is_stop_phrase,
     should_suppress_transcript,
@@ -2006,7 +2010,11 @@ async def _run_ws_audio(ws: WebSocket, state: GatewayAppState) -> None:
         return
 
     await ws.accept()
-    gate = AudioGatePipeline(settings=cfg.audio)
+    gate, gate_meta = build_audio_gate_pipeline(
+        cfg.audio,
+        defer_utterance_enhance=True,
+        pipeline_cls=AudioGatePipeline,
+    )
     send_lock = asyncio.Lock()
 
     async def _send_locked(payload: dict[str, Any]) -> None:
@@ -2018,6 +2026,7 @@ async def _run_ws_audio(ws: WebSocket, state: GatewayAppState) -> None:
         asr=state.asr,
         sample_rate=cfg.audio.sample_rate,
         prompt_hints=cfg.audio.asr_suppress_prompts,
+        utterance_enhancer=extract_utterance_enhancer(gate),
     )
     try:
         while True:
@@ -2025,7 +2034,33 @@ async def _run_ws_audio(ws: WebSocket, state: GatewayAppState) -> None:
             if pkt.get("type") == "websocket.disconnect":
                 break
             if pkt.get("text") is not None:
-                await _handle_audio_control(gate, runner, _parse_json_safe(pkt["text"]))
+                ctrl = _parse_json_safe(pkt["text"])
+                if ctrl.get("type") == "config":
+                    next_mode = coerce_denoise_mode(
+                        ctrl.get("denoise_mode"), gate_meta.requested_denoise_mode
+                    )
+                    next_sens = coerce_voice_sensitivity(
+                        ctrl.get("voice_sensitivity"), gate_meta.voice_sensitivity
+                    )
+                    if (
+                        next_mode != gate_meta.requested_denoise_mode
+                        or next_sens != gate_meta.voice_sensitivity
+                    ):
+                        gate, gate_meta = build_audio_gate_pipeline(
+                            cfg.audio,
+                            denoise_mode=next_mode,
+                            sensitivity=next_sens,
+                            active=gate.active,
+                            tts_active=gate.tts_active,
+                            partial_interval_ms=gate.partial_interval_ms,
+                            initial_utterance_id=gate.utterance_id,
+                            defer_utterance_enhance=True,
+                            pipeline_cls=AudioGatePipeline,
+                        )
+                        runner.on_reset()
+                        runner.set_utterance_enhancer(extract_utterance_enhancer(gate))
+                else:
+                    await _handle_audio_control(gate, runner, ctrl)
             elif pkt.get("bytes") is not None:
                 for ev in gate.push_pcm16(pkt["bytes"]):
                     await runner.emit(ev, active=gate.active)

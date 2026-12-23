@@ -5,13 +5,25 @@ import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 
+import { buildMicAudioConstraints } from "../src/shared/audio.ts";
+import {
+  buildSparsePatch,
+  describeLocalAudioCapabilities,
+  rebaseDraftOnRemote,
+  SAFETY_KEYS,
+  shouldApplyRemoteSnapshot,
+  toDraft,
+} from "../src/settings/settingsHelpers.ts";
 import {
   BARGE_IN_DRAFT_HINT,
   BARGE_IN_VOICE_HINT,
   humanizeNoticeText,
   humanizeProbeError,
+  isAmbiguousStopDraft,
   isEmergencyStopUtterance,
   isIdleVoiceNoise,
+  isPureVoiceFiller,
+  isShortActiveVoiceDraft,
   STEER_APPLIED_TOAST,
   STEER_SENT_TOAST,
 } from "../src/shared/copy.ts";
@@ -70,13 +82,6 @@ import {
   normToViewportPoint,
   overlayCaptionsEqual,
 } from "../src/overlay/overlayHelpers.ts";
-import {
-  buildSparsePatch,
-  rebaseDraftOnRemote,
-  SAFETY_KEYS,
-  shouldApplyRemoteSnapshot,
-  toDraft,
-} from "../src/settings/settingsHelpers.ts";
 
 test("isEmergencyStopUtterance distinguishes standalone stops from normal commands", () => {
   assert.equal(isEmergencyStopUtterance("停下"), true);
@@ -6028,4 +6033,589 @@ test("two-tier sensitive-window protection settings draft, sparse patch, conflic
   assert.ok(settingsTsx.includes("检测到本地配置可能已重置"));
   assert.ok(settingsTsx.includes("reqGen !== fetchGenRef.current"));
   assert.ok(settingsTsx.includes("fetchGenRef.current += 1"));
+});
+
+test("issue #32: selectable denoise modes, sensitivity controls, FireRedASR2 single local model, and mic noiseSuppression wiring", () => {
+  // 1. Browser getUserMedia constraints respect denoiseMode ("off" disables WebRTC noiseSuppression).
+  assert.deepEqual(buildMicAudioConstraints("off"), {
+    channelCount: 1,
+    echoCancellation: true,
+    noiseSuppression: false,
+    autoGainControl: true,
+  });
+  assert.deepEqual(buildMicAudioConstraints("balanced"), {
+    channelCount: 1,
+    echoCancellation: true,
+    noiseSuppression: true,
+    autoGainControl: true,
+  });
+  assert.deepEqual(buildMicAudioConstraints("neural"), {
+    channelCount: 1,
+    echoCancellation: true,
+    noiseSuppression: true,
+    autoGainControl: true,
+  });
+
+  // 2. Settings draft, sparse patch, and remote rebase support voice_denoise_mode & voice_sensitivity.
+  const baseSettings = {
+    work_mode: "continuous",
+    voice_channel: "local",
+    voice_denoise_mode: "balanced",
+    voice_sensitivity: "balanced",
+    voice_auto_send: true,
+    voice_tts: false,
+    safety_mode: "supervised",
+    takeover_guard: false,
+    use_ax_tree: false,
+    record_session: false,
+    gateway_url: "ws://127.0.0.1:8000/ws/session",
+    has_auth_token: false,
+    max_fps: 4,
+    max_steps: 20,
+    protected_titles: ["1password"],
+    revision: 3,
+  };
+  const draft0 = toDraft(baseSettings);
+  assert.equal(draft0.voice_denoise_mode, "balanced");
+  assert.equal(draft0.voice_sensitivity, "balanced");
+
+  const draftEdited = {
+    ...draft0,
+    voice_denoise_mode: "neural",
+    voice_sensitivity: "high",
+  };
+  const dirty = new Set(["voice_denoise_mode", "voice_sensitivity"]);
+  assert.deepEqual(buildSparsePatch(draftEdited, baseSettings, dirty), {
+    expected_revision: 3,
+    voice_denoise_mode: "neural",
+    voice_sensitivity: "high",
+  });
+
+  // Remote update to unrelated field preserves local denoise/sensitivity edits on rebase.
+  const remoteUpdated = { ...baseSettings, voice_tts: true, revision: 4 };
+  const rebased = rebaseDraftOnRemote(draftEdited, draft0, dirty, remoteUpdated);
+  assert.equal(rebased.nextDraft.voice_denoise_mode, "neural");
+  assert.equal(rebased.nextDraft.voice_sensitivity, "high");
+  assert.equal(rebased.nextDraft.voice_tts, true);
+  assert.equal(rebased.otherConflict, false);
+
+  // 3. Capability status descriptions surface neural VAD vs fallback & GTCRN fallback warning.
+  const fallbackStatus = describeLocalAudioCapabilities(
+    {
+      sherpa_onnx_installed: true,
+      local_asr_ready: false,
+      silero_vad_ready: false,
+      neural_vad_ready: false,
+      gtcrn_denoiser_ready: false,
+      vad_backend: "energy",
+    },
+    "neural",
+  );
+  assert.equal(fallbackStatus.vadReady, false);
+  assert.match(fallbackStatus.denoiserWarning, /mysky setup-voice/);
+  assert.match(fallbackStatus.asrHint, /mysky setup-voice/);
+
+  const readyStatus = describeLocalAudioCapabilities(
+    {
+      sherpa_onnx_installed: true,
+      local_asr_ready: true,
+      silero_vad_ready: true,
+      neural_vad_ready: true,
+      gtcrn_denoiser_ready: true,
+      vad_backend: "silero",
+    },
+    "neural",
+  );
+  assert.equal(readyStatus.vadReady, true);
+  assert.equal(readyStatus.vadLabel, "Silero 神经 VAD");
+  assert.equal(readyStatus.denoiserWarning, "");
+  assert.equal(readyStatus.asrHint, "");
+
+  // 4. Changing denoise mode / sensitivity on a live mic triggers graceful reconnect.
+  assert.equal(
+    decideVoiceSettingsChangeAction({
+      prevChannel: "local",
+      nextChannel: "local",
+      gatewayChanged: false,
+      audioConfigChanged: true,
+      micOn: true,
+      micStarting: false,
+      drainingReopen: false,
+    }),
+    "reconnect_graceful",
+  );
+  assert.equal(
+    decideVoiceSettingsChangeAction({
+      prevChannel: "local",
+      nextChannel: "local",
+      gatewayChanged: false,
+      audioConfigChanged: true,
+      micOn: false,
+      micStarting: true,
+      drainingReopen: false,
+    }),
+    "reconnect_immediate",
+  );
+  assert.equal(
+    decideVoiceSettingsChangeAction({
+      prevChannel: "local",
+      nextChannel: "local",
+      gatewayChanged: false,
+      audioConfigChanged: true,
+      micOn: false,
+      micStarting: false,
+      drainingReopen: false,
+    }),
+    "none",
+  );
+
+  // 4b. [P1-3] Simultaneous gateway_url + audioConfigChanged on gateway MUST tear down
+  //     (never auto-reconnect and stream audio to an unconfirmed new remote gateway).
+  assert.equal(
+    decideVoiceSettingsChangeAction({
+      prevChannel: "gateway",
+      nextChannel: "gateway",
+      gatewayChanged: true,
+      audioConfigChanged: true,
+      micOn: true,
+      micStarting: false,
+      drainingReopen: false,
+    }),
+    "teardown_graceful",
+  );
+  assert.equal(
+    decideVoiceSettingsChangeAction({
+      prevChannel: "gateway",
+      nextChannel: "gateway",
+      gatewayChanged: true,
+      audioConfigChanged: true,
+      micOn: false,
+      micStarting: true,
+      drainingReopen: false,
+    }),
+    "teardown_immediate",
+  );
+  // 4c. [P1-3 Rev 3] Changing gateway_url while a drainingReopen is queued MUST revoke auto-reopen
+  //     (whether alone or combined with audioConfigChanged), never auto-connecting to the new gateway.
+  assert.equal(
+    decideVoiceSettingsChangeAction({
+      prevChannel: "gateway",
+      nextChannel: "gateway",
+      gatewayChanged: true,
+      audioConfigChanged: false,
+      micOn: false,
+      micStarting: true,
+      drainingReopen: true,
+    }),
+    "defer_reopen_off",
+  );
+  assert.equal(
+    decideVoiceSettingsChangeAction({
+      prevChannel: "gateway",
+      nextChannel: "gateway",
+      gatewayChanged: true,
+      audioConfigChanged: true,
+      micOn: false,
+      micStarting: true,
+      drainingReopen: true,
+    }),
+    "defer_reopen_off",
+  );
+  assert.equal(
+    decideVoiceSettingsChangeAction({
+      prevChannel: "gateway",
+      nextChannel: "gateway",
+      gatewayChanged: false,
+      audioConfigChanged: true,
+      micOn: false,
+      micStarting: true,
+      drainingReopen: true,
+    }),
+    "defer_reopen_switch",
+  );
+  // While staying on local ASR, changing gateway_url + audioConfigChanged still reconnects local mic.
+  assert.equal(
+    decideVoiceSettingsChangeAction({
+      prevChannel: "local",
+      nextChannel: "local",
+      gatewayChanged: true,
+      audioConfigChanged: true,
+      micOn: true,
+      micStarting: false,
+      drainingReopen: false,
+    }),
+    "reconnect_graceful",
+  );
+
+  // 5. SettingsApp.tsx & useHudVoice.ts wiring checks: FireRedASR2 single local model, no language dropdown.
+  const settingsTsx = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../src/settings/SettingsApp.tsx"),
+    "utf8",
+  );
+  assert.ok(settingsTsx.includes("FireRedASR2 离线"), "expected FireRedASR2 local label");
+  assert.ok(!settingsTsx.includes("SenseVoice"), "SettingsApp should not reference SenseVoice");
+  assert.ok(!settingsTsx.includes("local_asr_language"), "SettingsApp must not expose language selector");
+  assert.ok(settingsTsx.includes('aria-label="降噪模式"'), "expected denoise mode selector");
+  assert.ok(settingsTsx.includes('aria-label="收音灵敏度"'), "expected voice sensitivity selector");
+  assert.ok(
+    settingsTsx.includes("refreshAudioCapabilities(") &&
+      settingsTsx.includes("healthCtrlRef") &&
+      !settingsTsx.includes("Promise.all(["),
+    "SettingsApp must load /api/health non-blockingly with single-flight abort",
+  );
+
+  const voiceHookSrc = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../src/hud/useHudVoice.ts"),
+    "utf8",
+  );
+  assert.ok(voiceHookSrc.includes("buildMicAudioConstraints("), "useHudVoice must wire denoise constraints");
+  assert.ok(voiceHookSrc.includes("audioConfigChanged"), "useHudVoice must reconnect on audio config change");
+  assert.ok(
+    voiceHookSrc.includes("pendingReopenTokenRef") &&
+      voiceHookSrc.includes("gatewayChangedWhileDraining") &&
+      voiceHookSrc.includes("expectedGatewayUrl") &&
+      voiceHookSrc.includes("expectedSettingsRevision"),
+    "useHudVoice must revoke queued reopen and bind daemon-verified gateway/revision on open",
+  );
+  assert.ok(
+    voiceHookSrc.includes("isAmbiguousStopDraft(") &&
+      voiceHookSrc.includes("isShortActiveVoiceDraft("),
+    "useHudVoice must wire Rule A stop-evidence draft guard and Rule B active short-utterance guard",
+  );
+
+  // 6. [Rev 8 · Opus Option 1] Zero-verb-whitelist Rule A (stop-evidence -> pause + draft)
+  //    & Rule B (scene-based short-utterance guard: active -> pause + draft, idle -> dispatch).
+  for (const filler of ["", "。", "嗯", "啊", "哈哈哈", "uh", "hmm"]) {
+    assert.equal(isPureVoiceFiller(filler), true, `expected pure filler: ${filler}`);
+    assert.equal(isAmbiguousStopDraft(filler), false);
+    assert.equal(isShortActiveVoiceDraft(filler), false);
+    // True fillers / empty with NO stop preview still auto-resume paused tasks (auto & manual).
+    for (const autoSend of [true, false]) {
+      assert.equal(
+        decideVoiceFinalRoute({
+          text: filler,
+          statusActive: true,
+          bargeInActive: true,
+          voiceAutoSend: autoSend,
+          isStop: false,
+          isNoise: isPureVoiceFiller(filler),
+        }),
+        "resume",
+      );
+    }
+  }
+
+  // 6a. Rule A: stop-evidence utterances without long natural continuation go to draft (and pause
+  //     if active) across BOTH auto-send and manual-draft modes, with zero action-verb whitelists.
+  for (const driftedStop of [
+    "停向下",
+    "停象",
+    "停宁下",
+    "停一下停零下",
+    "停下停留一下",
+    "停下象停下",
+    "停一下屏重",
+    "屏重停一下",
+    "提下停下",
+    "下停下",
+    "停下点左边",
+    "停止屏幕共享",
+    "暂停一下视频",
+  ]) {
+    assert.equal(isAmbiguousStopDraft(driftedStop), true, `expected Rule A draft: ${driftedStop}`);
+    for (const statusActive of [false, true]) {
+      for (const voiceAutoSend of [true, false]) {
+        assert.equal(
+          decideVoiceFinalRoute({
+            text: driftedStop,
+            statusActive,
+            bargeInActive: statusActive,
+            voiceAutoSend,
+            isStop: false,
+            stopPreviewConflict: true,
+            holdAsDraft: true,
+          }),
+          "draft",
+        );
+      }
+    }
+  }
+  // With an earlier stop partial (`sawStopPreview: true`), even non-stop-bearing drift like
+  // "留一下" / "零一下停灵一下" / "请下得意一下。" is caught by Rule A -> draft (never auto-dispatched).
+  for (const previewDrift of ["留一下", "零一下停灵一下", "请下得意一下。", "Tingzhu."]) {
+    assert.equal(
+      isAmbiguousStopDraft(previewDrift, { sawStopPreview: true }),
+      true,
+      `expected preview-backed Rule A draft: ${previewDrift}`,
+    );
+  }
+  // Empty / pure-filler final after a stop preview keeps active task paused ("ignore", never resumes).
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: false,
+      isStop: false,
+      isNoise: true,
+      stopPreviewConflict: true,
+      holdAsDraft: false,
+    }),
+    "ignore",
+  );
+  // Long natural post-stop steering (>=6 non-stop CJK chars or >=3 ASCII words) still auto-steers!
+  for (const longSteer of [
+    "停一下别往下滚了点击打开第一个视频",
+    "先停一下，别往下滚了，帮我点击上面的 issues 标签",
+    "停止运行这个程序",
+    "stop and open the settings page",
+  ]) {
+    assert.equal(
+      isAmbiguousStopDraft(longSteer, { sawStopPreview: true }),
+      false,
+      `long natural post-stop steering must pass: ${longSteer}`,
+    );
+    assert.equal(isShortActiveVoiceDraft(longSteer), false);
+    assert.equal(
+      decideVoiceFinalRoute({
+        text: longSteer,
+        statusActive: true,
+        bargeInActive: true,
+        voiceAutoSend: true,
+        isStop: isEmergencyStopUtterance(longSteer),
+        isNoise: false,
+        stopPreviewConflict: false,
+        holdAsDraft: false,
+      }),
+      "steer",
+    );
+  }
+
+  // 6b. Rule B: scene-based short utterances — everyday short commands dispatch cleanly while IDLE,
+  //     and pause into editable draft (never auto-resume or blind-steer) while a task is ACTIVE.
+  for (const everydayShort of [
+    "鼠标点一下",
+    "左键点一下",
+    "右键点一下",
+    "快进一下",
+    "点一下",
+    "滚一下",
+    "下一首",
+    "音量调大",
+    "截个图",
+    "大声点",
+    "全屏",
+    "按空格",
+    "点蓝色",
+    "点登录",
+    "下一页",
+    "打开设置",
+    "帮我取消点赞",
+    "向下",
+    "下",
+  ]) {
+    assert.equal(isAmbiguousStopDraft(everydayShort), false);
+    assert.equal(isIdleVoiceNoise(everydayShort), false);
+    assert.equal(
+      decideVoiceFinalRoute({
+        text: everydayShort,
+        statusActive: false,
+        bargeInActive: false,
+        voiceAutoSend: true,
+        isStop: false,
+        isNoise: isIdleVoiceNoise(everydayShort),
+      }),
+      "start",
+      `idle everyday short command must start: ${everydayShort}`,
+    );
+  }
+  for (const activeShort of [
+    "屏",
+    "屏屏屏",
+    "好",
+    "发",
+    "提一下",
+    "屏重提一下",
+    "提一下提一下",
+    "零一下零一下",
+    "快给我提一点吧",
+    "屏重提一点儿",
+    "屏重提一下屏重提一下",
+    "鼠标点一下",
+    "快进一下",
+    "点一下",
+    "滚一下",
+    "下一首",
+    "音量调大",
+    "截个图",
+    "大声点",
+    "Tingzhu.",
+    "ST PLEASE",
+    "please ST",
+    "ST now",
+    "uh ST please",
+    "ST ST",
+    "please",
+    "please, now",
+    "don't",
+    "don't please",
+    "don't don’t",
+    "don’t don't please",
+  ]) {
+    assert.equal(
+      isShortActiveVoiceDraft(activeShort),
+      true,
+      `active-run short interruption must hold as draft: ${activeShort}`,
+    );
+    for (const voiceAutoSend of [true, false]) {
+      assert.equal(
+        decideVoiceFinalRoute({
+          text: activeShort,
+          statusActive: true,
+          bargeInActive: true,
+          voiceAutoSend,
+          isStop: false,
+          isNoise: false,
+          holdAsDraft: true,
+        }),
+        "draft",
+      );
+    }
+  }
+  for (const activeLongEn of [
+    "scroll down",
+    "open settings",
+    "please open settings",
+    "don't click that",
+  ]) {
+    assert.equal(
+      isShortActiveVoiceDraft(activeLongEn),
+      false,
+      `active-run multi-word English command must not be held by Rule B: ${activeLongEn}`,
+    );
+  }
+  // Idle single non-direction char ("屏") is still filtered as idle noise in auto-send,
+  // while preserved as editable draft in manual mode (`voice_auto_send = false`).
+  assert.equal(isIdleVoiceNoise("屏"), true);
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "屏",
+      statusActive: false,
+      bargeInActive: false,
+      voiceAutoSend: true,
+      isStop: false,
+      isNoise: isIdleVoiceNoise("屏"),
+    }),
+    "ignore",
+  );
+  for (const manualSingle of ["屏", "屏屏屏", "好", "发", "下"]) {
+    assert.equal(isPureVoiceFiller(manualSingle), false);
+    assert.equal(
+      decideVoiceFinalRoute({
+        text: manualSingle,
+        statusActive: false,
+        bargeInActive: false,
+        voiceAutoSend: false,
+        isStop: false,
+        isNoise: isPureVoiceFiller(manualSingle),
+      }),
+      "draft",
+    );
+  }
+
+  // 6c. [Must-Fix #2 & Rev 9 P1/P2] "停止运行" & "暂停运行" stop on final only (never cut off partial
+  //     "停止运行这个程序"), polite English/Chinese stop phrases ("stop please", "给我停") stop cleanly,
+  //     and English/Chinese boundary stops without long continuation ("stop that", "红蓝停") go to draft.
+  assert.equal(isEmergencyStopUtterance("stop stop"), true);
+  assert.equal(isEmergencyStopUtterance("stop stop", { partial: true }), true);
+  assert.equal(isEmergencyStopUtterance("stop pause"), true);
+  assert.equal(isEmergencyStopUtterance("STOP PLEASE"), true);
+  assert.equal(isEmergencyStopUtterance("STOP PLEASE", { partial: true }), true);
+  assert.equal(isEmergencyStopUtterance("stop，please"), true);
+  assert.equal(isEmergencyStopUtterance("stop，please", { partial: true }), true);
+  assert.equal(isEmergencyStopUtterance("please, stop"), true);
+  assert.equal(isEmergencyStopUtterance("please, now"), false);
+  assert.equal(isEmergencyStopUtterance("please stop now"), true);
+  assert.equal(isEmergencyStopUtterance("cancel please"), true);
+  assert.equal(isEmergencyStopUtterance("cancel please", { partial: true }), false);
+  assert.equal(isEmergencyStopUtterance("pause please"), true);
+  assert.equal(isEmergencyStopUtterance("pause please", { partial: true }), false);
+  assert.equal(isEmergencyStopUtterance("给我停"), true);
+  assert.equal(isEmergencyStopUtterance("帮我停一下"), true);
+  assert.equal(isAmbiguousStopDraft("stop clicking"), true);
+  assert.equal(isAmbiguousStopDraft("PLEASE STOP CLICKING"), true);
+  assert.equal(isAmbiguousStopDraft("stop clicking please"), true);
+  assert.equal(isAmbiguousStopDraft("cancel that clicking"), true);
+  assert.equal(isAmbiguousStopDraft("stop，clicking"), true);
+  assert.equal(isAmbiguousStopDraft("wait stop"), true);
+  assert.equal(isAmbiguousStopDraft("红蓝停"), true);
+  assert.equal(isAmbiguousStopDraft("stop and open the settings page"), false);
+  assert.equal(isAmbiguousStopDraft("please stop and open the settings page"), false);
+  assert.equal(isEmergencyStopUtterance("停止运行"), true);
+  assert.equal(isEmergencyStopUtterance("停止运行", { partial: true }), false);
+  assert.equal(isEmergencyStopUtterance("停止运行这个程序"), false);
+  assert.equal(isEmergencyStopUtterance("停止运行这个程序", { partial: true }), false);
+  assert.equal(isEmergencyStopUtterance("暂停运行"), true);
+  assert.equal(isEmergencyStopUtterance("暂停运行", { partial: true }), false);
+  assert.ok(
+    voiceHookSrc.includes("isNoise: holdAsDraft ? false : isNoise,") &&
+      voiceHookSrc.includes("stoppedUtteranceIdsRef.current.has(") &&
+      voiceHookSrc.includes("const holdPartialAsDraft = Boolean(") &&
+      voiceHookSrc.includes("!holdPartialAsDraft &&"),
+    "useHudVoice must preserve confirmed non-filler drafts, dedup stops per utterance ID, and guard partial_steer with Rule A/B",
+  );
+
+  // 7. [P1-2 Rev 4] HudClient.openAudioStream encodes authorized endpoint/channel/revision query params.
+  const origWsOpen = globalThis.WebSocket;
+  const openedUrls = [];
+  class CaptureUrlWs {
+    static OPEN = 1;
+    static CLOSED = 3;
+    constructor(url) {
+      openedUrls.push(String(url));
+      this.readyState = CaptureUrlWs.OPEN;
+    }
+    send() {}
+    close() {
+      this.readyState = CaptureUrlWs.CLOSED;
+    }
+  }
+  globalThis.WebSocket = CaptureUrlWs;
+  try {
+    const hudClient = new MySkyHudClient("http://127.0.0.1:8000", "ws://127.0.0.1:8000/ws/hud", {
+      onConnectionChange() {},
+      onSnapshot() {},
+      onStatus() {},
+      onSettings() {},
+      onConfirmRequest() {},
+      onConfirmResolved() {},
+      onNotice() {},
+    });
+    const stream = hudClient.openAudioStream(
+      {
+        onReady() {},
+        onSpeechStart() {},
+        onPartial() {},
+        onFinal() {},
+        onUnavailable() {},
+        onClose() {},
+      },
+      {
+        expectedVoiceChannel: "gateway",
+        expectedGatewayUrl: "ws://127.0.0.1:8000/ws/session",
+        expectedSettingsRevision: 2,
+        expectedEndpointEpoch: 3,
+      },
+    );
+    stream.closeImmediate();
+    assert.equal(openedUrls.length, 1);
+    const parsedUrl = new URL(openedUrls[0]);
+    assert.equal(parsedUrl.pathname, "/ws/hud-audio");
+    assert.equal(parsedUrl.searchParams.get("expected_voice_channel"), "gateway");
+    assert.equal(parsedUrl.searchParams.get("expected_gateway_url"), "ws://127.0.0.1:8000/ws/session");
+    assert.equal(parsedUrl.searchParams.get("expected_settings_revision"), "2");
+    assert.equal(parsedUrl.searchParams.get("expected_endpoint_epoch"), "3");
+  } finally {
+    globalThis.WebSocket = origWsOpen;
+  }
 });

@@ -2,13 +2,19 @@ import React, { useEffect, useRef, useState } from "react";
 import { buildUiAuthHeaders, resolveBrowserDaemonConfig } from "../shared/client";
 import { humanizeProbeError } from "../shared/copy";
 import type {
+  AudioCapabilities,
   GatewayProbeResult,
   SafetyMode,
   UiSettings,
   VoiceChannel,
+  VoiceDenoiseMode,
+  VoiceSensitivity,
 } from "../shared/types";
 import {
   buildSparsePatch,
+  describeLocalAudioCapabilities,
+  describeVoiceDenoiseMode,
+  describeVoiceSensitivity,
   normalizeGatewayOrigin,
   rebaseDraftOnRemote,
   shouldApplyRemoteSnapshot,
@@ -16,6 +22,7 @@ import {
   type DraftKey,
   type SettingsDraft,
 } from "./settingsHelpers";
+export { normalizeGatewayOrigin };
 
 type Notice = { ok: boolean; text: string };
 
@@ -94,12 +101,17 @@ function SettingsEditor({
   http,
   uiToken,
   initial,
+  initialCapabilities,
 }: {
   http: string;
   uiToken: string;
   initial: UiSettings;
+  initialCapabilities: AudioCapabilities | null;
 }) {
   const [saved, setSaved] = useState(initial);
+  const [audioCapabilities, setAudioCapabilities] = useState<AudioCapabilities | null>(
+    initialCapabilities,
+  );
   const [baseDraft, setBaseDraft] = useState(() => toDraft(initial));
   const [draft, setDraft] = useState(() => toDraft(initial));
   const [dirtyKeys, setDirtyKeys] = useState<Set<DraftKey>>(() => new Set());
@@ -136,6 +148,7 @@ function SettingsEditor({
   const pendingResetConfirmRef = useRef<boolean>(false);
   const confirmRetryAttemptRef = useRef<number>(0);
   const syncFromDaemonRef = useRef<(() => Promise<void>) | null>(null);
+  const healthCtrlRef = useRef<AbortController | null>(null);
 
   savedRef.current = saved;
   baseDraftRef.current = baseDraft;
@@ -163,6 +176,58 @@ function SettingsEditor({
     setDirtyKeys(result.nextDirty);
     return result;
   };
+
+  // Fetch `/api/health` capabilities independently (single-flight) so a slow or hanging health
+  // probe never blocks rendering or syncing `/api/settings` and rapid focus events never pile up.
+  const refreshAudioCapabilities = (parentSignal?: AbortSignal) => {
+    healthCtrlRef.current?.abort();
+    const healthCtrl = new AbortController();
+    healthCtrlRef.current = healthCtrl;
+    const timer = window.setTimeout(() => healthCtrl.abort(), 4500);
+    const onParentAbort = () => healthCtrl.abort();
+    parentSignal?.addEventListener("abort", onParentAbort, { once: true });
+    void fetch(`${http}/api/health`, {
+      cache: "no-store",
+      signal: healthCtrl.signal,
+      headers: buildUiAuthHeaders(uiToken),
+    })
+      .then(async (healthRes) => {
+        if (!healthRes.ok || healthCtrl.signal.aborted || healthCtrlRef.current !== healthCtrl) {
+          return;
+        }
+        const healthData = (await healthRes.json()) as {
+          audio_capabilities?: AudioCapabilities;
+        };
+        if (
+          !healthCtrl.signal.aborted &&
+          healthCtrlRef.current === healthCtrl &&
+          healthData?.audio_capabilities
+        ) {
+          setAudioCapabilities(healthData.audio_capabilities);
+        }
+      })
+      .catch(() => {
+        // Ignore slow/failed/malformed /api/health responses so Settings remains interactive.
+      })
+      .finally(() => {
+        window.clearTimeout(timer);
+        parentSignal?.removeEventListener("abort", onParentAbort);
+        if (healthCtrlRef.current === healthCtrl) {
+          healthCtrlRef.current = null;
+        }
+      });
+  };
+
+  useEffect(() => {
+    const mountCtrl = new AbortController();
+    refreshAudioCapabilities(mountCtrl.signal);
+    return () => {
+      mountCtrl.abort();
+      healthCtrlRef.current?.abort();
+      healthCtrlRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [http, uiToken]);
 
   // Keep a hidden Settings window fresh whenever reopened or focused, rebasing safely.
   useEffect(() => {
@@ -212,6 +277,7 @@ function SettingsEditor({
       clearConfirmRetry();
       const reqGen = ++fetchGenRef.current;
       inFlightGetGenRef.current = reqGen;
+      refreshAudioCapabilities();
       try {
         const res = await fetch(`${http}/api/settings`, {
           cache: "no-store",
@@ -463,6 +529,7 @@ function SettingsEditor({
 
   const isContinuous = draft.work_mode === "continuous";
   const voiceEnabled = draft.voice_channel !== "off";
+  const audioStatus = describeLocalAudioCapabilities(audioCapabilities, draft.voice_denoise_mode);
   const isConfigured = Boolean(saved.gateway_url);
   const draftMatchesSavedOrigin =
     Boolean(draft.gateway_url.trim()) &&
@@ -513,7 +580,7 @@ function SettingsEditor({
                 <span className="pref-copy">
                   <span className="pref-title">语音识别方式</span>
                   <span className="pref-desc">
-                    本机模式单次识别约数十毫秒、每 250ms 刷新实时字幕且不占远端显卡；远端网关适合中英混说高精度场景
+                    本机模式采用 FireRedASR2-CTC 中英双语离线模型，单次识别约数十毫秒、每 250ms 刷新实时字幕且不占远端显卡；远端网关适合走远端统一推理
                   </span>
                 </span>
                 <select
@@ -522,19 +589,82 @@ function SettingsEditor({
                   value={draft.voice_channel}
                   onChange={(e) => update({ voice_channel: e.target.value as VoiceChannel })}
                 >
-                  <option value="local">本机极速识别（默认，SenseVoice 离线）</option>
+                  <option value="local">本机极速识别（默认，FireRedASR2 离线）</option>
                   <option value="gateway">远端网关识别</option>
                   <option value="off">关闭语音</option>
                 </select>
               </div>
               {voiceEnabled && (
-                <SwitchRow
-                  className="conditional"
-                  title="说完自动发送"
-                  desc="关闭后转写文字会先填入输入框供确认"
-                  checked={draft.voice_auto_send}
-                  onChange={(voice_auto_send) => update({ voice_auto_send })}
-                />
+                <>
+                  <div className="pref-row conditional">
+                    <span className="pref-copy">
+                      <span className="pref-title">降噪模式</span>
+                      <span className="pref-desc">
+                        {describeVoiceDenoiseMode(draft.voice_denoise_mode)}
+                      </span>
+                      {audioStatus.denoiserWarning && (
+                        <span className="pref-hint-warn">{audioStatus.denoiserWarning}</span>
+                      )}
+                    </span>
+                    <select
+                      className="pref-select"
+                      aria-label="降噪模式"
+                      value={draft.voice_denoise_mode}
+                      onChange={(e) =>
+                        update({ voice_denoise_mode: e.target.value as VoiceDenoiseMode })
+                      }
+                    >
+                      <option value="off">关闭降噪（原声直通）</option>
+                      <option value="balanced">标准降噪（默认）</option>
+                      <option value="neural">深度神经降噪（GTCRN）</option>
+                    </select>
+                  </div>
+                  <div className="pref-row conditional">
+                    <span className="pref-copy">
+                      <span className="pref-title">收音灵敏度</span>
+                      <span className="pref-desc">
+                        {describeVoiceSensitivity(draft.voice_sensitivity)}
+                      </span>
+                    </span>
+                    <select
+                      className="pref-select"
+                      aria-label="收音灵敏度"
+                      value={draft.voice_sensitivity}
+                      onChange={(e) =>
+                        update({ voice_sensitivity: e.target.value as VoiceSensitivity })
+                      }
+                    >
+                      <option value="high">高灵敏（轻声 / 远距）</option>
+                      <option value="balanced">标准（默认）</option>
+                      <option value="strict">强抗噪（嘈杂近场）</option>
+                    </select>
+                  </div>
+                  {audioCapabilities && (
+                    <div className="pref-row conditional">
+                      <span className="pref-copy">
+                        <span className="pref-title">语音检测与本地组件</span>
+                        <span className="pref-desc">
+                          {draft.voice_channel === "local" && audioStatus.asrHint
+                            ? audioStatus.asrHint
+                            : audioCapabilities.silero_vad_hint ||
+                              `当前语音检测：${audioStatus.vadLabel}`}
+                        </span>
+                      </span>
+                      <span
+                        className={`pref-badge${audioStatus.vadReady ? "" : " warn"}`}
+                      >
+                        {audioStatus.vadLabel}
+                      </span>
+                    </div>
+                  )}
+                  <SwitchRow
+                    className="conditional"
+                    title="说完自动发送"
+                    desc="关闭后转写文字会先填入输入框供确认"
+                    checked={draft.voice_auto_send}
+                    onChange={(voice_auto_send) => update({ voice_auto_send })}
+                  />
+                </>
               )}
               {voiceEnabled && draft.voice_auto_send && (
                 <SwitchRow
@@ -803,6 +933,7 @@ export function SettingsApp() {
     http: string;
     uiToken: string;
     settings: UiSettings;
+    audioCapabilities: AudioCapabilities | null;
   } | null>(null);
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -821,7 +952,9 @@ export function SettingsApp() {
         });
         if (!res.ok) throw new Error(res.statusText);
         const settings = (await res.json()) as UiSettings;
-        if (!controller.signal.aborted) setLoaded({ http, uiToken, settings });
+        if (!controller.signal.aborted) {
+          setLoaded({ http, uiToken, settings, audioCapabilities: null });
+        }
       } catch {
         if (!controller.signal.aborted) setFailed(true);
       }
@@ -852,7 +985,12 @@ export function SettingsApp() {
         </div>
       </header>
       {loaded ? (
-        <SettingsEditor http={loaded.http} uiToken={loaded.uiToken} initial={loaded.settings} />
+        <SettingsEditor
+          http={loaded.http}
+          uiToken={loaded.uiToken}
+          initial={loaded.settings}
+          initialCapabilities={loaded.audioCapabilities}
+        />
       ) : (
         <main className="loading">
           {failed ? (

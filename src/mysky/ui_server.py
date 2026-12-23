@@ -25,6 +25,7 @@ import collections
 import contextlib
 import hmac
 import json
+import logging
 import math
 import os
 import pathlib
@@ -48,16 +49,25 @@ from . import __version__
 from .audio import (
     ASRBackend,
     AudioGatePipeline,
+    AudioPipelineMeta,
     AudioStreamSession,
-    SenseVoiceLocalASRBackend,
+    FireRedLocalASRBackend,
+    build_audio_gate_pipeline,
+    coerce_denoise_mode,
+    coerce_voice_sensitivity,
+    extract_utterance_enhancer,
     is_asr_hallucination,
+    public_local_audio_capabilities,
 )
+from .audio.asr import resolve_local_firered_files
 from .audio.pipeline import MIN_PARTIAL_INTERVAL_MS
 from .client.controller import MySkyController
 from .config import (
     AppSettings,
     AudioSettings,
+    DenoiseMode,
     SafetySettings,
+    VoiceSensitivity,
     gateway_origin_key,
     parse_gateway_url,
 )
@@ -89,6 +99,8 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _EDITABLE_SETTING_FIELDS: tuple[str, ...] = (
     "work_mode",
     "voice_channel",
+    "voice_denoise_mode",
+    "voice_sensitivity",
     "voice_auto_send",
     "act_while_speaking",
     "voice_tts",
@@ -255,7 +267,7 @@ def _normalize_action_format(raw: Any) -> str:
     return "json"
 
 
-_LOCAL_ASR_SAFE_PREFIXES: tuple[str, ...] = ("未安装", "未找到", "本机")
+_LOCAL_ASR_SAFE_PREFIXES: tuple[str, ...] = ("未安装", "未找到", "本机", "检测到不兼容")
 
 
 def _sanitize_local_asr_error(exc: Exception) -> str:
@@ -338,6 +350,8 @@ class UiSettings(BaseModel):
 
     work_mode: WorkMode = "continuous"
     voice_channel: VoiceChannel = "local"
+    voice_denoise_mode: DenoiseMode = "balanced"
+    voice_sensitivity: VoiceSensitivity = "balanced"
     voice_auto_send: bool = True
     act_while_speaking: bool = True
     voice_tts: bool = False
@@ -354,6 +368,7 @@ class UiSettings(BaseModel):
     max_steps: int = Field(default=20, ge=1, le=100)
     protected_titles: list[str] = Field(default_factory=lambda: list(_DEFAULT_PROTECTED_TITLES))
     revision: int = Field(default=1, ge=1)
+    gateway_endpoint_epoch: int = Field(default=1, ge=1)
 
     @field_validator("gateway_url")
     @classmethod
@@ -372,6 +387,8 @@ class UiSettings(BaseModel):
         token = cfg.gateway.auth_token.strip()
         return cls(
             voice_channel=_env_voice_channel("local"),
+            voice_denoise_mode=cfg.audio.denoise_mode,
+            voice_sensitivity=cfg.audio.voice_sensitivity,
             act_while_speaking=cfg.audio.act_while_speaking,
             safety_mode=cfg.safety.mode,
             protect_sensitive_windows=cfg.safety.protect_sensitive_windows,
@@ -394,7 +411,9 @@ class UiSettings(BaseModel):
 
     def disk_dict(self) -> dict[str, Any]:
         """Serialize settings for disk persistence without accidentally writing env-default tokens."""
-        data = self.model_dump(exclude={"gateway_auth_token", "auth_token_source"})
+        data = self.model_dump(
+            exclude={"gateway_auth_token", "auth_token_source", "gateway_endpoint_epoch"}
+        )
         if self.auth_token_source == "user" and self.gateway_auth_token:
             data["gateway_auth_token"] = self.gateway_auth_token
             data["auth_token_cleared"] = False
@@ -424,6 +443,11 @@ class UiSettings(BaseModel):
                 auth_token=self.gateway_auth_token,
                 max_fps=self.max_fps,
             ),
+            audio=replace(
+                base.audio,
+                denoise_mode=self.voice_denoise_mode,
+                voice_sensitivity=self.voice_sensitivity,
+            ),
             safety=replace(
                 base.safety,
                 mode=self.safety_mode,
@@ -447,6 +471,8 @@ class UiSettingsPatch(BaseModel):
     expected_gateway_url: str | None = None
     work_mode: WorkMode | None = None
     voice_channel: VoiceChannel | None = None
+    voice_denoise_mode: DenoiseMode | None = None
+    voice_sensitivity: VoiceSensitivity | None = None
     voice_auto_send: bool | None = None
     act_while_speaking: bool | None = None
     voice_tts: bool | None = None
@@ -517,7 +543,33 @@ class UiSettingsStore:
         self._defaults = defaults
         self._lock = threading.Lock()
         self._disk_stamp: tuple[int, int, int] | None = None
-        self._settings = self._load_from_disk()
+        self._gateway_endpoint_epoch: int = 1
+        self._settings = self._load_from_disk().model_copy(
+            update={"gateway_endpoint_epoch": self._gateway_endpoint_epoch}
+        )
+        self._gateway_endpoint_revision: int = self._settings.revision
+
+    def _sync_endpoint_tracking_locked(
+        self,
+        prev_url: str,
+        prev_token: str,
+        prev_revision: int,
+        *,
+        new_settings: UiSettings,
+    ) -> UiSettings:
+        """Keep daemon-monotonic endpoint epoch and generation-scoped endpoint revision in sync."""
+        endpoint_changed = (
+            new_settings.gateway_url != prev_url or new_settings.gateway_auth_token != prev_token
+        )
+        rolled_back = new_settings.revision < prev_revision
+        if endpoint_changed or rolled_back:
+            self._gateway_endpoint_epoch += 1
+            self._gateway_endpoint_revision = new_settings.revision
+        elif new_settings.revision < self._gateway_endpoint_revision:
+            self._gateway_endpoint_revision = new_settings.revision
+        return new_settings.model_copy(
+            update={"gateway_endpoint_epoch": self._gateway_endpoint_epoch}
+        )
 
     def _stat_stamp(self) -> tuple[int, int, int] | None:
         try:
@@ -624,23 +676,38 @@ class UiSettingsStore:
                 tmp_path.unlink(missing_ok=True)
             raise
 
-    def get(self) -> UiSettings:
+    def get_with_endpoint_revision(self) -> tuple[UiSettings, int]:
         with self._lock:
             current_stamp = self._stat_stamp()
             if current_stamp != self._disk_stamp:
+                prev_url = self._settings.gateway_url
+                prev_token = self._settings.gateway_auth_token
+                prev_revision = self._settings.revision
                 if current_stamp is None:
-                    self._settings = self._defaults.model_copy(deep=True)
+                    reloaded = self._defaults.model_copy(deep=True)
                     self._disk_stamp = None
                 else:
                     with self._file_lock():
-                        self._settings = self._load_from_disk()
-            return self._settings.model_copy(deep=True)
+                        reloaded = self._load_from_disk()
+                self._settings = self._sync_endpoint_tracking_locked(
+                    prev_url, prev_token, prev_revision, new_settings=reloaded
+                )
+            return self._settings.model_copy(deep=True), self._gateway_endpoint_revision
+
+    def get(self) -> UiSettings:
+        return self.get_with_endpoint_revision()[0]
 
     def update(self, patch: UiSettingsPatch) -> UiSettings:
         with self._lock, self._file_lock():
             # Always reload from disk (including when externally deleted) so stale clients cannot
             # bypass revision checks or resurrect a deleted gateway_auth_token.
-            self._settings = self._load_from_disk()
+            prev_url = self._settings.gateway_url
+            prev_token = self._settings.gateway_auth_token
+            prev_revision = self._settings.revision
+            reloaded = self._load_from_disk()
+            self._settings = self._sync_endpoint_tracking_locked(
+                prev_url, prev_token, prev_revision, new_settings=reloaded
+            )
             cur = self._settings
             if patch.expected_revision is not None and patch.expected_revision != cur.revision:
                 raise ValueError("stale_revision")
@@ -687,9 +754,11 @@ class UiSettingsStore:
             data["revision"] = cur.revision + 1
             candidate = UiSettings.model_validate(data)
             self._persist_locked(candidate)
-            self._settings = candidate
+            self._settings = self._sync_endpoint_tracking_locked(
+                cur.gateway_url, cur.gateway_auth_token, cur.revision, new_settings=candidate
+            )
             self._disk_stamp = self._stat_stamp()
-            return candidate.model_copy(deep=True)
+            return self._settings.model_copy(deep=True)
 
 
 def _describe_action_concrete(action: DesktopAction) -> str:
@@ -985,6 +1054,7 @@ class UiControlHub:
         self._local_asr_override = local_asr
         self._local_asr: ASRBackend | None = None
         self._local_asr_lock = asyncio.Lock()
+        self._local_asr_load_error: tuple[tuple[Any, ...], str] | None = None
         self._closed: bool = False
         self._prewarm_task: asyncio.Task[None] | None = None
         self._trace_verbose = (
@@ -1273,8 +1343,40 @@ class UiControlHub:
     def audio_settings(self) -> AudioSettings:
         return self._base_settings.audio
 
+    def _local_asr_files_fingerprint(self) -> tuple[Any, ...] | None:
+        files = resolve_local_firered_files(self._base_settings.audio.local_asr_model_dir)
+        if files is None:
+            return None
+        model_path, tokens_path = files
+        try:
+            ms = model_path.stat()
+            ts = tokens_path.stat()
+        except OSError:
+            return None
+        return (
+            str(model_path),
+            ms.st_size,
+            ms.st_mtime_ns,
+            str(tokens_path),
+            ts.st_size,
+            ts.st_mtime_ns,
+        )
+
+    def local_asr_load_error(self) -> str | None:
+        """Return sanitized runtime/prewarm load error if on-disk files match the failed attempt."""
+        if self._local_asr is not None or self._local_asr_override is not None:
+            return None
+        err_entry = self._local_asr_load_error
+        if err_entry is None:
+            return None
+        saved_fp, detail = err_entry
+        if self._local_asr_files_fingerprint() != saved_fp:
+            self._local_asr_load_error = None
+            return None
+        return detail
+
     def prewarm_local_asr_background(self) -> None:
-        """Warm up the on-device SenseVoice model in the background without blocking startup."""
+        """Warm up the on-device FireRedASR2-CTC model in the background without blocking startup."""
         if (
             self._closed
             or self._local_asr_override is not None
@@ -1288,8 +1390,12 @@ class UiControlHub:
             return
 
         async def _prewarm() -> None:
-            with contextlib.suppress(Exception):
+            try:
                 await self.get_local_asr()
+            except Exception as exc:
+                logging.getLogger(__name__).warning(
+                    "Local ASR prewarm skipped: %s", _sanitize_local_asr_error(exc)
+                )
 
         task = loop.create_task(_prewarm())
         self._prewarm_task = task
@@ -1301,7 +1407,7 @@ class UiControlHub:
         task.add_done_callback(_clear_task)
 
     async def get_local_asr(self) -> ASRBackend:
-        """Return the cached on-device ASR backend, loading SenseVoice on first use."""
+        """Return the cached on-device ASR backend, loading FireRedASR2-CTC on first use."""
         if self._closed:
             raise RuntimeError("UI hub is closed")
         if self._local_asr_override is not None:
@@ -1312,19 +1418,23 @@ class UiControlHub:
             if self._local_asr is not None:
                 return self._local_asr
             cfg = self._base_settings.audio
-            backend = SenseVoiceLocalASRBackend(
+            backend = FireRedLocalASRBackend(
                 model_dir=cfg.local_asr_model_dir,
-                language=cfg.local_asr_language,
                 num_threads=cfg.local_asr_threads,
             )
             try:
                 await backend.ensure_ready()
-            except BaseException:
+            except BaseException as exc:
+                if isinstance(exc, Exception):
+                    fp = self._local_asr_files_fingerprint()
+                    if fp is not None:
+                        self._local_asr_load_error = (fp, _sanitize_local_asr_error(exc))
                 await backend.close()
                 raise
             if self._closed:
                 await backend.close()
                 raise RuntimeError("UI hub is closed")
+            self._local_asr_load_error = None
             self._local_asr = backend
             return backend
 
@@ -2666,12 +2776,26 @@ async def _probe_gateway_impl(store: UiSettingsStore, req: GatewayProbeRequest) 
 def _register_api_routes(app: FastAPI, ctx: _UiAppContext) -> None:
     @app.get("/api/health")
     async def api_health() -> dict[str, Any]:
+        audio_caps = public_local_audio_capabilities(ctx.hub.audio_settings)
+        if audio_caps.get("local_asr_ready"):
+            load_err = ctx.hub.local_asr_load_error()
+            if load_err:
+                audio_caps = {
+                    **audio_caps,
+                    "local_asr_ready": False,
+                    "local_asr_hint": load_err,
+                }
         return {
             "ok": True,
             "service": "mysky-ui",
             "instance_id": ctx.instance_id,
             "version": __version__,
             "runtime": "virtual" if ctx.virtual_runtime else "desktop",
+            "audio_capabilities": audio_caps,
+            "local_asr_ready": audio_caps["local_asr_ready"],
+            "silero_vad_ready": audio_caps["silero_vad_ready"],
+            "neural_vad_ready": audio_caps["neural_vad_ready"],
+            "gtcrn_denoiser_ready": audio_caps["gtcrn_denoiser_ready"],
         }
 
     @app.post("/api/ws-ticket")
@@ -2843,6 +2967,76 @@ async def _run_ws_hud(ws: WebSocket, ctx: _UiAppContext) -> None:
 async def _send_audio_json(ws: WebSocket, send_lock: asyncio.Lock, payload: dict[str, Any]) -> None:
     async with send_lock:
         await ws.send_json(payload)
+
+
+def _build_audio_config_ctrl(
+    denoise_mode: DenoiseMode,
+    voice_sensitivity: VoiceSensitivity,
+) -> dict[str, Any]:
+    return {
+        "type": "config",
+        "denoise_mode": denoise_mode,
+        "voice_sensitivity": voice_sensitivity,
+    }
+
+
+def _build_ui_audio_gate(
+    ctx: _UiAppContext,
+    *,
+    denoise_mode: DenoiseMode | None = None,
+    voice_sensitivity: VoiceSensitivity | None = None,
+    active: bool = False,
+    tts_active: bool = False,
+    partial_interval_ms: int | None = None,
+    initial_utterance_id: int = 0,
+    defer_utterance_enhance: bool = False,
+) -> tuple[AudioGatePipeline, AudioPipelineMeta]:
+    ui_cfg = ctx.store.get()
+    return build_audio_gate_pipeline(
+        ctx.hub.audio_settings,
+        denoise_mode=denoise_mode if denoise_mode is not None else ui_cfg.voice_denoise_mode,
+        sensitivity=(
+            voice_sensitivity if voice_sensitivity is not None else ui_cfg.voice_sensitivity
+        ),
+        active=active,
+        tts_active=tts_active,
+        partial_interval_ms=partial_interval_ms,
+        initial_utterance_id=initial_utterance_id,
+        defer_utterance_enhance=defer_utterance_enhance,
+        pipeline_cls=AudioGatePipeline,
+    )
+
+
+def _maybe_reconfigure_ui_gate(
+    ctx: _UiAppContext,
+    gate: AudioGatePipeline,
+    meta: AudioPipelineMeta,
+    ctrl: dict[str, Any],
+    *,
+    defer_utterance_enhance: bool | None = None,
+) -> tuple[AudioGatePipeline, AudioPipelineMeta, bool]:
+    if ctrl.get("type") != "config":
+        return gate, meta, False
+    next_mode = coerce_denoise_mode(ctrl.get("denoise_mode"), meta.requested_denoise_mode)
+    next_sens = coerce_voice_sensitivity(ctrl.get("voice_sensitivity"), meta.voice_sensitivity)
+    if next_mode == meta.requested_denoise_mode and next_sens == meta.voice_sensitivity:
+        return gate, meta, False
+    effective_defer = (
+        gate.defer_utterance_enhance
+        if defer_utterance_enhance is None
+        else bool(defer_utterance_enhance)
+    )
+    new_gate, new_meta = _build_ui_audio_gate(
+        ctx,
+        denoise_mode=next_mode,
+        voice_sensitivity=next_sens,
+        active=gate.active,
+        tts_active=gate.tts_active,
+        partial_interval_ms=gate.partial_interval_ms,
+        initial_utterance_id=gate.utterance_id,
+        defer_utterance_enhance=effective_defer,
+    )
+    return new_gate, new_meta, True
 
 
 def _apply_local_audio_control(gate: AudioGatePipeline, ctrl: dict[str, Any]) -> list[Any]:
@@ -3154,8 +3348,11 @@ async def _run_native_audio_loop(
     """
     audio_cfg = ctx.hub.audio_settings
     sample_rate = audio_cfg.sample_rate
-    gate = AudioGatePipeline(settings=audio_cfg)
+    gate, gate_meta = _build_ui_audio_gate(ctx)
     last_state_ctrl: dict[str, Any] | None = None
+    last_config_ctrl: dict[str, Any] = _build_audio_config_ctrl(
+        gate_meta.requested_denoise_mode, gate_meta.voice_sensitivity
+    )
     state = (
         client_state
         if client_state is not None
@@ -3171,6 +3368,10 @@ async def _run_native_audio_loop(
             "sample_rate": sample_rate,
             "native_audio": True,
             "audio_session_id": audio_session_id or f"as-{secrets.token_hex(4)}",
+            "denoise_mode": gate_meta.requested_denoise_mode,
+            "effective_denoise_mode": gate_meta.effective_denoise_mode,
+            "vad_backend": gate_meta.vad_backend,
+            "voice_sensitivity": gate_meta.voice_sensitivity,
         },
     )
     while True:
@@ -3189,7 +3390,20 @@ async def _run_native_audio_loop(
         if pkt.get("text") is not None:
             ctrl = _parse_audio_ctrl_json(pkt["text"])
             if ctrl is not None:
-                if ctrl.get("type") == "state":
+                if ctrl.get("type") == "config":
+                    gate, gate_meta, changed = _maybe_reconfigure_ui_gate(
+                        ctx, gate, gate_meta, ctrl
+                    )
+                    if changed:
+                        last_config_ctrl = _build_audio_config_ctrl(
+                            gate_meta.requested_denoise_mode, gate_meta.voice_sensitivity
+                        )
+                        async with state.send_lock:
+                            state.open_native_uids.clear()
+                            state.submitted_native_uids.clear()
+                            state.pending_flush_ack = False
+                        utt_origin_run.clear()
+                elif ctrl.get("type") == "state":
                     last_state_ctrl = _merge_audio_state_ctrl(last_state_ctrl, ctrl)
                 elif ctrl.get("type") == "reset":
                     async with state.send_lock:
@@ -3269,6 +3483,7 @@ async def _run_native_audio_loop(
                     [f"{native_utt_prefix}{ev.utterance_id}" for ev in fresh_unsubmitted],
                     defer_flush_ack=bool(fresh_unsubmitted and flush_ack),
                 )
+                await upstream.send(json.dumps(last_config_ctrl))
                 if last_state_ctrl is not None:
                     await upstream.send(json.dumps(last_state_ctrl))
                 for idx, ev in enumerate(fresh_unsubmitted):
@@ -3288,6 +3503,7 @@ async def _run_native_audio_loop(
                     send_lock=state.send_lock,
                     native_utt_prefix=native_utt_prefix,
                     initial_state_ctrl=last_state_ctrl,
+                    initial_config_ctrl=last_config_ctrl,
                     client_state=state,
                 )
                 return
@@ -3340,12 +3556,26 @@ async def _relay_audio_streams(
     send_lock: asyncio.Lock,
     native_utt_prefix: str = "",
     initial_state_ctrl: dict[str, Any] | None = None,
+    initial_config_ctrl: dict[str, Any] | None = None,
     client_state: _AudioClientState | None = None,
 ) -> None:
     audio_cfg = ctx.hub.audio_settings
     sample_rate = audio_cfg.sample_rate
+    ui_init = ctx.store.get()
+    cur_denoise: DenoiseMode = coerce_denoise_mode(
+        initial_config_ctrl.get("denoise_mode") if initial_config_ctrl is not None else None,
+        ui_init.voice_denoise_mode,
+    )
+    cur_sens: VoiceSensitivity = coerce_voice_sensitivity(
+        initial_config_ctrl.get("voice_sensitivity") if initial_config_ctrl is not None else None,
+        ui_init.voice_sensitivity,
+    )
+    last_config_ctrl: dict[str, Any] = _build_audio_config_ctrl(cur_denoise, cur_sens)
+    upstream_config_synced = True
     local_gate: AudioGatePipeline | None = None
+    local_gate_meta: AudioPipelineMeta | None = None
     upstream_gate: AudioGatePipeline | None = None
+    upstream_gate_meta: AudioPipelineMeta | None = None
     in_native_mode = False
     native_active_run_id: int | None = None
     last_state_ctrl: dict[str, Any] | None = (
@@ -3367,10 +3597,15 @@ async def _relay_audio_streams(
     upstream_final_seen_for_gate: bool = False
 
     def _feed_upstream_gate_pcm(pcm: bytes) -> None:
-        nonlocal upstream_gate, upstream_gate_speech_run, upstream_gate_stop_epoch
-        nonlocal upstream_final_seen_for_gate
+        nonlocal upstream_gate, upstream_gate_meta, upstream_gate_speech_run
+        nonlocal upstream_gate_stop_epoch, upstream_final_seen_for_gate
         if upstream_gate is None:
-            upstream_gate = AudioGatePipeline(settings=audio_cfg)
+            upstream_gate, upstream_gate_meta = _build_ui_audio_gate(
+                ctx,
+                denoise_mode=cur_denoise,
+                voice_sensitivity=cur_sens,
+                defer_utterance_enhance=True,
+            )
             if last_state_ctrl is not None:
                 _apply_local_audio_control(upstream_gate, last_state_ctrl)
         for ev in upstream_gate.push_pcm16(pcm):
@@ -3388,9 +3623,33 @@ async def _relay_audio_streams(
                 upstream_final_seen_for_gate = False
 
     def _feed_upstream_gate_ctrl(ctrl: dict[str, Any]) -> None:
-        nonlocal upstream_gate_speech_run, upstream_gate_stop_epoch
-        nonlocal upstream_final_seen_for_gate
-        if ctrl.get("type") == "reset":
+        nonlocal cur_denoise, cur_sens, last_config_ctrl
+        nonlocal upstream_gate, upstream_gate_meta, upstream_gate_speech_run
+        nonlocal upstream_gate_stop_epoch, upstream_final_seen_for_gate
+        ctype = ctrl.get("type")
+        if ctype == "config":
+            next_denoise = coerce_denoise_mode(ctrl.get("denoise_mode"), cur_denoise)
+            next_sens = coerce_voice_sensitivity(ctrl.get("voice_sensitivity"), cur_sens)
+            if next_denoise != cur_denoise or next_sens != cur_sens:
+                cur_denoise = next_denoise
+                cur_sens = next_sens
+                last_config_ctrl = _build_audio_config_ctrl(cur_denoise, cur_sens)
+            if upstream_gate is not None and upstream_gate_meta is not None:
+                upstream_gate, upstream_gate_meta, changed = _maybe_reconfigure_ui_gate(
+                    ctx,
+                    upstream_gate,
+                    upstream_gate_meta,
+                    last_config_ctrl,
+                    defer_utterance_enhance=True,
+                )
+                if changed:
+                    upstream_open_uids.clear()
+                    utt_stop_epoch.clear()
+                    upstream_gate_speech_run = None
+                    upstream_gate_stop_epoch = None
+                    upstream_final_seen_for_gate = False
+            return
+        if ctype == "reset":
             upstream_open_uids.clear()
             utt_stop_epoch.clear()
             upstream_gate_speech_run = None
@@ -3400,7 +3659,9 @@ async def _relay_audio_streams(
             _apply_local_audio_control(upstream_gate, ctrl)
 
     async def _client_to_upstream() -> None:
-        nonlocal local_gate, in_native_mode, native_active_run_id
+        nonlocal local_gate, local_gate_meta, upstream_gate, upstream_gate_meta
+        nonlocal in_native_mode, native_active_run_id
+        nonlocal cur_denoise, cur_sens, last_config_ctrl, upstream_config_synced
         nonlocal last_state_ctrl, upstream_state_synced, upstream_gate_speech_run
         nonlocal upstream_gate_stop_epoch, upstream_final_seen_for_gate
         while True:
@@ -3424,7 +3685,21 @@ async def _relay_audio_streams(
                     in_native_mode = True
                     native_active_run_id = ctx.hub.active_run_id()
                     if local_gate is None:
-                        local_gate = AudioGatePipeline(settings=audio_cfg)
+                        local_gate, local_gate_meta = _build_ui_audio_gate(
+                            ctx,
+                            denoise_mode=cur_denoise,
+                            voice_sensitivity=cur_sens,
+                        )
+                    elif local_gate_meta is not None and (
+                        local_gate_meta.requested_denoise_mode != cur_denoise
+                        or local_gate_meta.voice_sensitivity != cur_sens
+                    ):
+                        local_gate, local_gate_meta = _build_ui_audio_gate(
+                            ctx,
+                            denoise_mode=cur_denoise,
+                            voice_sensitivity=cur_sens,
+                            initial_utterance_id=local_gate.utterance_id,
+                        )
                     else:
                         local_gate.reset()
                     if last_state_ctrl is not None:
@@ -3456,7 +3731,40 @@ async def _relay_audio_streams(
                     if ctrl is not None:
                         ctype = ctrl.get("type")
                         flush_ack = ctype == "flush" and ctrl.get("ack") is True
-                        if ctype == "state":
+                        if ctype == "config":
+                            next_denoise = coerce_denoise_mode(
+                                ctrl.get("denoise_mode"), cur_denoise
+                            )
+                            next_sens = coerce_voice_sensitivity(
+                                ctrl.get("voice_sensitivity"), cur_sens
+                            )
+                            if next_denoise != cur_denoise or next_sens != cur_sens:
+                                cur_denoise = next_denoise
+                                cur_sens = next_sens
+                                last_config_ctrl = _build_audio_config_ctrl(cur_denoise, cur_sens)
+                                upstream_config_synced = False
+                                assert local_gate_meta is not None
+                                local_gate, local_gate_meta, _ = _maybe_reconfigure_ui_gate(
+                                    ctx, local_gate, local_gate_meta, last_config_ctrl
+                                )
+                                if upstream_gate is not None and upstream_gate_meta is not None:
+                                    upstream_gate, upstream_gate_meta, _ = (
+                                        _maybe_reconfigure_ui_gate(
+                                            ctx,
+                                            upstream_gate,
+                                            upstream_gate_meta,
+                                            last_config_ctrl,
+                                            defer_utterance_enhance=True,
+                                        )
+                                    )
+                                async with state.send_lock:
+                                    state.open_native_uids.clear()
+                                    state.submitted_native_uids.clear()
+                                    state.pending_flush_ack = False
+                                _drop_native_origin_keys(utt_origin_run, native_utt_prefix)
+                            if carry_pcm:
+                                events.extend(local_gate.push_pcm16(carry_pcm))
+                        elif ctype == "state":
                             last_state_ctrl = _merge_audio_state_ctrl(last_state_ctrl, ctrl)
                             upstream_state_synced = False
                             events = _apply_local_audio_control(local_gate, ctrl)
@@ -3522,6 +3830,10 @@ async def _relay_audio_streams(
                     defer_flush_ack=flush_ack,
                 )
                 upstream_gate_speech_run = live_run_id
+                if not upstream_config_synced:
+                    await upstream.send(json.dumps(last_config_ctrl))
+                    _feed_upstream_gate_ctrl(last_config_ctrl)
+                    upstream_config_synced = True
                 if last_state_ctrl is not None and not upstream_state_synced:
                     await upstream.send(json.dumps(last_state_ctrl))
                     _feed_upstream_gate_ctrl(last_state_ctrl)
@@ -3540,11 +3852,24 @@ async def _relay_audio_streams(
 
             arriving_ctrl: dict[str, Any] | None = None
             arriving_state = False
+            arriving_config = False
             if pkt.get("text") is not None:
                 arriving_ctrl = _parse_audio_ctrl_json(pkt["text"])
                 if arriving_ctrl is not None and arriving_ctrl.get("type") == "state":
                     arriving_state = True
                     last_state_ctrl = _merge_audio_state_ctrl(last_state_ctrl, arriving_ctrl)
+                elif arriving_ctrl is not None and arriving_ctrl.get("type") == "config":
+                    arriving_config = True
+                    next_denoise = coerce_denoise_mode(
+                        arriving_ctrl.get("denoise_mode"), cur_denoise
+                    )
+                    next_sens = coerce_voice_sensitivity(
+                        arriving_ctrl.get("voice_sensitivity"), cur_sens
+                    )
+                    cur_denoise = next_denoise
+                    cur_sens = next_sens
+                    last_config_ctrl = _build_audio_config_ctrl(cur_denoise, cur_sens)
+                    upstream_config_synced = False
 
             if in_native_mode:
                 in_native_mode = False
@@ -3560,12 +3885,16 @@ async def _relay_audio_streams(
                 )
                 await _emit_audio_handover(ws, state, defer_flush_ack=arriving_flush_ack)
                 _drop_native_origin_keys(utt_origin_run, native_utt_prefix)
+                if arriving_config or not upstream_config_synced:
+                    await upstream.send(json.dumps(last_config_ctrl))
+                    _feed_upstream_gate_ctrl(last_config_ctrl)
+                    upstream_config_synced = True
                 if last_state_ctrl is not None and (arriving_state or not upstream_state_synced):
                     await upstream.send(json.dumps(last_state_ctrl))
                     _feed_upstream_gate_ctrl(last_state_ctrl)
                     upstream_state_synced = True
                 if local_gate is not None:
-                    if stopped_native_run:
+                    if stopped_native_run or arriving_config:
                         local_gate.reset()
                     else:
                         pre_onset = local_gate.drain_pre_onset_pcm()
@@ -3581,7 +3910,7 @@ async def _relay_audio_streams(
                         for chunk in handover_chunks:
                             await upstream.send(chunk)
                             _feed_upstream_gate_pcm(chunk)
-                if arriving_state:
+                if arriving_state or arriving_config:
                     continue
 
             if pkt.get("bytes") is not None:
@@ -3593,6 +3922,8 @@ async def _relay_audio_streams(
                     _feed_upstream_gate_ctrl(arriving_ctrl)
                 if arriving_state:
                     upstream_state_synced = True
+                if arriving_config:
+                    upstream_config_synced = True
 
     async def _upstream_to_client() -> None:
         nonlocal upstream_gate_speech_run, upstream_gate_stop_epoch
@@ -3693,7 +4024,7 @@ async def _run_local_asr_loop(
     *,
     audio_session_id: str = "",
 ) -> None:
-    """Run streaming VAD + on-device SenseVoice ASR completely locally with zero network hop."""
+    """Run streaming VAD + on-device FireRedASR2-CTC ASR completely locally with zero network hop."""
     audio_cfg = ctx.hub.audio_settings
     sample_rate = audio_cfg.sample_rate
     session_tag = audio_session_id or f"as-{secrets.token_hex(4)}"
@@ -3704,7 +4035,7 @@ async def _run_local_asr_loop(
         await _send_audio_json(ws, send_lock, {"type": "audio.error", "detail": detail})
         return
 
-    gate = AudioGatePipeline(settings=audio_cfg)
+    gate, gate_meta = _build_ui_audio_gate(ctx, defer_utterance_enhance=True)
     utt_origin_run: dict[str, int | None] = {}
     utt_stop_epoch: dict[str, int] = {}
 
@@ -3753,6 +4084,7 @@ async def _run_local_asr_loop(
         asr=local_asr,
         sample_rate=sample_rate,
         prompt_hints=audio_cfg.asr_suppress_prompts,
+        utterance_enhancer=extract_utterance_enhancer(gate),
     )
     await _send_audio_json(
         ws,
@@ -3762,8 +4094,13 @@ async def _run_local_asr_loop(
             "sample_rate": sample_rate,
             "native_audio": False,
             "asr_mode": "local",
+            "asr_backend": "firered",
             "flush_ack": True,
             "audio_session_id": session_tag,
+            "denoise_mode": gate_meta.requested_denoise_mode,
+            "effective_denoise_mode": gate_meta.effective_denoise_mode,
+            "vad_backend": gate_meta.vad_backend,
+            "voice_sensitivity": gate_meta.voice_sensitivity,
         },
     )
     try:
@@ -3779,7 +4116,19 @@ async def _run_local_asr_loop(
                 except ValueError:
                     ctrl = {}
                 if isinstance(ctrl, dict):
-                    if ctrl.get("type") == "reset":
+                    if ctrl.get("type") == "config":
+                        gate, gate_meta, changed = _maybe_reconfigure_ui_gate(
+                            ctx,
+                            gate,
+                            gate_meta,
+                            ctrl,
+                            defer_utterance_enhance=True,
+                        )
+                        if changed:
+                            runner.on_reset()
+                            runner.set_utterance_enhancer(extract_utterance_enhancer(gate))
+                            utt_origin_run.clear()
+                    elif ctrl.get("type") == "reset":
                         runner.on_reset()
                         utt_origin_run.clear()
                         utt_stop_epoch.clear()
@@ -3809,11 +4158,90 @@ async def _run_ws_hud_audio(ws: WebSocket, ctx: _UiAppContext) -> None:
         await ws.close(code=code)
         return
     await ws.accept(subprotocol=subprotocol)
-    ui_cfg = ctx.store.get()
+    ui_cfg, gateway_endpoint_rev = ctx.store.get_with_endpoint_revision()
     if ui_cfg.voice_channel == "off":
         await ws.send_json({"type": "audio.error", "detail": "voice_channel is disabled"})
         await ws.close(code=1008)
         return
+
+    # Verify any HUD-authorized voice channel / gateway endpoint / settings revision BEFORE
+    # opening an upstream gateway audio socket so delayed `settings.updated` broadcasts can
+    # never auto-connect or stream microphone audio to a newly saved gateway endpoint.
+    expected_channel = (ws.query_params.get("expected_voice_channel") or "").strip()
+    if expected_channel and expected_channel != ui_cfg.voice_channel:
+        await ws.send_json(
+            {
+                "type": "audio.error",
+                "code": "settings_mismatch",
+                "detail": "语音设置已更新，请重新开启麦克风。",
+            }
+        )
+        await ws.close(code=4409)
+        return
+    raw_expected_epoch = (ws.query_params.get("expected_endpoint_epoch") or "").strip()
+    if raw_expected_epoch:
+        if not raw_expected_epoch.isdigit():
+            await ws.send_json(
+                {
+                    "type": "audio.error",
+                    "code": "settings_mismatch",
+                    "detail": "语音设置版本无效，请重新开启麦克风。",
+                }
+            )
+            await ws.close(code=4409)
+            return
+        expected_epoch = int(raw_expected_epoch)
+        if ui_cfg.voice_channel == "gateway" and expected_epoch != ui_cfg.gateway_endpoint_epoch:
+            await ws.send_json(
+                {
+                    "type": "audio.error",
+                    "code": "gateway_changed",
+                    "detail": "网关地址已更新，已取消自动重连，请手动重新开启麦克风。",
+                }
+            )
+            await ws.close(code=4409)
+            return
+    raw_expected_rev = (ws.query_params.get("expected_settings_revision") or "").strip()
+    if raw_expected_rev:
+        if not raw_expected_rev.isdigit():
+            await ws.send_json(
+                {
+                    "type": "audio.error",
+                    "code": "settings_mismatch",
+                    "detail": "语音设置版本无效，请重新开启麦克风。",
+                }
+            )
+            await ws.close(code=4409)
+            return
+        expected_rev = int(raw_expected_rev)
+        if ui_cfg.voice_channel == "gateway" and (
+            expected_rev < gateway_endpoint_rev or expected_rev > ui_cfg.revision
+        ):
+            await ws.send_json(
+                {
+                    "type": "audio.error",
+                    "code": "gateway_changed",
+                    "detail": "网关地址已更新，已取消自动重连，请手动重新开启麦克风。",
+                }
+            )
+            await ws.close(code=4409)
+            return
+    expected_gateway = (ws.query_params.get("expected_gateway_url") or "").strip()
+    if expected_gateway and ui_cfg.voice_channel == "gateway":
+        try:
+            _, _, _, normalized_expected = parse_gateway_url(expected_gateway)
+        except ValueError:
+            normalized_expected = ""
+        if not normalized_expected or normalized_expected != ui_cfg.gateway_url:
+            await ws.send_json(
+                {
+                    "type": "audio.error",
+                    "code": "gateway_changed",
+                    "detail": "网关地址已更新，已取消自动重连，请手动重新开启麦克风。",
+                }
+            )
+            await ws.close(code=4409)
+            return
 
     send_lock = asyncio.Lock()
     audio_session_id = f"as-{secrets.token_hex(4)}"
@@ -3828,6 +4256,10 @@ async def _run_ws_hud_audio(ws: WebSocket, ctx: _UiAppContext) -> None:
             ws_conn = _build_upstream_audio_conn(ui_cfg)
             async with ws_conn as upstream:
                 upstream_connected = True
+                initial_config_ctrl = _build_audio_config_ctrl(
+                    ui_cfg.voice_denoise_mode, ui_cfg.voice_sensitivity
+                )
+                await upstream.send(json.dumps(initial_config_ctrl))
                 await _send_audio_json(
                     ws,
                     send_lock,
@@ -3836,6 +4268,8 @@ async def _run_ws_hud_audio(ws: WebSocket, ctx: _UiAppContext) -> None:
                         "sample_rate": ctx.hub.audio_settings.sample_rate,
                         "native_audio": ctx.hub.native_audio_active(),
                         "audio_session_id": audio_session_id,
+                        "denoise_mode": ui_cfg.voice_denoise_mode,
+                        "voice_sensitivity": ui_cfg.voice_sensitivity,
                     },
                 )
                 await _relay_audio_streams(
@@ -3844,6 +4278,7 @@ async def _run_ws_hud_audio(ws: WebSocket, ctx: _UiAppContext) -> None:
                     ctx=ctx,
                     send_lock=send_lock,
                     native_utt_prefix=native_utt_prefix,
+                    initial_config_ctrl=initial_config_ctrl,
                     client_state=client_state,
                 )
                 return

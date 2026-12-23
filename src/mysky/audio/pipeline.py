@@ -430,8 +430,8 @@ class EnergySpectralVad:
         total_energy = float(np.sum(power)) + 1e-12
         voice_ratio = float(np.sum(power[voice_band])) / total_energy
         # Impulsive keyboard clicks have broadband/high-frequency energy; tonal speech concentrates in 120-3400 Hz.
-        energy_score = min(1.0, rms / 0.024)
-        return max(0.0, min(1.0, energy_score * (0.35 + 0.85 * voice_ratio)))
+        energy_score = min(1.0, rms / 0.019)
+        return max(0.0, min(1.0, energy_score * (0.15 + 1.05 * voice_ratio)))
 
 
 @dataclass(frozen=True)
@@ -452,7 +452,7 @@ class AudioEvent:
 
 @dataclass
 class AudioGatePipeline:
-    """Dual-track 5-layer anti-noise speech detector preserving clean HPF audio for ASR."""
+    """Dual-track 5-layer anti-noise speech detector with optional denoised ASR feed."""
 
     settings: AudioSettings
     denoiser: DenoiserHook | None = None
@@ -460,6 +460,9 @@ class AudioGatePipeline:
     active: bool = False
     tts_active: bool = False
     partial_interval_ms: int | None = None
+    denoise_asr: bool = False
+    initial_utterance_id: int = 0
+    defer_utterance_enhance: bool = False
 
     def __post_init__(self) -> None:
         if self.vad is None:
@@ -472,7 +475,7 @@ class AudioGatePipeline:
         self._silence_streak: int = 0
         self._in_speech: bool = False
         self._frame_index: int = 0
-        self._utterance_id: int = 0
+        self._utterance_id: int = max(0, int(self.initial_utterance_id))
         self._chunk_index: int = 0
         self._bytes_since_partial: int = 0
         self._utterance_voiced_frames: int = 0
@@ -489,9 +492,38 @@ class AudioGatePipeline:
         )
         self._max_utterance_bytes = max(2, raw_cap - (raw_cap % 2))
 
+    def _reset_hooks(self) -> None:
+        if self.denoiser is not None:
+            reset_denoiser = getattr(self.denoiser, "reset", None)
+            if callable(reset_denoiser):
+                reset_denoiser()
+        if self.vad is not None:
+            reset_vad = getattr(self.vad, "reset", None)
+            if callable(reset_vad):
+                reset_vad()
+
+    def _enhance_utterance_pcm(self, pcm16: bytes) -> bytes:
+        if (
+            not pcm16
+            or not self.denoise_asr
+            or self.defer_utterance_enhance
+            or self.denoiser is None
+        ):
+            return pcm16
+        enhance_utt = getattr(self.denoiser, "enhance_utterance", None)
+        if callable(enhance_utt):
+            return bytes(enhance_utt(pcm16, self.settings.sample_rate))
+        return pcm16
+
+    @property
+    def utterance_id(self) -> int:
+        """Current monotonic utterance counter (preserved across gate reconfigurations)."""
+        return self._utterance_id
+
     def reset(self, *, mark_tail_damaged: bool = False, force_damaged: bool = False) -> None:
         was_speaking = self._in_speech or self._speech_streak > 0 or bool(self._raw_buffer)
         self._hpf.reset()
+        self._reset_hooks()
         self._speech_streak = 0
         self._silence_streak = 0
         self._in_speech = False
@@ -577,7 +609,7 @@ class AudioGatePipeline:
     ) -> AudioEvent:
         return AudioEvent(
             kind="utterance_end",
-            pcm16=pcm16,
+            pcm16=self._enhance_utterance_pcm(pcm16),
             rms=rms,
             vad_prob=vad_prob,
             snr_ratio=snr_ratio,
@@ -679,7 +711,17 @@ class AudioGatePipeline:
                 / 32768.0
             )
             hpf_tail = self._hpf.process(tail_samples)
-            tail_pcm = np.clip(hpf_tail * 32767.0, -32768, 32767).astype(np.int16).tobytes()
+            utterance_only_asr = bool(getattr(self.denoiser, "utterance_only_asr", False))
+            if self.denoiser is not None and self.denoise_asr and not utterance_only_asr:
+                flush_tail_fn = getattr(self.denoiser, "flush_tail", None)
+                asr_tail = (
+                    flush_tail_fn(hpf_tail)
+                    if callable(flush_tail_fn)
+                    else self.denoiser.enhance(hpf_tail)
+                )
+            else:
+                asr_tail = hpf_tail
+            tail_pcm = np.clip(asr_tail * 32767.0, -32768, 32767).astype(np.int16).tobytes()
             events.extend(self._append_bounded_pcm(tail_pcm, emit_partials=False))
         if self._in_speech and (self._raw_buffer or self._chunk_index > 0):
             events.append(
@@ -690,6 +732,7 @@ class AudioGatePipeline:
                     truncated=False,
                 )
             )
+        self._reset_hooks()
         self._in_speech = False
         self._speech_streak = 0
         self._silence_streak = 0
@@ -740,7 +783,7 @@ class AudioGatePipeline:
         # Layer 1: 80 Hz high-pass filter (Track B preserves undistorted HPF audio for ASR).
         hpf_frame = self._hpf.process(chunk)
 
-        # Layer 2: Optional programmatic neural denoiser on Track A (gating track).
+        # Layer 2: Optional programmatic / neural denoiser on Track A (and Track B when denoise_asr=True).
         gate_frame = self.denoiser.enhance(hpf_frame) if self.denoiser is not None else hpf_frame
 
         # Layer 3: VAD probability.
@@ -753,10 +796,32 @@ class AudioGatePipeline:
             self.settings.active_rms_multiplier if self.tts_active else 1.0
         )
         snr_ratio = rms / max(self._noise_floor, 1e-4)
+        is_neural_vad = bool(getattr(self.vad, "is_neural", False))
+        if is_neural_vad:
+            effective_min_snr = min(self.settings.min_snr_ratio, 1.35)
+            noise_excess_ok = True
+        else:
+            base_floor = 0.004
+            cap = max(base_floor + 1e-4, self.settings.noise_floor_cap)
+            if self._noise_floor <= base_floor:
+                effective_min_snr = self.settings.min_snr_ratio
+                noise_excess_ok = True
+            else:
+                elev = min(1.0, (self._noise_floor - base_floor) / (cap - base_floor))
+                tapered_floor_snr = min(
+                    self.settings.min_snr_ratio,
+                    max(1.5, self.settings.min_snr_ratio * 0.62),
+                )
+                effective_min_snr = self.settings.min_snr_ratio - elev * (
+                    self.settings.min_snr_ratio - tapered_floor_snr
+                )
+                min_excess = max(0.005, rms_floor * 0.45)
+                noise_excess_ok = rms >= (self._noise_floor + min_excess)
         is_voiced = (
             vad_prob >= self.settings.vad_threshold
             and rms >= rms_floor
-            and snr_ratio >= self.settings.min_snr_ratio
+            and snr_ratio >= effective_min_snr
+            and noise_excess_ok
         )
 
         # Update noise floor strictly on low-energy quiet frames (bounded below noise_floor_cap).
@@ -768,7 +833,13 @@ class AudioGatePipeline:
 
         # Layer 5: Pre-onset lookback ring buffer, multi-frame onset gate, and natural pause release.
         events: list[AudioEvent] = []
-        hpf_pcm = np.clip(hpf_frame * 32767.0, -32768, 32767).astype(np.int16).tobytes()
+        utterance_only_asr = bool(getattr(self.denoiser, "utterance_only_asr", False))
+        asr_frame = (
+            gate_frame
+            if (self.denoiser is not None and self.denoise_asr and not utterance_only_asr)
+            else hpf_frame
+        )
+        asr_pcm = np.clip(asr_frame * 32767.0, -32768, 32767).astype(np.int16).tobytes()
         required_onset = (
             self.settings.onset_frames_active if self.active else self.settings.onset_frames_idle
         )
@@ -778,7 +849,7 @@ class AudioGatePipeline:
             self._post_reset_silence = 0
             self._speech_streak += 1
             if not self._in_speech:
-                self._onset_frames.append(hpf_pcm)
+                self._onset_frames.append(asr_pcm)
                 if self._speech_streak >= required_onset:
                     self._in_speech = True
                     self._utterance_id += 1
@@ -811,7 +882,7 @@ class AudioGatePipeline:
                 self._utterance_voiced_frames += 1
                 events.extend(
                     self._append_bounded_pcm(
-                        hpf_pcm, rms=rms, vad_prob=vad_prob, snr_ratio=snr_ratio
+                        asr_pcm, rms=rms, vad_prob=vad_prob, snr_ratio=snr_ratio
                     )
                 )
         else:
@@ -830,13 +901,13 @@ class AudioGatePipeline:
                         self._pre_roll.append(prev)
                     self._onset_frames.clear()
                     self._speech_streak = 0
-                    self._pre_roll.append(hpf_pcm)
+                    self._pre_roll.append(asr_pcm)
             else:
                 self._speech_streak = 0
                 self._onset_frames.clear()
                 events.extend(
                     self._append_bounded_pcm(
-                        hpf_pcm, rms=rms, vad_prob=vad_prob, snr_ratio=snr_ratio
+                        asr_pcm, rms=rms, vad_prob=vad_prob, snr_ratio=snr_ratio
                     )
                 )
                 self._silence_streak += 1

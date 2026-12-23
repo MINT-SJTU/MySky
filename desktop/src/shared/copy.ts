@@ -36,11 +36,13 @@ const ZH_FINAL_STOP_UNITS = [
   "停一下",
   "停下",
   "停住",
+  "停止运行",
   "停止",
   "停",
   "暂停执行",
   "暂停操作",
   "暂停任务",
+  "暂停运行",
   "暂停一下",
   "暂停",
   "取消执行",
@@ -61,17 +63,62 @@ const EN_FINAL_STOP_SET = new Set([
   "cancel that",
   "pause",
 ]);
+const EN_FINAL_STOP_TOKEN_UNITS: string[][] = [...EN_FINAL_STOP_SET]
+  .map((phrase) => phrase.split(" "))
+  .sort((a, b) => b.length - a.length);
+
+const EN_STOP_POLITE_WORDS = new Set(["please", "now"]);
+
+function decomposeEnStopClause(clause: string): string[] | null {
+  const rawTokens = clause.split(/\s+/).filter(Boolean);
+  if (rawTokens.length === 0) return null;
+  const units: string[] = [];
+  let idx = 0;
+  let sawStop = false;
+  while (idx < rawTokens.length) {
+    let matched: string | null = null;
+    let step = 0;
+    for (const candidate of EN_FINAL_STOP_TOKEN_UNITS) {
+      if (idx + candidate.length > rawTokens.length) continue;
+      let ok = true;
+      for (let k = 0; k < candidate.length; k += 1) {
+        if (rawTokens[idx + k] !== candidate[k]) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        matched = candidate.join(" ");
+        step = candidate.length;
+        break;
+      }
+    }
+    if (matched) {
+      units.push(matched);
+      sawStop = true;
+      idx += step;
+      continue;
+    }
+    if (EN_STOP_POLITE_WORDS.has(rawTokens[idx])) {
+      units.push(rawTokens[idx]);
+      idx += 1;
+      continue;
+    }
+    return null;
+  }
+  return sawStop ? units : null;
+}
 
 const SINGLE_CHAR_DIRECTIONS = new Set(["上", "下", "左", "右"]);
 
 function decomposeZhStopClause(clause: string): string[] | null {
   let rest = clause
-    .replace(/^(?:请|先|快|赶紧|马上|立刻)+/, "")
+    .replace(/^(?:请|先|快|赶紧|马上|立刻|帮我|给我)+/, "")
     .replace(/[吧呀啊啦呢咯哦]+$/, "");
   if (!rest) return null;
   const units: string[] = [];
   while (rest.length > 0) {
-    rest = rest.replace(/^(?:请|先|快|赶紧|马上|立刻)+/, "");
+    rest = rest.replace(/^(?:请|先|快|赶紧|马上|立刻|帮我|给我)+/, "");
     const hit = ZH_FINAL_STOP_UNITS.find((u) => rest.startsWith(u));
     if (!hit) return null;
     units.push(hit);
@@ -112,23 +159,260 @@ export function isEmergencyStopUtterance(raw: string, opts?: { partial?: boolean
   }
 
   const enClauses = cleaned
-    .split(/[!.,?;]+/)
+    .split(/[，,。.！!？?、；;]+/)
     .map((c) => c.replace(/\s+/g, " ").trim())
     .filter(Boolean);
-  if (enClauses.length > 0 && enClauses.every((c) => EN_FINAL_STOP_SET.has(c))) {
-    return partial ? enClauses.some((c) => EN_IMMEDIATE_STOP_SET.has(c)) : true;
+  if (enClauses.length > 0) {
+    const collectedEn: string[] = [];
+    let allEnMatched = true;
+    let sawEnStopClause = false;
+    for (const clause of enClauses) {
+      const units = decomposeEnStopClause(clause);
+      if (units) {
+        collectedEn.push(...units);
+        sawEnStopClause = true;
+        continue;
+      }
+      const words = clause.split(/\s+/).filter(Boolean);
+      if (words.length > 0 && words.every((w) => EN_STOP_POLITE_WORDS.has(w))) {
+        collectedEn.push(...words);
+        continue;
+      }
+      allEnMatched = false;
+      break;
+    }
+    if (allEnMatched && sawEnStopClause && collectedEn.length > 0) {
+      const hasImmediate =
+        collectedEn.some((u) => EN_IMMEDIATE_STOP_SET.has(u)) ||
+        collectedEn.filter((u) => u === "stop").length >= 2 ||
+        (collectedEn.includes("stop") && collectedEn.some((u) => EN_STOP_POLITE_WORDS.has(u)));
+      return partial ? hasImmediate : true;
+    }
   }
   return false;
 }
 
-export function isIdleVoiceNoise(raw: string): boolean {
-  const cleaned = (raw || "")
+const PURE_VOICE_FILLERS = new Set([
+  "啊",
+  "嗯",
+  "呃",
+  "哦",
+  "唉",
+  "哎",
+  "呀",
+  "哇",
+  "哈",
+  "哼",
+  "呵",
+  "唔",
+  "uh",
+  "um",
+  "ah",
+  "eh",
+  "oh",
+  "hm",
+  "hmm",
+  "mm",
+  "mhm",
+  "erm",
+  "er",
+  "ん",
+  "うん",
+  "응",
+  "음",
+]);
+
+const ZH_EMBEDDED_STOP_UNITS = ZH_FINAL_STOP_UNITS.filter(
+  (u) => u.length >= 2 && u !== "取消" && u !== "不对" && u !== "别点" && u !== "不要点",
+);
+const ZH_REMAINDER_STRIP_UNITS = ZH_FINAL_STOP_UNITS.filter(
+  (u) => u.length >= 2 && u !== "别点" && u !== "不要点" && u !== "停止运行" && u !== "暂停运行",
+);
+
+const INNER_VOICE_PUNCT_RE = /[，,。.！!？?、；;：:\s"'“”‘’()（）[\]【】]+/g;
+const HAS_CJK_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/;
+const EN_TOKEN_SPLIT_RE = /[，,。.！!？?、；;：:\s"“”()（）[\]【】/\\_-]+/;
+
+function splitEnTokens(cleaned: string): string[] {
+  return cleaned
+    .split(EN_TOKEN_SPLIT_RE)
+    .map((t) => t.replace(/^['‘’]+|['‘’]+$/g, ""))
+    .filter(Boolean);
+}
+
+function stripOuterVoicePunct(raw: string): string {
+  return (raw || "")
     .trim()
     .toLowerCase()
     .replace(/^[，,。.！!？?、；;\s]+|[，,。.！!？?、；;\s]+$/g, "");
+}
+
+function hasEnBoundaryStopUnit(rawTokens: string[]): boolean {
+  let start = 0;
+  let end = rawTokens.length;
+  while (start < end && EN_STOP_POLITE_WORDS.has(rawTokens[start])) start += 1;
+  while (end > start && EN_STOP_POLITE_WORDS.has(rawTokens[end - 1])) end -= 1;
+  const trimmed = rawTokens.slice(start, end);
+  if (trimmed.length === 0) return false;
+  for (const unit of EN_FINAL_STOP_TOKEN_UNITS) {
+    if (unit.length > trimmed.length) continue;
+    let prefixMatch = true;
+    for (let i = 0; i < unit.length; i += 1) {
+      if (trimmed[i] !== unit[i]) {
+        prefixMatch = false;
+        break;
+      }
+    }
+    if (prefixMatch) return true;
+    let suffixMatch = true;
+    const off = trimmed.length - unit.length;
+    for (let i = 0; i < unit.length; i += 1) {
+      if (trimmed[off + i] !== unit[i]) {
+        suffixMatch = false;
+        break;
+      }
+    }
+    if (suffixMatch) return true;
+  }
+  return false;
+}
+
+/**
+ * Pure empty, punctuation-only, or spoken filler/cough utterances (`嗯/啊/uh/hmm/哈哈哈`)
+ * safe to auto-resume after barge-in when no stop evidence is present.
+ */
+export function isPureVoiceFiller(raw: string): boolean {
+  const cleaned = stripOuterVoicePunct(raw);
+  if (!cleaned) return true;
+  if (PURE_VOICE_FILLERS.has(cleaned)) return true;
+  const dedup = cleaned.replace(/(.)\1+/g, "$1");
+  if (PURE_VOICE_FILLERS.has(dedup)) return true;
+  return !cleaned.replace(INNER_VOICE_PUNCT_RE, "");
+}
+
+/**
+ * Strip emergency-stop cores and generic politeness/aspect particles so callers can measure
+ * structural continuation length without maintaining any action-verb whitelist.
+ */
+function stripStopUnitsForLength(cleaned: string): string {
+  if (!HAS_CJK_RE.test(cleaned)) {
+    const tokens = splitEnTokens(cleaned);
+    const kept: string[] = [];
+    let idx = 0;
+    while (idx < tokens.length) {
+      let step = 0;
+      for (const unit of EN_FINAL_STOP_TOKEN_UNITS) {
+        if (idx + unit.length > tokens.length) continue;
+        let ok = true;
+        for (let k = 0; k < unit.length; k += 1) {
+          if (tokens[idx + k] !== unit[k]) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          step = unit.length;
+          break;
+        }
+      }
+      if (step > 0) {
+        idx += step;
+        continue;
+      }
+      const w = tokens[idx];
+      if (!PURE_VOICE_FILLERS.has(w) && !EN_STOP_POLITE_WORDS.has(w)) {
+        kept.push(w);
+      }
+      idx += 1;
+    }
+    return kept.join(" ");
+  }
+  let rest = cleaned.replace(INNER_VOICE_PUNCT_RE, "");
+  for (const unit of ZH_REMAINDER_STRIP_UNITS) {
+    rest = rest.split(unit).join("");
+  }
+  rest = rest.replace(/停/g, "").replace(/一下/g, "");
+  rest = rest
+    .replace(/^(?:请|先|快|赶紧|马上|立刻|帮我|给我)+/, "")
+    .replace(/[了吧呀啊啦呢咯哦]+/g, "");
+  return rest.trim();
+}
+
+/**
+ * Rule A (stop-evidence draft guard, zero verb whitelist):
+ * When an utterance carries stop evidence (an earlier stop-phrase partial or a boundary/short
+ * stop prefix/suffix like "停向下", "停一下停零下", "屏重停一下", "please stop clicking") yet is
+ * not an exact stop command and does not contain a full natural-language continuation (>=6 CJK
+ * chars or >=3 non-stop English words), hold it as an editable draft (and pause if active)
+ * instead of auto-starting, auto-steering, or auto-resuming.
+ */
+export function isAmbiguousStopDraft(
+  raw: string,
+  opts?: { sawStopPreview?: boolean },
+): boolean {
+  const cleaned = stripOuterVoicePunct(raw);
+  if (!cleaned || isPureVoiceFiller(cleaned) || isEmergencyStopUtterance(cleaned)) {
+    return false;
+  }
+  const core = cleaned.replace(INNER_VOICE_PUNCT_RE, "");
+  const trimmedPolite = core
+    .replace(/^(?:请|先|快|赶紧|马上|立刻|帮我|给我)+/, "")
+    .replace(/[了吧呀啊啦呢咯哦]+$/, "");
+  const enTokens = !HAS_CJK_RE.test(cleaned) ? splitEnTokens(cleaned) : [];
+  const hasEnBoundaryStop = enTokens.length > 0 && hasEnBoundaryStopUnit(enTokens);
+  const hasStopEvidence =
+    Boolean(opts?.sawStopPreview) ||
+    hasEnBoundaryStop ||
+    ZH_EMBEDDED_STOP_UNITS.some(
+      (unit) => trimmedPolite.startsWith(unit) || trimmedPolite.endsWith(unit),
+    ) ||
+    trimmedPolite.endsWith("停") ||
+    (trimmedPolite.startsWith("停") && trimmedPolite.length <= 3);
+  if (!hasStopEvidence) return false;
+
+  const rem = stripStopUnitsForLength(cleaned);
+  if (!rem || isPureVoiceFiller(rem)) return true;
+  if (!HAS_CJK_RE.test(rem)) {
+    return rem.split(/\s+/).filter(Boolean).length < 3;
+  }
+  return rem.length < 6;
+}
+
+/**
+ * Rule B (scene-based short-utterance guard during active runs, zero verb whitelist):
+ * While a task is running, short non-stop voice interruptions (<=1 ASCII word, or <=4 CJK chars
+ * after stripping generic politeness/aspect particles and whole-utterance repetition) are routed
+ * into the editable draft box while keeping the task paused — never auto-resuming or blind-steering.
+ * Idle utterances are NOT filtered by this rule so everyday short commands ("快进一下", "鼠标点一下",
+ * "下一首", "截个图") dispatch normally when no task is running.
+ */
+export function isShortActiveVoiceDraft(raw: string): boolean {
+  const cleaned = stripOuterVoicePunct(raw);
+  if (!cleaned || isPureVoiceFiller(cleaned) || isEmergencyStopUtterance(cleaned)) {
+    return false;
+  }
+  if (!HAS_CJK_RE.test(cleaned)) {
+    const contentWords = splitEnTokens(cleaned)
+      .filter((w) => !EN_STOP_POLITE_WORDS.has(w) && !PURE_VOICE_FILLERS.has(w))
+      .map((w) => w.replace(/[‘’]/g, "'"));
+    return new Set(contentWords).size <= 1;
+  }
+  const core = cleaned.replace(INNER_VOICE_PUNCT_RE, "");
+  const stripped = core
+    .replace(/^(?:请|先|快|赶紧|马上|立刻|帮我|给我)+/, "")
+    .replace(/(?:一下|一点儿|一点|一会儿|一会)+/g, "")
+    .replace(/[了吧呀啊啦呢咯哦]+$/g, "");
+  const stem = stripped.replace(/^(.{2,6})\1+$/, "$1");
+  return stem.length <= 4;
+}
+
+export function isIdleVoiceNoise(raw: string): boolean {
+  const cleaned = stripOuterVoicePunct(raw);
   if (!cleaned) return true;
   if (SINGLE_CHAR_DIRECTIONS.has(cleaned)) return false;
-  if (cleaned.length <= 1) return true;
+  if (isPureVoiceFiller(cleaned)) return true;
+  const core = cleaned.replace(INNER_VOICE_PUNCT_RE, "");
+  if (core.length <= 1) return true;
   return /^(.)\1{2,}$/.test(cleaned);
 }
 

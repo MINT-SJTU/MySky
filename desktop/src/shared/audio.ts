@@ -2,8 +2,21 @@
  * Browser WebAudio microphone PCM16 (16 kHz mono) capture + speech synthesis playback helpers.
  */
 
+import type { VoiceDenoiseMode } from "./types";
+
 const TARGET_SAMPLE_RATE = 16000;
 const FRAME_SAMPLES = 512;
+
+export function buildMicAudioConstraints(
+  denoiseMode: VoiceDenoiseMode = "balanced",
+): MediaTrackConstraints {
+  return {
+    channelCount: 1,
+    echoCancellation: true,
+    noiseSuppression: denoiseMode !== "off",
+    autoGainControl: true,
+  };
+}
 
 export function downsampleToPcm16(input: Float32Array, sourceRate: number): Int16Array {
   if (sourceRate === TARGET_SAMPLE_RATE) {
@@ -37,6 +50,7 @@ export interface MicStreamCaptureOptions {
   onPcmChunk: (chunk: ArrayBuffer) => void;
   onLevel?: (level: number) => void;
   onError?: (message: string) => void;
+  noiseSuppression?: boolean;
 }
 
 export class MicStreamCapture {
@@ -66,7 +80,7 @@ export class MicStreamCapture {
           audio: {
             channelCount: 1,
             echoCancellation: true,
-            noiseSuppression: true,
+            noiseSuppression: this.opts.noiseSuppression !== false,
             autoGainControl: true,
           },
           video: false,

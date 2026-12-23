@@ -21,6 +21,37 @@ def _sine_wave(freq_hz: float, duration_s: float, amplitude: float, sr: int = 16
     return _pcm_from_float(amplitude * np.sin(2.0 * np.pi * freq_hz * t))
 
 
+def _encode_proto_varint(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        byte = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
+
+
+def _make_minimal_onnx_with_model_type(model_type: str, *, payload_bytes: int = 1_000_050) -> bytes:
+    """Build a valid minimal ONNX ModelProto with graph padding + metadata_props['model_type']."""
+    k = b"model_type"
+    v = model_type.encode("utf-8")
+    kv = (
+        bytes([0x0A])
+        + _encode_proto_varint(len(k))
+        + k
+        + bytes([0x12])
+        + _encode_proto_varint(len(v))
+        + v
+    )
+    meta_field = bytes([(14 << 3) | 2]) + _encode_proto_varint(len(kv)) + kv
+    graph_blob = b"\x00" * payload_bytes
+    graph_field = bytes([(7 << 3) | 2]) + _encode_proto_varint(len(graph_blob)) + graph_blob
+    ir_field = bytes([(1 << 3) | 0]) + _encode_proto_varint(9)
+    return ir_field + graph_field + meta_field
+
+
 def test_low_freq_rumble_and_far_field_noise_do_not_trigger() -> None:
     pipe = AudioGatePipeline(AudioSettings(), active=True)
     # 40 Hz HVAC hum attenuated by 80 Hz HPF.
@@ -1031,12 +1062,12 @@ def test_probe_local_asr_status_rejects_empty_partial_unreadable_and_warmup_erro
     assert ok is False
     assert "不完整" in detail
 
-    # 5. Complete files (contiguous 0..1049) report `files_present_unverified` readiness;
-    #    deleting a single middle token ID fails both probe and real-path ensure_ready().
-    full_lines = [f"tok{i} {i}" for i in range(1050)]
+    # 5. Complete files (contiguous 0..1049 + fire-red-asr-2-ctc ONNX metadata) report
+    #    `files_present_unverified`; deleting a single middle token ID fails both probe and warmup.
+    full_lines = ["<blank> 0"] + [f"tok{i} {i}" for i in range(1, 1050)]
     d_ok = tmp_path / "complete_model"
     d_ok.mkdir()
-    (d_ok / "model.int8.onnx").write_bytes(b"x" * 1_000_000)
+    (d_ok / "model.int8.onnx").write_bytes(_make_minimal_onnx_with_model_type("fire-red-asr-2-ctc"))
     (d_ok / "tokens.txt").write_text("\n".join(full_lines) + "\n", encoding="utf-8")
     assert probe_local_asr_status(str(d_ok)) == (True, "files_present_unverified")
 
@@ -1501,3 +1532,1174 @@ def test_audio_gate_voiced_ms_ignores_trailing_silence_and_forwards_in_session()
     final_msgs = [m for m in sent if m.get("type") == "transcript.final"]
     assert partial_msgs and partial_msgs[0]["voiced_ms"] == 512
     assert final_msgs and final_msgs[0]["voiced_ms"] == 512
+
+
+def test_spectral_denoiser_attenuates_stationary_noise_and_preserves_speech_and_length() -> None:
+    from mysky.audio import SpectralDenoiser
+
+    rng = np.random.default_rng(42)
+    dn = SpectralDenoiser(sample_rate=16000)
+
+    # 1. Stationary broadband white noise (RMS ~0.015) drops > 6 dB in steady state.
+    noise = (rng.standard_normal(512 * 40).astype(np.float32)) * 0.015
+    out_frames: list[np.ndarray] = []
+    for i in range(40):
+        frame = noise[i * 512 : (i + 1) * 512]
+        out = dn.enhance(frame)
+        assert out.shape == frame.shape
+        assert out.dtype == np.float32
+        out_frames.append(out)
+    in_rms = float(np.sqrt(np.mean(noise[512 * 12 :] ** 2)))
+    out_rms = float(np.sqrt(np.mean(np.concatenate(out_frames[12:]) ** 2)))
+    attenuation_db = 20.0 * np.log10(max(out_rms, 1e-9) / max(in_rms, 1e-9))
+    assert attenuation_db <= -6.0, f"expected >6 dB attenuation, got {attenuation_db:.2f} dB"
+
+    # 2. Clean tonal speech probe after reset preserves amplitude without poisoning noise PSD.
+    dn.reset()
+    t = np.arange(512 * 10, dtype=np.float32) / 16000.0
+    clean = (0.022 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    clean_out = np.concatenate([dn.enhance(clean[i * 512 : (i + 1) * 512]) for i in range(10)])
+    clean_in_rms = float(np.sqrt(np.mean(clean[512 * 2 :] ** 2)))
+    clean_out_rms = float(np.sqrt(np.mean(clean_out[512 * 2 :] ** 2)))
+    assert clean_out_rms >= 0.90 * clean_in_rms
+
+    # 3. Arbitrary non-multiple-of-256 tail lengths preserve exact length (including 0).
+    assert dn.enhance(np.zeros(0, dtype=np.float32)).size == 0
+    for tail_len in (1, 123, 368, 700):
+        tail = (rng.standard_normal(tail_len).astype(np.float32)) * 0.01
+        assert dn.enhance(tail).shape == (tail_len,)
+
+
+def test_silero_and_firered_neural_vad_chunking_reset_and_elevated_noise_snr(
+    tmp_path: pathlib.Path,
+) -> None:
+    from mysky.audio import (
+        SileroOnnxVad,
+        resolve_firered_vad_model,
+        resolve_neural_vad_model,
+        resolve_silero_vad_model,
+    )
+
+    # 1. Model discovery validates >= 100 KB and resolves both Silero and FireRedVAD.
+    tiny = tmp_path / "silero_vad.onnx"
+    tiny.write_bytes(b"x" * 1000)
+    assert resolve_silero_vad_model(str(tmp_path)) is None
+    tiny.write_bytes(b"x" * 120_000)
+    assert resolve_silero_vad_model(str(tmp_path)) == tiny
+    assert resolve_neural_vad_model(str(tmp_path)) == (tiny, "silero")
+
+    fr_dir = tmp_path / "fr_only"
+    fr_dir.mkdir()
+    fr_file = fr_dir / "fire_red_vad.int8.onnx"
+    fr_file.write_bytes(b"x" * 120_000)
+    assert resolve_firered_vad_model(str(fr_dir)) == fr_file
+    assert resolve_neural_vad_model(str(fr_dir)) == (fr_file, "fire_red")
+
+    # 2. Path A: VadModel (`is_speech` + `reset`) with arbitrary chunk sizes.
+    seen_lens_a: list[int] = []
+    resets_a = [0]
+
+    class _FakeVadModel:
+        def is_speech(self, samples: np.ndarray) -> bool:
+            seen_lens_a.append(len(samples))
+            return float(np.sqrt(np.mean(samples * samples))) >= 0.013
+
+        def reset(self) -> None:
+            resets_a[0] += 1
+
+    vad_a = SileroOnnxVad(
+        tiny,
+        sample_rate=16000,
+        threshold=0.5,
+        window_size=512,
+        vad_factory=lambda **_kw: _FakeVadModel(),
+    )
+    assert vad_a.is_neural is True
+    # Sub-window chunk returns cached probability (0.0), then completes 512-sample window.
+    tone = (
+        0.025 * np.sin(2.0 * np.pi * 440.0 * np.arange(768, dtype=np.float32) / 16000.0)
+    ).astype(np.float32)
+    assert vad_a.probability(tone[:256]) == 0.0
+    assert vad_a.probability(tone[256:512]) == 1.0
+    assert seen_lens_a == [512]
+    vad_a.reset()
+    assert resets_a[0] == 1
+
+    # 3. Path B: VoiceActivityDetector (`accept_waveform`, `is_speech_detected`, `empty`, `pop`).
+    popped = [0]
+    resets_b = [0]
+
+    class _FakeDetector:
+        def __init__(self) -> None:
+            self._queue = 0
+            self._speech = False
+
+        def accept_waveform(self, samples: np.ndarray) -> None:
+            self._speech = float(np.sqrt(np.mean(samples * samples))) >= 0.013
+            if self._speech:
+                self._queue += 1
+
+        def is_speech_detected(self) -> bool:
+            return self._speech
+
+        def empty(self) -> bool:
+            return self._queue == 0
+
+        def pop(self) -> None:
+            self._queue -= 1
+            popped[0] += 1
+
+        def reset(self) -> None:
+            self._queue = 0
+            self._speech = False
+            resets_b[0] += 1
+
+    vad_b = SileroOnnxVad(
+        fr_file,
+        sample_rate=16000,
+        threshold=0.5,
+        window_size=512,
+        vad_kind="fire_red",
+        vad_factory=lambda **_kw: _FakeDetector(),
+    )
+    assert vad_b.probability(tone[:512]) == 1.0
+    assert popped[0] == 1
+    vad_b.reset()
+    assert resets_b[0] == 1
+
+    # 4. Neural VAD relaxes SNR under elevated indoor noise floor (0.009) while preserving TTS guard.
+    pipe = AudioGatePipeline(AudioSettings(vad_threshold=0.50), vad=vad_a, active=False)
+    pipe._noise_floor = 0.009
+    # Normal volume speech (amp 0.023 -> RMS ~0.0163, SNR 1.81 < legacy 2.6) MUST trigger!
+    events = pipe.push_pcm16(_sine_wave(440.0, 0.35, 0.023))
+    assert any(ev.kind == "speech_start" for ev in events)
+    # Reset propagates to neural VAD.
+    prev_resets = resets_a[0]
+    pipe.reset()
+    assert resets_a[0] == prev_resets + 1
+
+    # TTS echo guard remains enforced even with neural VAD.
+    tts_pipe = AudioGatePipeline(
+        AudioSettings(vad_threshold=0.50), vad=vad_a, active=True, tts_active=True
+    )
+    tts_pipe._noise_floor = 0.009
+    assert tts_pipe.push_pcm16(_sine_wave(440.0, 0.35, 0.021)) == []
+    assert any(ev.kind == "barge_in" for ev in tts_pipe.push_pcm16(_sine_wave(440.0, 0.35, 0.030)))
+
+
+def test_fallback_energy_vad_handles_elevated_ambient_noise_floor() -> None:
+    rng = np.random.default_rng(7)
+    pipe = AudioGatePipeline(AudioSettings(), active=False)
+
+    # Prime noise floor with 1.0 s of steady broadband indoor ambient noise (RMS ~0.009).
+    ambient = (rng.standard_normal(16000).astype(np.float32)) * 0.009
+    assert pipe.push_pcm16(_pcm_from_float(ambient)) == []
+    assert pipe._noise_floor >= 0.0075
+
+    # Normal speech (RMS ~0.018) on top of the same ambient noise MUST trigger reliably.
+    t = np.arange(int(16000 * 0.4), dtype=np.float32) / 16000.0
+    speech = (
+        0.018 * np.sin(2.0 * np.pi * 440.0 * t)
+        + 0.012 * np.sin(2.0 * np.pi * 880.0 * t)
+        + (rng.standard_normal(t.size).astype(np.float32)) * 0.009
+    ).astype(np.float32)
+    ev = pipe.push_pcm16(_pcm_from_float(speech))
+    assert any(e.kind == "speech_start" for e in ev)
+    # Steady ambient noise after speech releases utterance cleanly without re-triggering.
+    tail_noise = (rng.standard_normal(16000).astype(np.float32)) * 0.009
+    end_ev = pipe.push_pcm16(_pcm_from_float(tail_noise))
+    assert any(e.kind == "utterance_end" and len(e.pcm16) > 0 for e in end_ev)
+    assert not any(e.kind == "speech_start" for e in end_ev)
+
+
+def test_denoise_modes_off_balanced_neural_fallback_and_sensitivity_presets(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from mysky.audio import (
+        GtcrnOnnxDenoiser,
+        SpectralDenoiser,
+        build_audio_gate_pipeline,
+    )
+
+    rng = np.random.default_rng(123)
+    base_cfg = AudioSettings(
+        local_asr_model_dir=str(tmp_path / "empty"),
+        vad_model_path=str(tmp_path / "missing_vad.onnx"),
+        denoiser_model_path=str(tmp_path / "missing_gtcrn.onnx"),
+    )
+
+    # 1. Mode "off": denoiser=None, denoise_asr=False; Track B receives untouched HPF PCM.
+    gate_off, meta_off = build_audio_gate_pipeline(base_cfg, denoise_mode="off")
+    assert gate_off.denoiser is None
+    assert gate_off.denoise_asr is False
+    assert meta_off.requested_denoise_mode == "off"
+    assert meta_off.effective_denoise_mode == "off"
+
+    # 2. Mode "balanced": SpectralDenoiser enhances BOTH Track A and Track B (ASR).
+    gate_bal, meta_bal = build_audio_gate_pipeline(base_cfg, denoise_mode="balanced")
+    assert isinstance(gate_bal.denoiser, SpectralDenoiser)
+    assert gate_bal.denoise_asr is True
+    assert meta_bal.effective_denoise_mode == "balanced"
+
+    # Verify Track B denoised PCM has strictly lower ambient noise energy than "off".
+    lead_noise = _pcm_from_float((rng.standard_normal(512 * 16).astype(np.float32)) * 0.012)
+    t = np.arange(512 * 10, dtype=np.float32) / 16000.0
+    noisy_speech = _pcm_from_float(
+        (
+            0.08 * np.sin(2.0 * np.pi * 440.0 * t)
+            + (rng.standard_normal(t.size).astype(np.float32)) * 0.012
+        ).astype(np.float32)
+    )
+    tail_noise = _pcm_from_float((rng.standard_normal(512 * 10).astype(np.float32)) * 0.012)
+    ev_off = gate_off.push_pcm16(lead_noise + noisy_speech + tail_noise) + gate_off.flush()
+    ev_bal = gate_bal.push_pcm16(lead_noise + noisy_speech + tail_noise) + gate_bal.flush()
+    pcm_off = next(e.pcm16 for e in ev_off if e.kind == "utterance_end")
+    pcm_bal = next(e.pcm16 for e in ev_bal if e.kind == "utterance_end")
+    assert pcm_off != pcm_bal
+    tail_off_f = np.frombuffer(pcm_off[-512 * 6 * 2 :], dtype="<i2").astype(np.float32) / 32768.0
+    tail_bal_f = np.frombuffer(pcm_bal[-512 * 6 * 2 :], dtype="<i2").astype(np.float32) / 32768.0
+    assert float(np.sqrt(np.mean(tail_bal_f**2))) < float(np.sqrt(np.mean(tail_off_f**2))) * 0.65
+
+    # 3. Mode "neural" with missing model safely falls back to SpectralDenoiser ("balanced").
+    gate_fb, meta_fb = build_audio_gate_pipeline(base_cfg, denoise_mode="neural")
+    assert isinstance(gate_fb.denoiser, SpectralDenoiser)
+    assert gate_fb.denoise_asr is True
+    assert meta_fb.requested_denoise_mode == "neural"
+    assert meta_fb.effective_denoise_mode == "balanced"
+    assert meta_fb.denoise_fallback_reason != ""
+
+    # 4. Mode "neural" with injectable OnlineSpeechDenoiser streams exact-length enhanced frames.
+    online_resets = [0]
+
+    class _FakeOnlineGtcrn:
+        frame_shift_in_samples = 256
+
+        def __call__(self, samples: np.ndarray, sample_rate: int) -> SimpleNamespace:
+            _ = sample_rate
+            return SimpleNamespace(samples=(samples * 0.95).astype(np.float32), sample_rate=16000)
+
+        def reset(self) -> None:
+            online_resets[0] += 1
+
+    gate_online, meta_online = build_audio_gate_pipeline(
+        base_cfg,
+        denoise_mode="neural",
+        denoiser_factory=lambda **_kw: _FakeOnlineGtcrn(),
+    )
+    assert isinstance(gate_online.denoiser, GtcrnOnnxDenoiser)
+    assert gate_online.denoiser.mode == "online"
+    assert meta_online.effective_denoise_mode == "neural"
+    # Includes non-frame-aligned tail samples (368 samples) on flush -> exact length preserved.
+    speech_with_tail = _sine_wave(440.0, (512 * 8 + 368) / 16000.0, 0.15)
+    ev_on = gate_online.push_pcm16(speech_with_tail) + gate_online.flush()
+    ends_on = [e for e in ev_on if e.kind == "utterance_end"]
+    assert len(ends_on) == 1
+    assert len(ends_on[0].pcm16) == len(speech_with_tail)
+    assert online_resets[0] >= 1
+
+    # 5. Mode "neural" with injectable OfflineSpeechDenoiser enhances finalized utterance PCM.
+    offline_calls = [0]
+
+    class _FakeOfflineGtcrn:
+        def __call__(self, samples: np.ndarray, sample_rate: int) -> SimpleNamespace:
+            _ = sample_rate
+            offline_calls[0] += 1
+            return SimpleNamespace(samples=(samples * 0.5).astype(np.float32), sample_rate=16000)
+
+    gate_offline, meta_offline = build_audio_gate_pipeline(
+        base_cfg,
+        denoise_mode="neural",
+        denoiser_factory=lambda **_kw: _FakeOfflineGtcrn(),
+    )
+    assert isinstance(gate_offline.denoiser, GtcrnOnnxDenoiser)
+    assert gate_offline.denoiser.mode == "offline"
+    assert gate_offline.denoiser.utterance_only_asr is True
+    assert meta_offline.effective_denoise_mode == "neural"
+    ev_off_gt = gate_offline.push_pcm16(_sine_wave(440.0, 0.35, 0.18)) + gate_offline.flush()
+    assert any(e.kind == "utterance_end" and len(e.pcm16) > 0 for e in ev_off_gt)
+    assert offline_calls[0] == 1
+
+    # 6. Voice sensitivity presets ("high" vs "balanced" vs "strict") calibrate thresholds cleanly.
+    whisper = _sine_wave(440.0, 0.35, 0.012)  # RMS ~0.0085
+    moderate = _sine_wave(440.0, 0.35, 0.020)  # RMS ~0.0141
+    strong = _sine_wave(440.0, 0.35, 0.045)  # RMS ~0.0318
+
+    g_high, _ = build_audio_gate_pipeline(base_cfg, denoise_mode="off", sensitivity="high")
+    g_mid, _ = build_audio_gate_pipeline(base_cfg, denoise_mode="off", sensitivity="balanced")
+    g_strict, _ = build_audio_gate_pipeline(base_cfg, denoise_mode="off", sensitivity="strict")
+
+    assert any(e.kind == "speech_start" for e in g_high.push_pcm16(whisper))
+    assert g_mid.push_pcm16(whisper) == []
+    assert g_strict.push_pcm16(whisper) == []
+
+    g_mid2, _ = build_audio_gate_pipeline(base_cfg, denoise_mode="off", sensitivity="balanced")
+    g_strict2, _ = build_audio_gate_pipeline(base_cfg, denoise_mode="off", sensitivity="strict")
+    assert any(e.kind == "speech_start" for e in g_mid2.push_pcm16(moderate))
+    assert g_strict2.push_pcm16(moderate) == []
+    assert any(e.kind == "speech_start" for e in g_strict2.push_pcm16(strong))
+
+    # 7. AudioSettings.from_env parses new env vars and rejects invalid choices.
+    monkeypatch.setenv("MYSKY_AUDIO_DENOISE_MODE", "neural")
+    monkeypatch.setenv("MYSKY_VOICE_SENSITIVITY", "high")
+    monkeypatch.setenv("MYSKY_VAD_MODEL_PATH", str(tmp_path / "custom_vad.onnx"))
+    monkeypatch.setenv("MYSKY_DENOISER_MODEL_PATH", str(tmp_path / "custom_dn.onnx"))
+    parsed_env = AudioSettings.from_env()
+    assert parsed_env.denoise_mode == "neural"
+    assert parsed_env.voice_sensitivity == "high"
+    assert parsed_env.vad_model_path.endswith("custom_vad.onnx")
+    assert parsed_env.denoiser_model_path.endswith("custom_dn.onnx")
+    monkeypatch.setenv("MYSKY_AUDIO_DENOISE_MODE", "invalid_mode")
+    with pytest.raises(ValueError, match="MYSKY_AUDIO_DENOISE_MODE"):
+        AudioSettings.from_env()
+
+
+def test_firered_local_asr_discovery_backend_and_setup_voice_installer(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import importlib.util
+    import sys
+    import tarfile
+    from types import ModuleType, SimpleNamespace
+
+    from mysky.audio import (
+        FIRERED_ASR2_DIR_NAME,
+        FIRERED_ASR2_URL,
+        GTCRN_DENOISER_URL,
+        SILERO_VAD_URL,
+        FireRedLocalASRBackend,
+        probe_local_asr_status,
+        probe_local_audio_capabilities,
+        resolve_local_firered_files,
+        setup_local_voice_models,
+    )
+    from mysky.cli import build_parser
+
+    # 1. Auto-scan under XDG cache ignores old SenseVoice directories and picks FireRedASR2 only.
+    cache_root = tmp_path / "xdg" / "mysky" / "models"
+    sv_dir = cache_root / "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+    sv_dir.mkdir(parents=True)
+    valid_tokens = "<blank> 0\n" + "\n".join(f"tok{i} {i}" for i in range(1, 1050)) + "\n"
+    (sv_dir / "model.int8.onnx").write_bytes(b"s" * 1_000_000)
+    (sv_dir / "tokens.txt").write_text(valid_tokens, encoding="utf-8")
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    assert resolve_local_firered_files("") is None
+
+    # 2. setup_local_voice_models downloads, safely extracts, verifies, and skips on re-run.
+    archive_src = tmp_path / "src_archive.tar.bz2"
+    stage_src = tmp_path / "archive_build" / FIRERED_ASR2_DIR_NAME
+    stage_src.mkdir(parents=True)
+    (stage_src / "model.int8.onnx").write_bytes(
+        _make_minimal_onnx_with_model_type("fire-red-asr-2-ctc")
+    )
+    (stage_src / "tokens.txt").write_text(valid_tokens, encoding="utf-8")
+    with tarfile.open(archive_src, "w:bz2") as tf:
+        tf.add(stage_src, arcname=FIRERED_ASR2_DIR_NAME)
+
+    dl_calls: list[str] = []
+
+    def _fake_download(url: str, dest_tmp: pathlib.Path) -> None:
+        dl_calls.append(url)
+        if url == FIRERED_ASR2_URL:
+            dest_tmp.write_bytes(archive_src.read_bytes())
+        elif url == SILERO_VAD_URL:
+            dest_tmp.write_bytes(b"v" * 120_000)
+        elif url == GTCRN_DENOISER_URL:
+            dest_tmp.write_bytes(b"g" * 60_000)
+        else:
+            raise AssertionError(f"unexpected url: {url}")
+
+    summary1 = setup_local_voice_models(models_dir=cache_root, download_fn=_fake_download)
+    assert summary1["ok"] is True
+    assert summary1["artifacts"]["firered_asr2"]["status"] == "downloaded"
+    assert summary1["artifacts"]["silero_vad"]["status"] == "downloaded"
+    assert summary1["artifacts"]["gtcrn_denoiser"]["status"] == "downloaded"
+    assert len(dl_calls) == 3
+
+    found_fr = resolve_local_firered_files("")
+    assert found_fr is not None
+    assert found_fr[0].parent.name == FIRERED_ASR2_DIR_NAME
+    assert found_fr[0].name == "model.int8.onnx"
+
+    monkeypatch.setattr(
+        importlib.util, "find_spec", lambda name: object() if name == "sherpa_onnx" else None
+    )
+    assert probe_local_asr_status("") == (True, "files_present_unverified")
+    caps = probe_local_audio_capabilities(AudioSettings())
+    assert caps["local_asr_ready"] is True
+    assert caps["silero_vad_ready"] is True
+    assert caps["gtcrn_denoiser_ready"] is True
+    assert caps["vad_backend"] == "silero"
+
+    # Re-running without --force skips all already-installed valid artifacts.
+    dl_calls.clear()
+    summary2 = setup_local_voice_models(models_dir=cache_root, download_fn=_fake_download)
+    assert summary2["artifacts"]["firered_asr2"]["status"] == "skipped"
+    assert summary2["artifacts"]["silero_vad"]["status"] == "skipped"
+    assert summary2["artifacts"]["gtcrn_denoiser"]["status"] == "skipped"
+    assert dl_calls == []
+
+    # 3. Tar path-traversal attack is rejected before extracting any file outside staging.
+    evil_archive = tmp_path / "evil.tar.bz2"
+    evil_payload = tmp_path / "evil.txt"
+    evil_payload.write_text("bad", encoding="utf-8")
+    with tarfile.open(evil_archive, "w:bz2") as tf:
+        tf.add(evil_payload, arcname="../escaped.txt")
+
+    def _evil_download(url: str, dest_tmp: pathlib.Path) -> None:
+        assert url == FIRERED_ASR2_URL
+        dest_tmp.write_bytes(evil_archive.read_bytes())
+
+    evil_target = tmp_path / "evil_models"
+    with pytest.raises(ValueError, match="Unsafe path-traversal"):
+        setup_local_voice_models(models_dir=evil_target, download_fn=_evil_download)
+    assert not (tmp_path / "escaped.txt").exists()
+
+    # 4. FireRedLocalASRBackend calls from_fire_red_asr_ctc, cleans CTC tokens, and checks upgrade.
+    seen_factory_kwargs: dict[str, object] = {}
+
+    class _FakeStream:
+        def __init__(self) -> None:
+            self.result = SimpleNamespace(text="")
+
+        def accept_waveform(self, _sr: int, _samples: np.ndarray) -> None:
+            return None
+
+    class _FakeRecognizer:
+        def create_stream(self) -> _FakeStream:
+            return _FakeStream()
+
+        def decode_stream(self, stream: _FakeStream) -> None:
+            stream.result = SimpleNamespace(
+                text=" <blank> <zh><sil>打开 Chrome 浏览器 <unk><predict_lid> "
+            )
+
+    def _fake_factory(**kwargs: object) -> _FakeRecognizer:
+        seen_factory_kwargs.update(kwargs)
+        return _FakeRecognizer()
+
+    async def _run_firered() -> None:
+        backend = FireRedLocalASRBackend(num_threads=2, recognizer_factory=_fake_factory)
+        try:
+            await backend.ensure_ready()
+            assert seen_factory_kwargs["decoding_method"] == "greedy_search"
+            assert seen_factory_kwargs["provider"] == "cpu"
+            assert seen_factory_kwargs["num_threads"] == 2
+            assert await backend.transcribe(bytes(3200)) == ""
+            text = await backend.transcribe(_sine_wave(440.0, 0.25, 0.15))
+            assert text == "打开 Chrome 浏览器"
+        finally:
+            await backend.close()
+
+        # Older sherpa-onnx without from_fire_red_asr_ctc surfaces clear Chinese upgrade error.
+        fake_mod = ModuleType("sherpa_onnx")
+        fake_mod.OfflineRecognizer = SimpleNamespace()  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "sherpa_onnx", fake_mod)
+        old_backend = FireRedLocalASRBackend()
+        try:
+            with pytest.raises(RuntimeError, match="版本过旧"):
+                await old_backend.ensure_ready()
+        finally:
+            await old_backend.close()
+
+    asyncio.run(_run_firered())
+
+    # 5. CLI parser wires `mysky setup-voice` flags cleanly.
+    parsed_cli = build_parser().parse_args(
+        ["setup-voice", "--models-dir", str(cache_root), "--skip-vad", "--skip-denoiser", "--force"]
+    )
+    assert parsed_cli.command == "setup-voice"
+    assert parsed_cli.models_dir == str(cache_root)
+    assert parsed_cli.skip_vad is True
+    assert parsed_cli.skip_denoiser is True
+    assert parsed_cli.force is True
+
+
+def test_review_p1_p2_streaming_zero_holes_silero_window_fault_resilience_and_installer_hardening(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import tarfile
+    import threading
+    from types import SimpleNamespace
+
+    import httpx
+
+    from mysky.audio import (
+        ASRBackend,
+        AudioEvent,
+        AudioStreamSession,
+        GtcrnOnnxDenoiser,
+        SileroOnnxVad,
+        SpectralDenoiser,
+        build_audio_gate_pipeline,
+        extract_utterance_enhancer,
+    )
+    from mysky.audio.models import _default_download, _safe_extract_tar_bz2
+
+    # 1. [P1-4] SpectralDenoiser streaming at non-hop frame_ms=20 (320 samples, hop=256)
+    #    never inserts mid-stream zero holes and stays finite across NaN/Inf inputs.
+    dn = SpectralDenoiser(sample_rate=16000)
+    t = np.arange(320 * 20, dtype=np.float32) / 16000.0
+    sig = (0.20 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    chunks = [dn.enhance(sig[i * 320 : (i + 1) * 320]) for i in range(20)]
+    assert all(c.shape == (320,) for c in chunks)
+    streamed = np.concatenate(chunks)
+    # After 512-sample startup (256 priming + 256 OLA), every 64-sample slice has full energy.
+    for off in range(512, streamed.size - 64, 64):
+        sl_rms = float(np.sqrt(np.mean(streamed[off : off + 64] ** 2)))
+        assert sl_rms > 0.10, f"unexpected mid-stream hole at sample {off}: rms={sl_rms}"
+
+    # [P2-2] NaN / Inf sample must not poison SpectralDenoiser output or subsequent frames.
+    bad_frame = np.full(512, np.nan, dtype=np.float32)
+    bad_frame[0] = np.inf
+    bad_frame[1] = -np.inf
+    out_bad = dn.enhance(bad_frame)
+    assert np.all(np.isfinite(out_bad))
+    # Drain the 512-sample constant STFT+priming pipeline latency (sanitized zeros),
+    # then verify subsequent clean speech emerges finite and unattenuated.
+    out_drain = dn.enhance(sig[:512])
+    out_after = dn.enhance(sig[512:1024])
+    assert np.all(np.isfinite(out_drain))
+    assert np.all(np.isfinite(out_after))
+    assert float(np.sqrt(np.mean(out_after**2))) > 0.05
+
+    # 2. [P1-4] GtcrnOnnxDenoiser streaming with non-divisor frame_shift=160 on 512-sample frames
+    #    produces exact contiguous output with zero mid-stream holes.
+    class _Shift160Gtcrn:
+        frame_shift_in_samples = 160
+
+        def __call__(self, samples: np.ndarray, sample_rate: int) -> SimpleNamespace:
+            _ = sample_rate
+            return SimpleNamespace(samples=(samples * 0.5).astype(np.float32), sample_rate=16000)
+
+    gt = GtcrnOnnxDenoiser(
+        "gtcrn_simple.onnx",
+        sample_rate=16000,
+        denoiser_factory=lambda **_kw: _Shift160Gtcrn(),
+    )
+    ramp = np.linspace(0.1, 0.9, 512 * 10, dtype=np.float32)
+    gt_out = np.concatenate([gt.enhance(ramp[i * 512 : (i + 1) * 512]) for i in range(10)])
+    assert gt_out.shape == ramp.shape
+    # Constant 160-sample priming prefix, then exact contiguous 0.5 * ramp[:-160].
+    assert np.allclose(gt_out[:160], 0.0)
+    assert np.allclose(gt_out[160:], ramp[:-160] * 0.5, atol=1e-5)
+
+    # 3. [P1-4] Silero VAD always receives native window_size (512 @ 16kHz, 256 @ 8kHz),
+    #    even when AudioSettings.frame_ms=20 (frame_samples=320 / 160).
+    seen_win_sizes: list[int] = []
+
+    class _PassVad:
+        def is_speech(self, _samples: np.ndarray) -> bool:
+            return False
+
+    def _capture_vad_factory(**kw: object) -> _PassVad:
+        win_size = kw["window_size"]
+        assert isinstance(win_size, int)
+        seen_win_sizes.append(win_size)
+        return _PassVad()
+
+    build_audio_gate_pipeline(
+        AudioSettings(
+            sample_rate=16000,
+            frame_ms=20,
+            vad_model_path=str(tmp_path / "missing.onnx"),
+            denoiser_model_path=str(tmp_path / "missing.onnx"),
+        ),
+        denoise_mode="off",
+        vad_factory=_capture_vad_factory,
+    )
+    build_audio_gate_pipeline(
+        AudioSettings(
+            sample_rate=8000,
+            frame_ms=20,
+            vad_model_path=str(tmp_path / "missing.onnx"),
+            denoiser_model_path=str(tmp_path / "missing.onnx"),
+        ),
+        denoise_mode="off",
+        vad_factory=_capture_vad_factory,
+    )
+    assert seen_win_sizes == [512, 256]
+
+    # 4. [P2-2] Runtime ONNX faults in SileroOnnxVad & GtcrnOnnxDenoiser degrade gracefully.
+    class _CrashVad:
+        def is_speech(self, _samples: np.ndarray) -> bool:
+            raise RuntimeError("onnx crash")
+
+    crash_vad = SileroOnnxVad("silero_vad.onnx", vad_factory=lambda **_kw: _CrashVad())
+    assert crash_vad.probability(np.ones(512, dtype=np.float32) * 0.1) == 0.0
+
+    class _CrashOnlineGtcrn:
+        frame_shift_in_samples = 256
+
+        def __call__(self, _samples: np.ndarray, _sr: int) -> SimpleNamespace:
+            raise RuntimeError("onnx runtime boom")
+
+    crash_gt = GtcrnOnnxDenoiser(
+        "gtcrn_simple.onnx", denoiser_factory=lambda **_kw: _CrashOnlineGtcrn()
+    )
+    probe = np.ones(512, dtype=np.float32) * 0.25
+    fallback_out = crash_gt.enhance(probe)
+    assert fallback_out.shape == (512,)
+    # Constant 1-hop (256-sample) startup latency precedes the fallback pass-through samples.
+    assert np.allclose(fallback_out[:256], 0.0)
+    assert np.allclose(fallback_out[256:], probe[:-256])
+
+    # 5. [P2-2] Off-loop AudioStreamSession utterance_enhancer executes on a worker thread
+    #    and falls back to original PCM on exception.
+    enhancer_threads: list[int] = []
+    seen_asr_pcms: list[bytes] = []
+
+    class _OfflineMarkGtcrn:
+        def __call__(self, samples: np.ndarray, _sr: int) -> SimpleNamespace:
+            enhancer_threads.append(threading.get_ident())
+            return SimpleNamespace(samples=(samples * 0.25).astype(np.float32), sample_rate=16000)
+
+    gate_deferred, _ = build_audio_gate_pipeline(
+        AudioSettings(
+            vad_model_path=str(tmp_path / "missing.onnx"),
+            denoiser_model_path=str(tmp_path / "missing.onnx"),
+        ),
+        denoise_mode="neural",
+        defer_utterance_enhance=True,
+        denoiser_factory=lambda **_kw: _OfflineMarkGtcrn(),
+    )
+    enhancer_fn = extract_utterance_enhancer(gate_deferred)
+    assert enhancer_fn is not None
+
+    class _RecAsr(ASRBackend):
+        async def transcribe(self, pcm16: bytes, *, sample_rate: int = 16000) -> str:
+            _ = sample_rate
+            seen_asr_pcms.append(pcm16)
+            return "测试"
+
+    async def _run_offloop() -> None:
+        loop_tid = threading.get_ident()
+        sent: list[dict[str, object]] = []
+        flushed = asyncio.Event()
+
+        async def _send(msg: dict[str, object]) -> None:
+            sent.append(msg)
+            if msg.get("type") == "audio.flushed":
+                flushed.set()
+
+        raw_pcm = _sine_wave(440.0, 0.2, 0.2)
+        sess = AudioStreamSession(
+            send_json=_send,
+            asr=_RecAsr(),
+            sample_rate=16000,
+            utterance_enhancer=enhancer_fn,
+        )
+        flushed.clear()
+        await sess.emit(
+            AudioEvent(kind="utterance_end", pcm16=raw_pcm, utterance_id=1), active=False
+        )
+        await sess.emit_flushed()
+        await asyncio.wait_for(flushed.wait(), timeout=2.0)
+        assert enhancer_threads and enhancer_threads[0] != loop_tid
+        assert seen_asr_pcms and seen_asr_pcms[0] != raw_pcm
+
+        # Failing enhancer falls back to original raw_pcm without crashing ASR.
+        def _boom_enhancer(_pcm: bytes, _sr: int) -> bytes:
+            raise RuntimeError("offline gtcrn failure")
+
+        sess.set_utterance_enhancer(_boom_enhancer)
+        flushed.clear()
+        await sess.emit(
+            AudioEvent(kind="utterance_end", pcm16=raw_pcm, utterance_id=2), active=False
+        )
+        await sess.emit_flushed()
+        await asyncio.wait_for(flushed.wait(), timeout=2.0)
+        await sess.close()
+        assert len(seen_asr_pcms) == 2
+        assert seen_asr_pcms[1] == raw_pcm
+
+    asyncio.run(_run_offloop())
+
+    # 6. [P2-3] Installer rejects HTTPS -> HTTP redirect downgrade and tar-bomb byte cap.
+    class _DowngradeResp:
+        url = httpx.URL("http://insecure.example.invalid/model.onnx")
+
+        def __enter__(self) -> _DowngradeResp:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def iter_bytes(self, chunk_size: int = 1024) -> list[bytes]:
+            _ = chunk_size
+            return [b"abc"]
+
+    class _DowngradeClient:
+        def __init__(self, **_kw: object) -> None:
+            return None
+
+        def __enter__(self) -> _DowngradeClient:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+        def stream(self, _method: str, _url: str) -> _DowngradeResp:
+            return _DowngradeResp()
+
+    monkeypatch.setattr(httpx, "Client", _DowngradeClient)
+    with pytest.raises(ValueError, match="non-HTTPS redirect"):
+        _default_download("https://github.com/example/model.onnx", tmp_path / "dl.tmp")
+
+    bomb_archive = tmp_path / "bomb.tar.bz2"
+    big_file = tmp_path / "big.txt"
+    big_file.write_bytes(b"0" * 4096)
+    with tarfile.open(bomb_archive, "w:bz2") as tf:
+        tf.add(big_file, arcname="dir/big.txt")
+    with pytest.raises(ValueError, match="maximum allowed extracted size"):
+        _safe_extract_tar_bz2(bomb_archive, tmp_path / "bomb_stage", max_extract_bytes=1024)
+
+
+def test_rev3_onnx_model_type_guard_variable_chunk_continuity_and_firered_leading_pad(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import importlib.util
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    from mysky.audio import (
+        FireRedLocalASRBackend,
+        GtcrnOnnxDenoiser,
+        SpectralDenoiser,
+        probe_local_asr_status,
+        public_local_audio_capabilities,
+    )
+    from mysky.audio.asr import read_onnx_model_type
+    from mysky.config import AudioSettings
+
+    # 1. [P1-1] Legacy SenseVoice ONNX metadata is detected BEFORE calling sherpa-onnx C++,
+    #    preventing native exit(255) crashes while preserving clear Chinese migration guidance.
+    valid_tokens = "<blank> 0\n" + "\n".join(f"tok{i} {i}" for i in range(1, 1050)) + "\n"
+    sv_dir = tmp_path / "legacy_sensevoice"
+    sv_dir.mkdir()
+    sv_onnx = sv_dir / "model.int8.onnx"
+    sv_onnx.write_bytes(_make_minimal_onnx_with_model_type("sense_voice_ctc"))
+    (sv_dir / "tokens.txt").write_text(valid_tokens, encoding="utf-8")
+    assert read_onnx_model_type(sv_onnx) == "sense_voice_ctc"
+
+    monkeypatch.setattr(
+        importlib.util, "find_spec", lambda name: object() if name == "sherpa_onnx" else None
+    )
+    ok_sv, detail_sv = probe_local_asr_status(str(sv_dir))
+    assert ok_sv is False
+    assert "sense_voice_ctc" in detail_sv and "mysky setup-voice" in detail_sv
+    pub_caps = public_local_audio_capabilities(AudioSettings(local_asr_model_dir=str(sv_dir)))
+    assert pub_caps["local_asr_ready"] is False
+    assert "不兼容" in pub_caps["local_asr_hint"]
+
+    called_native = False
+
+    def _forbid_native(**_kw: object) -> object:
+        nonlocal called_native
+        called_native = True
+        raise AssertionError("sherpa_onnx C++ factory must NOT be invoked on sense_voice_ctc")
+
+    fake_sherpa = ModuleType("sherpa_onnx")
+    fake_sherpa.OfflineRecognizer = SimpleNamespace(  # type: ignore[attr-defined]
+        from_fire_red_asr_ctc=_forbid_native
+    )
+    monkeypatch.setitem(sys.modules, "sherpa_onnx", fake_sherpa)
+
+    async def _check_guard() -> None:
+        backend = FireRedLocalASRBackend(model_dir=str(sv_dir))
+        try:
+            with pytest.raises(RuntimeError, match="sense_voice_ctc"):
+                await backend.ensure_ready()
+            assert called_native is False
+        finally:
+            await backend.close()
+
+    asyncio.run(_check_guard())
+
+    # Valid FireRedASR2-CTC metadata passes pre-flight cleanly and prepends 200ms leading silence.
+    fr_dir = tmp_path / "firered_valid"
+    fr_dir.mkdir()
+    fr_onnx = fr_dir / "model.int8.onnx"
+    fr_onnx.write_bytes(_make_minimal_onnx_with_model_type("fire-red-asr-2-ctc"))
+    (fr_dir / "tokens.txt").write_text(valid_tokens, encoding="utf-8")
+    assert read_onnx_model_type(fr_onnx) == "fire-red-asr-2-ctc"
+    assert probe_local_asr_status(str(fr_dir)) == (True, "files_present_unverified")
+
+    captured_lens: list[int] = []
+
+    class _PadStream:
+        def __init__(self) -> None:
+            self.result = SimpleNamespace(text="停下")
+
+        def accept_waveform(self, _sr: int, samples: np.ndarray) -> None:
+            captured_lens.append(int(samples.size))
+
+    class _PadRec:
+        def create_stream(self) -> _PadStream:
+            return _PadStream()
+
+        def decode_stream(self, _stream: _PadStream) -> None:
+            return None
+
+    async def _check_pad() -> None:
+        backend = FireRedLocalASRBackend(
+            model_dir=str(fr_dir), recognizer_factory=lambda **_kw: _PadRec()
+        )
+        try:
+            pcm = _sine_wave(440.0, 0.25, 0.15)  # 4000 samples @ 16kHz
+            assert await backend.transcribe(pcm, sample_rate=16000) == "停下"
+            # 200ms leading silence (3200 samples) + 4000 speech samples = 7200 samples.
+            assert captured_lens == [7200]
+        finally:
+            await backend.close()
+
+    asyncio.run(_check_pad())
+
+    # 2. [P2-1] Mid-stream chunk-size switch (512 -> 320 -> 173) produces ZERO mid-stream holes
+    #    in both SpectralDenoiser and online GtcrnOnnxDenoiser (including 0-sample hop-1 warm-up).
+    class _WarmupHopGtcrn:
+        frame_shift_in_samples = 256
+
+        def __init__(self) -> None:
+            self._calls = 0
+
+        def __call__(self, samples: np.ndarray, _sr: int) -> SimpleNamespace:
+            self._calls += 1
+            if self._calls == 1:
+                return SimpleNamespace(samples=np.zeros(0, dtype=np.float32), sample_rate=16000)
+            return SimpleNamespace(samples=(samples * 0.5).astype(np.float32), sample_rate=16000)
+
+    sizes = [512] * 14 + [320] * 24
+    total_n = sum(sizes) + 173
+    t = np.arange(total_n, dtype=np.float32) / 16000.0
+    sig = (0.20 * np.sin(2.0 * np.pi * 430.0 * t)).astype(np.float32)
+
+    for denoiser in (
+        SpectralDenoiser(sample_rate=16000),
+        GtcrnOnnxDenoiser("gtcrn_simple.onnx", denoiser_factory=lambda **_kw: _WarmupHopGtcrn()),
+    ):
+        parts: list[np.ndarray] = []
+        pos = 0
+        for n in sizes:
+            y = denoiser.enhance(sig[pos : pos + n])
+            assert y.shape == (n,) and np.all(np.isfinite(y))
+            parts.append(y)
+            pos += n
+        tail = denoiser.flush_tail(sig[pos:])
+        assert tail.shape == (173,) and np.all(np.isfinite(tail))
+        parts.append(tail)
+        joined = np.concatenate(parts)
+        gaps = [i for i in range(1024, joined.size - 300, 64) if not np.any(joined[i : i + 64])]
+        assert gaps == [], f"unexpected mid-stream zero gap in {type(denoiser).__name__}: {gaps}"
+
+
+def test_rev4_partial_onnx_repair_tail_sensevoice_prehop_redirect_and_spectral_seed(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import importlib.util
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    import httpx
+
+    from mysky.audio import (
+        FireRedLocalASRBackend,
+        SpectralDenoiser,
+        probe_local_asr_status,
+        public_local_audio_capabilities,
+        setup_local_voice_models,
+    )
+    from mysky.audio.asr import _tokens_look_like_sensevoice, read_onnx_model_type
+    from mysky.audio.models import FIRERED_ASR2_DIR_NAME, _default_download
+    from mysky.config import AudioSettings
+
+    # 1. [P2-1 Rev 4] A 2 MiB truncated FireRed ONNX file (missing trailing metadata_props) is
+    #    consistently rejected as incomplete by probe, capabilities, setup-voice, and warmup.
+    valid_tokens = "<blank> 0\n" + "\n".join(f"tok{i} {i}" for i in range(1, 1050)) + "\n"
+    models_root = tmp_path / "models"
+    partial_dir = models_root / FIRERED_ASR2_DIR_NAME
+    partial_dir.mkdir(parents=True)
+    full_proto = _make_minimal_onnx_with_model_type("fire-red-asr-2-ctc", payload_bytes=2_400_000)
+    partial_onnx = partial_dir / "model.int8.onnx"
+    partial_onnx.write_bytes(full_proto[:2_097_152])
+    (partial_dir / "tokens.txt").write_text(valid_tokens, encoding="utf-8")
+    assert read_onnx_model_type(partial_onnx) is None
+
+    monkeypatch.setattr(
+        importlib.util, "find_spec", lambda name: object() if name == "sherpa_onnx" else None
+    )
+    ok_part, detail_part = probe_local_asr_status(str(partial_dir))
+    assert ok_part is False
+    assert "不完整" in detail_part
+    pub_part = public_local_audio_capabilities(AudioSettings(local_asr_model_dir=str(partial_dir)))
+    assert pub_part["local_asr_ready"] is False
+    assert "不完整" in pub_part["local_asr_hint"]
+
+    # setup_local_voice_models MUST request re-download instead of skipping partial weights.
+    dl_requested = False
+
+    def _capture_dl(_url: str, _dest: pathlib.Path) -> None:
+        nonlocal dl_requested
+        dl_requested = True
+        raise RuntimeError("stop_after_request")
+
+    with pytest.raises(RuntimeError, match="stop_after_request"):
+        setup_local_voice_models(
+            models_dir=models_root,
+            skip_vad=True,
+            skip_denoiser=True,
+            download_fn=_capture_dl,
+        )
+    assert dl_requested is True
+
+    called_native = False
+    fake_sherpa = ModuleType("sherpa_onnx")
+    fake_sherpa.OfflineRecognizer = SimpleNamespace(  # type: ignore[attr-defined]
+        from_fire_red_asr_ctc=lambda **_kw: (_ for _ in ()).throw(
+            AssertionError("C++ loader must not run on truncated ONNX")
+        )
+    )
+    monkeypatch.setitem(sys.modules, "sherpa_onnx", fake_sherpa)
+
+    async def _check_partial_load() -> None:
+        backend = FireRedLocalASRBackend(model_dir=str(partial_dir))
+        try:
+            with pytest.raises(RuntimeError, match="不完整"):
+                await backend.ensure_ready()
+            assert called_native is False
+        finally:
+            await backend.close()
+
+    asyncio.run(_check_partial_load())
+
+    # 2. [Neon P2-1] SenseVoice special tokens placed at the tail of a 25k-line tokens.txt are
+    #    detected in O(1) I/O even when metadata_props is absent.
+    tail_dir = tmp_path / "tail_sv"
+    tail_dir.mkdir()
+    tail_tokens = tail_dir / "tokens.txt"
+    tail_lines = [f"w{i} {i}" for i in range(24998)] + ["<|zh|> 24998", "<|Speech|> 24999"]
+    tail_tokens.write_text("\n".join(tail_lines) + "\n", encoding="utf-8")
+    assert _tokens_look_like_sensevoice(tail_tokens) is True
+    (tail_dir / "model.int8.onnx").write_bytes(full_proto[:2_097_152])
+    ok_tail, detail_tail = probe_local_asr_status(str(tail_dir))
+    assert ok_tail is False
+    assert "sense_voice_ctc" in detail_tail
+
+    # 3. [P2-3 Rev 4] _default_download validates redirect target BEFORE issuing the next hop
+    #    (mixed https -> http -> https issues ZERO http requests) and enforces redirect limit.
+    real_client = httpx.Client
+    for chain, expect_ok, expect_seen in (
+        (["https", "https", "https"], True, ["https", "https", "https"]),
+        (["https", "http", "https"], False, ["https"]),
+        (["https", "http"], False, ["https"]),
+        (["http"], False, []),
+    ):
+        seen: list[str] = []
+
+        def _handle(
+            request: httpx.Request,
+            *,
+            _chain: list[str] = chain,
+            _seen: list[str] = seen,
+        ) -> httpx.Response:
+            idx = len(_seen)
+            _seen.append(request.url.scheme)
+            if idx + 1 < len(_chain):
+                return httpx.Response(
+                    302,
+                    headers={"location": f"{_chain[idx + 1]}://test.invalid/hop{idx + 1}"},
+                )
+            return httpx.Response(200, content=b"payload")
+
+        def _client_factory(
+            _handler: object = _handle,
+            **kw: object,
+        ) -> httpx.Client:
+            return real_client(transport=httpx.MockTransport(_handler), **kw)  # type: ignore[arg-type]
+
+        out_path = tmp_path / f"dl_{'_'.join(chain)}.tmp"
+        with monkeypatch.context() as mp:
+            mp.setattr(httpx, "Client", _client_factory)
+            if expect_ok:
+                _default_download(f"{chain[0]}://test.invalid/hop0", out_path)
+                assert out_path.read_bytes() == b"payload"
+            else:
+                with pytest.raises(ValueError, match="non-HTTPS"):
+                    _default_download(f"{chain[0]}://test.invalid/hop0", out_path)
+                assert not out_path.exists()
+        assert seen == expect_seen
+
+    # Too many HTTPS redirects (>10) fails cleanly.
+    def _loop_handle(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"location": str(request.url) + "x"})
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            httpx,
+            "Client",
+            lambda **kw: real_client(transport=httpx.MockTransport(_loop_handle), **kw),
+        )
+        with pytest.raises(ValueError, match="Too many redirects"):
+            _default_download("https://test.invalid/loop", tmp_path / "loop.tmp")
+
+    # 4. [Neon P2-2] SpectralDenoiser skips half-zero hop #1 when seeding broadband noise PSD so
+    #    amp=0.020 (seed=42) converges to strong steady-state attenuation without freezing.
+    rng = np.random.default_rng(42)
+    noise = (0.020 * rng.standard_normal(16000)).astype(np.float32)
+    sd = SpectralDenoiser(sample_rate=16000)
+    out_chunks = [sd.enhance(noise[i : i + 512]) for i in range(0, noise.size, 512)]
+    out_sig = np.concatenate(out_chunks)
+    in_rms = float(np.sqrt(np.mean(noise[4096:] ** 2)))
+    out_rms = float(np.sqrt(np.mean(out_sig[4096:] ** 2)))
+    drop_msg = f"expected >=9 dB steady-state noise drop, got {out_rms / in_rms:.3f}"
+    assert out_rms < 0.35 * in_rms, drop_msg
+
+    # 5. [P2-2 Rev 5] Mixed directory (valid FireRed ONNX + legacy SenseVoice tokens.txt OR
+    #    non-CTC tokens.txt missing <blk>/<eps>/<blank>) is rejected BEFORE sherpa-onnx C++
+    #    warmup and triggers reinstall in setup_local_voice_models.
+    mixed_dir = tmp_path / "models_mixed" / FIRERED_ASR2_DIR_NAME
+    mixed_dir.mkdir(parents=True)
+    (mixed_dir / "model.int8.onnx").write_bytes(full_proto)
+    (mixed_dir / "tokens.txt").write_text("\n".join(tail_lines) + "\n", encoding="utf-8")
+    ok_mix, detail_mix = probe_local_asr_status(str(mixed_dir))
+    assert ok_mix is False
+    assert "sense_voice_ctc" in detail_mix
+
+    mix_dl_requested = False
+
+    def _capture_mix_dl(_url: str, _dest: pathlib.Path) -> None:
+        nonlocal mix_dl_requested
+        mix_dl_requested = True
+        raise RuntimeError("stop_after_mix_dl")
+
+    with pytest.raises(RuntimeError, match="stop_after_mix_dl"):
+        setup_local_voice_models(
+            models_dir=tmp_path / "models_mixed",
+            skip_vad=True,
+            skip_denoiser=True,
+            download_fn=_capture_mix_dl,
+        )
+    assert mix_dl_requested is True
+
+    no_blank_dir = tmp_path / "models_no_blank"
+    no_blank_dir.mkdir()
+    (no_blank_dir / "model.int8.onnx").write_bytes(full_proto)
+    (no_blank_dir / "tokens.txt").write_text(
+        "\n".join(f"w{i} {i}" for i in range(1050)) + "\n", encoding="utf-8"
+    )
+    ok_nb, detail_nb = probe_local_asr_status(str(no_blank_dir))
+    assert ok_nb is False
+    assert "missing_ctc_blank" in detail_nb
+
+    # 6. [P2-2 Rev 6] Official FireRed ONNX GraphProto `log_probs` output dim (e.g. 8667) must
+    #    match `tokens.txt` count so a truncated contiguous prefix (e.g. first 2000 lines) is
+    #    rejected by probe_local_asr_status, setup_local_voice_models, and /api/health.
+    def _ld(fnum: int, payload: bytes) -> bytes:
+        return _encode_proto_varint((fnum << 3) | 2) + _encode_proto_varint(len(payload)) + payload
+
+    def _make_firered_onnx_with_vocab(vocab_size: int) -> bytes:
+        dim_n = _ld(1, _ld(2, b"N"))
+        dim_t = _ld(1, _ld(2, b"T"))
+        dim_v = _ld(1, _encode_proto_varint((1 << 3) | 0) + _encode_proto_varint(vocab_size))
+        shape = dim_n + dim_t + dim_v
+        tensor_type = _ld(2, shape)
+        type_proto = _ld(1, tensor_type)
+        out_val_info = _ld(1, b"log_probs") + _ld(2, type_proto)
+        # Include a 1.1 MB dummy initializer (field 5) before output (field 12) to verify O(1) seek.
+        graph = _ld(5, b"\x00" * 1_100_000) + _ld(12, out_val_info)
+        meta = _ld(1, b"model_type") + _ld(2, b"fire-red-asr-2-ctc")
+        return _ld(7, graph) + _ld(14, meta)
+
+    from mysky.audio.asr import read_onnx_model_info
+
+    trunc_root = tmp_path / "models_trunc_vocab"
+    trunc_dir = trunc_root / FIRERED_ASR2_DIR_NAME
+    trunc_dir.mkdir(parents=True)
+    vocab_onnx = trunc_dir / "model.int8.onnx"
+    vocab_onnx.write_bytes(_make_firered_onnx_with_vocab(2500))
+    assert read_onnx_model_info(vocab_onnx) == ("fire-red-asr-2-ctc", 2500)
+
+    # First 2000 contiguous lines (with <blank> 0) MUST fail completeness check & trigger reinstall.
+    (trunc_dir / "tokens.txt").write_text(
+        "<blank> 0\n" + "\n".join(f"tok{i} {i}" for i in range(1, 2000)) + "\n",
+        encoding="utf-8",
+    )
+    ok_tr, detail_tr = probe_local_asr_status(str(trunc_dir))
+    assert ok_tr is False
+    assert "不完整" in detail_tr
+
+    trunc_dl_requested = False
+
+    def _capture_trunc_dl(_url: str, _dest: pathlib.Path) -> None:
+        nonlocal trunc_dl_requested
+        trunc_dl_requested = True
+        raise RuntimeError("stop_after_trunc_dl")
+
+    with pytest.raises(RuntimeError, match="stop_after_trunc_dl"):
+        setup_local_voice_models(
+            models_dir=trunc_root,
+            skip_vad=True,
+            skip_denoiser=True,
+            download_fn=_capture_trunc_dl,
+        )
+    assert trunc_dl_requested is True
+
+    # Full 2500 lines matching ONNX `log_probs` output dim passes cleanly.
+    (trunc_dir / "tokens.txt").write_text(
+        "<blank> 0\n" + "\n".join(f"tok{i} {i}" for i in range(1, 2500)) + "\n",
+        encoding="utf-8",
+    )
+    assert probe_local_asr_status(str(trunc_dir)) == (True, "files_present_unverified")
+
+    # Runtime prewarm/load failure updates /api/health `local_asr_ready` to False until files change.
+    import time
+
+    from fastapi.testclient import TestClient
+
+    from mysky.config import AppSettings
+    from mysky.ui_server import create_ui_app
+
+    class _FailRec:
+        @staticmethod
+        def from_fire_red_asr_ctc(**_kw: object) -> object:
+            raise IndexError("simulated_vocab_mismatch")
+
+    fake_fail_sherpa = ModuleType("sherpa_onnx")
+    fake_fail_sherpa.OfflineRecognizer = _FailRec  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "sherpa_onnx", fake_fail_sherpa)
+    ui_app = create_ui_app(
+        AppSettings(audio=AudioSettings(local_asr_model_dir=str(trunc_dir))),
+        virtual_runtime=True,
+        state_dir=tmp_path / "ui_health_state",
+    )
+    with TestClient(ui_app) as tc:
+        hdrs = {"X-MySky-UI-Token": ui_app.state.mysky_ui_token}
+        health_after: dict[str, object] = {}
+        for _ in range(40):
+            health_after = tc.get("/api/health", headers=hdrs).json()
+            if health_after.get("local_asr_ready") is False:
+                break
+            time.sleep(0.05)
+        assert health_after["local_asr_ready"] is False
+        caps_after = health_after["audio_capabilities"]
+        assert isinstance(caps_after, dict) and caps_after["local_asr_ready"] is False
+        # Re-writing tokens.txt invalidates the cached load error so repaired files recover live.
+        (trunc_dir / "tokens.txt").write_text(
+            "<blank> 0\n" + "\n".join(f"tok{i} {i}" for i in range(1, 2500)) + "\n ",
+            encoding="utf-8",
+        )
+        assert tc.get("/api/health", headers=hdrs).json()["local_asr_ready"] is True
