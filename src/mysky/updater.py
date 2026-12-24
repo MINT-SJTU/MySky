@@ -1478,15 +1478,29 @@ class UpdateManager:
         return True
 
     async def _fetch_main_commit_info(self, *, repo: str) -> dict[str, Any]:
-        status_code, payload = await self._http_get_json(f"/repos/{repo}/commits/main")
+        # Prefer the lightweight `/branches/main` endpoint (~3-4 KiB, omitting
+        # `files[].patch` diffs that can exceed `_MAX_RESPONSE_BYTES` on large
+        # refactors), falling back to `/commits/main` only on HTTP 404.
+        status_code, payload = await self._http_get_json(f"/repos/{repo}/branches/main")
+        if status_code == 404:
+            status_code, payload = await self._http_get_json(f"/repos/{repo}/commits/main")
         if status_code != 200 or not isinstance(payload, dict):
             raise _UpdateHttpError(status_code)
-        raw_sha = str(payload.get("sha") or "").strip()
+        raw_outer_commit = payload.get("commit")
+        if (
+            not isinstance(payload.get("sha"), str)
+            and isinstance(raw_outer_commit, dict)
+            and isinstance(raw_outer_commit.get("sha"), str)
+        ):
+            commit_envelope: dict[str, Any] = raw_outer_commit
+        else:
+            commit_envelope = payload
+        raw_sha = str(commit_envelope.get("sha") or "").strip()
         if not _HEX_SHA_RE.fullmatch(raw_sha):
             raise _UpdateSecurityError("invalid_commit_payload", "更新接口返回的提交哈希无效。")
         full_sha = raw_sha.lower()
         short_sha = full_sha[:8]
-        raw_commit_obj = payload.get("commit")
+        raw_commit_obj = commit_envelope.get("commit")
         commit_obj: dict[str, Any] = raw_commit_obj if isinstance(raw_commit_obj, dict) else {}
         raw_committer = commit_obj.get("committer")
         committer: dict[str, Any] = raw_committer if isinstance(raw_committer, dict) else {}
@@ -1499,7 +1513,12 @@ class UpdateManager:
             if isinstance(commit_obj.get("message"), str)
             else ""
         )
-        release_url = _sanitize_release_url(payload.get("html_url"))
+        raw_url = (
+            commit_envelope.get("html_url")
+            if "html_url" in commit_envelope
+            else payload.get("html_url")
+        )
+        release_url = _sanitize_release_url(raw_url)
         update_available = await asyncio.to_thread(
             self._compare_main_commit,
             latest_commit_short=short_sha,
@@ -2299,6 +2318,22 @@ class UpdateManager:
                     busy_deferred=False,
                     message=_MSG_DIRTY,
                     error="dirty_working_tree",
+                ),
+                persist=True,
+            )
+        origin_matches = await asyncio.to_thread(self._check_origin_matches_repo)
+        if not _apply_still_valid():
+            return self.snapshot()
+        if not origin_matches:
+            return self._set_snapshot(
+                replace(
+                    cur,
+                    state="error",
+                    can_auto_apply=False,
+                    dirty_working_tree=False,
+                    busy_deferred=False,
+                    message=_MSG_ORIGIN_MISMATCH,
+                    error="origin_repo_mismatch",
                 ),
                 persist=True,
             )

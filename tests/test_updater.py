@@ -385,17 +385,20 @@ async def test_check_release_no_404_main_fallback_redirects_and_persistence(
         assert mgr_reloaded.snapshot().latest_version == "0.1.5"
         assert mgr_reloaded.snapshot().update_available is True
 
-    # 2. Release channel returns `up_to_date` (no fallback to `/commits/main`) when `/releases/latest` is 404.
+    # 2. Release channel returns `up_to_date` (no fallback to `/branches/main` or `/commits/main`) when `/releases/latest` is 404.
     newer_sha = "deadbeef1234567890abcdef1234567890abcdef"
     no_release_routes = {
-        "/repos/MINT-SJTU/MySky/commits/main": (
+        "/repos/MINT-SJTU/MySky/branches/main": (
             200,
             {
-                "sha": newer_sha,
-                "html_url": f"https://github.com/MINT-SJTU/MySky/commit/{newer_sha}",
+                "name": "main",
                 "commit": {
-                    "message": "feat: unreleased main commit",
-                    "committer": {"date": "2026-12-23T15:00:00Z"},
+                    "sha": newer_sha,
+                    "html_url": f"https://github.com/MINT-SJTU/MySky/commit/{newer_sha}",
+                    "commit": {
+                        "message": "feat: unreleased main commit",
+                        "committer": {"date": "2026-12-23T15:00:00Z"},
+                    },
                 },
             },
             {},
@@ -439,17 +442,22 @@ async def test_check_release_no_404_main_fallback_redirects_and_persistence(
         assert snap_main_new.update_available is True
         assert snap_main_new.latest_commit == "deadbeef"
         assert snap_main_new.latest_released_at == "2026-12-23T15:00:00Z"
-        assert [p for p, _ in srv.requests] == ["/repos/MINT-SJTU/MySky/commits/main"]
+        assert snap_main_new.release_notes == "feat: unreleased main commit"
+        assert snap_main_new.release_url == f"https://github.com/MINT-SJTU/MySky/commit/{newer_sha}"
+        assert [p for p, _ in srv.requests] == ["/repos/MINT-SJTU/MySky/branches/main"]
 
     same_sha_routes = {
-        "/repos/MINT-SJTU/MySky/commits/main": (
+        "/repos/MINT-SJTU/MySky/branches/main": (
             200,
             {
-                "sha": sha1,
-                "html_url": f"https://github.com/MINT-SJTU/MySky/commit/{sha1}",
+                "name": "main",
                 "commit": {
-                    "message": "initial commit",
-                    "committer": {"date": "2026-12-23T10:00:00Z"},
+                    "sha": sha1,
+                    "html_url": f"https://github.com/MINT-SJTU/MySky/commit/{sha1}",
+                    "commit": {
+                        "message": "initial commit",
+                        "committer": {"date": "2026-12-23T10:00:00Z"},
+                    },
                 },
             },
             {},
@@ -465,7 +473,37 @@ async def test_check_release_no_404_main_fallback_redirects_and_persistence(
         assert snap.state == "up_to_date"
         assert snap.update_available is False
         assert snap.latest_commit == sha1[:8].lower()
-        assert [p for p, _ in srv.requests] == ["/repos/MINT-SJTU/MySky/commits/main"]
+        assert [p for p, _ in srv.requests] == ["/repos/MINT-SJTU/MySky/branches/main"]
+
+    # 3b. `main` channel falls back to `/commits/main` only when `/branches/main` returns 404.
+    legacy_commit_routes = {
+        "/repos/MINT-SJTU/MySky/commits/main": (
+            200,
+            {
+                "sha": newer_sha,
+                "html_url": f"https://github.com/MINT-SJTU/MySky/commit/{newer_sha}",
+                "commit": {
+                    "message": "legacy commit endpoint",
+                    "committer": {"date": "2026-12-23T16:00:00Z"},
+                },
+            },
+            {},
+        ),
+    }
+    with _FakeGitHubServer(legacy_commit_routes) as srv:
+        mgr_fb = UpdateManager(
+            UpdateSettings(api_base_url=srv.base_url, channel="main"),
+            state_dir=tmp_path / "state_main_fallback",
+            repo_root=repo,
+        )
+        snap_fb = await mgr_fb.check_for_updates(auto_apply=False)
+        assert snap_fb.state == "update_available"
+        assert snap_fb.latest_commit == "deadbeef"
+        assert snap_fb.release_notes == "legacy commit endpoint"
+        assert [p for p, _ in srv.requests] == [
+            "/repos/MINT-SJTU/MySky/branches/main",
+            "/repos/MINT-SJTU/MySky/commits/main",
+        ]
 
     # 4. Cross-host redirect is blocked while same-origin redirect is allowed.
     redirect_routes = {
@@ -743,14 +781,17 @@ async def test_single_flight_concurrency_notify_only_and_busy_guard(
     _git(pusher, "push", "origin", "main")
 
     routes = {
-        "/repos/MINT-SJTU/MySky/commits/main": (
+        "/repos/MINT-SJTU/MySky/branches/main": (
             200,
             {
-                "sha": sha2,
-                "html_url": f"https://github.com/MINT-SJTU/MySky/commit/{sha2}",
+                "name": "main",
                 "commit": {
-                    "message": "v2",
-                    "committer": {"date": "2026-12-23T19:00:00Z"},
+                    "sha": sha2,
+                    "html_url": f"https://github.com/MINT-SJTU/MySky/commit/{sha2}",
+                    "commit": {
+                        "message": "v2",
+                        "committer": {"date": "2026-12-23T19:00:00Z"},
+                    },
                 },
             },
             {},
@@ -1091,14 +1132,17 @@ def test_cli_version_and_update_subcommand(
     # `mysky update --check --channel main` uses MYSKY_UPDATE_API_URL and outputs snapshot JSON.
     fake_sha = "1234567890abcdef1234567890abcdef12345678"
     routes = {
-        "/repos/MINT-SJTU/MySky/commits/main": (
+        "/repos/MINT-SJTU/MySky/branches/main": (
             200,
             {
-                "sha": fake_sha,
-                "html_url": f"https://github.com/MINT-SJTU/MySky/commit/{fake_sha}",
+                "name": "main",
                 "commit": {
-                    "message": "feat: cli update check",
-                    "committer": {"date": "2099-01-01T00:00:00Z"},
+                    "sha": fake_sha,
+                    "html_url": f"https://github.com/MINT-SJTU/MySky/commit/{fake_sha}",
+                    "commit": {
+                        "message": "feat: cli update check",
+                        "committer": {"date": "2099-01-01T00:00:00Z"},
+                    },
                 },
             },
             {},
@@ -1125,7 +1169,7 @@ def test_cli_version_and_update_subcommand(
         assert payload_rel["update_available"] is False
         assert payload_rel["message"] == "暂无正式发版，当前版本无需更新。"
         assert [p for p, _ in srv.requests] == [
-            "/repos/MINT-SJTU/MySky/commits/main",
+            "/repos/MINT-SJTU/MySky/branches/main",
             "/repos/MINT-SJTU/MySky/releases/latest",
         ]
 
@@ -1560,8 +1604,8 @@ def test_settings_race_target_verification_branch_guard_and_shallow_clone(
             def do_GET(self) -> None:
                 seen.set()
                 release_ev.wait(5)
-                if self.path.endswith("/commits/main"):
-                    body = json.dumps({"sha": main_sha}).encode("utf-8")
+                if self.path.endswith("/branches/main"):
+                    body = json.dumps({"name": "main", "commit": {"sha": main_sha}}).encode("utf-8")
                 else:
                     body = json.dumps(
                         {
@@ -1683,6 +1727,18 @@ def test_settings_race_target_verification_branch_guard_and_shallow_clone(
     res_orig = asyncio.run(mgr_det.apply_update())
     assert res_orig.state == "error"
     assert res_orig.error == "origin_repo_mismatch"
+    assert res_orig.can_auto_apply is False
+    # Verify origin mismatch fails fast offline before making any remote HTTP check.
+    with _FakeGitHubServer({}) as srv_orig:
+        mgr_orig_offline = UpdateManager(
+            UpdateSettings(api_base_url=srv_orig.base_url, channel="main"),
+            state_dir=d_br / "state_orig_offline",
+            repo_root=local_b,
+        )
+        res_orig_offline = asyncio.run(mgr_orig_offline.apply_update())
+        assert res_orig_offline.state == "error"
+        assert res_orig_offline.error == "origin_repo_mismatch"
+        assert srv_orig.requests == []
 
     # 3. Shallow clone already on latest release commit returns `up_to_date` (no update loop).
     d_sh = tmp_path / "shallow"
@@ -1960,14 +2016,17 @@ def test_rev3_main_channel_pinning_and_auto_switch_generation_guard(
     _git(pusher, "push", "origin", "main")
 
     routes = {
-        "/repos/MINT-SJTU/MySky/commits/main": (
+        "/repos/MINT-SJTU/MySky/branches/main": (
             200,
             {
-                "sha": sha_a,
-                "html_url": f"https://github.com/MINT-SJTU/MySky/commit/{sha_a}",
+                "name": "main",
                 "commit": {
-                    "message": "commit A",
-                    "committer": {"date": "2026-12-23T20:00:00Z"},
+                    "sha": sha_a,
+                    "html_url": f"https://github.com/MINT-SJTU/MySky/commit/{sha_a}",
+                    "commit": {
+                        "message": "commit A",
+                        "committer": {"date": "2026-12-23T20:00:00Z"},
+                    },
                 },
             },
             {},
@@ -1991,7 +2050,7 @@ def test_rev3_main_channel_pinning_and_auto_switch_generation_guard(
         assert applied.state == "restart_required"
         assert _git(local, "rev-parse", "HEAD") == sha_a
 
-    # 2. Unchecked main apply queries `/commits/main` first when custom API URL is configured.
+    # 2. Unchecked main apply queries `/branches/main` first when custom API URL is configured.
     d2 = tmp_path / "pin_unchecked"
     _bare2, pusher2, local2, _base2 = _setup_origin_and_clone(d2)
     (pusher2 / "README.md").write_text("commit A2\n", encoding="utf-8")
@@ -2000,9 +2059,15 @@ def test_rev3_main_channel_pinning_and_auto_switch_generation_guard(
     sha_a2 = _git(pusher2, "rev-parse", "HEAD")
     _git(pusher2, "push", "origin", "main")
     routes2 = {
-        "/repos/MINT-SJTU/MySky/commits/main": (
+        "/repos/MINT-SJTU/MySky/branches/main": (
             200,
-            {"sha": sha_a2, "commit": {"committer": {"date": "2026-12-23T20:00:00Z"}}},
+            {
+                "name": "main",
+                "commit": {
+                    "sha": sha_a2,
+                    "commit": {"committer": {"date": "2026-12-23T20:00:00Z"}},
+                },
+            },
             {},
         ),
     }
@@ -2040,9 +2105,15 @@ def test_rev4_external_check_invalidates_stale_target_and_cancelled_stale_syncs_
                 {"tag_name": "v0.1.3", "target_commitish": sha_a},
                 {},
             ),
-            "/repos/MINT-SJTU/MySky/commits/main": (
+            "/repos/MINT-SJTU/MySky/branches/main": (
                 200,
-                {"sha": sha_a, "commit": {"committer": {"date": "2026-12-23T20:00:00Z"}}},
+                {
+                    "name": "main",
+                    "commit": {
+                        "sha": sha_a,
+                        "commit": {"committer": {"date": "2026-12-23T20:00:00Z"}},
+                    },
+                },
                 {},
             ),
         }
@@ -2065,9 +2136,15 @@ def test_rev4_external_check_invalidates_stale_target_and_cancelled_stale_syncs_
                 {"tag_name": "v0.1.4", "target_commitish": sha_b},
                 {},
             )
-            srv.routes["/repos/MINT-SJTU/MySky/commits/main"] = (
+            srv.routes["/repos/MINT-SJTU/MySky/branches/main"] = (
                 200,
-                {"sha": sha_b, "commit": {"committer": {"date": "2026-12-23T21:00:00Z"}}},
+                {
+                    "name": "main",
+                    "commit": {
+                        "sha": sha_b,
+                        "commit": {"committer": {"date": "2026-12-23T21:00:00Z"}},
+                    },
+                },
                 {},
             )
 
