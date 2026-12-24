@@ -17,7 +17,7 @@ src/mysky/
 │   └── desktop.py         # Cross-platform macOS (Quartz/CoreGraphics) & Linux X11 (mss/xdotool) runtime
 ├── audio/
 │   ├── pipeline.py        # 5-layer anti-noise & barge-in speech gate (80Hz HPF + DenoiserHook + VAD + SNR + onset)
-│   └── asr.py             # On-device ONNX ASR backend abstraction (FireRedASR2-CTC / SenseVoice / Mock)
+│   └── asr.py             # On-device ONNX ASR backend abstraction (FireRedASR2-CTC / Mock)
 ├── duplex/
 │   ├── realtime_adapter.py # Persistent Realtime Omni WebSocket planner (AURA default & MiniCPM TDM)
 │   ├── gating.py          # Cognitive silent-token detection & control tag stripping
@@ -31,7 +31,7 @@ src/mysky/
 ├── client/
 │   └── controller.py      # ScreenMonitor frame pump + MySkyController agent loop
 ├── ui_server.py           # Local FastAPI/WS UI daemon for HUD, Preferences & on-device audio channel
-└── cli.py                 # Unified CLI (`mysky gateway|run|ui|duplex-bench|demo|doctor`)
+└── cli.py                 # Unified CLI (`mysky gateway|run|ui|duplex-bench|demo|doctor|setup-voice|update`)
 desktop/                   # Clean-room Electron + React/Vite shadowless Liquid Glass HUD & Settings
 ```
 

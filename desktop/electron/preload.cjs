@@ -16,6 +16,8 @@ contextBridge.exposeInMainWorld("myskyDesktop", {
   setHudLayout: (layout) => ipcRenderer.sendSync("hud:set-layout", layout),
   setHudLayoutAsync: (layout) => ipcRenderer.invoke("hud:set-layout-async", layout),
   setHudIgnoreMouse: (ignore) => ipcRenderer.send("hud:set-ignore-mouse", Boolean(ignore)),
+  setHudInteractiveRects: (rects) => ipcRenderer.send("hud:set-interactive-rects", rects),
+  setHudPointerActive: (active) => ipcRenderer.send("hud:set-pointer-active", Boolean(active)),
   setTracePassthrough: (ignore) => ipcRenderer.send("hud:set-trace-passthrough", Boolean(ignore)),
   sendOverlayEvent: (event) => ipcRenderer.send("hud:overlay-event", event),
   moveHudBy: (dx, dy) => ipcRenderer.send("hud:move-by", { dx, dy }),

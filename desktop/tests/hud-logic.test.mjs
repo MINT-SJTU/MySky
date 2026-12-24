@@ -2,10 +2,24 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import vm from "node:vm";
 
 import { bootMainShell } from "./helpers/mockElectron.mjs";
+
+const requireCjs = createRequire(import.meta.url);
+const hudPassthroughMod = requireCjs("../electron/hudPassthrough.cjs");
+const {
+  HUD_HOVER_POLL_MS,
+  HUD_POINTER_HIT_PAD_PX,
+  buildFallbackHudRect,
+  cursorToHudLocalPoint,
+  decideHudIgnoreMouse,
+  isPointInInteractiveRects,
+  normalizeZoomFactor,
+  sanitizeInteractiveRects,
+} = hudPassthroughMod;
 import { buildMicAudioConstraints } from "../src/shared/audio.ts";
 import {
   buildSparsePatch,
@@ -73,10 +87,12 @@ import {
   mergeUtteranceChunk,
   MIN_PARTIAL_STEER_CHARS,
   MIN_PARTIAL_STEER_DELTA_CHARS,
+  normalizeReportedHudRects,
   quantizeAudioLevel,
   rememberBoundedEntry,
   rememberBoundedId,
   sanitizeHudNoticeText,
+  serializeHudInteractiveRects,
   shouldClearLocalBargeInOnStatus,
   shouldDispatchPartialSteer,
   shouldResumeBargeInOnTeardown,
@@ -3406,7 +3422,7 @@ test("Rev 5: trace viewer renders atomic action DSL, useHudVoice preserves multi
     "utf8",
   );
   assert.match(hudAppSrc, /hasCollapsedAlert\s*=\s*Boolean\(/);
-  assert.match(hudAppSrc, /\(!isOpen\s*&&\s*!hasCollapsedAlert\)/);
+  assert.match(hudAppSrc, /if\s*\(isOpen\s*\|\|\s*hasCollapsedAlert\)\s*\{\s*syncLayout\(\);/);
 
   assert.match(
     hookSrc,
@@ -5005,6 +5021,7 @@ test("issue #6: Electron main.cjs enforces app:relaunch, shell:open-external sec
 
     const modules = {
       electron,
+      "./hudPassthrough.cjs": hudPassthroughMod,
       "node:path": path,
       "node:crypto": { randomBytes: () => Buffer.from("0123456789abcdef0123456789abcdef") },
       "node:child_process": { spawn: () => ({ once() {}, kill() {} }) },
@@ -5064,6 +5081,8 @@ test("issue #6: Electron main.cjs enforces app:relaunch, shell:open-external sec
       URL,
       Buffer,
       setTimeout,
+      setInterval: () => ({ unref() {} }),
+      clearInterval() {},
     });
     await boot;
     const hudWin = windows[0];
@@ -5380,4 +5399,427 @@ test("issue #6: preload.cjs, SettingsApp.tsx, and HudApp.tsx auto-update wiring 
   assert.ok(hudTsx.includes("updateState:"));
   assert.ok(hudTsx.includes("currentVersion:"));
   assert.ok(hudTsx.includes("latestVersion:"));
+});
+
+test("issue #1: hudPassthrough pure helpers cover rects, fallback, zoom, negative multi-display coords, and safety gates", () => {
+  assert.equal(HUD_HOVER_POLL_MS > 0 && HUD_HOVER_POLL_MS <= 60, true);
+  assert.equal(HUD_POINTER_HIT_PAD_PX, 4);
+
+  const bounds = { x: 1058, y: 560, width: 392, height: 300 };
+  const pillRect = { left: 310, top: 256, right: 386, bottom: 294 };
+  const sheetRect = { left: 10, top: 180, right: 386, bottom: 248 };
+  const toastRect = { left: 10, top: 120, right: 386, bottom: 168 };
+
+  // 1) Collapsed pill vs transparent canvas vs outside bounds.
+  assert.equal(
+    decideHudIgnoreMouse({
+      cursor: { x: bounds.x + 350, y: bounds.y + 275 },
+      bounds,
+      interactiveRects: [pillRect],
+    }),
+    false,
+  );
+  // Inside 4px entry halo around pill.
+  assert.equal(
+    decideHudIgnoreMouse({
+      cursor: { x: bounds.x + 306, y: bounds.y + 275 },
+      bounds,
+      interactiveRects: [pillRect],
+    }),
+    false,
+  );
+  // Transparent canvas area inside 392x300 window stays click-through.
+  assert.equal(
+    decideHudIgnoreMouse({
+      cursor: { x: bounds.x + 120, y: bounds.y + 40 },
+      bounds,
+      interactiveRects: [pillRect],
+    }),
+    true,
+  );
+  assert.equal(
+    decideHudIgnoreMouse({
+      cursor: { x: bounds.x + 305, y: bounds.y + 275 },
+      bounds,
+      interactiveRects: [pillRect],
+    }),
+    true,
+  );
+  // Outside HUD window bounds ALWAYS stays click-through (even within padPx of edge).
+  assert.equal(
+    decideHudIgnoreMouse({
+      cursor: { x: bounds.x + bounds.width + 1, y: bounds.y + 275 },
+      bounds,
+      interactiveRects: [{ left: 310, top: 256, right: 392, bottom: 300 }],
+    }),
+    true,
+  );
+  assert.equal(
+    decideHudIgnoreMouse({
+      cursor: { x: 100, y: 100 },
+      bounds,
+      interactiveRects: [pillRect],
+    }),
+    true,
+  );
+
+  // 2) Expanded union of sheet + toast + pill: hits each surface, passes through empty top area & gaps.
+  const multiRects = [toastRect, sheetRect, pillRect];
+  assert.equal(
+    decideHudIgnoreMouse({ cursor: { x: bounds.x + 200, y: bounds.y + 140 }, bounds, interactiveRects: multiRects }),
+    false,
+  );
+  assert.equal(
+    decideHudIgnoreMouse({ cursor: { x: bounds.x + 200, y: bounds.y + 210 }, bounds, interactiveRects: multiRects }),
+    false,
+  );
+  assert.equal(
+    decideHudIgnoreMouse({ cursor: { x: bounds.x + 350, y: bounds.y + 275 }, bounds, interactiveRects: multiRects }),
+    false,
+  );
+  // Empty canvas above toast remains click-through.
+  assert.equal(
+    decideHudIgnoreMouse({ cursor: { x: bounds.x + 200, y: bounds.y + 50 }, bounds, interactiveRects: multiRects }),
+    true,
+  );
+  // Gap between toast (bottom 168 + 4 = 172) and sheet (top 180 - 4 = 176) at y=174 stays click-through.
+  assert.equal(
+    decideHudIgnoreMouse({ cursor: { x: bounds.x + 200, y: bounds.y + 174 }, bounds, interactiveRects: multiRects }),
+    true,
+  );
+
+  // 3) Startup fallback bottom-right rect before renderer reports rects (`interactiveRects === null`).
+  assert.deepEqual(buildFallbackHudRect(bounds, 96, 50), {
+    left: 296,
+    top: 250,
+    right: 392,
+    bottom: 300,
+  });
+  assert.equal(
+    decideHudIgnoreMouse({
+      cursor: { x: bounds.x + 350, y: bounds.y + 275 },
+      bounds,
+      interactiveRects: null,
+      contentW: 96,
+      contentH: 50,
+    }),
+    false,
+  );
+  assert.equal(
+    decideHudIgnoreMouse({
+      cursor: { x: bounds.x + 120, y: bounds.y + 40 },
+      bounds,
+      interactiveRects: null,
+      contentW: 96,
+      contentH: 50,
+    }),
+    true,
+  );
+
+  // 4) Negative / secondary display coordinates (macOS display left of or above primary).
+  const negBounds = { x: -1920, y: -400, width: 392, height: 300 };
+  const negLocal = cursorToHudLocalPoint({ x: -1920 + 350, y: -400 + 275 }, negBounds);
+  assert.deepEqual(negLocal, { localX: 350, localY: 275, insideBounds: true });
+  assert.equal(
+    decideHudIgnoreMouse({
+      cursor: { x: -1920 + 350, y: -400 + 275 },
+      bounds: negBounds,
+      interactiveRects: [pillRect],
+    }),
+    false,
+  );
+  assert.equal(
+    decideHudIgnoreMouse({
+      cursor: { x: -1920 + 60, y: -400 + 40 },
+      bounds: negBounds,
+      interactiveRects: [pillRect],
+    }),
+    true,
+  );
+  assert.equal(
+    decideHudIgnoreMouse({
+      cursor: { x: -1921, y: -400 + 275 },
+      bounds: negBounds,
+      interactiveRects: [pillRect],
+    }),
+    true,
+  );
+
+  // 5) Zoom factor scaling and malformed / NaN / negative-size rects safely ignored.
+  assert.equal(normalizeZoomFactor(1.25), 1.25);
+  assert.equal(normalizeZoomFactor(0), 1);
+  assert.equal(normalizeZoomFactor(-2), 1);
+  assert.equal(normalizeZoomFactor(Number.NaN), 1);
+
+  const mixedRaw = [
+    null,
+    "bad",
+    { left: Number.NaN, top: 0, right: 100, bottom: 50 },
+    { left: 0, top: Number.POSITIVE_INFINITY, right: 100, bottom: 50 },
+    { left: 200, top: 200, right: 100, bottom: 250 }, // negative width
+    { left: 100, top: 250, right: 200, bottom: 200 }, // negative height
+    { left: 100, top: 100, right: 100, bottom: 150 }, // zero width
+    { left: 200, top: 200, right: 260, bottom: 230 }, // valid CSS rect
+  ];
+  const scaled = sanitizeInteractiveRects(mixedRaw, 1.25);
+  assert.deepEqual(scaled, [{ left: 250, top: 250, right: 325, bottom: 287.5 }]);
+  assert.equal(
+    decideHudIgnoreMouse({
+      cursor: { x: bounds.x + 280, y: bounds.y + 265 },
+      bounds,
+      interactiveRects: mixedRaw,
+      zoomFactor: 1.25,
+    }),
+    false,
+  );
+  // Original unscaled CSS position (210, 210) is NOT hit when zoomed to 1.25x.
+  assert.equal(
+    decideHudIgnoreMouse({
+      cursor: { x: bounds.x + 210, y: bounds.y + 210 },
+      bounds,
+      interactiveRects: mixedRaw,
+      zoomFactor: 1.25,
+    }),
+    true,
+  );
+  // All-malformed rects safely stay click-through without throwing.
+  assert.equal(
+    decideHudIgnoreMouse({
+      cursor: { x: bounds.x + 350, y: bounds.y + 275 },
+      bounds,
+      interactiveRects: mixedRaw.slice(0, 7),
+    }),
+    true,
+  );
+  assert.equal(isPointInInteractiveRects(Number.NaN, 275, [pillRect]), false);
+
+  // 6) Hidden, minimized, or destroyed HUD stays click-through even if cursor or pointer lock is active.
+  for (const gate of [
+    { hudVisible: false },
+    { hudMinimized: true },
+    { hudDestroyed: true },
+  ]) {
+    assert.equal(
+      decideHudIgnoreMouse({
+        ...gate,
+        pointerActive: true,
+        menuOpen: true,
+        cursor: { x: bounds.x + 350, y: bounds.y + 275 },
+        bounds,
+        interactiveRects: [pillRect],
+      }),
+      true,
+    );
+  }
+
+  // 7) Active drag / pointer-down or open context menu keeps HUD interactive even when cursor leaves rect.
+  assert.equal(
+    decideHudIgnoreMouse({
+      pointerActive: true,
+      cursor: { x: 10, y: 10 },
+      bounds,
+      interactiveRects: [pillRect],
+    }),
+    false,
+  );
+  assert.equal(
+    decideHudIgnoreMouse({
+      menuOpen: true,
+      cursor: { x: 10, y: 10 },
+      bounds,
+      interactiveRects: [pillRect],
+    }),
+    false,
+  );
+
+  // 8) Renderer rect normalization + serialization helper deduplicates subpixel jitter cleanly.
+  const norm = normalizeReportedHudRects([
+    { left: 310.4, top: 256.8, right: 385.2, bottom: 293.1 },
+    { left: 0, top: 0, right: 0, bottom: 0 },
+    { left: Number.NaN, top: 10, right: 50, bottom: 50 },
+  ]);
+  assert.deepEqual(norm, [{ left: 310, top: 256, right: 386, bottom: 294 }]);
+  assert.equal(serializeHudInteractiveRects(norm), "310,256,386,294");
+});
+
+test("issue #1: macOS HUD main-process cursor poller enables capsule clicks without losing transparent click-through or leaking timers", async () => {
+  const {
+    handlers,
+    hudWin,
+    trace,
+    appEvents,
+    getMenuCallback,
+    setCursorPoint,
+    tickIntervals,
+    activeIntervalCount,
+    makeIpcEvent,
+  } = await bootMainShell({
+    displays: [
+      { workArea: { x: 0, y: 25, width: 1470, height: 855 } },
+      { workArea: { x: -1920, y: -200, width: 1920, height: 1080 } },
+    ],
+  });
+
+  const ev = makeIpcEvent(hudWin);
+  const badEv = { sender: {}, senderFrame: hudWin.webContents.mainFrame };
+
+  // Poller starts on macOS fixed canvas.
+  assert.equal(activeIntervalCount(), 1);
+  assert.deepEqual(trace, [["hud.setIgnoreMouseEvents", true, true]]);
+
+  // 1) Before React reports rects, bottom-right fallback rect makes collapsed capsule clickable immediately!
+  trace.length = 0;
+  setCursorPoint({ x: hudWin.bounds.x + 350, y: hudWin.bounds.y + 275 });
+  tickIntervals();
+  assert.deepEqual(trace, [["hud.setIgnoreMouseEvents", false, false]]);
+
+  // Repeated ticks at same cursor position are deduplicated (zero redundant IPC/OS calls).
+  trace.length = 0;
+  tickIntervals(3);
+  assert.deepEqual(trace, []);
+
+  // Moving into transparent upper-left canvas immediately restores click-through.
+  setCursorPoint({ x: hudWin.bounds.x + 120, y: hudWin.bounds.y + 40 });
+  tickIntervals();
+  assert.deepEqual(trace, [["hud.setIgnoreMouseEvents", true, true]]);
+
+  // 2) Renderer reports exact interactive rects via `hud:set-interactive-rects`.
+  // Unauthorized sender and malformed non-array payloads are ignored.
+  trace.length = 0;
+  handlers["hud:set-interactive-rects"](badEv, [{ left: 0, top: 0, right: 392, bottom: 300 }]);
+  handlers["hud:set-interactive-rects"](ev, "not-an-array");
+  assert.deepEqual(trace, []);
+
+  // Valid rects trigger immediate re-evaluation (no wait for next timer tick).
+  const expandedRects = [
+    { left: 10, top: 180, right: 386, bottom: 248 }, // sheet
+    { left: 10, top: 250, right: 386, bottom: 294 }, // expanded pill
+  ];
+  setCursorPoint({ x: hudWin.bounds.x + 120, y: hudWin.bounds.y + 210 });
+  handlers["hud:set-interactive-rects"](ev, expandedRects);
+  assert.deepEqual(trace, [["hud.setIgnoreMouseEvents", false, false]]);
+
+  // Transparent area above expanded sheet remains click-through even while expanded/focusable!
+  handlers["hud:set-layout-async"](ev, {
+    expanded: true,
+    width: 392,
+    height: 120,
+    focus: true,
+    epoch: 1,
+  });
+  trace.length = 0;
+  setCursorPoint({ x: hudWin.bounds.x + 120, y: hudWin.bounds.y + 40 });
+  tickIntervals();
+  assert.deepEqual(trace, [["hud.setIgnoreMouseEvents", true, true]]);
+
+  // 3) Zoom factor scaling (1.25x): CSS rect [200..260, 200..230] maps to DIP [250..325, 250..287.5].
+  hudWin.webContents.setZoomFactor(1.25);
+  handlers["hud:set-interactive-rects"](ev, [{ left: 200, top: 200, right: 260, bottom: 230 }]);
+  trace.length = 0;
+  setCursorPoint({ x: hudWin.bounds.x + 280, y: hudWin.bounds.y + 265 });
+  tickIntervals();
+  assert.deepEqual(trace, [["hud.setIgnoreMouseEvents", false, false]]);
+  trace.length = 0;
+  setCursorPoint({ x: hudWin.bounds.x + 210, y: hudWin.bounds.y + 210 });
+  tickIntervals();
+  assert.deepEqual(trace, [["hud.setIgnoreMouseEvents", true, true]]);
+  hudWin.webContents.setZoomFactor(1);
+
+  // 4) Pointer-down / drag lock keeps HUD interactive even if cursor races ahead of the pill.
+  handlers["hud:set-interactive-rects"](ev, [{ left: 310, top: 256, right: 386, bottom: 294 }]);
+  setCursorPoint({ x: hudWin.bounds.x + 350, y: hudWin.bounds.y + 275 });
+  tickIntervals();
+  trace.length = 0;
+  handlers["hud:set-pointer-active"](badEv, true); // unauthorized ignored
+  handlers["hud:set-pointer-active"](ev, true);
+  setCursorPoint({ x: hudWin.bounds.x + 50, y: hudWin.bounds.y + 50 }); // cursor raced ahead
+  tickIntervals(2);
+  assert.deepEqual(trace, []); // did NOT drop click-through mid-drag!
+  handlers["hud:set-pointer-active"](ev, false);
+  assert.deepEqual(trace, [["hud.setIgnoreMouseEvents", true, true]]);
+
+  // Window blur also clears pointerActive lock defensively.
+  handlers["hud:set-pointer-active"](ev, true);
+  trace.length = 0;
+  hudWin._winEvents.blur?.();
+  assert.deepEqual(trace, [["hud.setIgnoreMouseEvents", true, true]]);
+
+  // 5) Open native context menu keeps HUD interactive during menu hover, then re-evaluates on dismiss.
+  setCursorPoint({ x: hudWin.bounds.x + 350, y: hudWin.bounds.y + 275 });
+  tickIntervals();
+  trace.length = 0;
+  handlers["hud:show-menu"](ev, { recording: false, active: false });
+  setCursorPoint({ x: 50, y: 50 }); // cursor moved to menu item outside HUD
+  tickIntervals(2);
+  assert.deepEqual(trace, []); // stays non-passthrough while menu open
+  getMenuCallback()?.();
+  assert.deepEqual(trace, [["hud.setIgnoreMouseEvents", true, true]]);
+
+  // 6) Multi-monitor negative display coordinates (both X < 0 and Y < 0) work accurately.
+  handlers["hud:set-layout-async"](ev, {
+    expanded: false,
+    width: 96,
+    height: 50,
+    releaseFocus: true,
+    epoch: 2,
+  });
+  handlers["hud:move-by"](ev, { dx: -2000, dy: -200 });
+  handlers["hud:move-by"](ev, { dx: 0, dy: -800 });
+  assert.ok(hudWin.bounds.x < 0, `expected negative display x, got ${hudWin.bounds.x}`);
+  assert.ok(hudWin.bounds.y < 0, `expected negative display y, got ${hudWin.bounds.y}`);
+  trace.length = 0;
+  setCursorPoint({ x: hudWin.bounds.x + 350, y: hudWin.bounds.y + 275 });
+  tickIntervals();
+  assert.deepEqual(trace, [["hud.setIgnoreMouseEvents", false, false]]);
+  trace.length = 0;
+  setCursorPoint({ x: hudWin.bounds.x + 100, y: hudWin.bounds.y + 40 });
+  tickIntervals();
+  assert.deepEqual(trace, [["hud.setIgnoreMouseEvents", true, true]]);
+
+  // 7) Hidden / minimized HUD stays click-through without crashing.
+  setCursorPoint({ x: hudWin.bounds.x + 350, y: hudWin.bounds.y + 275 });
+  tickIntervals();
+  trace.length = 0;
+  hudWin.minimized = true;
+  tickIntervals();
+  assert.deepEqual(trace, [["hud.setIgnoreMouseEvents", true, true]]);
+  hudWin.minimized = false;
+  tickIntervals();
+  trace.length = 0;
+  hudWin.visible = false;
+  hudWin._winEvents.hide?.();
+  assert.deepEqual(trace, [["hud.setIgnoreMouseEvents", true, true]]);
+
+  // 8) Deterministic timer cleanup on window close AND app before-quit (zero leaked timers).
+  hudWin._winEvents.closed?.();
+  assert.equal(activeIntervalCount(), 0);
+  // Recreate via activate, then verify before-quit also stops the timer cleanly.
+  appEvents.activate?.();
+  assert.equal(activeIntervalCount(), 1);
+  appEvents["before-quit"]?.();
+  assert.equal(activeIntervalCount(), 0);
+});
+
+test("issue #1: non-macOS shell starts zero HUD hover timers and preload/HudApp avoid renderer fighting", async () => {
+  const { activeIntervalCount } = await bootMainShell({
+    platform: "linux",
+    supportsClickThrough: true,
+    displays: [{ workArea: { x: 0, y: 0, width: 1920, height: 1080 } }],
+  });
+  assert.equal(activeIntervalCount(), 0);
+
+  const preloadSrc = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../electron/preload.cjs"),
+    "utf8",
+  );
+  assert.ok(preloadSrc.includes('setHudInteractiveRects: (rects) => ipcRenderer.send("hud:set-interactive-rects", rects)'));
+  assert.ok(preloadSrc.includes('setHudPointerActive: (active) => ipcRenderer.send("hud:set-pointer-active", Boolean(active))'));
+
+  const hudTsx = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../src/hud/HudApp.tsx"),
+    "utf8",
+  );
+  assert.ok(hudTsx.includes("if (!desktop?.setHudIgnoreMouse || desktop.setHudInteractiveRects) return;"));
+  assert.ok(hudTsx.includes("desktop.setHudInteractiveRects(normalized)"));
+  assert.ok(hudTsx.includes("desktop.setHudPointerActive(next)"));
 });

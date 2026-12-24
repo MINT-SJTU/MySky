@@ -184,20 +184,21 @@ Most open desktop agents wrap stateless cloud APIs with polling loops and extern
 
 - **01 · Local Input**: Changed-frame vision capture (`Quartz` / `X11`) paired with default on-device FireRedASR2-CTC INT8 (`voice_channel=local`) and 5-layer anti-noise gating (`src/mysky/audio/pipeline.py`).
 - **02 · Local 9B Model**: Persistent WebSocket (`src/mysky/duplex/realtime_adapter.py`) to self-hosted `vLLM-Omni` with warm KV cache, native `<|silent|>` / `<|respond|>`, and `response.cancel` preemption.
-- **03 · Guarded Action**: Deterministic local `SafetyGuard` (`src/mysky/safety.py`) verifies every `skydive_17` action before OS execution.
+- **03 · Guarded Action**: Deterministic local `SafetyGuard` (`src/mysky/safety.py`) verifies every `skydive_17` action before OS execution. On macOS, the independent emerald cursor activates supported Accessibility (`AXPress`) controls inside the verified foreground window without moving your macOS pointer, failing closed on secure/password fields and protected windows.
 
 Deep dive: [Architecture Overview](docs/ARCHITECTURE.md) · [Full-Duplex Wire Protocol](docs/FULL_DUPLEX.md)
 
 ## Quick Start
 
-Requires **Python 3.10+** and **Node.js 20+** (macOS Apple Silicon primary; Linux X11 and virtual sandbox supported).
+Requires **Python 3.10+** and **Node.js 20+** (**macOS Apple Silicon** verified end-to-end; **Linux X11** supported and CI-verified with `xdotool`; Windows support is tracked separately in a draft PR, while the virtual sandbox runs everywhere).
 
 ### 1. Install
 
 ```bash
 git clone https://github.com/MINT-SJTU/MySky.git
 cd MySky
-pip install -e ".[dev]"
+pip install -e ".[desktop,local-asr]"   # add ",dev" for tests & linters (e.g. ".[desktop,local-asr,dev]")
+mysky setup-voice                       # download on-device FireRedASR2-CTC + Silero VAD + GTCRN models
 cp .env.example .env
 ```
 
@@ -216,7 +217,7 @@ mysky gateway --host 127.0.0.1 --port 8000
 cd desktop && npm install && MYSKY_VIRTUAL=1 npm start
 ```
 
-> Remove `MYSKY_VIRTUAL=1` only when you are ready to drive your real desktop. On macOS, grant **Screen Recording**, **Accessibility**, and **Microphone** permissions and run `mysky doctor`.
+> Remove `MYSKY_VIRTUAL=1` only when you are ready to drive your real desktop. On macOS, grant **Screen Recording**, **Accessibility** (required for independent green-cursor `AXPress` clicking), and **Microphone** permissions, then run `mysky doctor` to verify display, input, and local voice models.
 
 <details>
 <summary><strong>Zero-Dependency Virtual Sandbox (no model server required)</strong></summary>
@@ -258,6 +259,8 @@ mysky gateway --host 127.0.0.1 --port 8000 --provider openai_compat
 | `"stop"` / `「停一下」` | Always on | Spoken stop or immediate mid-task redirect |
 | Protected Windows | Settings, Keychain, 1Password, Bitwarden | Auto-pauses by bundle ID and window title |
 | `MYSKY_TAKEOVER_PX` | `0` (off) | Optional pointer-movement pause threshold |
+| macOS Independent Green Cursor | On (`MYSKY_MACOS_INDEPENDENT_CURSOR=0` to disable) | Clicks supported `AXPress` targets in the verified foreground window without moving the macOS cursor; fails closed on secure/password fields and protected windows |
+| Version & Updates | Notify-only (`release` channel) | `mysky update --check` or Desktop Preferences (`版本与更新`) checks maintainer-published releases and notifies only without silent auto-install (apply manually via UI or `mysky update`) |
 
 ## Development & License
 

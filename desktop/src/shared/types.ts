@@ -306,6 +306,10 @@ export interface MySkyDesktopBridge {
   setHudLayout: (layout: HudLayout) => boolean;
   setHudLayoutAsync?: (layout: HudLayout) => Promise<boolean>;
   setHudIgnoreMouse?: (ignore: boolean) => void;
+  setHudInteractiveRects?: (
+    rects: readonly { left: number; top: number; right: number; bottom: number }[] | null,
+  ) => void;
+  setHudPointerActive?: (active: boolean) => void;
   setTracePassthrough?: (ignore: boolean) => void;
   sendOverlayEvent?: (event: OverlayEvent) => void;
   moveHudBy: (dx: number, dy: number) => void;

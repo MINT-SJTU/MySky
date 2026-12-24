@@ -892,3 +892,36 @@ export function isPointInHudRegions(
   }
   return false;
 }
+
+/**
+ * Normalize DOM bounding rects of interactive HUD surfaces to conservative integer
+ * bounds (floor top/left, ceil bottom/right) for main-process hit-testing and stable
+ * IPC deduplication without subpixel jitter.
+ */
+export function normalizeReportedHudRects(
+  rects: readonly HudInteractiveRect[],
+): HudInteractiveRect[] {
+  const out: HudInteractiveRect[] = [];
+  for (const r of rects) {
+    if (
+      !Number.isFinite(r.left) ||
+      !Number.isFinite(r.top) ||
+      !Number.isFinite(r.right) ||
+      !Number.isFinite(r.bottom)
+    ) {
+      continue;
+    }
+    if (r.right <= r.left || r.bottom <= r.top) continue;
+    out.push({
+      left: Math.floor(r.left),
+      top: Math.floor(r.top),
+      right: Math.ceil(r.right),
+      bottom: Math.ceil(r.bottom),
+    });
+  }
+  return out;
+}
+
+export function serializeHudInteractiveRects(rects: readonly HudInteractiveRect[]): string {
+  return rects.map((r) => `${r.left},${r.top},${r.right},${r.bottom}`).join("|");
+}
