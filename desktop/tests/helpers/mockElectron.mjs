@@ -1,6 +1,10 @@
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import vm from "node:vm";
+
+const requireCjs = createRequire(import.meta.url);
+const hudPassthroughMod = requireCjs("../../electron/hudPassthrough.cjs");
 
 const MAIN_CJS_SOURCE = fs.readFileSync(
   new URL("../../electron/main.cjs", import.meta.url),
@@ -55,6 +59,7 @@ export async function bootMainShell(options = {}) {
     nextWidStart = 4100,
     httpRequest = null,
     cursorPoint: initialCursorPoint = { x: 100, y: 100 },
+    zoomFactor: initialZoomFactor = 1,
   } = options;
 
   let currentDisplays = displays.map((d) => ({ ...d }));
@@ -64,6 +69,19 @@ export async function bootMainShell(options = {}) {
   let menuCallback = null;
   let nextWid = nextWidStart;
   let boot = null;
+  let nextIntervalId = 1;
+  const activeIntervals = new Map();
+
+  const mockSetInterval = (fn, ms) => {
+    const id = nextIntervalId++;
+    const handle = { id, ms, unref() {} };
+    activeIntervals.set(id, { fn, ms, handle });
+    return handle;
+  };
+  const mockClearInterval = (handle) => {
+    const id = typeof handle === "object" && handle !== null ? handle.id : handle;
+    activeIntervals.delete(id);
+  };
 
   const trace = [];
   const appOps = [];
@@ -91,9 +109,11 @@ export async function bootMainShell(options = {}) {
         height: opts.height ?? 50,
       };
       this.visible = initialVisible === "fromOpts" ? Boolean(opts.show) : Boolean(initialVisible);
+      this.minimized = false;
       this.focused = false;
       this.contentProtection = null;
       this.loadedUrl = "";
+      this._zoomFactor = initialZoomFactor;
       this.sent = [];
       this.ops = [];
       this._winEvents = {};
@@ -105,6 +125,10 @@ export async function bootMainShell(options = {}) {
         },
         focus: () => {
           trace.push(["wc.focus"]);
+        },
+        getZoomFactor: () => this._zoomFactor,
+        setZoomFactor: (z) => {
+          this._zoomFactor = z;
         },
         setWindowOpenHandler() {},
         on: (k, fn) => {
@@ -139,7 +163,7 @@ export async function bootMainShell(options = {}) {
     }
 
     isMinimized() {
-      return false;
+      return this.minimized;
     }
 
     getBounds() {
@@ -327,6 +351,7 @@ export async function bootMainShell(options = {}) {
 
   const modules = {
     electron,
+    "./hudPassthrough.cjs": hudPassthroughMod,
     "node:path": path,
     "node:crypto": { randomBytes: () => Buffer.from("0123456789abcdef0123456789abcdef") },
     "node:child_process": { spawn: () => ({ once() {}, kill() {} }) },
@@ -376,6 +401,8 @@ export async function bootMainShell(options = {}) {
     URL,
     Buffer,
     setTimeout,
+    setInterval: mockSetInterval,
+    clearInterval: mockClearInterval,
   });
   await boot;
 
@@ -405,6 +432,16 @@ export async function bootMainShell(options = {}) {
     setDisplays: (next) => {
       currentDisplays = next.map((d) => ({ ...d }));
     },
+    tickIntervals: (times = 1) => {
+      for (let i = 0; i < times; i += 1) {
+        for (const entry of Array.from(activeIntervals.values())) {
+          if (activeIntervals.has(entry.handle.id)) {
+            entry.fn();
+          }
+        }
+      }
+    },
+    activeIntervalCount: () => activeIntervals.size,
     makeIpcEvent,
   };
 }

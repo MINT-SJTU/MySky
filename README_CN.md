@@ -184,20 +184,21 @@
 
 - **01 · 本地输入**：仅推变化帧的纯视觉抓屏（`Quartz` / `X11`）+ 默认本机 FireRedASR2-CTC INT8 语音识别（`voice_channel=local`）与 5 层抗噪门控（`src/mysky/audio/pipeline.py`）。
 - **02 · 本地 9B 模型**：单条持久化 WebSocket（`src/mysky/duplex/realtime_adapter.py`）直连本地 `vLLM-Omni`，保持热 KV 缓存、原生 `<|silent|>` / `<|respond|>` 门控与在途 `response.cancel` 抢占。
-- **03 · 安全执行**：确定性本地 `SafetyGuard`（`src/mysky/safety.py`）在真正触发系统键鼠前完成受保护窗口屏蔽、防死循环与高危确认。
+- **03 · 安全执行**：确定性本地 `SafetyGuard`（`src/mysky/safety.py`）在真正触发系统键鼠前完成受保护窗口屏蔽、防死循环与高危确认；在 macOS 上支持翡翠绿独立光标通过辅助功能（`AXPress`）直接点击当前已校验前台窗口内的受支持控件而不移动系统鼠标，遇到密码输入框或受保护窗口时严格 fail-closed 暂停。
 
 深入阅读：[架构说明](docs/ARCHITECTURE.md) · [全双工协议详解](docs/FULL_DUPLEX.md)
 
 ## 快速开始
 
-环境要求：**Python 3.10+** 与 **Node.js 20+**（优先支持 macOS Apple Silicon，同时支持 Linux X11 与虚拟沙盒）。
+环境要求：**Python 3.10+** 与 **Node.js 20+**（**macOS Apple Silicon** 已端到端实机验证；**Linux X11** 已支持并通过 CI 验证，实机输入需安装 `xdotool`；Windows 支持正在独立 Draft PR 推进中，虚拟沙盒可跨平台运行）。
 
 ### 1. 安装依赖
 
 ```bash
 git clone https://github.com/MINT-SJTU/MySky.git
 cd MySky
-pip install -e ".[dev]"
+pip install -e ".[desktop,local-asr]"   # 如需运行测试与静态检查可改为 ".[desktop,local-asr,dev]"
+mysky setup-voice                       # 一键下载本机 FireRedASR2-CTC + Silero VAD + GTCRN 语音模型
 cp .env.example .env
 ```
 
@@ -216,7 +217,7 @@ mysky gateway --host 127.0.0.1 --port 8000
 cd desktop && npm install && MYSKY_VIRTUAL=1 npm start
 ```
 
-> 确认需要操控真实桌面时再去掉 `MYSKY_VIRTUAL=1`。在 macOS 上请授予「屏幕录制」「辅助功能」「麦克风」权限并运行 `mysky doctor` 校验。
+> 确认需要操控真实桌面时再去掉 `MYSKY_VIRTUAL=1`。在 macOS 上请授予「屏幕录制」「辅助功能」（独立绿光标 `AXPress` 点击所需）「麦克风」权限，并运行 `mysky doctor` 校验桌面与本机语音模型状态。
 
 <details>
 <summary><strong>零外部依赖虚拟沙盒（无需模型即可试跑）</strong></summary>
@@ -258,6 +259,8 @@ mysky gateway --host 127.0.0.1 --port 8000 --provider openai_compat
 | `「停一下」` / `"stop"` | 始终生效 | 口头喊停或中途改向立即生效 |
 | 受保护窗口 | 系统设置、钥匙串、1Password、Bitwarden | 按 Bundle ID 与窗口标题自动停手 |
 | `MYSKY_TAKEOVER_PX` | `0`（默认关闭） | 可选鼠标移动接管阈值，默认关防误触 |
+| macOS 独立绿光标点击 | 默认开启（`MYSKY_MACOS_INDEPENDENT_CURSOR=0` 可关闭） | 对已校验前台窗口内的受支持控件通过 `AXPress` 独立点击而不移动系统鼠标；遇到密码框或受保护窗口时 fail-closed 暂停 |
+| 版本与更新 | 仅提醒（默认 `release` 通道） | 通过 `mysky update --check` 或桌面端「偏好设置 → 版本与更新」检查维护者手动发布的正式版本，仅提醒不静默自动安装（手动确认或运行 `mysky update` 更新） |
 
 ## 开发与开源协议
 

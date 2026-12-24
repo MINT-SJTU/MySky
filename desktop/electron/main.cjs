@@ -7,6 +7,12 @@ const net = require("node:net");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
 const electron = require("electron");
+const {
+  HUD_HOVER_POLL_MS,
+  cursorToHudLocalPoint,
+  decideHudIgnoreMouse,
+  sanitizeInteractiveRects,
+} = require("./hudPassthrough.cjs");
 
 const { app, BrowserWindow, Menu, clipboard, ipcMain, screen } = electron;
 const dialog = electron.dialog;
@@ -68,6 +74,10 @@ const shell = {
   expanded: false,
   hudFixedCanvas: false,
   hudIgnoreMouse: false,
+  hudInteractiveRects: null,
+  hudPointerActive: false,
+  hudMenuOpen: false,
+  hudHoverTimer: null,
   hudContentW: CAPSULE_W,
   hudContentH: CAPSULE_H,
   stoleAppFocus: false,
@@ -623,6 +633,83 @@ function applyHudIgnoreMouse(ignore, opts) {
   }
 }
 
+function getHudZoomFactor(win) {
+  if (!win || win.isDestroyed() || !win.webContents) return 1;
+  if (typeof win.webContents.getZoomFactor !== "function") return 1;
+  try {
+    const z = Number(win.webContents.getZoomFactor());
+    return Number.isFinite(z) && z > 0 ? z : 1;
+  } catch (_err) {
+    return 1;
+  }
+}
+
+function stopHudHoverPoller() {
+  if (shell.hudHoverTimer !== null) {
+    clearInterval(shell.hudHoverTimer);
+    shell.hudHoverTimer = null;
+  }
+}
+
+function syncHudMousePassthrough(opts) {
+  if (!shell.hudFixedCanvas) return;
+  const win = shell.hud;
+  if (!win || win.isDestroyed()) {
+    stopHudHoverPoller();
+    shell.hudIgnoreMouse = false;
+    return;
+  }
+  const hudVisible = typeof win.isVisible === "function" ? Boolean(win.isVisible()) : true;
+  const hudMinimized = typeof win.isMinimized === "function" ? Boolean(win.isMinimized()) : false;
+  let cursor = null;
+  let bounds = null;
+  if (hudVisible && !hudMinimized && !shell.hudPointerActive && !shell.hudMenuOpen) {
+    try {
+      if (typeof screen.getCursorScreenPoint === "function") {
+        cursor = screen.getCursorScreenPoint();
+      }
+      if (typeof win.getBounds === "function") {
+        bounds = win.getBounds();
+      }
+    } catch (_err) {
+      cursor = null;
+      bounds = null;
+    }
+  }
+  const shouldIgnore = decideHudIgnoreMouse({
+    hudDestroyed: false,
+    hudVisible,
+    hudMinimized,
+    pointerActive: shell.hudPointerActive,
+    menuOpen: shell.hudMenuOpen,
+    cursor,
+    bounds,
+    interactiveRects: shell.hudInteractiveRects,
+    contentW: shell.hudContentW || CAPSULE_W,
+    contentH: shell.hudContentH || CAPSULE_H,
+    zoomFactor: getHudZoomFactor(win),
+  });
+  applyHudIgnoreMouse(shouldIgnore, opts);
+}
+
+function startHudHoverPoller() {
+  stopHudHoverPoller();
+  if (!shell.hudFixedCanvas || !shell.hud || shell.hud.isDestroyed() || shell.shuttingDown) {
+    return;
+  }
+  const timer = setInterval(() => {
+    if (!shell.hudFixedCanvas || !shell.hud || shell.hud.isDestroyed() || shell.shuttingDown) {
+      stopHudHoverPoller();
+      return;
+    }
+    syncHudMousePassthrough();
+  }, HUD_HOVER_POLL_MS);
+  if (timer && typeof timer.unref === "function") {
+    timer.unref();
+  }
+  shell.hudHoverTimer = timer;
+}
+
 function placeHudAnchored(width, height) {
   if (!shell.hud || shell.hud.isDestroyed()) return;
   const area = currentWorkArea();
@@ -657,11 +744,17 @@ function placeHudAnchored(width, height) {
       cur.width === targetW &&
       cur.height === targetH
     ) {
+      if (shell.hudFixedCanvas) {
+        syncHudMousePassthrough();
+      }
       return;
     }
   }
   if (typeof shell.hud.setBounds === "function") {
     shell.hud.setBounds({ x: left, y: top, width: targetW, height: targetH }, false);
+  }
+  if (shell.hudFixedCanvas) {
+    syncHudMousePassthrough();
   }
 }
 
@@ -697,6 +790,7 @@ function applyPinState(nextPinned) {
 }
 
 function createHudWindow() {
+  stopHudHoverPoller();
   const area = screen.getPrimaryDisplay().workArea;
   shell.anchorRight = area.x + area.width - MARGIN_EDGE;
   shell.anchorBottom = area.y + area.height - MARGIN_EDGE;
@@ -704,6 +798,9 @@ function createHudWindow() {
   shell.expanded = false;
   shell.hudFixedCanvas = false;
   shell.hudIgnoreMouse = false;
+  shell.hudInteractiveRects = null;
+  shell.hudPointerActive = false;
+  shell.hudMenuOpen = false;
   shell.hudContentW = CAPSULE_W;
   shell.hudContentH = CAPSULE_H;
 
@@ -760,15 +857,45 @@ function createHudWindow() {
       });
       win.showInactive();
       if (shell.hudFixedCanvas) {
-        applyHudIgnoreMouse(shell.hudIgnoreMouse, { force: true });
+        syncHudMousePassthrough({ force: true });
       }
       syncCaptureExclusions();
     }
   });
+  win.on("show", () => {
+    if (shell.hud === win && shell.hudFixedCanvas) {
+      syncHudMousePassthrough();
+    }
+  });
+  win.on("hide", () => {
+    if (shell.hud === win) {
+      shell.hudPointerActive = false;
+      if (shell.hudFixedCanvas) {
+        syncHudMousePassthrough();
+      }
+    }
+  });
+  win.on("blur", () => {
+    if (shell.hud === win) {
+      shell.hudPointerActive = false;
+      if (shell.hudFixedCanvas) {
+        syncHudMousePassthrough();
+      }
+    }
+  });
+  win.on("moved", () => {
+    if (shell.hud === win && shell.hudFixedCanvas) {
+      syncHudMousePassthrough();
+    }
+  });
   win.on("closed", () => {
+    stopHudHoverPoller();
     shell.hud = null;
     shell.hudFixedCanvas = false;
     shell.hudIgnoreMouse = false;
+    shell.hudInteractiveRects = null;
+    shell.hudPointerActive = false;
+    shell.hudMenuOpen = false;
     applyTraceClickThrough(false);
     syncCaptureExclusions();
   });
@@ -780,7 +907,8 @@ function createHudWindow() {
     if (!protoHasClickThrough) {
       placeHudAnchored(HUD_CANVAS_W, HUD_CANVAS_H);
     }
-    applyHudIgnoreMouse(true, { force: true });
+    syncHudMousePassthrough({ force: true });
+    startHudHoverPoller();
   }
   syncCaptureExclusions();
   win.loadURL(`${shell.daemonOrigin}/hud.html`);
@@ -1157,7 +1285,12 @@ function applyOverlayEnabled(nextEnabled) {
 
 function registerOverlayDisplaySync() {
   if (!screen || typeof screen.on !== "function") return;
-  const resync = () => syncOverlayBounds();
+  const resync = () => {
+    syncOverlayBounds();
+    if (shell.hudFixedCanvas) {
+      syncHudMousePassthrough();
+    }
+  };
   screen.on("display-metrics-changed", resync);
   screen.on("display-added", resync);
   screen.on("display-removed", resync);
@@ -1255,6 +1388,8 @@ function releaseHudFocus(opts) {
     shell.hud.blur();
   }
   if (!shell.expanded) {
+    shell.hudPointerActive = false;
+    shell.hudMenuOpen = false;
     if (typeof shell.hud.setFocusable === "function") shell.hud.setFocusable(false);
     if (process.platform === "darwin" && wasFocused) {
       shell.stoleAppFocus = false;
@@ -1276,7 +1411,7 @@ function releaseHudFocus(opts) {
           relativeLevel: 1,
         });
         if (shell.hudFixedCanvas) {
-          applyHudIgnoreMouse(shell.hudIgnoreMouse, { force: true });
+          syncHudMousePassthrough({ force: true });
         }
         if (
           traceVisible &&
@@ -1432,6 +1567,24 @@ function registerIpcEndpoints() {
     applyHudIgnoreMouse(Boolean(ignore));
   });
 
+  ipcMain.on("hud:set-interactive-rects", (event, rawRects) => {
+    if (!isAuthorizedIpc(event, shell.hud)) return;
+    if (rawRects === null) {
+      shell.hudInteractiveRects = null;
+      syncHudMousePassthrough();
+      return;
+    }
+    if (!Array.isArray(rawRects)) return;
+    shell.hudInteractiveRects = sanitizeInteractiveRects(rawRects, 1);
+    syncHudMousePassthrough();
+  });
+
+  ipcMain.on("hud:set-pointer-active", (event, active) => {
+    if (!isAuthorizedIpc(event, shell.hud)) return;
+    shell.hudPointerActive = Boolean(active);
+    syncHudMousePassthrough();
+  });
+
   ipcMain.on("hud:set-trace-passthrough", (event, ignore) => {
     if (!isAuthorizedIpc(event, shell.hud)) return;
     applyTraceClickThrough(Boolean(ignore));
@@ -1464,6 +1617,9 @@ function registerIpcEndpoints() {
     shell.hud.setPosition(nextX, nextY, false);
     shell.anchorRight = nextRight;
     shell.anchorBottom = nextBottom;
+    if (shell.hudFixedCanvas) {
+      syncHudMousePassthrough();
+    }
   });
 
   ipcMain.on("hud:focus", (event, opts) => {
@@ -1578,27 +1734,60 @@ function registerIpcEndpoints() {
         },
       },
     );
-    Menu.buildFromTemplate(items).popup({
-      window: shell.hud,
-      callback: () => {
-        if (!shell.hudFixedCanvas || !shell.hud || shell.hud.isDestroyed()) return;
-        let payload = { inside: false, clientX: -1, clientY: -1 };
-        if (
-          typeof screen.getCursorScreenPoint === "function" &&
-          typeof shell.hud.getBounds === "function"
-        ) {
-          const pt = screen.getCursorScreenPoint();
-          const b = shell.hud.getBounds();
-          const inside =
-            pt.x >= b.x && pt.x <= b.x + b.width && pt.y >= b.y && pt.y <= b.y + b.height;
-          payload = { inside, clientX: pt.x - b.x, clientY: pt.y - b.y };
-        }
-        if (!payload.inside) {
-          applyHudIgnoreMouse(true);
-        }
-        shell.hud.webContents?.send("hud:sync-mouse-passthrough", payload);
-      },
+    const wrappedItems = items.map((item) => {
+      if (!item || typeof item !== "object" || typeof item.click !== "function") {
+        return item;
+      }
+      const origClick = item.click;
+      return {
+        ...item,
+        click: (...args) => {
+          shell.hudMenuOpen = false;
+          syncHudMousePassthrough();
+          return origClick(...args);
+        },
+      };
     });
+    shell.hudMenuOpen = true;
+    shell.hudPointerActive = false;
+    syncHudMousePassthrough();
+    const menu = Menu.buildFromTemplate(wrappedItems);
+    try {
+      menu.popup({
+        window: shell.hud,
+        callback: () => {
+          shell.hudMenuOpen = false;
+          shell.hudPointerActive = false;
+          if (!shell.hudFixedCanvas || !shell.hud || shell.hud.isDestroyed()) return;
+          let payload = { inside: false, clientX: -1, clientY: -1 };
+          if (
+            typeof screen.getCursorScreenPoint === "function" &&
+            typeof shell.hud.getBounds === "function"
+          ) {
+            try {
+              const pt = screen.getCursorScreenPoint();
+              const b = shell.hud.getBounds();
+              const local = cursorToHudLocalPoint(pt, b);
+              if (local) {
+                payload = {
+                  inside: local.insideBounds,
+                  clientX: local.localX,
+                  clientY: local.localY,
+                };
+              }
+            } catch (_err) {
+              // Keep default outside payload if cursor/bounds query fails
+            }
+          }
+          syncHudMousePassthrough();
+          shell.hud.webContents?.send("hud:sync-mouse-passthrough", payload);
+        },
+      });
+    } catch (err) {
+      shell.hudMenuOpen = false;
+      syncHudMousePassthrough();
+      throw err;
+    }
   });
 
   ipcMain.on("hud:open-trace", (event) => {
@@ -1672,6 +1861,7 @@ app.on("activate", () => {
 
 app.on("before-quit", () => {
   shell.shuttingDown = true;
+  stopHudHoverPoller();
   syncCaptureExclusions({ clear: true });
   if (globalShortcut && typeof globalShortcut.unregisterAll === "function") {
     try {
@@ -1714,6 +1904,7 @@ app.whenReady()
     console.log(`[MySky] Shell ready (${shell.runtimeKind}): ${shell.daemonOrigin}/hud.html`);
   })
   .catch((err) => {
+    stopHudHoverPoller();
     const message = err instanceof Error ? err.message : String(err);
     console.error(`[MySky] Startup failed: ${message}`);
     if (shell.overlay && !shell.overlay.isDestroyed()) {
