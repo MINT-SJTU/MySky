@@ -2101,186 +2101,193 @@ class UiControlHub:
                 }
             )
             return False
-        clean_goal = (goal or "").strip()
-        if not clean_goal and not start_in_barge_in:
-            if not self.is_active():
-                self._updater.release_task_lock()
-            return False
-        clean_req_id = self._normalize_req_id(client_req_id)
-        if clean_req_id is not None and clean_req_id in self._cancelled_req_ids:
-            if not self.is_active():
-                self._updater.release_task_lock()
-            return False
+        started_task = False
+        try:
+            clean_goal = (goal or "").strip()
+            if not clean_goal and not start_in_barge_in:
+                if not self.is_active():
+                    self._updater.release_task_lock()
+                return False
+            clean_req_id = self._normalize_req_id(client_req_id)
+            if clean_req_id is not None and clean_req_id in self._cancelled_req_ids:
+                if not self.is_active():
+                    self._updater.release_task_lock()
+                return False
 
-        if (
-            not start_in_barge_in
-            and clean_goal
-            and self._state != "idle"
-            and self._barge_in
-            and not self._goal
-            and self._controller is not None
-        ):
-            # Seamless handoff from an idle-started `streaming_init` run when the final
-            # transcript arrives via `task.start` before `status(active=True)` reaches HUD.
-            if clean_req_id is not None:
-                self._active_client_req_id = clean_req_id
-            if await self.steer_goal(clean_goal):
-                return True
-
-        prev_task, _, denied_req = self._invalidate_active_sync(release_task_lock=False)
-        prev_tasks = tuple(
-            t for t in ({prev_task} | self._draining_tasks) if t is not None and not t.done()
-        )
-        run_id = self._run_id
-        self._active_client_req_id = clean_req_id
-        loop = asyncio.get_running_loop()
-        ui_cfg = self._store.get()
-        app_cfg = ui_cfg.to_app_settings(self._base_settings)
-        last_ask: list[str] = []
-        executed_steps: list[int] = [0]
-        run_end_emitted: list[bool] = [False]
-        speculative_action_ids: set[str] = set()
-        t_run_start = time.perf_counter()
-        recorder = self._make_session_recorder(ui_cfg, run_id, len(clean_goal))
-
-        def _on_barge_in_change(active: bool) -> None:
-            async def _sync() -> None:
-                if run_id != self._run_id or self._barge_in == active:
-                    return
-                self._barge_in = active
-                self._bump_status_seq()
-                await self._broadcast_status()
-
-            asyncio.run_coroutine_threadsafe(_sync(), loop)
-
-        def _on_capabilities_change(caps: dict[str, Any]) -> None:
-            async def _sync_caps() -> None:
-                if run_id != self._run_id:
-                    return
-                self.update_gateway_capabilities(
-                    ui_cfg.gateway_url,
-                    action_format=caps.get("action_format"),
-                    native_audio_stream=caps.get("native_audio_stream"),
-                    video_stream_fps=caps.get("video_stream_fps"),
-                    act_while_speaking=caps.get("act_while_speaking"),
-                )
-                self._bump_status_seq()
-                await self._broadcast_status()
-
-            asyncio.run_coroutine_threadsafe(_sync_caps(), loop)
-
-        async def _on_transcript(msg: dict[str, Any]) -> None:
-            enriched = dict(msg)
-            enriched["origin_run_id"] = run_id
-            mtype = enriched.get("type")
-            raw_text = str(enriched.get("text") or "")
-            prompt_hints = self._base_settings.audio.asr_suppress_prompts
-            is_stale = run_id != self._run_id or self._state == "idle"
             if (
-                mtype == "transcript.partial"
-                and raw_text
-                and is_asr_hallucination(raw_text, prompt_hints=prompt_hints)
+                not start_in_barge_in
+                and clean_goal
+                and self._state != "idle"
+                and self._barge_in
+                and not self._goal
+                and self._controller is not None
             ):
-                return
-            if (
-                mtype == "transcript.final"
-                and not enriched.get("suppressed")
-                and raw_text
-                and is_asr_hallucination(raw_text, prompt_hints=prompt_hints)
-            ):
-                enriched["text"] = ""
-                enriched["suppressed"] = True
-                enriched["is_stop"] = False
-                enriched["applied_steer"] = False
-            elif is_stale and not enriched.get("is_stop"):
-                enriched["text"] = ""
-                enriched["suppressed"] = True
-                enriched["stale_after_stop"] = True
-            await self.broadcast_audio_transcript(enriched)
-            if is_stale or enriched.get("suppressed") is True:
-                return
-            raw_err = msg.get("error")
-            has_err = isinstance(raw_err, str) and bool(raw_err.strip())
-            if msg.get("applied_steer") is True and not msg.get("is_stop") and not has_err:
-                steered_text = str(msg.get("text") or "").strip()
-                self._barge_in = False
-                denied_native = self._deny_pending_confirm_sync()
-                if self._state == "waiting_user":
-                    self._state = "running"
-                if steered_text:
-                    self._goal = steered_text
-                self._bump_status_seq()
-                if denied_native is not None:
-                    await self._broadcast_confirm_resolved(denied_native[0], False)
-                await self._broadcast_status()
-                if steered_text:
-                    await self.broadcast(
-                        {
-                            "type": "notice",
-                            "kind": "action",
-                            "step": self._step,
-                            "text": f"已按新指令调整：{steered_text}",
-                            "ok": True,
-                        }
+                # Seamless handoff from an idle-started `streaming_init` run when the final
+                # transcript arrives via `task.start` before `status(active=True)` reaches HUD.
+                if clean_req_id is not None:
+                    self._active_client_req_id = clean_req_id
+                if await self.steer_goal(clean_goal):
+                    return True
+
+            prev_task, _, denied_req = self._invalidate_active_sync(release_task_lock=False)
+            prev_tasks = tuple(
+                t for t in ({prev_task} | self._draining_tasks) if t is not None and not t.done()
+            )
+            run_id = self._run_id
+            self._active_client_req_id = clean_req_id
+            loop = asyncio.get_running_loop()
+            ui_cfg = self._store.get()
+            app_cfg = ui_cfg.to_app_settings(self._base_settings)
+            last_ask: list[str] = []
+            executed_steps: list[int] = [0]
+            run_end_emitted: list[bool] = [False]
+            speculative_action_ids: set[str] = set()
+            t_run_start = time.perf_counter()
+            recorder = self._make_session_recorder(ui_cfg, run_id, len(clean_goal))
+
+            def _on_barge_in_change(active: bool) -> None:
+                async def _sync() -> None:
+                    if run_id != self._run_id or self._barge_in == active:
+                        return
+                    self._barge_in = active
+                    self._bump_status_seq()
+                    await self._broadcast_status()
+
+                asyncio.run_coroutine_threadsafe(_sync(), loop)
+
+            def _on_capabilities_change(caps: dict[str, Any]) -> None:
+                async def _sync_caps() -> None:
+                    if run_id != self._run_id:
+                        return
+                    self.update_gateway_capabilities(
+                        ui_cfg.gateway_url,
+                        action_format=caps.get("action_format"),
+                        native_audio_stream=caps.get("native_audio_stream"),
+                        video_stream_fps=caps.get("video_stream_fps"),
+                        act_while_speaking=caps.get("act_while_speaking"),
                     )
+                    self._bump_status_seq()
+                    await self._broadcast_status()
 
-        def _on_trace(ev: dict[str, Any]) -> None:
-            if ev.get("speculative") is True:
-                aid = ev.get("action_id")
-                if isinstance(aid, str) and aid:
-                    speculative_action_ids.add(aid)
-            self.record_trace_sync({"run_id": run_id, **ev}, loop=loop)
+                asyncio.run_coroutine_threadsafe(_sync_caps(), loop)
 
-        self.record_trace_sync(
-            {
-                "kind": "run.start",
-                "run_id": run_id,
-                "goal": clean_goal,
-                "work_mode": ui_cfg.work_mode,
-                "gateway_url": ui_cfg.gateway_url,
-            },
-            loop=loop,
-        )
+            async def _on_transcript(msg: dict[str, Any]) -> None:
+                enriched = dict(msg)
+                enriched["origin_run_id"] = run_id
+                mtype = enriched.get("type")
+                raw_text = str(enriched.get("text") or "")
+                prompt_hints = self._base_settings.audio.asr_suppress_prompts
+                is_stale = run_id != self._run_id or self._state == "idle"
+                if (
+                    mtype == "transcript.partial"
+                    and raw_text
+                    and is_asr_hallucination(raw_text, prompt_hints=prompt_hints)
+                ):
+                    return
+                if (
+                    mtype == "transcript.final"
+                    and not enriched.get("suppressed")
+                    and raw_text
+                    and is_asr_hallucination(raw_text, prompt_hints=prompt_hints)
+                ):
+                    enriched["text"] = ""
+                    enriched["suppressed"] = True
+                    enriched["is_stop"] = False
+                    enriched["applied_steer"] = False
+                elif is_stale and not enriched.get("is_stop"):
+                    enriched["text"] = ""
+                    enriched["suppressed"] = True
+                    enriched["stale_after_stop"] = True
+                await self.broadcast_audio_transcript(enriched)
+                if is_stale or enriched.get("suppressed") is True:
+                    return
+                raw_err = msg.get("error")
+                has_err = isinstance(raw_err, str) and bool(raw_err.strip())
+                if msg.get("applied_steer") is True and not msg.get("is_stop") and not has_err:
+                    steered_text = str(msg.get("text") or "").strip()
+                    self._barge_in = False
+                    denied_native = self._deny_pending_confirm_sync()
+                    if self._state == "waiting_user":
+                        self._state = "running"
+                    if steered_text:
+                        self._goal = steered_text
+                    self._bump_status_seq()
+                    if denied_native is not None:
+                        await self._broadcast_confirm_resolved(denied_native[0], False)
+                    await self._broadcast_status()
+                    if steered_text:
+                        await self.broadcast(
+                            {
+                                "type": "notice",
+                                "kind": "action",
+                                "step": self._step,
+                                "text": f"已按新指令调整：{steered_text}",
+                                "ok": True,
+                            }
+                        )
 
-        controller = MySkyController(
-            self._make_runtime(),
-            app_cfg,
-            confirm_callback=self._make_confirm_callback(loop, run_id),
-            on_step=self._build_step_callback(
-                loop, run_id, last_ask, recorder, executed_steps, speculative_action_ids
-            ),
-            on_barge_in_change=_on_barge_in_change,
-            on_transcript=_on_transcript,
-            on_capabilities_change=_on_capabilities_change,
-            on_trace=_on_trace,
-        )
-        if hasattr(controller, "set_act_while_speaking_enabled"):
-            controller.set_act_while_speaking_enabled(
-                bool(ui_cfg.act_while_speaking and ui_cfg.voice_auto_send)
+            def _on_trace(ev: dict[str, Any]) -> None:
+                if ev.get("speculative") is True:
+                    aid = ev.get("action_id")
+                    if isinstance(aid, str) and aid:
+                        speculative_action_ids.add(aid)
+                self.record_trace_sync({"run_id": run_id, **ev}, loop=loop)
+
+            self.record_trace_sync(
+                {
+                    "kind": "run.start",
+                    "run_id": run_id,
+                    "goal": clean_goal,
+                    "work_mode": ui_cfg.work_mode,
+                    "gateway_url": ui_cfg.gateway_url,
+                },
+                loop=loop,
             )
-        if start_in_barge_in:
-            controller.arm_streaming_start()
-        ready_event = asyncio.Event()
-        task = asyncio.create_task(
-            self._run_worker(
-                run_id,
-                controller,
-                clean_goal,
-                ui_cfg,
-                ready_event,
-                prev_tasks,
-                last_ask,
-                recorder,
-                executed_steps,
-                run_end_emitted,
-                t_run_start,
-                start_in_barge_in=start_in_barge_in,
+
+            controller = MySkyController(
+                self._make_runtime(),
+                app_cfg,
+                confirm_callback=self._make_confirm_callback(loop, run_id),
+                on_step=self._build_step_callback(
+                    loop, run_id, last_ask, recorder, executed_steps, speculative_action_ids
+                ),
+                on_barge_in_change=_on_barge_in_change,
+                on_transcript=_on_transcript,
+                on_capabilities_change=_on_capabilities_change,
+                on_trace=_on_trace,
             )
-        )
-        self._controller = controller
-        self._task = task
-        self._ready_event = ready_event
-        self._active_recorder = (run_id, recorder) if recorder is not None else None
+            if hasattr(controller, "set_act_while_speaking_enabled"):
+                controller.set_act_while_speaking_enabled(
+                    bool(ui_cfg.act_while_speaking and ui_cfg.voice_auto_send)
+                )
+            if start_in_barge_in:
+                controller.arm_streaming_start()
+            ready_event = asyncio.Event()
+            task = asyncio.create_task(
+                self._run_worker(
+                    run_id,
+                    controller,
+                    clean_goal,
+                    ui_cfg,
+                    ready_event,
+                    prev_tasks,
+                    last_ask,
+                    recorder,
+                    executed_steps,
+                    run_end_emitted,
+                    t_run_start,
+                    start_in_barge_in=start_in_barge_in,
+                )
+            )
+            self._controller = controller
+            self._task = task
+            self._ready_event = ready_event
+            self._active_recorder = (run_id, recorder) if recorder is not None else None
+            started_task = True
+        except BaseException:
+            if not started_task and not self.is_active():
+                self._updater.release_task_lock()
+            raise
 
         def _ensure_run_closed(
             _t: asyncio.Task[None],

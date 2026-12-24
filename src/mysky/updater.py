@@ -841,7 +841,7 @@ class UpdateManager:
         self._checked_target: _CheckedTarget | None = None
         self._deferred_gen: int | None = None
         self._applying = False
-        self._last_state_stat: tuple[int, int] | None = None
+        self._last_state_stat: tuple[int, int, int] | None = None
         self._cached_apply_lock_path: pathlib.Path | None = None
         self._task_lock_guard = threading.Lock()
         self._task_lock_fd: int | None = None
@@ -892,7 +892,7 @@ class UpdateManager:
             st = self._state_path.stat()
         except OSError:
             return
-        cur_stat = (st.st_mtime_ns, st.st_size)
+        cur_stat = (st.st_mtime_ns, st.st_size, st.st_ino)
         if cur_stat == last_stat:
             return
         self._load_persisted_state()
@@ -1188,7 +1188,7 @@ class UpdateManager:
                     with contextlib.suppress(OSError):
                         st = self._state_path.stat()
                         with self._state_lock:
-                            self._last_state_stat = (st.st_mtime_ns, st.st_size)
+                            self._last_state_stat = (st.st_mtime_ns, st.st_size, st.st_ino)
                 except BaseException:
                     with contextlib.suppress(OSError):
                         tmp_path.unlink(missing_ok=True)
@@ -1225,7 +1225,7 @@ class UpdateManager:
             return
         if not isinstance(raw, dict):
             return
-        stat_key = (st.st_mtime_ns, st.st_size)
+        stat_key = (st.st_mtime_ns, st.st_size, st.st_ino)
 
         persisted_repo = raw.get("repo")
         persisted_channel = raw.get("channel")
@@ -1300,6 +1300,8 @@ class UpdateManager:
         next_check_at = self._compute_next_check_at(parse_iso_utc(last_checked_at))
         with self._state_lock:
             self._last_state_stat = stat_key
+            self._checked_target = None
+            self._deferred_gen = None
             self._snapshot = replace(
                 self._snapshot,
                 state=state,
@@ -2307,6 +2309,9 @@ class UpdateManager:
                         detail_code="local_file_collision",
                     )
 
+                if still_valid is not None and not still_valid():
+                    return _GitApplyOutcome(kind="cancelled_stale")
+
                 merge_proc = _run_git(
                     self._repo_root,
                     ["merge", "--ff-only", target_commit],
@@ -2448,18 +2453,34 @@ class UpdateManager:
                 repo = self._repo
                 cur_ch_gen = self._channel_gen
                 checked = self._checked_target
+                snap_commit = self._snapshot.latest_commit
+                snap_tag = self._snapshot.latest_tag
                 displayed_commit = (
-                    self._snapshot.latest_commit
-                    if self._snapshot.state == "update_available"
-                    else None
+                    snap_commit if self._snapshot.state == "update_available" else None
                 )
+                displayed_tag = snap_tag if self._snapshot.state == "update_available" else None
 
-            has_valid_checked = (
-                checked is not None
-                and checked.repo == repo
-                and checked.channel == channel
-                and checked.channel_gen == cur_ch_gen
-            )
+                has_valid_checked = (
+                    checked is not None
+                    and checked.repo == repo
+                    and checked.channel == channel
+                    and checked.channel_gen == cur_ch_gen
+                )
+                if has_valid_checked and checked is not None:
+                    expected_short = (
+                        checked.expected_commit[:8].lower() if checked.expected_commit else None
+                    )
+                    if (snap_commit.lower() if snap_commit else None) != expected_short:
+                        has_valid_checked = False
+                    if channel == "release":
+                        if checked.from_release_404_fallback:
+                            if snap_tag is not None:
+                                has_valid_checked = False
+                        elif not snap_tag or checked.target_ref != f"refs/tags/{snap_tag}":
+                            has_valid_checked = False
+                    if not has_valid_checked:
+                        self._checked_target = None
+
             if has_valid_checked and checked is not None:
                 fetch_ref = checked.target_ref
                 expected_commit = checked.expected_commit
@@ -2501,9 +2522,9 @@ class UpdateManager:
                         displayed_commit
                         and cur.latest_commit
                         and cur.latest_commit != displayed_commit
-                    ):
+                    ) or (displayed_tag and cur.latest_tag != displayed_tag):
                         # Remote target changed since the previously displayed version; refresh
-                        # snapshot and let the user confirm before installing the newer commit.
+                        # snapshot and let the user confirm before installing the newer target.
                         return cur
                     with self._state_lock:
                         checked = self._checked_target
@@ -2551,21 +2572,87 @@ class UpdateManager:
         except asyncio.CancelledError:
             with self._state_lock:
                 self._applying = False
-                self._snapshot = replace(
-                    cur,
-                    can_auto_apply=True,
-                    dirty_working_tree=False,
-                )
+                next_check = self._compute_next_check_at(parse_iso_utc(cur.last_checked_at))
+                if self._channel != cur.channel:
+                    self._snapshot = replace(
+                        cur,
+                        channel=self._channel,
+                        auto_update_enabled=self._enabled,
+                        auto_update_interval_hours=self._interval_hours,
+                        next_check_at=next_check,
+                        state="idle",
+                        latest_version=None,
+                        latest_tag=None,
+                        latest_commit=None,
+                        latest_released_at=None,
+                        release_notes="",
+                        release_url=None,
+                        update_available=False,
+                        busy_deferred=False,
+                        can_auto_apply=True,
+                        dirty_working_tree=False,
+                        message="",
+                        error="",
+                    )
+                else:
+                    self._snapshot = replace(
+                        cur,
+                        channel=self._channel,
+                        auto_update_enabled=self._enabled,
+                        auto_update_interval_hours=self._interval_hours,
+                        next_check_at=next_check,
+                        can_auto_apply=True,
+                        dirty_working_tree=False,
+                    )
             raise
         finally:
             with self._state_lock:
                 self._applying = False
 
         if outcome.kind == "cancelled_stale":
+            should_persist_cancelled = False
             with self._state_lock:
                 if self._snapshot.state == "updating":
-                    self._snapshot = cur
-                return self._snapshot
+                    next_check = self._compute_next_check_at(parse_iso_utc(cur.last_checked_at))
+                    if self._channel != cur.channel:
+                        restored = replace(
+                            cur,
+                            channel=self._channel,
+                            auto_update_enabled=self._enabled,
+                            auto_update_interval_hours=self._interval_hours,
+                            next_check_at=next_check,
+                            state="idle",
+                            latest_version=None,
+                            latest_tag=None,
+                            latest_commit=None,
+                            latest_released_at=None,
+                            release_notes="",
+                            release_url=None,
+                            update_available=False,
+                            busy_deferred=False,
+                            message="",
+                            error="",
+                        )
+                    else:
+                        restored = replace(
+                            cur,
+                            channel=self._channel,
+                            auto_update_enabled=self._enabled,
+                            auto_update_interval_hours=self._interval_hours,
+                            next_check_at=next_check,
+                            busy_deferred=(
+                                cur.busy_deferred
+                                if (self._enabled and self._interval_hours > 0)
+                                else False
+                            ),
+                        )
+                    self._snapshot = restored
+                    should_persist_cancelled = True
+                else:
+                    restored = self._snapshot
+            if should_persist_cancelled:
+                self._persist_snapshot_best_effort(restored)
+            return restored
 
         if outcome.kind == "busy_other_process":
             # Restore in-memory snapshot immediately so this process is never stuck in `updating`,
@@ -2631,8 +2718,24 @@ class UpdateManager:
             )
 
         new_info = outcome.new_info or resolve_build_info(self._repo_root)
-        target_ver = normalize_version(new_info.version) or (
-            base_snap.latest_version or new_info.commit
+        applied_tag: str | None = None
+        if fetch_ref.startswith("refs/tags/"):
+            candidate_tag = fetch_ref.removeprefix("refs/tags/")
+            if _is_safe_tag(candidate_tag):
+                applied_tag = candidate_tag
+        applied_commit = new_info.commit or (
+            expected_commit[:8].lower() if expected_commit else None
+        )
+        same_displayed_target = base_snap.latest_tag == applied_tag and (
+            not base_snap.latest_commit
+            or not applied_commit
+            or base_snap.latest_commit.lower() == applied_commit.lower()
+        )
+        target_ver = (
+            normalize_version(new_info.version)
+            or (normalize_version(applied_tag) if applied_tag else None)
+            or (base_snap.latest_version if same_displayed_target else None)
+            or (applied_commit or "")
         )
         now = self._now_fn()
         return self._set_snapshot(
@@ -2640,8 +2743,14 @@ class UpdateManager:
                 base_snap,
                 state="restart_required",
                 latest_version=new_info.version,
-                latest_commit=new_info.commit or base_snap.latest_commit,
-                latest_released_at=new_info.released_at or base_snap.latest_released_at,
+                latest_tag=applied_tag,
+                latest_commit=applied_commit,
+                latest_released_at=(
+                    new_info.released_at
+                    or (base_snap.latest_released_at if same_displayed_target else None)
+                ),
+                release_notes=base_snap.release_notes if same_displayed_target else "",
+                release_url=base_snap.release_url if same_displayed_target else None,
                 update_available=False,
                 restart_required=True,
                 can_auto_apply=True,

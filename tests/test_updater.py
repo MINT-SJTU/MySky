@@ -1926,3 +1926,144 @@ def test_rev3_main_channel_pinning_and_auto_switch_generation_guard(
         assert res2.state == "restart_required"
         assert _git(local2, "rev-parse", "HEAD") == sha_a2
         assert len(srv2.requests) == 1
+
+
+def test_rev4_external_check_invalidates_stale_target_and_cancelled_stale_syncs_settings(
+    tmp_path: pathlib.Path,
+) -> None:
+    """External state reload invalidates stale `_checked_target`, and `cancelled_stale` syncs live settings."""
+    # 1. External check (e.g. CLI `mysky update --check`) updates shared state from A -> B;
+    #    subsequent desktop apply installs B (with matching tag/commit), while no external check keeps A.
+    for channel in ("release", "main"):
+        d = tmp_path / f"crosscheck_{channel}"
+        _bare, pusher, local, _base = _setup_origin_and_clone(d)
+        (pusher / "README.md").write_text("release A\n", encoding="utf-8")
+        _git(pusher, "add", "README.md")
+        _git(pusher, "commit", "-m", "release A")
+        sha_a = _git(pusher, "rev-parse", "HEAD")
+        _git(pusher, "tag", "v0.1.3")
+        _git(pusher, "push", "origin", "main", "refs/tags/v0.1.3")
+
+        routes: dict[str, tuple[int, Any, dict[str, str]]] = {
+            "/repos/MINT-SJTU/MySky/releases/latest": (
+                200,
+                {"tag_name": "v0.1.3", "target_commitish": sha_a},
+                {},
+            ),
+            "/repos/MINT-SJTU/MySky/commits/main": (
+                200,
+                {"sha": sha_a, "commit": {"committer": {"date": "2026-12-23T20:00:00Z"}}},
+                {},
+            ),
+        }
+        with _FakeGitHubServer(routes) as srv:
+            state_dir = d / "state"
+            cfg = UpdateSettings(api_base_url=srv.base_url, channel=channel, interval_hours=0)
+            ui_mgr = UpdateManager(cfg, state_dir=state_dir, repo_root=local)
+            first = asyncio.run(ui_mgr.check_for_updates(auto_apply=False))
+            assert first.latest_commit == sha_a[:8]
+
+            # Publish B and simulate a separate CLI `--check` writing B into shared update_state.json.
+            (pusher / "README.md").write_text("release B\n", encoding="utf-8")
+            _git(pusher, "add", "README.md")
+            _git(pusher, "commit", "-m", "release B")
+            sha_b = _git(pusher, "rev-parse", "HEAD")
+            _git(pusher, "tag", "v0.1.4")
+            _git(pusher, "push", "origin", "main", "refs/tags/v0.1.4")
+            srv.routes["/repos/MINT-SJTU/MySky/releases/latest"] = (
+                200,
+                {"tag_name": "v0.1.4", "target_commitish": sha_b},
+                {},
+            )
+            srv.routes["/repos/MINT-SJTU/MySky/commits/main"] = (
+                200,
+                {"sha": sha_b, "commit": {"committer": {"date": "2026-12-23T21:00:00Z"}}},
+                {},
+            )
+
+            cli_mgr = UpdateManager(cfg, state_dir=state_dir, repo_root=local)
+            cli_chk = asyncio.run(cli_mgr.check_for_updates(auto_apply=False))
+            assert cli_chk.latest_commit == sha_b[:8]
+
+            # Desktop sees B via snapshot() and applying installs exact B (never stale A).
+            shown = ui_mgr.snapshot()
+            assert shown.latest_commit == sha_b[:8]
+            applied = asyncio.run(ui_mgr.apply_update())
+            assert applied.state == "restart_required"
+            assert _git(local, "rev-parse", "HEAD") == sha_b
+            assert applied.latest_commit == sha_b[:8]
+            assert applied.latest_tag == ("v0.1.4" if channel == "release" else None)
+
+    # 2. `cancelled_stale` during mid-build settings change keeps new channel/policy in snapshot.
+    import mysky.updater as updater_mod
+
+    d_cs = tmp_path / "cancelled_stale_sync"
+    _bare_c, pusher_c, local_c, base_c = _setup_origin_and_clone(d_cs)
+    (local_c / "desktop" / "node_modules").mkdir(parents=True, exist_ok=True)
+    (pusher_c / "desktop").mkdir(parents=True, exist_ok=True)
+    (pusher_c / "desktop" / "page.txt").write_text("v1\n", encoding="utf-8")
+    _git(pusher_c, "add", "desktop/page.txt")
+    _git(pusher_c, "commit", "-m", "desktop change")
+    sha_rel = _git(pusher_c, "rev-parse", "HEAD")
+    _git(pusher_c, "tag", "v0.1.3")
+    _git(pusher_c, "push", "origin", "main", "refs/tags/v0.1.3")
+
+    routes_c = {
+        "/repos/MINT-SJTU/MySky/releases/latest": (
+            200,
+            {"tag_name": "v0.1.3", "target_commitish": sha_rel},
+            {},
+        ),
+    }
+    with _FakeGitHubServer(routes_c) as srv_c:
+        cfg_c = UpdateSettings(api_base_url=srv_c.base_url, channel="release", interval_hours=24)
+        mgr_c = UpdateManager(cfg_c, state_dir=d_cs / "state", repo_root=local_c)
+        asyncio.run(mgr_c.check_for_updates(auto_apply=False))
+        auto_ctx = updater_mod._AutoApplyContext(
+            repo=cfg_c.repo,
+            channel="release",
+            policy_gen=mgr_c._policy_gen,
+            channel_gen=mgr_c._channel_gen,
+            target_ref="refs/tags/v0.1.3",
+            expected_commit=sha_rel,
+        )
+
+        def _fake_exec(*_args: Any, **_kwargs: Any) -> updater_mod._GitApplyOutcome:
+            mgr_c.configure(enabled=False, interval_hours=0, channel="main")
+            return updater_mod._GitApplyOutcome(kind="cancelled_stale")
+
+        with patch.object(mgr_c, "_execute_git_apply_sync", side_effect=_fake_exec):
+            out = asyncio.run(mgr_c._apply_update_locked(auto_ctx=auto_ctx))
+        assert out.channel == "main"
+        assert out.auto_update_enabled is False
+        assert out.auto_update_interval_hours == 0
+        assert out.state == "idle"
+        assert out.latest_tag is None
+        assert _git(local_c, "rev-parse", "HEAD") == base_c
+
+    # 3. `UiControlHub.start_goal` releases shared task lock if controller setup raises.
+    d_ex = tmp_path / "start_goal_exc"
+    _bare_e, _pusher_e, local_e, _base_e = _setup_origin_and_clone(d_ex)
+    mgr_e = UpdateManager(
+        UpdateSettings(channel="main", interval_hours=0),
+        state_dir=d_ex / "state",
+        repo_root=local_e,
+    )
+    from mysky.ui_server import UiControlHub, UiSettings, UiSettingsStore
+
+    base_app = AppSettings()
+    hub = UiControlHub(
+        base_app,
+        UiSettingsStore(d_ex / "state", UiSettings.from_app_settings(base_app)),
+        virtual_runtime=True,
+        update_manager=mgr_e,
+        auto_update_background=False,
+    )
+    with (
+        patch.object(hub, "_make_runtime", side_effect=RuntimeError("boom")),
+        pytest.raises(RuntimeError, match="boom"),
+    ):
+        asyncio.run(hub.start_goal("test goal"))
+    with mgr_e._apply_repo_lock() as free:
+        assert free is True
+    asyncio.run(hub.close())
