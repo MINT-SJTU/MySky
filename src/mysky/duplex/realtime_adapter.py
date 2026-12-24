@@ -483,10 +483,6 @@ class RealtimeDuplexPlanner(VisionPlanner):
             lines.append(os_line)
         if steering:
             lines.append(f"[Live user steering]: {steering}")
-            lines.append(
-                "Action required: follow the [Live user steering] instruction immediately. "
-                "Do NOT output <|silent|>."
-            )
         if ctx.extra_instructions:
             lines.append(f"Constraints: {ctx.extra_instructions}")
         if not is_passive_only:

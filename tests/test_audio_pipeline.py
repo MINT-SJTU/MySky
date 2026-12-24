@@ -348,88 +348,6 @@ def test_post_reset_damaged_sub_onset_does_not_leak_into_clean_preroll() -> None
             assert int(np.sum(peak_bins == 32)) == 0, f"gap={gap_frames} leaked marker"
 
 
-def test_sensevoice_model_discovery_tag_stripping_and_backend(tmp_path: pathlib.Path) -> None:
-    import asyncio
-    from types import SimpleNamespace
-
-    from mysky.audio import (
-        SenseVoiceLocalASRBackend,
-        resolve_local_sensevoice_files,
-        strip_sensevoice_tags,
-    )
-
-    assert strip_sensevoice_tags("<|zh|><|NEUTRAL|><|Speech|> 打开浏览器 ") == "打开浏览器"
-    assert resolve_local_sensevoice_files(str(tmp_path)) is None
-
-    # Nested sense-voice directory prefers model.int8.onnx over model.onnx.
-    model_dir = tmp_path / "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
-    model_dir.mkdir()
-    (model_dir / "tokens.txt").write_text("a 0\n", encoding="utf-8")
-    (model_dir / "model.onnx").write_text("fp32", encoding="utf-8")
-    (model_dir / "model.int8.onnx").write_text("int8", encoding="utf-8")
-
-    found = resolve_local_sensevoice_files(str(tmp_path))
-    assert found is not None
-    assert found[0].name == "model.int8.onnx"
-    assert found[1].name == "tokens.txt"
-
-    # Fake recognizer verifies background execution, dead-silence suppression, and event filtering.
-    decoded_calls: list[int] = []
-    next_result = {"text": "<|zh|><|NEUTRAL|>打开 Chrome", "lang": "<|zh|>", "event": "<|Speech|>"}
-
-    class _FakeStream:
-        def __init__(self) -> None:
-            self.samples_len = 0
-            self.result = SimpleNamespace(text="", lang="", event="")
-
-        def accept_waveform(self, sr: int, samples: np.ndarray) -> None:
-            assert sr == 16000
-            self.samples_len = int(samples.size)
-
-    class _FakeRecognizer:
-        def create_stream(self) -> _FakeStream:
-            return _FakeStream()
-
-        def decode_stream(self, stream: _FakeStream) -> None:
-            decoded_calls.append(stream.samples_len)
-            stream.result = SimpleNamespace(**next_result)
-
-    factory_kwargs: list[dict[str, object]] = []
-
-    def _factory(**kwargs: object) -> _FakeRecognizer:
-        factory_kwargs.append(kwargs)
-        return _FakeRecognizer()
-
-    async def _exercise() -> None:
-        backend = SenseVoiceLocalASRBackend(
-            model_dir=str(tmp_path),
-            language="auto",
-            num_threads=2,
-            recognizer_factory=_factory,
-        )
-        try:
-            # Dead silence returns "" without invoking ONNX inference.
-            assert await backend.transcribe(bytes(16000 * 2)) == ""
-            assert decoded_calls == []
-
-            voiced = _sine_wave(440.0, 0.3, 0.2)
-            assert await backend.transcribe(voiced) == "打开 Chrome"
-            assert len(decoded_calls) == 1
-            assert factory_kwargs[0]["language"] == ""
-            assert factory_kwargs[0]["use_itn"] is True
-
-            # Non-speech / BGM tags are suppressed cleanly.
-            next_result.update({"text": "그。", "lang": "<|nospeech|>", "event": "<|Speech|>"})
-            assert await backend.transcribe(voiced) == ""
-
-            next_result.update({"text": "music", "lang": "<|en|>", "event": "<|BGM|>"})
-            assert await backend.transcribe(voiced) == ""
-        finally:
-            await backend.close()
-
-    asyncio.run(_exercise())
-
-
 def test_audio_stream_session_coalesces_slow_partials_and_drops_stale_after_final() -> None:
     import asyncio
 
@@ -497,14 +415,15 @@ def test_audio_stream_session_coalesces_slow_partials_and_drops_stale_after_fina
     asyncio.run(_exercise())
 
 
-def test_sensevoice_dead_silence_guard_preserves_padded_quiet_speech(
+def test_local_asr_dead_silence_guard_preserves_padded_quiet_speech(
     tmp_path: pathlib.Path,
 ) -> None:
     import asyncio
     from types import SimpleNamespace
 
-    from mysky.audio import SenseVoiceLocalASRBackend
+    from mysky.audio import FireRedLocalASRBackend, strip_sensevoice_tags
 
+    assert strip_sensevoice_tags("<|zh|><|NEUTRAL|><|Speech|> 打开浏览器 ") == "打开浏览器"
     (tmp_path / "tokens.txt").write_text("a 0\n", encoding="utf-8")
     (tmp_path / "model.int8.onnx").write_text("int8", encoding="utf-8")
 
@@ -513,7 +432,7 @@ def test_sensevoice_dead_silence_guard_preserves_padded_quiet_speech(
     class _FakeStream:
         def __init__(self) -> None:
             self.samples_len = 0
-            self.result = SimpleNamespace(text="", lang="", event="")
+            self.result = SimpleNamespace(text="")
 
         def accept_waveform(self, sr: int, samples: np.ndarray) -> None:
             assert sr == 16000
@@ -525,12 +444,10 @@ def test_sensevoice_dead_silence_guard_preserves_padded_quiet_speech(
 
         def decode_stream(self, stream: _FakeStream) -> None:
             decoded_calls.append(stream.samples_len)
-            stream.result = SimpleNamespace(
-                text="<|zh|><|Speech|>好", lang="<|zh|>", event="<|Speech|>"
-            )
+            stream.result = SimpleNamespace(text="<|zh|><|Speech|>好")
 
     async def _exercise() -> None:
-        backend = SenseVoiceLocalASRBackend(
+        backend = FireRedLocalASRBackend(
             model_dir=str(tmp_path),
             recognizer_factory=lambda **_kwargs: _FakeRecognizer(),
         )
@@ -561,65 +478,30 @@ def test_sensevoice_dead_silence_guard_preserves_padded_quiet_speech(
     asyncio.run(_exercise())
 
 
-def test_sensevoice_inline_nonspeech_tags_path_redaction_and_close_race(
+def test_local_asr_path_redaction_and_close_race(
     tmp_path: pathlib.Path,
 ) -> None:
     import asyncio
     import threading
     from types import SimpleNamespace
 
-    from mysky.audio import SenseVoiceLocalASRBackend
+    from mysky.audio import FireRedLocalASRBackend
 
     (tmp_path / "tokens.txt").write_text("a 0\n", encoding="utf-8")
     (tmp_path / "model.int8.onnx").write_text("int8", encoding="utf-8")
     voiced = _sine_wave(440.0, 0.3, 0.2)
 
-    # 1. Inline non-speech tags are suppressed even when res.lang/res.event are empty.
-    next_text = "<|nospeech|>嗯"
-
-    class _InlineStream:
-        def __init__(self) -> None:
-            self.result = SimpleNamespace(text="", lang="", event="")
-
-        def accept_waveform(self, _sr: int, _samples: np.ndarray) -> None:
-            return None
-
-    class _InlineRecognizer:
-        def create_stream(self) -> _InlineStream:
-            return _InlineStream()
-
-        def decode_stream(self, stream: _InlineStream) -> None:
-            stream.result = SimpleNamespace(text=next_text, lang="", event="")
-
-    async def _exercise_inline() -> None:
-        nonlocal next_text
-        backend = SenseVoiceLocalASRBackend(
-            model_dir=str(tmp_path),
-            recognizer_factory=lambda **_kwargs: _InlineRecognizer(),
-        )
-        try:
-            for suppressed_text in ("<|nospeech|>嗯", "<|BGM|>la la", "<|Laughter|>haha"):
-                next_text = suppressed_text
-                assert await backend.transcribe(voiced) == ""
-            # Real spoken English words matching event names must not be false-positive suppressed.
-            next_text = "<|en|><|Speech|>laughter"
-            assert await backend.transcribe(voiced) == "laughter"
-        finally:
-            await backend.close()
-
-    asyncio.run(_exercise_inline())
-
-    # 2. Unexpected loader exceptions redact local filesystem paths.
+    # 1. Unexpected loader exceptions redact local filesystem paths.
     async def _exercise_redaction() -> None:
         def _broken_factory(**_kwargs: object) -> object:
             raise ValueError("failed to open /secret/local/path/model.int8.onnx")
 
-        backend = SenseVoiceLocalASRBackend(
+        backend = FireRedLocalASRBackend(
             model_dir=str(tmp_path),
             recognizer_factory=_broken_factory,
         )
         try:
-            expected_err = "本机 SenseVoice 模型加载失败（ValueError）"
+            expected_err = "本机 FireRedASR2 模型加载失败（ValueError）"
             with pytest.raises(RuntimeError, match=expected_err) as ei:
                 await backend.ensure_ready()
             assert "/secret/local/path" not in str(ei.value)
@@ -628,14 +510,14 @@ def test_sensevoice_inline_nonspeech_tags_path_redaction_and_close_race(
 
     asyncio.run(_exercise_redaction())
 
-    # 3. close() during in-flight decode or executor shutdown returns "" cleanly without raising.
+    # 2. close() during in-flight decode or executor shutdown returns "" cleanly without raising.
     async def _exercise_close_race() -> None:
         entered = threading.Event()
         release = threading.Event()
 
         class _SlowStream:
             def __init__(self) -> None:
-                self.result = SimpleNamespace(text="hello", lang="<|en|>", event="<|Speech|>")
+                self.result = SimpleNamespace(text="hello")
 
             def accept_waveform(self, _sr: int, _samples: np.ndarray) -> None:
                 return None
@@ -647,9 +529,9 @@ def test_sensevoice_inline_nonspeech_tags_path_redaction_and_close_race(
             def decode_stream(self, stream: _SlowStream) -> None:
                 entered.set()
                 release.wait(timeout=2.0)
-                stream.result = SimpleNamespace(text="hello", lang="<|en|>", event="<|Speech|>")
+                stream.result = SimpleNamespace(text="hello")
 
-        backend = SenseVoiceLocalASRBackend(
+        backend = FireRedLocalASRBackend(
             model_dir=str(tmp_path),
             recognizer_factory=lambda **_kwargs: _SlowRecognizer(),
         )
@@ -661,7 +543,7 @@ def test_sensevoice_inline_nonspeech_tags_path_redaction_and_close_race(
         assert await backend.transcribe(voiced) == ""
 
         # Simulate shutdown winning the race inside transcribe() while run_in_executor raises.
-        backend2 = SenseVoiceLocalASRBackend(
+        backend2 = FireRedLocalASRBackend(
             model_dir=str(tmp_path),
             recognizer_factory=lambda **_kwargs: _SlowRecognizer(),
         )
@@ -670,7 +552,7 @@ def test_sensevoice_inline_nonspeech_tags_path_redaction_and_close_race(
         assert await backend2.transcribe(voiced) == ""
 
         # Directly trigger RuntimeError from a shut-down executor after the initial _closed check.
-        backend3 = SenseVoiceLocalASRBackend(
+        backend3 = FireRedLocalASRBackend(
             model_dir=str(tmp_path),
             recognizer_factory=lambda **_kwargs: _SlowRecognizer(),
         )
@@ -1015,9 +897,9 @@ def test_probe_local_asr_status_rejects_empty_partial_unreadable_and_warmup_erro
     from unittest.mock import patch
 
     from mysky.audio import (
-        SenseVoiceLocalASRBackend,
+        FireRedLocalASRBackend,
         probe_local_asr_status,
-        resolve_local_sensevoice_files,
+        resolve_local_firered_files,
     )
 
     def _fake_find_spec(name: str) -> object | None:
@@ -1080,7 +962,7 @@ def test_probe_local_asr_status_rejects_empty_partial_unreadable_and_warmup_erro
     assert ok is False
     assert "不完整" in detail
 
-    # 6. PermissionError on parent iterdir does not crash resolve_local_sensevoice_files.
+    # 6. PermissionError on parent iterdir does not crash resolve_local_firered_files.
     d_unreadable = tmp_path / "unreadable_root"
     d_unreadable.mkdir()
     orig_iterdir = pathlib.Path.iterdir
@@ -1091,7 +973,7 @@ def test_probe_local_asr_status_rejects_empty_partial_unreadable_and_warmup_erro
         return orig_iterdir(self)
 
     monkeypatch.setattr(pathlib.Path, "iterdir", _deny_iterdir)
-    assert resolve_local_sensevoice_files(str(d_unreadable)) is None
+    assert resolve_local_firered_files(str(d_unreadable)) is None
 
     # 7. Real sherpa_onnx load path rejects gapped tokens.txt BEFORE loading, and runs a silent
     #    warmup decode on valid tokens.txt to catch runtime decode IndexError before audio.ready.
@@ -1108,18 +990,18 @@ def test_probe_local_asr_status_rejects_empty_partial_unreadable_and_warmup_erro
         def decode_stream(self, _stream: _BrokenWarmupStream) -> None:
             raise IndexError("token id out of range at /secret/model/tokens.txt")
 
-    def _fake_from_sense_voice(**_kwargs: object) -> _BrokenWarmupRecognizer:
+    def _fake_from_firered(**_kwargs: object) -> _BrokenWarmupRecognizer:
         nonlocal factory_called
         factory_called = True
         return _BrokenWarmupRecognizer()
 
     fake_sherpa = ModuleType("sherpa_onnx")
     fake_sherpa.OfflineRecognizer = SimpleNamespace(  # type: ignore[attr-defined]
-        from_sense_voice=_fake_from_sense_voice
+        from_fire_red_asr_ctc=_fake_from_firered
     )
 
     async def _exercise_warmup() -> None:
-        backend_gap = SenseVoiceLocalASRBackend(model_dir=str(d_gap_tokens))
+        backend_gap = FireRedLocalASRBackend(model_dir=str(d_gap_tokens))
         try:
             with (
                 patch.dict(sys.modules, {"sherpa_onnx": fake_sherpa}),
@@ -1130,9 +1012,9 @@ def test_probe_local_asr_status_rejects_empty_partial_unreadable_and_warmup_erro
         finally:
             await backend_gap.close()
 
-        backend = SenseVoiceLocalASRBackend(model_dir=str(d_ok))
+        backend = FireRedLocalASRBackend(model_dir=str(d_ok))
         try:
-            expected_err = "本机 SenseVoice 模型加载失败（IndexError）"
+            expected_err = "本机 FireRedASR2 模型加载失败（IndexError）"
             with (
                 patch.dict(sys.modules, {"sherpa_onnx": fake_sherpa}),
                 pytest.raises(RuntimeError, match=expected_err) as ei,
@@ -1147,14 +1029,14 @@ def test_probe_local_asr_status_rejects_empty_partial_unreadable_and_warmup_erro
     asyncio.run(_exercise_warmup())
 
 
-def test_sensevoice_concurrent_close_queued_futures_and_external_cancel(
+def test_local_asr_concurrent_close_queued_futures_and_external_cancel(
     tmp_path: pathlib.Path,
 ) -> None:
     import asyncio
     import threading
     from types import SimpleNamespace
 
-    from mysky.audio import SenseVoiceLocalASRBackend
+    from mysky.audio import FireRedLocalASRBackend
 
     (tmp_path / "tokens.txt").write_text("a 0\n", encoding="utf-8")
     (tmp_path / "model.int8.onnx").write_text("int8", encoding="utf-8")
@@ -1166,7 +1048,7 @@ def test_sensevoice_concurrent_close_queued_futures_and_external_cancel(
 
         class _SlowStream:
             def __init__(self) -> None:
-                self.result = SimpleNamespace(text="hello", lang="<|en|>", event="<|Speech|>")
+                self.result = SimpleNamespace(text="hello")
 
             def accept_waveform(self, _sr: int, _samples: np.ndarray) -> None:
                 return None
@@ -1178,10 +1060,10 @@ def test_sensevoice_concurrent_close_queued_futures_and_external_cancel(
             def decode_stream(self, stream: _SlowStream) -> None:
                 entered.set()
                 release.wait(timeout=2.0)
-                stream.result = SimpleNamespace(text="hello", lang="<|en|>", event="<|Speech|>")
+                stream.result = SimpleNamespace(text="hello")
 
         # 1. Queued transcribe() returns "" and queued ensure_ready() raises RuntimeError on close().
-        backend = SenseVoiceLocalASRBackend(
+        backend = FireRedLocalASRBackend(
             model_dir=str(tmp_path),
             recognizer_factory=lambda **_kwargs: _SlowRecognizer(),
         )
@@ -1207,7 +1089,7 @@ def test_sensevoice_concurrent_close_queued_futures_and_external_cancel(
             load_release.wait(timeout=2.0)
             return _SlowRecognizer()
 
-        backend2 = SenseVoiceLocalASRBackend(
+        backend2 = FireRedLocalASRBackend(
             model_dir=str(tmp_path),
             recognizer_factory=_slow_factory,
         )
@@ -1226,9 +1108,9 @@ def test_sensevoice_concurrent_close_queued_futures_and_external_cancel(
             def decode_stream(self, stream: _SlowStream) -> None:
                 ext_entered.set()
                 ext_release.wait(timeout=2.0)
-                stream.result = SimpleNamespace(text="hello", lang="<|en|>", event="<|Speech|>")
+                stream.result = SimpleNamespace(text="hello")
 
-        backend3 = SenseVoiceLocalASRBackend(
+        backend3 = FireRedLocalASRBackend(
             model_dir=str(tmp_path),
             recognizer_factory=lambda **_kwargs: _ExtRecognizer(),
         )
@@ -1254,9 +1136,9 @@ def test_sensevoice_concurrent_close_queued_futures_and_external_cancel(
             def decode_stream(self, stream: _SlowStream) -> None:
                 race_entered.set()
                 race_release.wait(timeout=2.0)
-                stream.result = SimpleNamespace(text="hello", lang="<|en|>", event="<|Speech|>")
+                stream.result = SimpleNamespace(text="hello")
 
-        backend4 = SenseVoiceLocalASRBackend(
+        backend4 = FireRedLocalASRBackend(
             model_dir=str(tmp_path),
             recognizer_factory=lambda **_kwargs: _RaceRecognizer(),
         )
@@ -2423,7 +2305,7 @@ def test_rev4_partial_onnx_repair_tail_sensevoice_prehop_redirect_and_spectral_s
         public_local_audio_capabilities,
         setup_local_voice_models,
     )
-    from mysky.audio.asr import _tokens_look_like_sensevoice, read_onnx_model_type
+    from mysky.audio.asr import _inspect_tokens_table, read_onnx_model_type
     from mysky.audio.models import FIRERED_ASR2_DIR_NAME, _default_download
     from mysky.config import AudioSettings
 
@@ -2487,13 +2369,13 @@ def test_rev4_partial_onnx_repair_tail_sensevoice_prehop_redirect_and_spectral_s
     asyncio.run(_check_partial_load())
 
     # 2. [Neon P2-1] SenseVoice special tokens placed at the tail of a 25k-line tokens.txt are
-    #    detected in O(1) I/O even when metadata_props is absent.
+    #    detected by _inspect_tokens_table even when metadata_props is absent.
     tail_dir = tmp_path / "tail_sv"
     tail_dir.mkdir()
     tail_tokens = tail_dir / "tokens.txt"
     tail_lines = [f"w{i} {i}" for i in range(24998)] + ["<|zh|> 24998", "<|Speech|> 24999"]
     tail_tokens.write_text("\n".join(tail_lines) + "\n", encoding="utf-8")
-    assert _tokens_look_like_sensevoice(tail_tokens) is True
+    assert _inspect_tokens_table(tail_tokens)[2] is True
     (tail_dir / "model.int8.onnx").write_bytes(full_proto[:2_097_152])
     ok_tail, detail_tail = probe_local_asr_status(str(tail_dir))
     assert ok_tail is False

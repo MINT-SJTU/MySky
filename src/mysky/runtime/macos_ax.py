@@ -261,12 +261,6 @@ def parse_macos_window_identity(window_id: str) -> tuple[int, int | None] | None
     return None
 
 
-def parse_macos_window_pid(window_id: str) -> int | None:
-    """Extract positive OS PID from a MySky macOS `window_id` (`cgwin:`/`macos:`/`cgdesktop:`)."""
-    ident = parse_macos_window_identity(window_id)
-    return ident[0] if ident is not None else None
-
-
 def normalize_ax_rect(
     rect: tuple[float, float, float, float],
     screen_bounds: tuple[int, int, int, int],

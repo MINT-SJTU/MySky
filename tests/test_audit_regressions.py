@@ -4152,7 +4152,7 @@ async def test_macos_finder_desktop_localized_open_app_and_lsappinfo_header(
         "subprocess",
         SimpleNamespace(run=_fake_lsappinfo_header, PIPE=-1, DEVNULL=-3),
     ):
-        assert desktop_mod._macos_frontmost_via_lsappinfo() == (659, "Finder")
+        assert desktop_mod._macos_frontmost_info_via_lsappinfo() == (659, "Finder", "")
 
     # 2) Finder Desktop state (no Finder Layer-0 window) returns readable cgdesktop:<pid>,
     #    still blocks when 1Password is topmost visible, and fails closed if Finder has a window
