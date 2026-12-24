@@ -551,6 +551,24 @@ class MySkyController:
         self._pending_dispatch_reconcile: (
             tuple[asyncio.Task[Any], Any, _GoalLoopState, int, DesktopAction, str] | None
         ) = None
+        configure_prot = getattr(self.runtime, "configure_protection_predicates", None)
+        if callable(configure_prot):
+            configure_prot(
+                is_protected_title=self._is_protected_title_live,
+                is_protected_bundle_id=self._is_protected_bundle_id_live,
+            )
+
+    def _live_guard(self) -> SafetyGuard:
+        tok = self._active_token
+        if tok is not None and tok.guard is not None:
+            return tok.guard
+        return self.guard
+
+    def _is_protected_title_live(self, title: str) -> bool:
+        return self._live_guard().is_protected_window(title)
+
+    def _is_protected_bundle_id_live(self, bundle_id: str) -> bool:
+        return self._live_guard().is_protected_bundle_id(bundle_id)
 
     def _emit_trace(self, event: dict[str, Any]) -> None:
         if self._on_trace is not None:
@@ -1234,6 +1252,8 @@ class MySkyController:
             return "blocked:loop_guard"
         if "invalid hotkey" in low:
             return "blocked:invalid_hotkey"
+        if "independent activation" in low:
+            return "blocked:independent_activation_unavailable"
         return "blocked:safety_policy" if blocked else "denied"
 
     async def _emit_rejected_receipt(
@@ -1992,6 +2012,8 @@ class MySkyController:
                     )
                 settled_anchor = settled_ptr
                 last_pre_ptr[0] = expected_moved_ptr
+            else:
+                settled_anchor = last_pre_ptr[0]
             status, detail = self._sample_live_invariants_sync(
                 fallback_title,
                 token,
@@ -2016,6 +2038,9 @@ class MySkyController:
         pinned_prep["_is_cancelled"] = lambda: (
             token.is_cancelled() or self._is_dispatch_preempted(token, partial_epoch=partial_epoch)
         )
+        pinned_prep["_expected_window"] = bound_window
+        pinned_prep["_is_protected_title"] = guard.is_protected_window
+        pinned_prep["_is_protected_bundle_id"] = guard.is_protected_bundle_id
 
         with self.runtime.pin_screen_bounds(bounds), self.runtime.pin_action_prep(pinned_prep):
             try:
@@ -2057,24 +2082,45 @@ class MySkyController:
 
         # Update only this run's isolated baseline using the deterministic dispatched target —
         # never blindly trust a post-dispatch readback that may already reflect human takeover.
-        if receipt.ok and expected_ptr is not None and not token.is_cancelled():
-            guard.record_dispatched_pointer(expected_ptr)
-            post_ptr = self._wait_for_dispatched_pointer_sync(
-                guard,
-                pre_ptr=last_pre_ptr[0],
-                token=token,
-                partial_epoch=partial_epoch,
-            )
-            if (
-                not token.is_cancelled()
-                and not self._is_dispatch_preempted(token, partial_epoch=partial_epoch)
-                and guard.detect_human_takeover(post_ptr)
-            ):
-                return (
-                    _DispatchOutcome.DISPATCHED,
-                    receipt,
-                    "Human pointer takeover detected; yielding control",
+        # In independent green-cursor mode, `expected_ptr` is None: keep the user's baseline A
+        # intact without waiting for the OS pointer to move to B, while still catching user moves.
+        if receipt.ok and not token.is_cancelled():
+            if expected_ptr is not None:
+                guard.record_dispatched_pointer(expected_ptr)
+                post_ptr = self._wait_for_dispatched_pointer_sync(
+                    guard,
+                    pre_ptr=last_pre_ptr[0],
+                    token=token,
+                    partial_epoch=partial_epoch,
                 )
+                if (
+                    not token.is_cancelled()
+                    and not self._is_dispatch_preempted(token, partial_epoch=partial_epoch)
+                    and guard.detect_human_takeover(post_ptr)
+                ):
+                    return (
+                        _DispatchOutcome.DISPATCHED,
+                        receipt,
+                        "Human pointer takeover detected; yielding control",
+                    )
+            elif self.runtime.uses_independent_cursor(action):
+                post_ptr = self.runtime.pointer_position()
+                if (
+                    not token.is_cancelled()
+                    and not self._is_dispatch_preempted(token, partial_epoch=partial_epoch)
+                    and self._check_pointer_takeover(
+                        guard,
+                        anchor_ptr=last_pre_ptr[0],
+                        ptr_before=last_pre_ptr[0],
+                        ptr_after=post_ptr,
+                    )
+                    is not None
+                ):
+                    return (
+                        _DispatchOutcome.DISPATCHED,
+                        receipt,
+                        "Human pointer takeover detected; yielding control",
+                    )
         return _DispatchOutcome.DISPATCHED, receipt, ""
 
     def _start_run_token(self, loop: asyncio.AbstractEventLoop) -> _RunToken:

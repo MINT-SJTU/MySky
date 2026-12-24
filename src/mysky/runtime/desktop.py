@@ -30,6 +30,7 @@ from typing import Any, NamedTuple
 from PIL import Image
 
 from ..audio import probe_local_asr_status, public_local_audio_capabilities
+from ..config import SafetySettings
 from ..protocol import (
     DEFAULT_AX_MAX_DEPTH,
     ActionKind,
@@ -41,11 +42,14 @@ from ..protocol import (
     normalize_key_name,
     parse_canonical_hotkey,
 )
+from ..safety import SafetyGuard
 from .base import DesktopRuntime, DispatchAborted, WindowInfo
 from .macos_ax import (
+    activate_macos_ax_at_point,
     extract_macos_ax_tree,
     macos_ax_is_trusted,
     parse_macos_window_identity,
+    warm_macos_ax_for_pid,
 )
 
 # Main-thread asyncio event loop ref so macOS worker threads (`asyncio.to_thread`) can drain
@@ -103,6 +107,54 @@ _POINTER_ACTIONS = frozenset(
         ActionKind.MOVE,
     }
 )
+_INDEPENDENT_POINTER_ACTIONS = frozenset(
+    {
+        ActionKind.CLICK,
+        ActionKind.DOUBLE_CLICK,
+        ActionKind.RIGHT_CLICK,
+        ActionKind.MOVE,
+        ActionKind.DRAG,
+    }
+)
+_ENV_PROTECTION_LOCK = threading.Lock()
+_ENV_PROTECTION_CACHE_KEY: tuple[str, str, str, str] | None = None
+_ENV_PROTECTION_GUARD: SafetyGuard | None = None
+
+
+def _env_protection_guard() -> SafetyGuard:
+    """Return a `SafetyGuard` reflecting current protection env vars (cached by env tuple)."""
+    global _ENV_PROTECTION_CACHE_KEY, _ENV_PROTECTION_GUARD
+    key = (
+        os.environ.get("MYSKY_PROTECT_SENSITIVE_WINDOWS", ""),
+        os.environ.get("MYSKY_PROTECT_SYSTEM_SETTINGS", ""),
+        os.environ.get("MYSKY_PROTECTED_TITLES", ""),
+        os.environ.get("MYSKY_PROTECTED_BUNDLE_IDS", ""),
+    )
+    with _ENV_PROTECTION_LOCK:
+        if _ENV_PROTECTION_GUARD is not None and key == _ENV_PROTECTION_CACHE_KEY:
+            return _ENV_PROTECTION_GUARD
+        try:
+            settings = SafetySettings.from_env()
+        except Exception:
+            defaults = SafetySettings()
+            raw_titles = key[2].strip()
+            parsed_titles = tuple(t.strip().lower() for t in raw_titles.split(",") if t.strip())
+            titles = parsed_titles or defaults.protected_titles
+            raw_bids = key[3].strip()
+            parsed_bids = tuple(b.strip().lower() for b in raw_bids.split(",") if b.strip())
+            bids = parsed_bids or defaults.protected_bundle_ids
+            prot_sens = key[0].strip().lower() not in {"0", "false", "no", "off"}
+            prot_sys = key[1].strip().lower() not in {"0", "false", "no", "off"}
+            settings = SafetySettings(
+                protected_titles=titles,
+                protected_bundle_ids=bids,
+                protect_sensitive_windows=prot_sens,
+                protect_system_settings=prot_sys,
+            )
+        guard = SafetyGuard(settings)
+        _ENV_PROTECTION_CACHE_KEY = key
+        _ENV_PROTECTION_GUARD = guard
+        return guard
 
 
 class _OpenAppNotFoundError(RuntimeError):
@@ -719,8 +771,9 @@ def doctor_checks() -> dict[str, Any]:
             )
         if not checks["ax_trusted"]:
             warnings.append(
-                "macOS Accessibility permission (AXIsProcessTrusted) not granted; UI accessibility "
-                "tree extraction will gracefully degrade to screenshot-only mode"
+                "macOS Accessibility permission (AXIsProcessTrusted) not granted; independent "
+                "green-cursor clicking will pause and UI accessibility tree extraction will "
+                "degrade to screenshot-only mode"
             )
         if checks["macos_capture_backend"] == "screencapture" and not checks["screencapture_cli"]:
             warnings.append(
@@ -788,6 +841,7 @@ class LocalDesktopRuntime(DesktopRuntime):
         capture_exclusions_provider: (
             Callable[[], tuple[frozenset[int], frozenset[int]]] | None
         ) = None,
+        independent_cursor: bool | None = None,
     ) -> None:
         self.monitor_index = max(1, monitor_index)
         self.system = platform.system().lower()
@@ -797,11 +851,122 @@ class LocalDesktopRuntime(DesktopRuntime):
         self._macos_quartz_exclude_warned = False
         self._capture_exclusions_provider = capture_exclusions_provider
         self._env_exclude_pid = _parse_positive_int_env("MYSKY_CAPTURE_EXCLUDE_PID")
+        self._independent_cursor_override = independent_cursor
+        self._green_cursor_px: tuple[int, int] | None = None
+        self._green_cursor_norm: NormCoord | None = None
+        self._last_macos_foreground_win: WindowInfo | None = None
+        self._configured_protected_title: Callable[[str], bool] | None = None
+        self._configured_protected_bundle_id: Callable[[str], bool] | None = None
         register_macos_main_loop()
 
     def requires_stable_window_id(self) -> bool:
         """Require verifiable OS window IDs when using the real platform foreground query."""
         return type(self).foreground_window is LocalDesktopRuntime.foreground_window
+
+    def _independent_cursor_enabled(self) -> bool:
+        if self.system != "darwin":
+            return False
+        if self._independent_cursor_override is not None:
+            return self._independent_cursor_override
+        raw = os.environ.get("MYSKY_MACOS_INDEPENDENT_CURSOR", "").strip().lower()
+        return raw not in {"0", "false", "no", "off"}
+
+    def uses_independent_cursor(self, action: DesktopAction | None = None) -> bool:
+        if not self._independent_cursor_enabled():
+            return False
+        if action is None:
+            return True
+        return action.kind in _INDEPENDENT_POINTER_ACTIONS
+
+    def green_cursor_position(self) -> tuple[int, int] | None:
+        """Return the independent green cursor's logical screen `(x, y)` position, if set."""
+        return self._green_cursor_px
+
+    def green_cursor_norm(self) -> NormCoord | None:
+        """Return the independent green cursor's normalized `[0, 1000]` position, if set."""
+        return self._green_cursor_norm
+
+    def _update_green_cursor(
+        self, target: NormCoord, bounds: tuple[int, int, int, int] | None = None
+    ) -> tuple[int, int]:
+        px, py = self._to_screen(target, bounds)
+        self._green_cursor_norm = target
+        self._green_cursor_px = (px, py)
+        return (px, py)
+
+    def expected_pointer_after(self, action: DesktopAction) -> tuple[int, int] | None:
+        if self.uses_independent_cursor(action):
+            return None
+        return super().expected_pointer_after(action)
+
+    def _has_custom_foreground_window(self) -> bool:
+        return (
+            type(self).foreground_window is not LocalDesktopRuntime.foreground_window
+            or "foreground_window" in self.__dict__
+        )
+
+    def configure_protection_predicates(
+        self,
+        *,
+        is_protected_title: Callable[[str], bool] | None = None,
+        is_protected_bundle_id: Callable[[str], bool] | None = None,
+    ) -> None:
+        self._configured_protected_title = is_protected_title
+        self._configured_protected_bundle_id = is_protected_bundle_id
+
+    def _resolve_protection_predicates(
+        self,
+        *,
+        is_protected_title: Callable[[str], bool] | None = None,
+        is_protected_bundle_id: Callable[[str], bool] | None = None,
+    ) -> tuple[Callable[[str], bool], Callable[[str], bool]]:
+        prep = self._get_pinned_prep() or {}
+        raw_prep_title = prep.get("_is_protected_title")
+        raw_prep_bid = prep.get("_is_protected_bundle_id")
+        prot_title: Callable[[str], bool] | None = (
+            is_protected_title
+            or (raw_prep_title if callable(raw_prep_title) else None)
+            or self._configured_protected_title
+        )
+        prot_bid: Callable[[str], bool] | None = (
+            is_protected_bundle_id
+            or (raw_prep_bid if callable(raw_prep_bid) else None)
+            or self._configured_protected_bundle_id
+        )
+        if prot_title is None or prot_bid is None:
+            env_guard = _env_protection_guard()
+            if prot_title is None:
+                prot_title = env_guard.is_protected_window
+            if prot_bid is None:
+                prot_bid = env_guard.is_protected_bundle_id
+        return prot_title, prot_bid
+
+    def _maybe_warm_macos_ax_window(
+        self,
+        win: WindowInfo | None,
+        *,
+        is_protected_title: Callable[[str], bool] | None = None,
+        is_protected_bundle_id: Callable[[str], bool] | None = None,
+    ) -> None:
+        """Best-effort lightweight AX warm-up for non-protected macOS apps."""
+        if not self._independent_cursor_enabled():
+            return
+        if win is None or not win.readable or not win.window_id:
+            return
+        prot_title, prot_bid = self._resolve_protection_predicates(
+            is_protected_title=is_protected_title,
+            is_protected_bundle_id=is_protected_bundle_id,
+        )
+        if win.bundle_id and prot_bid(win.bundle_id):
+            return
+        if any(cand and prot_title(cand) for cand in (win.app_name, win.owner_name, win.title)):
+            return
+        ident = parse_macos_window_identity(win.window_id)
+        if ident is None:
+            return
+        pid, _ = ident
+        with contextlib.suppress(Exception):
+            warm_macos_ax_for_pid(pid)
 
     @staticmethod
     def _validate_type_text(text: str) -> bytes:
@@ -1161,6 +1326,11 @@ class LocalDesktopRuntime(DesktopRuntime):
     def capture_image(self) -> Image.Image:
         if self.system != "darwin":
             return self._grab_mss()
+        if self._last_macos_foreground_win is not None:
+            self._maybe_warm_macos_ax_window(self._last_macos_foreground_win)
+        elif self._has_custom_foreground_window():
+            with contextlib.suppress(Exception):
+                self._maybe_warm_macos_ax_window(self.foreground_window())
         raw_mode = os.environ.get("MYSKY_MACOS_CAPTURE_BACKEND", "auto").strip().lower()
         if raw_mode not in {"screencapture", "mss"} and not self._macos_quartz_exclude_disabled:
             excluded_wids, excluded_pids = self._active_macos_capture_exclusions()
@@ -1664,7 +1834,10 @@ class LocalDesktopRuntime(DesktopRuntime):
             return self._linux_foreground_window()
         if self.system == "darwin":
             fast_win = self._macos_foreground_inprocess()
-            return fast_win if fast_win is not None else self._macos_foreground_applescript()
+            win = fast_win if fast_win is not None else self._macos_foreground_applescript()
+            self._last_macos_foreground_win = win
+            self._maybe_warm_macos_ax_window(win)
+            return win
         return WindowInfo(readable=False)
 
     def pointer_position(self) -> tuple[int, int] | None:
@@ -1706,13 +1879,14 @@ class LocalDesktopRuntime(DesktopRuntime):
                 detail=detail,
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
             )
-        except DispatchAborted:
+        except DispatchAborted as exc:
             if self._get_pinned_prep() is not None:
                 raise
             return ExecutionReceipt(
                 action_id=action_id,
                 ok=False,
-                detail="aborted before input",
+                detail=exc.reason or "aborted before input",
+                blocked=(exc.kind == "blocked"),
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
             )
         except _OpenAppNotFoundError:
@@ -1899,11 +2073,104 @@ class LocalDesktopRuntime(DesktopRuntime):
                 quartz.CGEventKeyboardSetUnicodeString(ev, u16_len, text)
             quartz.CGEventPost(quartz.kCGHIDEventTap, ev)
 
+    def _macos_dispatch_independent_pointer(self, action: DesktopAction) -> str:
+        """Move or activate via macOS Accessibility without moving the macOS system pointer."""
+        assert action.target is not None
+        bounds = self._effective_screen_bounds()
+        px, py = self._update_green_cursor(action.target, bounds)
+        prep = self._get_pinned_prep() or {}
+        raw_win = prep.get("_expected_window")
+        raw_prot_title = prep.get("_is_protected_title")
+        is_protected_title: Callable[[str], bool] | None = (
+            raw_prot_title if callable(raw_prot_title) else self._configured_protected_title
+        )
+        raw_prot_bid = prep.get("_is_protected_bundle_id")
+        is_protected_bundle_id: Callable[[str], bool] | None = (
+            raw_prot_bid if callable(raw_prot_bid) else self._configured_protected_bundle_id
+        )
+        if action.kind is ActionKind.MOVE:
+            move_win = (
+                raw_win if isinstance(raw_win, WindowInfo) else self._last_macos_foreground_win
+            )
+            if move_win is None and self._has_custom_foreground_window():
+                try:
+                    move_win = self.foreground_window()
+                except Exception:
+                    move_win = None
+            self._maybe_warm_macos_ax_window(
+                move_win,
+                is_protected_title=is_protected_title,
+                is_protected_bundle_id=is_protected_bundle_id,
+            )
+            return f"macos move ({px}, {py})"
+        if action.kind in {ActionKind.DOUBLE_CLICK, ActionKind.RIGHT_CLICK}:
+            raise DispatchAborted(
+                "blocked",
+                (
+                    "blocked: macOS independent activation unavailable "
+                    f"({action.kind.value} requires moving the macOS pointer)"
+                ),
+            )
+
+        expected_win = raw_win if isinstance(raw_win, WindowInfo) else self.foreground_window()
+
+        if (
+            is_protected_bundle_id is not None
+            and expected_win.bundle_id
+            and is_protected_bundle_id(expected_win.bundle_id)
+        ):
+            raise DispatchAborted("blocked", "blocked: protected foreground window")
+        if is_protected_title is not None and any(
+            cand and is_protected_title(cand)
+            for cand in (expected_win.app_name, expected_win.owner_name, expected_win.title)
+        ):
+            raise DispatchAborted("blocked", "blocked: protected foreground window")
+        if not expected_win.readable:
+            raise DispatchAborted(
+                "blocked",
+                (
+                    "blocked: macOS independent activation unavailable "
+                    "(foreground window unreadable)"
+                ),
+            )
+        ident = parse_macos_window_identity(expected_win.window_id)
+        if ident is None:
+            raise DispatchAborted(
+                "blocked",
+                (
+                    "blocked: macOS independent activation unavailable "
+                    "(foreground window identity unavailable)"
+                ),
+            )
+        pid, expected_cg_wid = ident
+        res = activate_macos_ax_at_point(
+            pid=pid,
+            x_pt=float(px),
+            y_pt=float(py),
+            screen_bounds=bounds,
+            expected_window_id=expected_cg_wid,
+            expected_window_title=expected_win.title,
+            is_protected_title=is_protected_title,
+            is_cancelled=self._is_dispatch_cancelled,
+            before_press=lambda: self._recheck_before_input(None),
+        )
+        if res.ok:
+            return f"macos click ({px}, {py})"
+        if res.reason_code == "cancelled":
+            raise DispatchAborted("cancelled", "cancelled")
+        raise DispatchAborted(
+            "blocked",
+            res.detail or "blocked: macOS independent activation unavailable",
+        )
+
     def _macos_dispatch_pointer(self, action: DesktopAction) -> str:
+        if self.uses_independent_cursor(action):
+            return self._macos_dispatch_independent_pointer(action)
+
         import Quartz
 
         assert action.target is not None
-        px, py = self._to_screen(action.target)
+        px, py = self._update_green_cursor(action.target)
         pt = (float(px), float(py))
         self._macos_move_cursor(Quartz, pt)
         if action.kind is ActionKind.RIGHT_CLICK:
@@ -1931,12 +2198,22 @@ class LocalDesktopRuntime(DesktopRuntime):
         return f"macos {action.kind.value} ({px}, {py})"
 
     def _macos_dispatch_drag(self, action: DesktopAction) -> str:
-        import Quartz
-
         assert action.target is not None and action.end_target is not None
         bounds = self._effective_screen_bounds()
+        if self.uses_independent_cursor(action):
+            self._update_green_cursor(action.target, bounds)
+            raise DispatchAborted(
+                "blocked",
+                (
+                    "blocked: macOS independent activation unavailable "
+                    "(drag requires moving the macOS pointer)"
+                ),
+            )
+
+        import Quartz
+
         sx, sy = self._to_screen(action.target, bounds)
-        ex, ey = self._to_screen(action.end_target, bounds)
+        ex, ey = self._update_green_cursor(action.end_target, bounds)
         self._macos_move_cursor(Quartz, (float(sx), float(sy)))
         self._recheck_before_input((sx, sy))
         down = Quartz.CGEventCreateMouseEvent(

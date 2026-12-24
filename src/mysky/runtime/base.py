@@ -170,6 +170,24 @@ class DesktopRuntime(ABC):
         """Return True when mutating actions require a verifiable OS-level window identifier."""
         return False
 
+    def uses_independent_cursor(self, action: DesktopAction | None = None) -> bool:
+        """Return True when `action` uses an independent virtual cursor without moving the OS pointer."""
+        _ = action
+        return False
+
+    def green_cursor_position(self) -> tuple[int, int] | None:
+        """Return the independent green cursor's logical screen `(x, y)` position, if tracked."""
+        return None
+
+    def configure_protection_predicates(
+        self,
+        *,
+        is_protected_title: Callable[[str], bool] | None = None,
+        is_protected_bundle_id: Callable[[str], bool] | None = None,
+    ) -> None:
+        """Register live protected-window predicates for non-dispatch runtime hooks (e.g. AX warm-up)."""
+        _ = (is_protected_title, is_protected_bundle_id)
+
     def _get_pinned_prep(self) -> dict[str, Any] | None:
         mapping: dict[int, dict[str, Any]] | None = getattr(_PINNED_PREP_TLS, "by_runtime", None)
         return mapping.get(id(self)) if mapping is not None else None

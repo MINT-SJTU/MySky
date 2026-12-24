@@ -4,26 +4,34 @@ from .base import DesktopRuntime, WindowInfo
 from .desktop import LocalDesktopRuntime, doctor_checks, register_macos_main_loop
 from .macos_ax import (
     AttrResult,
+    AXActivationResult,
+    ElementAttrResult,
     NormalizedBox,
+    activate_macos_ax_at_point,
     extract_macos_ax_tree,
     macos_ax_is_trusted,
     normalize_ax_rect,
     parse_macos_window_identity,
+    warm_macos_ax_for_pid,
 )
 from .virtual import VirtualButton, VirtualDesktopRuntime
 
 __all__ = [
+    "AXActivationResult",
     "AttrResult",
     "DesktopRuntime",
+    "ElementAttrResult",
     "LocalDesktopRuntime",
     "NormalizedBox",
     "VirtualButton",
     "VirtualDesktopRuntime",
     "WindowInfo",
+    "activate_macos_ax_at_point",
     "doctor_checks",
     "extract_macos_ax_tree",
     "macos_ax_is_trusted",
     "normalize_ax_rect",
     "parse_macos_window_identity",
     "register_macos_main_loop",
+    "warm_macos_ax_for_pid",
 ]

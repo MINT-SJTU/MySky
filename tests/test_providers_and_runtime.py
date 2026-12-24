@@ -195,10 +195,10 @@ def test_local_desktop_macos_scroll_sign_cursor_sync_and_type_replace(
     assert rec.ok is True
     assert q_scroll.CGEventCreateScrollWheelEvent.call_args.args[-2:] == (-5, 2)
 
-    # 2. macOS click synchronizes cursor position via MouseMoved + CGWarpMouseCursorPosition
-    # and re-associates physical mouse input so WindowServer cursor stays current without lag.
+    # 2. Legacy macOS pointer-warp mode synchronizes cursor position via MouseMoved +
+    # CGWarpMouseCursorPosition and re-associates physical mouse input when explicitly enabled.
     q_click = MagicMock()
-    rt_click = LocalDesktopRuntime()
+    rt_click = LocalDesktopRuntime(independent_cursor=False)
     rt_click.system = "darwin"
     rt_click.screen_bounds = lambda: (0, 0, 1280, 720)  # type: ignore[method-assign]
     act_click = DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500))
@@ -207,6 +207,21 @@ def test_local_desktop_macos_scroll_sign_cursor_sync_and_type_replace(
     assert rec_click.ok is True
     q_click.CGWarpMouseCursorPosition.assert_called_once_with((640.0, 360.0))
     q_click.CGAssociateMouseAndMouseCursorPosition.assert_called_once_with(True)
+
+    # 2b. Default macOS independent green-cursor mode never warps or moves the system pointer.
+    q_indep = MagicMock()
+    rt_indep = LocalDesktopRuntime()
+    rt_indep.system = "darwin"
+    rt_indep.screen_bounds = lambda: (0, 0, 1280, 720)  # type: ignore[method-assign]
+    with patch.dict(sys.modules, {"Quartz": q_indep}):
+        rec_move = rt_indep.dispatch(
+            DesktopAction(kind=ActionKind.MOVE, target=NormCoord(750, 250)), "m1"
+        )
+    assert rec_move.ok is True
+    assert rt_indep.green_cursor_position() == (959, 180)
+    assert rt_indep.expected_pointer_after(act_click) is None
+    q_indep.CGWarpMouseCursorPosition.assert_not_called()
+    q_indep.CGEventPost.assert_not_called()
 
     # 3. `type_text` with `replace=True` uses direct atomic xdotool on Linux and Quartz Unicode on macOS.
     linux_cmds: list[list[str]] = []

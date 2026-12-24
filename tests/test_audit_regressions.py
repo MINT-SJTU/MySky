@@ -856,8 +856,8 @@ def test_audio_cap_split_preserves_silence_streak_for_next_barge_in() -> None:
 async def test_post_move_takeover_and_multi_monitor_expected_pointer() -> None:
     import threading
 
-    # Multi-monitor origin and DRAG end_target semantics for expected_pointer_after.
-    local_rt = LocalDesktopRuntime()
+    # Multi-monitor origin and DRAG end_target semantics for OS-pointer expected_pointer_after.
+    local_rt = LocalDesktopRuntime(independent_cursor=False)
     with patch.object(local_rt, "screen_bounds", return_value=(1920, 80, 640, 480)):
         assert local_rt.expected_pointer_after(
             DesktopAction(kind=ActionKind.MOVE, target=NormCoord(1000, 0))
@@ -3109,7 +3109,7 @@ async def test_r13_macos_post_move_recheck_cgerror_drag_up_and_quartz_unicode_fi
         def foreground_window(self) -> WindowInfo:
             return WindowInfo(title="Notes", app_name="Notes", window_id="mac:1:1", readable=True)
 
-    rt_err = _MacBoundsRt()
+    rt_err = _MacBoundsRt(independent_cursor=False)
     rt_err.system = "darwin"
     with (
         patch.dict(sys.modules, {"Quartz": _mk_quartz(warp_rc=1000)}),
