@@ -3,7 +3,6 @@
 from .asr import (
     ASRBackend,
     FireRedLocalASRBackend,
-    HttpASRBackend,
     MockASRBackend,
     probe_local_asr_status,
     resolve_local_firered_files,
@@ -67,7 +66,6 @@ __all__ = [
     "FireRedLocalASRBackend",
     "GtcrnOnnxDenoiser",
     "HighPassFilter",
-    "HttpASRBackend",
     "MockASRBackend",
     "NeuralVadKind",
     "SileroOnnxVad",

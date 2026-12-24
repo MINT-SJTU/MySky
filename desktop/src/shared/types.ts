@@ -1,5 +1,5 @@
 export type WorkMode = "continuous" | "step";
-export type VoiceChannel = "local" | "gateway" | "off";
+export type VoiceChannel = "local" | "off";
 export type VoiceDenoiseMode = "off" | "balanced" | "neural";
 export type VoiceSensitivity = "high" | "balanced" | "strict";
 export type VadBackendKind = "silero" | "fire_red" | "energy";
@@ -78,7 +78,6 @@ export interface HudStatus {
   status_seq?: number;
   client_req_id?: string | null;
   readonly action_format?: ActionFormat;
-  readonly native_audio_stream?: boolean;
   readonly video_stream_fps?: number;
   readonly act_while_speaking?: boolean;
 }
@@ -106,7 +105,6 @@ export interface UiSettings {
   auto_update_interval_hours?: UpdateIntervalHours;
   auto_update_channel?: UpdateChannel;
   revision: number;
-  gateway_endpoint_epoch?: number;
 }
 
 export interface UiSettingsPatch {
@@ -142,12 +140,10 @@ export interface GatewayProbeResult {
   protocol?: string;
   provider?: string;
   model?: string;
-  asr_configured?: boolean;
   duplex_profile?: string;
   duplex_streaming?: boolean;
   live_steering?: boolean;
   readonly action_format?: ActionFormat;
-  readonly native_audio_stream?: boolean;
   readonly video_stream_fps?: number;
   readonly act_while_speaking?: boolean;
   error?: string;
@@ -165,8 +161,6 @@ export interface AudioTranscriptEvent {
   chunk_truncated?: boolean;
   utterance_id?: string | number;
   audio_incomplete?: boolean;
-  native_audio?: boolean;
-  applied_steer?: boolean;
   origin_run_id?: number;
   stale_after_stop?: boolean;
   error?: string;

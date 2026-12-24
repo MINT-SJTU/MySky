@@ -23,20 +23,6 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
 from .. import __version__
-from ..audio import (
-    ASRBackend,
-    AudioGatePipeline,
-    AudioStreamSession,
-    HttpASRBackend,
-    build_audio_gate_pipeline,
-    coerce_denoise_mode,
-    coerce_voice_sensitivity,
-    extract_utterance_enhancer,
-    is_asr_hallucination,
-    is_stop_phrase,
-    should_suppress_transcript,
-)
-from ..audio.pipeline import MIN_PARTIAL_INTERVAL_MS
 from ..config import AppSettings
 from ..duplex import RealtimeDuplexPlanner
 from ..protocol import (
@@ -89,10 +75,6 @@ class StatelessPlanRequest(BaseModel):
 _LOGGER = logging.getLogger(__name__)
 _MAX_SESSION_GOAL_CHARS = 2000
 _ORIGINAL_GOAL_HEAD_CHARS = 240
-_MAX_NATIVE_AUDIO_BYTES = 480_000  # 15s @ 16kHz mono PCM16
-_MIN_AUDIO_SAMPLE_RATE = 8000
-_MAX_AUDIO_SAMPLE_RATE = 48000
-_AUDIO_FIRST_FRAME_WAIT_S = 1.5
 _VALID_FRAME_TRIGGERS: frozenset[str] = frozenset({"active", "passive", "stream"})
 _NON_MUTATING_RECEIPT_KINDS: frozenset[str] = frozenset({"wait", "annotate", "noop", "done", "ask"})
 _MAX_PROPOSAL_FRAMES = 32
@@ -145,13 +127,8 @@ class SessionState:
     partial_plan_seq: int = 0
     speculative_proposal_utts: dict[str, str] = field(default_factory=dict)
     dirty_passive_frame: bool = False
-    audio_buffer: bytearray = field(default_factory=bytearray)
-    audio_sample_rate: int = 16000
-    audio_utterance_id: str = ""
-    audio_chunk_errors: int = 0
     last_stream_frame_mono: float = 0.0
     last_pointer_coord: NormCoord | None = None
-    first_frame_event: asyncio.Event = field(default_factory=asyncio.Event)
     ws_send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -159,7 +136,6 @@ class SessionState:
 class GatewayAppState:
     settings: AppSettings
     planner: VisionPlanner
-    asr: ASRBackend | None = None
 
 
 def _build_default_planner(settings: AppSettings) -> VisionPlanner:
@@ -168,16 +144,6 @@ def _build_default_planner(settings: AppSettings) -> VisionPlanner:
     if settings.model.provider == "duplex":
         return RealtimeDuplexPlanner(settings.duplex)
     return OpenAICompatPlanner(settings.model)
-
-
-def _build_default_asr(settings: AppSettings) -> ASRBackend | None:
-    if settings.audio.asr_url:
-        return HttpASRBackend(
-            settings.audio.asr_url,
-            api_key=settings.audio.asr_api_key,
-            model=settings.audio.asr_model,
-        )
-    return None
 
 
 def _check_bearer(expected_token: str, auth_header: str | None) -> bool:
@@ -282,7 +248,6 @@ def _reset_session(
     session.frame_rx_seq = 0
     session.latest_frame_rx_seq = 0
     session.latest_stream_frame_rx_seq = 0
-    session.first_frame_event.clear()
     session.history.clear()
     session.steer_history_floor = 0
     session.pending_effect_check = None
@@ -296,10 +261,6 @@ def _reset_session(
     session.partial_utterance_history.clear()
     session.speculative_proposal_utts.clear()
     session.dirty_passive_frame = False
-    session.audio_buffer.clear()
-    session.audio_sample_rate = 16000
-    session.audio_utterance_id = ""
-    session.audio_chunk_errors = 0
     session.last_stream_frame_mono = 0.0
     session.last_pointer_coord = None
     planner.on_revision_reset(session.session_id, session.revision)
@@ -467,7 +428,7 @@ _CONSOLE_HTML = """<!doctype html>
 <body>
   <div class="card">
     <h1>MySky Gateway</h1>
-    <p>Protocol: <code>mysky.v1</code> · Endpoints: <code>GET /healthz</code>, <code>POST /v1/plan</code>, <code>WS /ws/session</code>, <code>WS /ws/audio</code>.</p>
+    <p>Protocol: <code>mysky.v1</code> · Endpoints: <code>GET /healthz</code>, <code>POST /v1/plan</code>, <code>WS /ws/session</code>.</p>
     <pre id="status">Loading /healthz ...</pre>
   </div>
   <script>
@@ -480,11 +441,6 @@ _CONSOLE_HTML = """<!doctype html>
 </body>
 </html>
 """
-
-
-def _supports_native_audio_stream(planner: VisionPlanner) -> bool:
-    fn = getattr(planner, "supports_native_audio_stream", None)
-    return bool(fn()) if callable(fn) else False
 
 
 def _action_format(cfg: AppSettings) -> str:
@@ -502,23 +458,18 @@ def _video_stream_fps(state: GatewayAppState) -> float:
 
 def _build_healthz_payload(state: GatewayAppState) -> dict[str, Any]:
     cfg = state.settings
-    native_audio = _supports_native_audio_stream(state.planner)
-    external_asr = state.asr is not None
     info: dict[str, Any] = {
         "ok": True,
         "version": __version__,
         "protocol": PROTOCOL_VERSION,
         "provider": cfg.model.provider,
         "model": state.planner.model_name,
-        "asr_configured": bool(external_asr or native_audio),
-        "external_asr_configured": external_asr,
         "max_fps": cfg.gateway.max_fps,
         "max_frame_width": cfg.gateway.max_frame_width,
         "live_steering": True,
         "act_while_speaking": True,
         "duplex_streaming": bool(state.planner.supports_persistent_stream()),
         "action_format": _action_format(cfg),
-        "native_audio_stream": native_audio,
         "video_stream_fps": _video_stream_fps(state),
     }
     if cfg.model.provider == "duplex":
@@ -671,7 +622,6 @@ def _start_plan_task(
     steering_text: str = "",
     extra_instructions: str = "",
     utterance_id: str = "",
-    audio_pcm16: bytes | None = None,
 ) -> None:
     frame = session.latest_frame
     if frame is None:
@@ -689,7 +639,6 @@ def _start_plan_task(
         history=tuple(session.history[-8:]),
         extra_instructions=extra_instructions,
         utterance_id=utterance_id,
-        audio_pcm16=audio_pcm16,
         platform_os=session.platform_os,
         steering_text=steering_text,
         passive_frame=passive_frame,
@@ -949,8 +898,6 @@ async def _handle_frame_push(
                     frame.frame_seq,
                     type(exc).__name__,
                 )
-        if frame.jpeg_bytes:
-            session.first_frame_event.set()
         await _send_ws_json(
             ws,
             session,
@@ -979,7 +926,6 @@ async def _handle_frame_push(
     if session.latest_frame.jpeg_bytes:
         session.frame_rx_seq += 1
         session.latest_frame_rx_seq = session.frame_rx_seq
-        session.first_frame_event.set()
     await _send_ws_json(
         ws,
         session,
@@ -1366,16 +1312,6 @@ async def _handle_turn_request(
                 },
             )
             return
-    audio_pcm16: bytes | None = None
-    raw_audio = msg.get("audio_b64")
-    if isinstance(raw_audio, str) and raw_audio:
-        try:
-            audio_pcm16 = base64.b64decode(raw_audio, validate=True)
-        except Exception as exc:
-            await _send_ws_json(
-                ws, session, {"type": "error", "detail": f"Invalid base64 audio: {exc}"}
-            )
-            return
     await _cancel_active_plan(session, state.planner)
     await _cancel_active_partial(session)
     session.barge_in_paused = False
@@ -1390,473 +1326,6 @@ async def _handle_turn_request(
         steering_text=steering_text,
         extra_instructions=str(msg.get("extra_instructions") or ""),
         utterance_id=str(msg.get("utterance_id") or ""),
-        audio_pcm16=audio_pcm16,
-    )
-
-
-def _parse_utterance_id(raw: Any, fallback: str = "") -> str:
-    if raw is None:
-        return fallback
-    if isinstance(raw, str):
-        return raw.strip()[:64] or fallback
-    if isinstance(raw, int) and not isinstance(raw, bool):
-        return str(raw)
-    raise ProtocolError(f"Wire field 'utterance_id' must be a string, got {raw!r}")
-
-
-def _unpack_audio_turn_output(raw: Any) -> tuple[str, PlannerResult | None]:
-    if isinstance(raw, tuple) and len(raw) == 2:
-        raw_transcript, raw_res = raw
-        transcript = str(raw_transcript or "").strip()
-        res = raw_res if isinstance(raw_res, PlannerResult) else None
-        return transcript, res
-    if isinstance(raw, PlannerResult):
-        return "", raw
-    if isinstance(raw, str):
-        return raw.strip(), None
-    if raw is None:
-        return "", None
-    raw_transcript = getattr(raw, "transcript", "")
-    raw_res = getattr(raw, "result", getattr(raw, "planner_result", None))
-    transcript = str(raw_transcript or "").strip()
-    res = raw_res if isinstance(raw_res, PlannerResult) else None
-    return transcript, res
-
-
-def _build_native_transcript_final(
-    *,
-    text: str,
-    suppressed: bool,
-    is_stop: bool,
-    utterance_id: str,
-    revision: int,
-    applied_steer: bool,
-    error: str = "",
-) -> dict[str, Any]:
-    payload: dict[str, Any] = {
-        "type": "transcript.final",
-        "text": text,
-        "suppressed": suppressed,
-        "is_stop": is_stop,
-        "utterance_id": utterance_id,
-        "revision": revision,
-        "native_audio": True,
-        "applied_steer": applied_steer,
-    }
-    if error:
-        payload["error"] = error
-    return payload
-
-
-def _select_valid_video_frame(session: SessionState) -> FrameRecord | None:
-    active = (
-        session.latest_frame
-        if (session.latest_frame is not None and session.latest_frame.jpeg_bytes)
-        else None
-    )
-    stream = (
-        session.latest_stream_frame
-        if (session.latest_stream_frame is not None and session.latest_stream_frame.jpeg_bytes)
-        else None
-    )
-    if active is None:
-        return stream
-    if stream is None:
-        return active
-    if session.latest_stream_frame_rx_seq > session.latest_frame_rx_seq:
-        return stream
-    return active
-
-
-async def _reject_audio_chunk(ws: WebSocket, session: SessionState, detail: str) -> None:
-    session.audio_chunk_errors += 1
-    await _send_ws_json(ws, session, {"type": "error", "detail": detail})
-
-
-async def _handle_audio_chunk(
-    ws: WebSocket, session: SessionState, state: GatewayAppState, msg: dict[str, Any]
-) -> None:
-    if await _reject_if_stale(ws, session, msg, ignored_type="audio.ignored"):
-        return
-    try:
-        sample_rate = _opt_strict_int(
-            msg,
-            "sample_rate",
-            session.audio_sample_rate or 16000,
-            min_value=_MIN_AUDIO_SAMPLE_RATE,
-        )
-        if sample_rate > _MAX_AUDIO_SAMPLE_RATE:
-            raise ProtocolError(
-                f"Wire field 'sample_rate' must be <= {_MAX_AUDIO_SAMPLE_RATE}, got {sample_rate}"
-            )
-        utterance_id = _parse_utterance_id(
-            msg.get("utterance_id"), fallback=session.audio_utterance_id
-        )
-    except ProtocolError:
-        session.audio_chunk_errors += 1
-        raise
-    if (
-        len(session.audio_buffer) == 0
-        and utterance_id
-        and utterance_id != session.audio_utterance_id
-    ):
-        session.audio_chunk_errors = 0
-        session.audio_utterance_id = utterance_id
-    raw_b64 = msg.get("pcm16_b64")
-    if not isinstance(raw_b64, str) or not raw_b64:
-        await _reject_audio_chunk(ws, session, "audio.chunk missing pcm16_b64")
-        return
-    if len(raw_b64) > (_MAX_NATIVE_AUDIO_BYTES * 4 // 3) + 16:
-        await _reject_audio_chunk(ws, session, "audio.chunk exceeds maximum utterance buffer limit")
-        return
-    try:
-        pcm_bytes = base64.b64decode(raw_b64, validate=True)
-    except Exception as exc:
-        await _reject_audio_chunk(ws, session, f"Invalid base64 audio chunk: {exc}")
-        return
-    if not pcm_bytes or len(pcm_bytes) % 2 != 0:
-        await _reject_audio_chunk(
-            ws, session, "audio.chunk pcm16 payload must be non-empty and 2-byte aligned"
-        )
-        return
-    is_switched_utterance = (
-        bool(utterance_id)
-        and bool(session.audio_utterance_id)
-        and utterance_id != session.audio_utterance_id
-    )
-    is_new_utterance = len(session.audio_buffer) == 0 or is_switched_utterance
-    existing_len = 0 if is_new_utterance else len(session.audio_buffer)
-    if existing_len + len(pcm_bytes) > _MAX_NATIVE_AUDIO_BYTES:
-        await _reject_audio_chunk(ws, session, "audio.chunk exceeds maximum utterance buffer limit")
-        return
-    if is_new_utterance:
-        session.audio_buffer.clear()
-        if is_switched_utterance:
-            session.audio_chunk_errors = 0
-        if (
-            session.active_plan_task is not None and not session.active_plan_task.done()
-        ) or session.dirty_passive_frame:
-            session.barge_in_paused = True
-            await _cancel_active_plan(session, state.planner)
-    session.audio_sample_rate = sample_rate
-    session.audio_utterance_id = utterance_id
-    session.audio_buffer.extend(pcm_bytes)
-
-
-def _apply_native_transcript(
-    session: SessionState,
-    transcript: str,
-    *,
-    utterance_id: str,
-    revision: int,
-    auto_steer: bool,
-    prompt_hints: tuple[str, ...] = (),
-) -> tuple[dict[str, Any], bool]:
-    """Classify a native audio transcript, update session state, and return `(wire, is_stop)`."""
-    if is_stop_phrase(transcript):
-        session.barge_in_paused = True
-        session.dirty_passive_frame = False
-        session.plan_seq += 1
-        return (
-            _build_native_transcript_final(
-                text=transcript,
-                suppressed=False,
-                is_stop=True,
-                utterance_id=utterance_id,
-                revision=revision,
-                applied_steer=False,
-            ),
-            True,
-        )
-    if is_asr_hallucination(transcript, prompt_hints=prompt_hints):
-        session.barge_in_paused = False
-        return (
-            _build_native_transcript_final(
-                text="",
-                utterance_id=utterance_id,
-                is_stop=False,
-                suppressed=True,
-                applied_steer=False,
-                revision=revision,
-            ),
-            False,
-        )
-    if should_suppress_transcript(transcript, active=bool(session.goal), prompt_hints=prompt_hints):
-        session.barge_in_paused = False
-        return (
-            _build_native_transcript_final(
-                text="",
-                suppressed=True,
-                is_stop=False,
-                utterance_id=utterance_id,
-                revision=revision,
-                applied_steer=False,
-            ),
-            False,
-        )
-    if not auto_steer:
-        return (
-            _build_native_transcript_final(
-                text=transcript,
-                suppressed=False,
-                is_stop=False,
-                utterance_id=utterance_id,
-                revision=revision,
-                applied_steer=False,
-            ),
-            False,
-        )
-    had_goal = bool(session.goal)
-    session.goal = _merge_steered_goal(session.goal, transcript)
-    session.pending_steering = (
-        f"{session.pending_steering}\n{transcript}" if session.pending_steering else transcript
-    )
-    session.barge_in_paused = False
-    session.steer_history_floor = len(session.history)
-    session.pending_effect_check = None
-    session.last_unchanged_effect = None
-    _LOGGER.info(
-        "native_audio_steer session=%s revision=%d steer_len=%d had_goal=%s",
-        session.session_id,
-        revision,
-        len(transcript),
-        had_goal,
-    )
-    return (
-        _build_native_transcript_final(
-            text=transcript,
-            suppressed=False,
-            is_stop=False,
-            utterance_id=utterance_id,
-            revision=revision,
-            applied_steer=True,
-        ),
-        False,
-    )
-
-
-async def _wait_for_first_video_frame(
-    session: SessionState, *, plan_seq: int, revision: int
-) -> FrameRecord | None:
-    """Wait briefly (off the WS reader loop) for the first valid video frame to arrive."""
-    deadline = asyncio.get_running_loop().time() + max(0.0, _AUDIO_FIRST_FRAME_WAIT_S)
-    while True:
-        if session.plan_seq != plan_seq or session.revision != revision:
-            return None
-        frame = _select_valid_video_frame(session)
-        if frame is not None:
-            return frame
-        remaining = deadline - asyncio.get_running_loop().time()
-        if remaining <= 0.0:
-            return None
-        if session.first_frame_event.is_set():
-            session.first_frame_event.clear()
-        try:
-            await asyncio.wait_for(session.first_frame_event.wait(), timeout=remaining)
-        except asyncio.TimeoutError:
-            return (
-                _select_valid_video_frame(session)
-                if session.plan_seq == plan_seq and session.revision == revision
-                else None
-            )
-
-
-async def _run_audio_commit_task(
-    ws: WebSocket,
-    session: SessionState,
-    state: GatewayAppState,
-    *,
-    stream_fn: Any,
-    plan_seq: int,
-    revision: int,
-    frame: FrameRecord | None,
-    pcm16: bytes,
-    sample_rate_hz: int,
-    utterance_id: str,
-    auto_steer: bool,
-    auto_plan: bool,
-) -> None:
-    current_task = asyncio.current_task()
-    req_rev = revision
-    try:
-        if frame is None:
-            frame = await _wait_for_first_video_frame(session, plan_seq=plan_seq, revision=req_rev)
-            if session.plan_seq != plan_seq or session.revision != req_rev:
-                return
-            if frame is None:
-                async with session.ws_send_lock:
-                    if session.plan_seq != plan_seq or session.revision != req_rev:
-                        return
-                    with contextlib.suppress(WebSocketDisconnect, RuntimeError):
-                        await ws.send_json(
-                            _build_native_transcript_final(
-                                text="",
-                                suppressed=False,
-                                is_stop=False,
-                                utterance_id=utterance_id,
-                                revision=req_rev,
-                                applied_steer=False,
-                                error="no_valid_video_frame",
-                            )
-                        )
-                return
-
-        ctx = TurnContext(
-            session_id=session.session_id,
-            revision=req_rev,
-            step=session.step,
-            goal=session.goal,
-            frame=frame,
-            history=tuple(session.history[-8:]),
-            utterance_id=utterance_id,
-            audio_pcm16=pcm16,
-            platform_os=session.platform_os,
-            steering_text=session.pending_steering,
-            passive_frame=False,
-            last_pointer_coord=session.last_pointer_coord,
-            suppress_unchanged_warning=_should_suppress_unchanged_warning(session),
-        )
-        try:
-            raw_out = await stream_fn(ctx, pcm16=pcm16, sample_rate_hz=sample_rate_hz)
-        except Exception as exc:
-            async with session.ws_send_lock:
-                if session.plan_seq != plan_seq or session.revision != req_rev:
-                    return
-                with contextlib.suppress(WebSocketDisconnect, RuntimeError):
-                    await ws.send_json(
-                        _build_native_transcript_final(
-                            text="",
-                            suppressed=False,
-                            is_stop=False,
-                            utterance_id=utterance_id,
-                            revision=req_rev,
-                            applied_steer=False,
-                            error=f"native_audio_error:{type(exc).__name__}",
-                        )
-                    )
-            return
-
-        transcript, result = _unpack_audio_turn_output(raw_out)
-        is_stop = False
-        async with session.ws_send_lock:
-            if session.plan_seq != plan_seq or session.revision != req_rev:
-                return
-            payload, is_stop = _apply_native_transcript(
-                session,
-                transcript,
-                utterance_id=utterance_id,
-                revision=req_rev,
-                auto_steer=auto_steer,
-                prompt_hints=state.settings.audio.asr_suppress_prompts,
-            )
-            will_auto_plan = bool(
-                payload["applied_steer"]
-                and auto_plan
-                and result is not None
-                and result.action.kind is not ActionKind.NOOP
-            )
-            if payload["applied_steer"] and not will_auto_plan:
-                close_fn = getattr(state.planner, "on_session_close", None)
-                if callable(close_fn):
-                    with contextlib.suppress(Exception):
-                        close_fn(session.session_id)
-            sent_ok = True
-            try:
-                await ws.send_json(payload)
-            except (WebSocketDisconnect, RuntimeError):
-                sent_ok = False
-            if sent_ok and will_auto_plan and result is not None:
-                session.pending_steering = ""
-                session.step += 1
-                proposal = ActionProposal(
-                    session_id=session.session_id,
-                    revision=req_rev,
-                    frame_seq=ctx.frame.frame_seq,
-                    action_id=f"act-{secrets.token_hex(6)}",
-                    action=result.action,
-                    latency_ms=result.latency_ms,
-                    model=result.model,
-                    raw_text=result.raw_text,
-                )
-                _remember_proposal_frame(session, proposal.action_id, ctx.frame)
-                with contextlib.suppress(WebSocketDisconnect, RuntimeError):
-                    await ws.send_json(proposal.to_wire())
-        if is_stop:
-            with contextlib.suppress(Exception):
-                await state.planner.cancel_inflight(session.session_id)
-    finally:
-        if session.active_plan_task is current_task:
-            session.active_plan_task = None
-            session.active_plan_is_passive = False
-
-
-async def _handle_audio_commit(
-    ws: WebSocket, session: SessionState, state: GatewayAppState, msg: dict[str, Any]
-) -> None:
-    if await _reject_if_stale(ws, session, msg, ignored_type="audio.ignored"):
-        return
-    _record_platform_os(session, msg)
-    utterance_id = _parse_utterance_id(msg.get("utterance_id"), fallback=session.audio_utterance_id)
-    auto_steer = True if msg.get("auto_steer") is None else bool(msg.get("auto_steer"))
-    auto_plan = bool(msg.get("auto_plan", False))
-    raw_pcm = bytes(session.audio_buffer)
-    sample_rate = session.audio_sample_rate or 16000
-    chunk_errors = session.audio_chunk_errors
-    session.audio_buffer.clear()
-    session.audio_utterance_id = ""
-    session.audio_chunk_errors = 0
-    if chunk_errors > 0:
-        await _send_ws_json(
-            ws,
-            session,
-            _build_native_transcript_final(
-                text="",
-                suppressed=False,
-                is_stop=False,
-                utterance_id=utterance_id,
-                revision=session.revision,
-                applied_steer=False,
-                error="audio_chunk_rejected",
-            ),
-        )
-        return
-    stream_fn = getattr(state.planner, "stream_audio_turn", None)
-    if not raw_pcm or not _supports_native_audio_stream(state.planner) or not callable(stream_fn):
-        session.barge_in_paused = False
-        await _send_ws_json(
-            ws,
-            session,
-            _build_native_transcript_final(
-                text="",
-                suppressed=True,
-                is_stop=False,
-                utterance_id=utterance_id,
-                revision=session.revision,
-                applied_steer=False,
-            ),
-        )
-        return
-    await _cancel_active_plan(session, state.planner)
-    await _cancel_active_partial(session)
-    frame = _select_valid_video_frame(session)
-    session.plan_seq += 1
-    plan_seq = session.plan_seq
-    session.active_plan_is_passive = False
-    session.active_plan_task = asyncio.create_task(
-        _run_audio_commit_task(
-            ws,
-            session,
-            state,
-            stream_fn=stream_fn,
-            plan_seq=plan_seq,
-            revision=session.revision,
-            frame=frame,
-            pcm16=raw_pcm,
-            sample_rate_hz=sample_rate,
-            utterance_id=utterance_id,
-            auto_steer=auto_steer,
-            auto_plan=auto_plan,
-        )
     )
 
 
@@ -1889,10 +1358,6 @@ async def _handle_session_message(
         _record_action_receipt(session, msg)
     elif mtype == "turn.request":
         await _handle_turn_request(ws, session, state, msg)
-    elif mtype == "audio.chunk":
-        await _handle_audio_chunk(ws, session, state, msg)
-    elif mtype == "audio.commit":
-        await _handle_audio_commit(ws, session, state, msg)
     else:
         await _send_ws_json(
             ws, session, {"type": "error", "detail": f"Unknown message type: {mtype!r}"}
@@ -1901,8 +1366,6 @@ async def _handle_session_message(
 
 def _build_welcome_payload(session: SessionState, state: GatewayAppState) -> dict[str, Any]:
     cfg = state.settings
-    native_audio = _supports_native_audio_stream(state.planner)
-    external_asr = state.asr is not None
     payload: dict[str, Any] = {
         "type": "welcome",
         "v": PROTOCOL_VERSION,
@@ -1915,10 +1378,7 @@ def _build_welcome_payload(session: SessionState, state: GatewayAppState) -> dic
         "live_steering": True,
         "act_while_speaking": True,
         "duplex_streaming": bool(state.planner.supports_persistent_stream()),
-        "asr_configured": bool(external_asr or native_audio),
-        "external_asr_configured": external_asr,
         "action_format": _action_format(cfg),
-        "native_audio_stream": native_audio,
         "video_stream_fps": _video_stream_fps(state),
     }
     return payload
@@ -1973,113 +1433,14 @@ async def _run_ws_session(ws: WebSocket, state: GatewayAppState) -> None:
             state.planner.on_session_close(session.session_id)
 
 
-async def _handle_audio_control(
-    gate: AudioGatePipeline,
-    runner: AudioStreamSession,
-    ctrl: dict[str, Any],
-) -> None:
-    ctype = ctrl.get("type")
-    if ctype == "state":
-        gate.active = bool(ctrl.get("active", False))
-        if "tts_active" in ctrl:
-            gate.tts_active = bool(ctrl.get("tts_active"))
-        elif not gate.active:
-            gate.tts_active = False
-        raw_partial = ctrl.get("partial_interval_ms")
-        if isinstance(raw_partial, int) and not isinstance(raw_partial, bool):
-            gate.partial_interval_ms = (
-                0 if raw_partial <= 0 else max(MIN_PARTIAL_INTERVAL_MS, raw_partial)
-            )
-    elif ctype == "flush":
-        for ev in gate.flush():
-            await runner.emit(ev, active=gate.active)
-        if ctrl.get("ack") is True:
-            await runner.emit_flushed()
-    elif ctype == "reset":
-        runner.on_reset()
-        gate.reset(
-            mark_tail_damaged=True,
-            force_damaged=bool(ctrl.get("speech_dropped", False)),
-        )
-
-
-async def _run_ws_audio(ws: WebSocket, state: GatewayAppState) -> None:
-    cfg = state.settings
-    if not _check_bearer(cfg.gateway.auth_token, ws.headers.get("authorization")):
-        await ws.close(code=4401)
-        return
-
-    await ws.accept()
-    gate, gate_meta = build_audio_gate_pipeline(
-        cfg.audio,
-        defer_utterance_enhance=True,
-        pipeline_cls=AudioGatePipeline,
-    )
-    send_lock = asyncio.Lock()
-
-    async def _send_locked(payload: dict[str, Any]) -> None:
-        async with send_lock:
-            await ws.send_json(payload)
-
-    runner = AudioStreamSession(
-        send_json=_send_locked,
-        asr=state.asr,
-        sample_rate=cfg.audio.sample_rate,
-        prompt_hints=cfg.audio.asr_suppress_prompts,
-        utterance_enhancer=extract_utterance_enhancer(gate),
-    )
-    try:
-        while True:
-            pkt = await ws.receive()
-            if pkt.get("type") == "websocket.disconnect":
-                break
-            if pkt.get("text") is not None:
-                ctrl = _parse_json_safe(pkt["text"])
-                if ctrl.get("type") == "config":
-                    next_mode = coerce_denoise_mode(
-                        ctrl.get("denoise_mode"), gate_meta.requested_denoise_mode
-                    )
-                    next_sens = coerce_voice_sensitivity(
-                        ctrl.get("voice_sensitivity"), gate_meta.voice_sensitivity
-                    )
-                    if (
-                        next_mode != gate_meta.requested_denoise_mode
-                        or next_sens != gate_meta.voice_sensitivity
-                    ):
-                        gate, gate_meta = build_audio_gate_pipeline(
-                            cfg.audio,
-                            denoise_mode=next_mode,
-                            sensitivity=next_sens,
-                            active=gate.active,
-                            tts_active=gate.tts_active,
-                            partial_interval_ms=gate.partial_interval_ms,
-                            initial_utterance_id=gate.utterance_id,
-                            defer_utterance_enhance=True,
-                            pipeline_cls=AudioGatePipeline,
-                        )
-                        runner.on_reset()
-                        runner.set_utterance_enhancer(extract_utterance_enhancer(gate))
-                else:
-                    await _handle_audio_control(gate, runner, ctrl)
-            elif pkt.get("bytes") is not None:
-                for ev in gate.push_pcm16(pkt["bytes"]):
-                    await runner.emit(ev, active=gate.active)
-    except WebSocketDisconnect:
-        return
-    finally:
-        await runner.close()
-
-
 def create_gateway_app(
     settings: AppSettings | None = None,
     *,
     planner: VisionPlanner | None = None,
-    asr: ASRBackend | None = None,
 ) -> FastAPI:
     cfg = settings or AppSettings.from_env()
     active_planner = planner or _build_default_planner(cfg)
-    active_asr = asr if asr is not None else _build_default_asr(cfg)
-    state = GatewayAppState(settings=cfg, planner=active_planner, asr=active_asr)
+    state = GatewayAppState(settings=cfg, planner=active_planner)
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -2087,8 +1448,6 @@ def create_gateway_app(
             yield
         finally:
             await state.planner.close()
-            if state.asr is not None:
-                await state.asr.close()
 
     app = FastAPI(title="MySky Gateway", version=__version__, lifespan=_lifespan)
     app.state.mysky = state
@@ -2121,19 +1480,7 @@ def create_gateway_app(
     async def ws_session(ws: WebSocket) -> None:
         await _run_ws_session(ws, state)
 
-    @app.websocket("/ws/audio")
-    async def ws_audio(ws: WebSocket) -> None:
-        await _run_ws_audio(ws, state)
-
     return app
-
-
-def _parse_json_safe(raw: str) -> dict[str, Any]:
-    try:
-        val = json.loads(raw)
-        return val if isinstance(val, dict) else {}
-    except Exception:
-        return {}
 
 
 def _sanitize_action_summary(raw: dict[str, Any]) -> dict[str, Any]:

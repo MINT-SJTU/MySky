@@ -951,7 +951,7 @@ function SettingsEditor({
                 <span className="pref-copy">
                   <span className="pref-title">语音识别方式</span>
                   <span className="pref-desc">
-                    本机模式采用 FireRedASR2-CTC 中英双语离线模型，单次识别约数十毫秒、每 250ms 刷新实时字幕且不占远端显卡；远端网关适合走远端统一推理
+                    采用本机 FireRedASR2-CTC 中英双语离线模型，单次识别约数十毫秒、每 250ms 刷新实时字幕且不占远端显卡
                   </span>
                 </span>
                 <select
@@ -961,7 +961,6 @@ function SettingsEditor({
                   onChange={(e) => update({ voice_channel: e.target.value as VoiceChannel })}
                 >
                   <option value="local">本机极速识别（默认，FireRedASR2 离线）</option>
-                  <option value="gateway">远端网关识别</option>
                   <option value="off">关闭语音</option>
                 </select>
               </div>

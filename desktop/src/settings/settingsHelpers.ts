@@ -82,10 +82,14 @@ export function normalizeUpdateChannel(raw: unknown): UpdateChannel {
   return raw === "main" ? "main" : "release";
 }
 
+export function normalizeVoiceChannel(raw: unknown): VoiceChannel {
+  return raw === "off" ? "off" : "local";
+}
+
 export function toDraft(s: UiSettings): SettingsDraft {
   return {
     work_mode: s.work_mode,
-    voice_channel: s.voice_channel,
+    voice_channel: normalizeVoiceChannel(s.voice_channel),
     voice_denoise_mode: s.voice_denoise_mode ?? "balanced",
     voice_sensitivity: s.voice_sensitivity ?? "balanced",
     voice_auto_send: s.voice_auto_send,

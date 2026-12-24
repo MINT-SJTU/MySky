@@ -17,6 +17,13 @@ const PROJECT_ROOT = path.resolve(__dirname, "..", "..");
 const DESKTOP_ROOT = path.resolve(__dirname, "..");
 const RENDERER_DIST = path.join(DESKTOP_ROOT, "dist");
 const PRELOAD_ENTRY = path.join(__dirname, "preload.cjs");
+const DEFAULT_WEB_PREFS = Object.freeze({
+  preload: PRELOAD_ENTRY,
+  contextIsolation: true,
+  nodeIntegration: false,
+  sandbox: true,
+  webSecurity: true,
+});
 const ENV_DATA_DIR = String(process.env.MYSKY_ELECTRON_DATA || "").trim();
 const DATA_DIR = ENV_DATA_DIR
   ? path.resolve(ENV_DATA_DIR)
@@ -240,13 +247,19 @@ function queryDaemonHealth(origin, token) {
   });
 }
 
-function postDaemonStop(origin, token) {
+function postDaemonRequest(origin, token, endpointPath, bodyJson) {
   return new Promise((resolve) => {
     if (!origin || !token) {
       resolve(false);
       return;
     }
-    const parsed = new URL(`${origin}/api/stop`);
+    const parsed = new URL(`${origin}${endpointPath}`);
+    const hasBody = typeof bodyJson === "string";
+    const headers = {
+      [UI_TOKEN_HEADER]: token,
+      ...(hasBody ? { "Content-Type": "application/json" } : {}),
+      "Content-Length": hasBody ? String(Buffer.byteLength(bodyJson, "utf8")) : "0",
+    };
     const req = http.request(
       {
         hostname: parsed.hostname,
@@ -254,23 +267,28 @@ function postDaemonStop(origin, token) {
         path: parsed.pathname,
         method: "POST",
         timeout: 1500,
-        headers: {
-          [UI_TOKEN_HEADER]: token,
-          "Content-Length": "0",
-        },
+        headers,
       },
       (res) => {
-        res.resume();
+        if (typeof res.resume === "function") res.resume();
         resolve(res.statusCode === 200);
       },
     );
     req.on("error", () => resolve(false));
     req.on("timeout", () => {
-      req.destroy();
+      if (typeof req.destroy === "function") req.destroy();
       resolve(false);
     });
-    req.end();
+    if (hasBody) {
+      req.end(bodyJson);
+    } else {
+      req.end();
+    }
   });
+}
+
+function postDaemonStop(origin, token) {
+  return postDaemonRequest(origin, token, "/api/stop");
 }
 
 function extractNativeWindowId(win) {
@@ -289,37 +307,7 @@ function extractNativeWindowId(win) {
 }
 
 function postCaptureExclusions(origin, token, bodyJson) {
-  return new Promise((resolve) => {
-    if (!origin || !token) {
-      resolve(false);
-      return;
-    }
-    const parsed = new URL(`${origin}/api/capture-exclusions`);
-    const req = http.request(
-      {
-        hostname: parsed.hostname,
-        port: parsed.port,
-        path: parsed.pathname,
-        method: "POST",
-        timeout: 1500,
-        headers: {
-          [UI_TOKEN_HEADER]: token,
-          "Content-Type": "application/json",
-          "Content-Length": String(Buffer.byteLength(bodyJson, "utf8")),
-        },
-      },
-      (res) => {
-        if (typeof res.resume === "function") res.resume();
-        resolve(res.statusCode === 200);
-      },
-    );
-    req.on("error", () => resolve(false));
-    req.on("timeout", () => {
-      if (typeof req.destroy === "function") req.destroy();
-      resolve(false);
-    });
-    req.end(bodyJson);
-  });
+  return postDaemonRequest(origin, token, "/api/capture-exclusions", bodyJson);
 }
 
 function buildCaptureExclusionsPayload({ clear = false } = {}) {
@@ -746,13 +734,7 @@ function createHudWindow() {
     focusable: false,
     alwaysOnTop: shell.pinned,
     show: false,
-    webPreferences: {
-      preload: PRELOAD_ENTRY,
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
-      webSecurity: true,
-    },
+    webPreferences: { ...DEFAULT_WEB_PREFS },
   });
 
   if (typeof win.setContentProtection === "function") {
@@ -829,13 +811,7 @@ function openPreferencesWindow() {
     hasShadow: true,
     resizable: true,
     show: false,
-    webPreferences: {
-      preload: PRELOAD_ENTRY,
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
-      webSecurity: true,
-    },
+    webPreferences: { ...DEFAULT_WEB_PREFS },
   });
 
   lockWindowNavigation(win);
@@ -943,13 +919,7 @@ function openTraceWindow() {
     fullscreenable: false,
     alwaysOnTop: shell.tracePinned,
     show: false,
-    webPreferences: {
-      preload: PRELOAD_ENTRY,
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
-      webSecurity: true,
-    },
+    webPreferences: { ...DEFAULT_WEB_PREFS },
   });
 
   if (typeof win.setContentProtection === "function") {
@@ -1042,13 +1012,7 @@ function ensureOverlayWindow() {
     focusable: false,
     alwaysOnTop: true,
     show: false,
-    webPreferences: {
-      preload: PRELOAD_ENTRY,
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
-      webSecurity: true,
-    },
+    webPreferences: { ...DEFAULT_WEB_PREFS },
   });
 
   if (typeof win.setIgnoreMouseEvents === "function") {

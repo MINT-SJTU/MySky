@@ -17,20 +17,20 @@ src/mysky/
 │   └── desktop.py         # Cross-platform macOS (Quartz/CoreGraphics) & Linux X11 (mss/xdotool) runtime
 ├── audio/
 │   ├── pipeline.py        # 5-layer anti-noise & barge-in speech gate (80Hz HPF + DenoiserHook + VAD + SNR + onset)
-│   └── asr.py             # Streaming/HTTP ASR backend abstraction
+│   └── asr.py             # On-device ONNX ASR backend abstraction (FireRedASR2-CTC / SenseVoice / Mock)
 ├── duplex/
 │   ├── realtime_adapter.py # Persistent Realtime Omni WebSocket planner (AURA default & MiniCPM TDM)
-│   ├── gating.py          # Cognitive silent-token detection, tag stripping & utterance ASR cache
+│   ├── gating.py          # Cognitive silent-token detection & control tag stripping
 │   └── bench.py           # Offline synthetic 3-turn full-duplex benchmark
 ├── providers/
 │   ├── base.py            # VisionPlanner interface & TurnContext
 │   ├── openai_compat.py   # Explicit OpenAI-compatible HTTP vision-action planner (MYSKY_MODEL_PROVIDER=openai_compat)
 │   └── mock.py            # Scripted planner for deterministic testing (MYSKY_MODEL_PROVIDER=mock)
 ├── gateway/
-│   └── server.py          # FastAPI HTTP + WebSocket gateway (/healthz, /v1/plan, /ws/session, /ws/audio, /)
+│   └── server.py          # FastAPI HTTP + WebSocket gateway (/healthz, /v1/plan, /ws/session, /)
 ├── client/
 │   └── controller.py      # ScreenMonitor frame pump + MySkyController agent loop
-├── ui_server.py           # Local FastAPI/WS UI daemon for HUD, Preferences & audio relay
+├── ui_server.py           # Local FastAPI/WS UI daemon for HUD, Preferences & on-device audio channel
 └── cli.py                 # Unified CLI (`mysky gateway|run|ui|duplex-bench|demo|doctor`)
 desktop/                   # Clean-room Electron + React/Vite shadowless Liquid Glass HUD & Settings
 ```

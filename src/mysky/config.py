@@ -273,9 +273,6 @@ class AudioSettings:
     silence_release_frames: int = 22
     max_utterance_ms: int = 15000
     partial_interval_ms: int = 0
-    asr_url: str = ""
-    asr_api_key: str = ""
-    asr_model: str = "whisper-1"
     asr_suppress_prompts: tuple[str, ...] = ()
     local_asr_model_dir: str = ""
     local_asr_threads: int = 0
@@ -306,9 +303,6 @@ class AudioSettings:
             silence_release_frames=max(2, _env_int("MYSKY_SILENCE_RELEASE_FRAMES", 22)),
             max_utterance_ms=max(1000, _env_int("MYSKY_MAX_UTTERANCE_MS", 15000)),
             partial_interval_ms=max(0, _env_int("MYSKY_AUDIO_PARTIAL_INTERVAL_MS", 0)),
-            asr_url=_env_str("MYSKY_ASR_URL", ""),
-            asr_api_key=_env_str("MYSKY_ASR_API_KEY", ""),
-            asr_model=_env_str("MYSKY_ASR_MODEL", "whisper-1") or "whisper-1",
             asr_suppress_prompts=tuple(
                 part.strip()
                 for part in re.split(r"[\r\n]+", _env_str("MYSKY_ASR_SUPPRESS_PROMPTS", ""))
@@ -447,7 +441,6 @@ class DuplexSettings:
     persistent_session: bool = True
     max_session_turns: int = 20
     action_format: ActionFormat = "skydive_17"
-    native_audio_input: bool = True
     video_stream_fps: float = 1.5
 
     @classmethod
@@ -480,7 +473,6 @@ class DuplexSettings:
             persistent_session=_env_bool("MYSKY_DUPLEX_PERSISTENT_SESSION", True),
             max_session_turns=max(1, _env_int("MYSKY_DUPLEX_MAX_SESSION_TURNS", 20)),
             action_format=action_format,
-            native_audio_input=_env_bool("MYSKY_DUPLEX_NATIVE_AUDIO", True),
             video_stream_fps=video_stream_fps,
         )
 

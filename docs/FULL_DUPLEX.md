@@ -9,15 +9,14 @@
 | Profile | Streaming Pattern | Cognitive Gate |
 | :--- | :--- | :--- |
 | `aura_silent` (default) | Asynchronous Realtime Omni (`vLLM-Omni` / AURA) with persistent KV cache, `modalities=["text"]`, `disable_tts=True`, and incremental Turn 2+ updates | Native `response.listen` / `<|silent|>` gating or explicit `aura_force_respond` |
-| `minicpm_tdm` | Time-division multiplexed (TDM) frame/audio slices over a persistent WebSocket | Native `<|listen|>` / `<|silent|>` mapped to `ActionKind.NOOP` |
+| `minicpm_tdm` | Time-division multiplexed (TDM) frame slices over a persistent WebSocket | Native `<|listen|>` / `<|silent|>` mapped to `ActionKind.NOOP` |
 
 ## Session Lifecycle, Silent Gating & Preemption
 
 - **Persistent session pool**: Reuses one WebSocket per stateful `session_id` while `revision` matches and `turns_used < MYSKY_DUPLEX_MAX_SESSION_TURNS` (default `20`), automatically rebasing when `revision` changes or the turn cap is reached.
 - **Incremental delta turns**: Turn 2+ sends only the active `Goal` anchor, current `Step`, `Foreground window`, optional `[Live user steering]`, and the most recent execution receipt alongside up to 2 deduplicated visual frames (`push_video_frame`).
 - **Passive silent gating**: Passive monitoring frames set `aura_force_respond=False` so unchanged or loading screens short-circuit to `ActionKind.NOOP(reason="duplex_silent_gate")`.
-- **Live voice steering & `response.cancel`**: Explicit spoken/text redirects are injected as `[Live user steering]` and issue best-effort `response.cancel` to preempt in-flight generation immediately.
-- **Native audio turns**: When `MYSKY_DUPLEX_NATIVE_AUDIO=true`, spoken PCM16 chunks stream directly over the active Realtime WebSocket alongside current frames; spoken stop phrases short-circuit immediately without executing actions.
+- **Live voice steering & `response.cancel`**: Explicit spoken/text redirects (transcribed locally on-device) are injected as `[Live user steering]` and issue best-effort `response.cancel` to preempt in-flight generation immediately.
 - **Fail-closed response validation**: Requires explicit `response.status == "completed"` (except during client-initiated cancel drain) and rejects unexpected audio output chunks or replayed response IDs cleanly.
 
 ## Action Formats (`skydive_17` Default vs `json`)

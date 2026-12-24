@@ -1,4 +1,4 @@
-"""Pluggable ASR backend interfaces (HTTP OpenAI-compatible, local FireRedASR2-CTC ONNX, Mock)."""
+"""Pluggable ASR backend interfaces (local FireRedASR2-CTC ONNX, Mock)."""
 
 from __future__ import annotations
 
@@ -6,17 +6,14 @@ import asyncio
 import concurrent.futures
 import contextlib
 import importlib.util
-import io
 import os
 import pathlib
 import re
 import threading
-import wave
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from typing import Any
 
-import httpx
 import numpy as np
 
 _SENSEVOICE_TAG_RE = re.compile(r"<\|[^|>]+\|>")
@@ -24,9 +21,7 @@ _CTC_SPECIAL_TOKEN_RE = re.compile(r"<[a-z][a-z0-9_]*>", re.IGNORECASE)
 _MIN_FIRERED_MODEL_BYTES = 1_000_000
 _MIN_TOKEN_LINES = 1000
 _FIRERED_ONNX_MODEL_TYPE = "fire-red-asr-2-ctc"
-_MISSING_SHERPA_ONNX_MSG = (
-    "未安装 sherpa-onnx（运行 pip install 'mysky[local-asr]'，或在设置里切回远端网关识别）"
-)
+_MISSING_SHERPA_ONNX_MSG = "未安装 sherpa-onnx（运行 pip install 'mysky[local-asr]'）"
 _MISSING_FIRERED_MODEL_MSG = "未找到本机 FireRedASR2 模型文件（请运行 mysky setup-voice 一键下载，或设置 MYSKY_LOCAL_ASR_MODEL_DIR）"
 _INCOMPLETE_FIRERED_MODEL_MSG = "本机 FireRedASR2 模型或词表文件不完整（请运行 mysky setup-voice --force 重新下载，或检查 MYSKY_LOCAL_ASR_MODEL_DIR）"
 _INCOMPATIBLE_FIRERED_MODEL_MSG = "检测到不兼容的旧版本机语音模型，MySky 已升级为 FireRedASR2-CTC（请运行 mysky setup-voice 重新下载，并清空或更新 MYSKY_LOCAL_ASR_MODEL_DIR；文字输入不受影响）"
@@ -280,16 +275,6 @@ _CTC_BLANK_TOKENS: frozenset[str] = frozenset({"<blk>", "<eps>", "<blank>"})
 _SENSEVOICE_TOKEN_MARKERS: tuple[str, ...] = ("<|zh|>", "<|en|>", "<|NEUTRAL|>", "<|Speech|>")
 
 
-def pcm16_to_wav_bytes(pcm16: bytes, sample_rate: int = 16000) -> bytes:
-    buf = io.BytesIO()
-    with wave.open(buf, "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(sample_rate)
-        wf.writeframes(pcm16)
-    return buf.getvalue()
-
-
 def strip_sensevoice_tags(text: str) -> str:
     """Remove inline SenseVoice metadata tokens (`<|zh|>`, `<|NEUTRAL|>`, etc.)."""
     return _SENSEVOICE_TAG_RE.sub("", text or "").strip()
@@ -471,63 +456,6 @@ class MockASRBackend(ASRBackend):
         text = self._responses[min(self._idx, len(self._responses) - 1)]
         self._idx += 1
         return text
-
-
-class HttpASRBackend(ASRBackend):
-    """Calls any OpenAI-compatible `/v1/audio/transcriptions` endpoint configured via env."""
-
-    def __init__(
-        self,
-        endpoint_url: str,
-        *,
-        api_key: str = "",
-        model: str = "whisper-1",
-        timeout_s: float = 15.0,
-        client: httpx.AsyncClient | None = None,
-    ) -> None:
-        self.endpoint_url = endpoint_url
-        self.api_key = api_key
-        self.model = model
-        self.timeout_s = timeout_s
-        self._owns_client = client is None
-        self._client = client or httpx.AsyncClient(timeout=timeout_s)
-
-    async def close(self) -> None:
-        if self._owns_client:
-            await self._client.aclose()
-
-    async def transcribe(self, pcm16: bytes, *, sample_rate: int = 16000) -> str:
-        if not pcm16:
-            return ""
-        wav_data = pcm16_to_wav_bytes(pcm16, sample_rate=sample_rate)
-        headers: dict[str, str] = {}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
-        files = {"file": ("utterance.wav", wav_data, "audio/wav")}
-        data = {"model": self.model}
-        resp = await self._client.post(self.endpoint_url, headers=headers, files=files, data=data)
-        resp.raise_for_status()
-        payload = resp.json()
-        if not isinstance(payload, dict):
-            raise ValueError("ASR backend returned non-object JSON payload")
-        raw_segments = payload.get("segments")
-        if isinstance(raw_segments, list) and raw_segments:
-            dict_segments = [s for s in raw_segments if isinstance(s, dict)]
-            if dict_segments and all(
-                (
-                    isinstance(s.get("no_speech_prob"), int | float)
-                    and not isinstance(s.get("no_speech_prob"), bool)
-                    and float(s["no_speech_prob"]) > 0.85
-                )
-                or (
-                    isinstance(s.get("compression_ratio"), int | float)
-                    and not isinstance(s.get("compression_ratio"), bool)
-                    and float(s["compression_ratio"]) > 2.8
-                )
-                for s in dict_segments
-            ):
-                return ""
-        return str(payload.get("text") or "").strip()
 
 
 class _LocalOnnxASRBackendBase(ASRBackend):
