@@ -1221,7 +1221,7 @@ async def test_window_protection_tightening_evicts_duplex_kv_via_revision_reset(
 
     # 2) RealtimeDuplexPlanner.on_revision_reset evicts pending video rings, utterance cache,
     #    AND the persistent upstream session (model KV cache).
-    duplex_planner = RealtimeDuplexPlanner(DuplexSettings())
+    duplex_planner = RealtimeDuplexPlanner(DuplexSettings(profile="aura_silent"))
     evicted_ws: list[str] = []
 
     class _FakeWs:

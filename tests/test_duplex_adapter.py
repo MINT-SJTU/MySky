@@ -19,6 +19,7 @@ from mysky.duplex import (
     DuplexProfile,
     DuplexSettings,
     RealtimeDuplexPlanner,
+    VllmDuplexPlanner,
     is_silent_output,
     strip_duplex_control_tags,
 )
@@ -92,17 +93,21 @@ def test_duplex_settings_reject_invalid_profile_and_confirm_main_defaults(
     monkeypatch.delenv("MYSKY_DUPLEX_MAX_PARSE_RETRIES", raising=False)
     monkeypatch.delenv("MYSKY_MODEL_MAX_PARSE_RETRIES", raising=False)
 
-    # Default main configuration uses full-duplex AURA + Skydive-17 with zero parse retries.
+    # Default main configuration uses native stock vLLM full-duplex + Skydive-17 with zero parse retries.
     default_cfg = AppSettings()
     assert default_cfg.model.provider == "duplex"
     assert default_cfg.model.max_parse_retries == 1
-    assert default_cfg.duplex.profile == "aura_silent"
+    assert default_cfg.duplex.profile == "vllm_native"
     assert default_cfg.duplex.action_format == "skydive_17"
     assert default_cfg.duplex.max_parse_retries == 0
     assert ModelSettings.from_env().provider == "duplex"
     assert ModelSettings.from_env().max_parse_retries == 1
     assert DuplexSettings.from_env().max_parse_retries == 0
-    assert isinstance(create_gateway_app(default_cfg).state.mysky.planner, RealtimeDuplexPlanner)
+    assert isinstance(create_gateway_app(default_cfg).state.mysky.planner, VllmDuplexPlanner)
+
+    # Legacy WebSocket profile dispatches to RealtimeDuplexPlanner.
+    ws_cfg = AppSettings(duplex=DuplexSettings(profile="aura_silent"))
+    assert isinstance(create_gateway_app(ws_cfg).state.mysky.planner, RealtimeDuplexPlanner)
 
     monkeypatch.setenv("MYSKY_DUPLEX_MAX_PARSE_RETRIES", "1")
     assert DuplexSettings.from_env().max_parse_retries == 1
@@ -427,7 +432,7 @@ async def test_non_completed_response_status_blocks_click_with_clean_close(
 
 
 def test_pending_video_rings_purged_on_same_revision_cancel_and_disconnect() -> None:
-    planner = RealtimeDuplexPlanner(DuplexSettings(model="cache-test"))
+    planner = RealtimeDuplexPlanner(DuplexSettings(profile="aura_silent", model="cache-test"))
     app = create_gateway_app(AppSettings(model=ModelSettings(provider="duplex")), planner=planner)
     frame = VirtualDesktopRuntime().capture_frame(1)
 
@@ -521,6 +526,7 @@ async def test_response_id_mismatch_is_rejected_while_matching_id_succeeds() -> 
             planner = RealtimeDuplexPlanner(
                 DuplexSettings(
                     ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                    profile="aura_silent",
                     action_format="json",
                 )
             )
@@ -573,6 +579,7 @@ async def test_duplex_retry_recovers_across_multiple_parse_retries_on_single_ws(
         planner = RealtimeDuplexPlanner(
             DuplexSettings(
                 ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                profile="aura_silent",
                 action_format="json",
                 max_parse_retries=2,
             )
@@ -665,6 +672,7 @@ async def test_aura_silent_fail_closed_on_audio_leak_malformed_events_and_partia
             planner = RealtimeDuplexPlanner(
                 DuplexSettings(
                     ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                    profile="aura_silent",
                     action_format="json",
                     max_parse_retries=0,
                 )
@@ -686,7 +694,10 @@ async def test_aura_silent_fail_closed_on_audio_leak_malformed_events_and_partia
     async with websockets.serve(_listen_handler, "127.0.0.1", 0) as backend:
         bport = backend.sockets[0].getsockname()[1]
         planner = RealtimeDuplexPlanner(
-            DuplexSettings(ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1")
+            DuplexSettings(
+                ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                profile="aura_silent",
+            )
         )
         res = await planner.plan(TurnContext("s-listen", 1, 1, "Watch screen", frame))
         assert res.action.kind is ActionKind.NOOP
@@ -707,6 +718,7 @@ async def test_aura_silent_fail_closed_on_audio_leak_malformed_events_and_partia
         planner = RealtimeDuplexPlanner(
             DuplexSettings(
                 ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                profile="aura_silent",
                 turn_timeout_s=0.3,
             )
         )
@@ -847,6 +859,7 @@ async def test_aura_silent_fail_closed_on_null_done_handshake_output_and_strict_
             planner = RealtimeDuplexPlanner(
                 DuplexSettings(
                     ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                    profile="aura_silent",
                     action_format="json",
                     max_parse_retries=0,
                 )
@@ -939,6 +952,7 @@ async def test_aura_silent_fail_closed_on_null_done_handshake_output_and_strict_
             planner = RealtimeDuplexPlanner(
                 DuplexSettings(
                     ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                    profile="aura_silent",
                     max_parse_retries=0,
                     turn_timeout_s=0.25,
                 )
@@ -988,6 +1002,7 @@ async def test_aura_silent_fail_closed_on_null_done_handshake_output_and_strict_
             planner = RealtimeDuplexPlanner(
                 DuplexSettings(
                     ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                    profile="aura_silent",
                     action_format="json",
                     max_parse_retries=0,
                 )
@@ -1159,16 +1174,20 @@ def test_duplex_persistent_config_env_cli_and_sync_hooks_without_loop(
 
     assert ScriptedPlanner().supports_persistent_stream() is False
     assert (
-        RealtimeDuplexPlanner(DuplexSettings(persistent_session=True)).supports_persistent_stream()
+        RealtimeDuplexPlanner(
+            DuplexSettings(profile="aura_silent", persistent_session=True)
+        ).supports_persistent_stream()
         is True
     )
     assert (
-        RealtimeDuplexPlanner(DuplexSettings(persistent_session=False)).supports_persistent_stream()
+        RealtimeDuplexPlanner(
+            DuplexSettings(profile="aura_silent", persistent_session=False)
+        ).supports_persistent_stream()
         is False
     )
 
     # Calling sync reset/close hooks with active sessions and no running loop must not raise.
-    planner = RealtimeDuplexPlanner(DuplexSettings())
+    planner = RealtimeDuplexPlanner(DuplexSettings(profile="aura_silent"))
     s1 = _PersistentDuplexSession(ws=object(), revision=1)
     s2 = _PersistentDuplexSession(ws=object(), revision=1)
     planner._sessions["no-loop-1"] = s1
@@ -1426,6 +1445,7 @@ async def test_persistent_ws_reconnects_once_on_pre_response_drop_but_fails_clos
         planner = RealtimeDuplexPlanner(
             DuplexSettings(
                 ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                profile="aura_silent",
                 action_format="json",
             )
         )
@@ -1481,6 +1501,7 @@ async def test_persistent_ws_reconnects_once_on_pre_response_drop_but_fails_clos
         planner = RealtimeDuplexPlanner(
             DuplexSettings(
                 ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                profile="aura_silent",
                 action_format="json",
             )
         )
@@ -1594,6 +1615,7 @@ async def test_persistent_ws_reconnects_once_on_pre_response_drop_but_fails_clos
             planner = RealtimeDuplexPlanner(
                 DuplexSettings(
                     ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                    profile="aura_silent",
                     action_format="json",
                     max_parse_retries=0,
                 )
@@ -1777,6 +1799,7 @@ async def test_cancel_inflight_and_cancelled_error_drain_keep_or_evict_ws() -> N
         planner = RealtimeDuplexPlanner(
             DuplexSettings(
                 ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                profile="aura_silent",
                 action_format="json",
             )
         )
@@ -1873,6 +1896,7 @@ async def test_cancel_inflight_and_cancelled_error_drain_keep_or_evict_ws() -> N
         planner = RealtimeDuplexPlanner(
             DuplexSettings(
                 ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                profile="aura_silent",
                 action_format="json",
             )
         )
@@ -1930,6 +1954,7 @@ async def test_persistent_session_disabled_and_stateless_fallback_to_ephemeral_w
         ephemeral_planner = RealtimeDuplexPlanner(
             DuplexSettings(
                 ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                profile="aura_silent",
                 persistent_session=False,
                 action_format="json",
             )
@@ -1943,6 +1968,7 @@ async def test_persistent_session_disabled_and_stateless_fallback_to_ephemeral_w
         persistent_planner = RealtimeDuplexPlanner(
             DuplexSettings(
                 ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                profile="aura_silent",
                 persistent_session=True,
                 action_format="json",
             )
@@ -2010,6 +2036,7 @@ async def test_aura_silent_accepts_static_text_audio_capability_and_enforces_run
             planner = RealtimeDuplexPlanner(
                 DuplexSettings(
                     ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                    profile="aura_silent",
                     action_format="json",
                 )
             )
@@ -2067,6 +2094,7 @@ async def test_aura_silent_accepts_static_text_audio_capability_and_enforces_run
         planner = RealtimeDuplexPlanner(
             DuplexSettings(
                 ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                profile="aura_silent",
                 action_format="json",
             )
         )
@@ -2148,6 +2176,7 @@ async def test_aura_silent_accepts_static_text_audio_capability_and_enforces_run
             planner = RealtimeDuplexPlanner(
                 DuplexSettings(
                     ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                    profile="aura_silent",
                     turn_timeout_s=5.0,
                 )
             )
@@ -2259,6 +2288,7 @@ async def test_persistent_ws_rejects_replayed_retired_response_ids_and_keeps_idl
         planner = RealtimeDuplexPlanner(
             DuplexSettings(
                 ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                profile="aura_silent",
                 action_format="json",
             )
         )
@@ -2354,6 +2384,7 @@ async def test_persistent_ws_rejects_replayed_retired_response_ids_and_keeps_idl
         planner = RealtimeDuplexPlanner(
             DuplexSettings(
                 ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                profile="aura_silent",
                 action_format="json",
             )
         )
@@ -2403,6 +2434,7 @@ async def test_persistent_ws_rejects_replayed_retired_response_ids_and_keeps_idl
         planner = RealtimeDuplexPlanner(
             DuplexSettings(
                 ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                profile="aura_silent",
                 action_format="json",
             )
         )
@@ -2501,6 +2533,7 @@ async def test_cancel_drain_rejects_malformed_or_audio_payloads_and_first_turn_c
             planner = RealtimeDuplexPlanner(
                 DuplexSettings(
                     ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                    profile="aura_silent",
                     action_format="json",
                 )
             )
@@ -2558,6 +2591,7 @@ async def test_cancel_drain_rejects_malformed_or_audio_payloads_and_first_turn_c
         planner = RealtimeDuplexPlanner(
             DuplexSettings(
                 ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                profile="aura_silent",
                 action_format="json",
             )
         )
@@ -2809,7 +2843,10 @@ async def test_push_video_frame_two_frame_ring_dedup_lru_and_cleanup() -> None:
     async with websockets.serve(_handler, "127.0.0.1", 0) as backend:
         bport = backend.sockets[0].getsockname()[1]
         planner = RealtimeDuplexPlanner(
-            DuplexSettings(ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1")
+            DuplexSettings(
+                ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                profile="aura_silent",
+            )
         )
         # Pre-session pending LRU cap (max 16 sessions)
         for i in range(18):
@@ -3001,7 +3038,10 @@ async def test_p0_2_reused_ws_drains_stale_terminal_before_session_updated_while
     async with websockets.serve(_stale_drain_handler, "127.0.0.1", 0) as backend:
         bport = backend.sockets[0].getsockname()[1]
         planner = RealtimeDuplexPlanner(
-            DuplexSettings(ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1")
+            DuplexSettings(
+                ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                profile="aura_silent",
+            )
         )
         r1 = await planner.plan(TurnContext("s-stale-ok", 1, 1, "Click CONFIRM", frame))
         r2 = await planner.plan(TurnContext("s-stale-ok", 1, 2, "Click CONFIRM", frame))
@@ -3056,7 +3096,10 @@ async def test_p0_2_reused_ws_drains_stale_terminal_before_session_updated_while
     async with websockets.serve(_new_resp_before_ack_handler, "127.0.0.1", 0) as backend:
         bport = backend.sockets[0].getsockname()[1]
         planner = RealtimeDuplexPlanner(
-            DuplexSettings(ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1")
+            DuplexSettings(
+                ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                profile="aura_silent",
+            )
         )
         await planner.plan(TurnContext("s-new-premature", 1, 1, "Click CONFIRM", frame))
         with pytest.raises(PlannerError, match=r"premature output.*response\.done"):
@@ -3074,7 +3117,10 @@ async def test_p0_2_reused_ws_drains_stale_terminal_before_session_updated_while
     async with websockets.serve(_cold_listen_handler, "127.0.0.1", 0) as backend:
         bport = backend.sockets[0].getsockname()[1]
         planner = RealtimeDuplexPlanner(
-            DuplexSettings(ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1")
+            DuplexSettings(
+                ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                profile="aura_silent",
+            )
         )
         with pytest.raises(PlannerError, match=r"premature output.*response\.listen"):
             await planner.plan(TurnContext("s-cold-listen", 1, 1, "Click CONFIRM", frame))
@@ -3093,7 +3139,10 @@ async def test_p0_2_reused_ws_drains_stale_terminal_before_session_updated_while
     async with websockets.serve(_cold_created_handler, "127.0.0.1", 0) as backend:
         bport = backend.sockets[0].getsockname()[1]
         planner = RealtimeDuplexPlanner(
-            DuplexSettings(ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1")
+            DuplexSettings(
+                ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                profile="aura_silent",
+            )
         )
         with pytest.raises(PlannerError, match=r"premature output.*response\.created"):
             await planner.plan(TurnContext("s-cold-created", 1, 1, "Click CONFIRM", frame))
@@ -3136,7 +3185,10 @@ async def test_empty_video_frame_rejected_and_ring_frame_preserved() -> None:
     async with websockets.serve(_handler, "127.0.0.1", 0) as backend:
         bport = backend.sockets[0].getsockname()[1]
         planner = RealtimeDuplexPlanner(
-            DuplexSettings(ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1")
+            DuplexSettings(
+                ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
+                profile="aura_silent",
+            )
         )
 
         # 1) Empty jpeg_bytes with no buffered video frame must fail fast without sending video_frames=[""]
@@ -3313,7 +3365,7 @@ def test_format_user_turn_emits_live_steering_directive_once() -> None:
     """JSON-mode `_format_user_turn` must not duplicate the live-steering action directive."""
     from mysky.protocol import FrameRecord
 
-    planner = RealtimeDuplexPlanner(DuplexSettings(action_format="json"))
+    planner = RealtimeDuplexPlanner(DuplexSettings(profile="aura_silent", action_format="json"))
     frame = FrameRecord(
         frame_seq=1,
         captured_ms=1000,

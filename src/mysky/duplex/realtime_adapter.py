@@ -5,37 +5,33 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
-import hashlib
 import json
 import time
 from collections import OrderedDict, deque
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Any
 
 import websockets
 
 from ..config import DuplexSettings
 from ..protocol import (
-    DEFAULT_AX_TREE_HEADER,
     ActionKind,
     DesktopAction,
     FrameRecord,
     NormCoord,
     ProtocolError,
-    format_platform_os_label,
-    parse_action_payload,
     sanitize_ax_tree_for_prompt,
 )
 from ..providers.base import PlannerError, PlannerResult, TurnContext, VisionPlanner
-from ..providers.openai_compat import SYSTEM_PROMPT
-from ..skydive_dsl import (
-    SKYDIVE_17_SYSTEM_PROMPT,
-    SKYDIVE_AX_TREE_HEADER,
-    UNCHANGED_ACTION_WARNING,
-    build_skydive_user_prompt,
-    format_history_entry_skydive,
-    last_mutating_action_unchanged,
-    parse_skydive_to_desktop_action,
+from ._prompts import (
+    _ax_tree_state_key,
+    build_retry_ctx,
+    duplex_parse_retry_note,
+    duplex_system_prompt,
+    format_duplex_delta_turn,
+    format_duplex_user_turn,
+    frame_digest_and_b64,
+    parse_duplex_action,
 )
 from .gating import is_silent_output, strip_duplex_control_tags
 
@@ -90,8 +86,6 @@ _RESPONSE_BOUND_EVENTS: frozenset[str] = (
     | _FAILED_EVENTS
 )
 
-_NON_MUTATING_RECEIPT_KINDS: frozenset[str] = frozenset({"wait", "annotate", "noop", "done", "ask"})
-
 
 class _TurnCancelledByClient(Exception):
     """Internal signal that a turn terminated cleanly after `cancel_inflight()`."""
@@ -126,49 +120,6 @@ class _PersistentDuplexSession:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
-def _ax_tree_state_key(window_title: str, cleaned_ax: str) -> str:
-    if not cleaned_ax:
-        return ""
-    payload = f"{window_title}\x00{cleaned_ax}".encode("utf-8", errors="replace")
-    return hashlib.sha256(payload).hexdigest()
-
-
-def _format_duplex_ax_tree(ax_tree: str, *, skydive_17: bool) -> str:
-    cleaned = sanitize_ax_tree_for_prompt(ax_tree)
-    if not cleaned:
-        return ""
-    header = SKYDIVE_AX_TREE_HEADER if skydive_17 else DEFAULT_AX_TREE_HEADER
-    return f"{header}\n{cleaned}"
-
-
-def _format_target_os_line(platform_os: str) -> str:
-    label = format_platform_os_label(platform_os)
-    if not label:
-        return ""
-    if label == "macOS":
-        return "Target OS: macOS (use `cmd`, never `ctrl`, for shortcuts)"
-    return f"Target OS: {label}"
-
-
-def _has_succeeded_mutating_history(history: tuple[dict[str, Any], ...]) -> bool:
-    """Return True when `history` already records at least one effective mutating action."""
-    for item in history:
-        if not isinstance(item, dict) or item.get("ok") is not True:
-            continue
-        if item.get("screen_changed") is False:
-            continue
-        action = item.get("action")
-        if isinstance(action, dict):
-            kind = str(action.get("kind") or "").strip().lower()
-        elif isinstance(action, str):
-            kind = action.strip().split(" ", 1)[0].lower()
-        else:
-            continue
-        if kind and kind not in _NON_MUTATING_RECEIPT_KINDS:
-            return True
-    return False
-
-
 async def _close_ws(ws: Any, *, timeout: float = 2.0) -> None:
     with contextlib.suppress(Exception):
         await asyncio.wait_for(ws.close(code=1000), timeout=timeout)
@@ -190,6 +141,11 @@ class RealtimeDuplexPlanner(VisionPlanner):
     """
 
     def __init__(self, settings: DuplexSettings) -> None:
+        if settings.profile == "vllm_native":
+            raise ValueError(
+                "RealtimeDuplexPlanner does not support profile='vllm_native'; "
+                "use VllmDuplexPlanner instead"
+            )
         self.settings = settings
         self.model_name = settings.model
         self._sessions: dict[str, _PersistentDuplexSession] = {}
@@ -208,7 +164,7 @@ class RealtimeDuplexPlanner(VisionPlanner):
         sid = (session_id or "").strip()
         if not sid or sid == "stateless" or not frame.jpeg_bytes:
             return False
-        digest, frame_b64 = _frame_digest_and_b64(frame)
+        digest, frame_b64 = frame_digest_and_b64(frame)
         sess = self._sessions.get(sid)
         if sess is not None and not sess.closed:
             if digest == sess.last_video_digest or (
@@ -243,12 +199,12 @@ class RealtimeDuplexPlanner(VisionPlanner):
         """Collect unsent `(digest, b64)` frames for this turn without mutating `sess.video_ring`."""
         if sess is None:
             if frame.jpeg_bytes:
-                return [_frame_digest_and_b64(frame)], 0
+                return [frame_digest_and_b64(frame)], 0
             return [], 0
         collected_seq = sess.video_ring_seq
         items: list[tuple[str, str]] = [(digest, b64) for _, digest, b64 in sess.video_ring if b64]
         if frame.jpeg_bytes:
-            digest, frame_b64 = _frame_digest_and_b64(frame)
+            digest, frame_b64 = frame_digest_and_b64(frame)
             if not items or digest != items[-1][0]:
                 items.append((digest, frame_b64))
         return items[-2:], collected_seq
@@ -332,9 +288,7 @@ class RealtimeDuplexPlanner(VisionPlanner):
         return bool(self.settings.persistent_session and sid and sid != "stateless")
 
     def _system_prompt(self) -> str:
-        if self._uses_skydive_17():
-            return SKYDIVE_17_SYSTEM_PROMPT
-        return SYSTEM_PROMPT
+        return duplex_system_prompt(skydive_17=self._uses_skydive_17())
 
     def _build_session_update(
         self,
@@ -385,99 +339,7 @@ class RealtimeDuplexPlanner(VisionPlanner):
         return {"type": "session.update", "session": session}
 
     def _format_user_turn(self, ctx: TurnContext, effective_goal: str) -> str:
-        if self._uses_skydive_17():
-            return build_skydive_user_prompt(
-                goal=effective_goal,
-                step=ctx.step,
-                window_title=ctx.frame.window_title or "unknown",
-                platform_os=ctx.platform_os,
-                steering_text=ctx.steering_text,
-                extra_instructions=ctx.extra_instructions,
-                ax_tree=ctx.frame.ax_tree,
-                history=ctx.history,
-                passive_frame=ctx.passive_frame,
-                has_progress=_has_succeeded_mutating_history(ctx.history),
-                suppress_unchanged_warning=ctx.suppress_unchanged_warning,
-                streaming_partial=ctx.streaming_partial,
-            )
-        if ctx.streaming_partial:
-            lines = [
-                f"Goal: {effective_goal}",
-                f"Step: {ctx.step}",
-                f"Foreground window: {ctx.frame.window_title or 'unknown'}",
-            ]
-            os_line = _format_target_os_line(ctx.platform_os)
-            if os_line:
-                lines.append(os_line)
-            if ctx.extra_instructions:
-                lines.append(f"Constraints: {ctx.extra_instructions}")
-            ax_block = _format_duplex_ax_tree(ctx.frame.ax_tree, skydive_17=False)
-            if ax_block:
-                lines.append(ax_block)
-            if ctx.history:
-                lines.append(
-                    f"Recent receipts: {json.dumps(list(ctx.history[-4:]), ensure_ascii=False)}"
-                )
-            lines.append(f"[Live streaming speech — user is STILL speaking]: {effective_goal}")
-            lines.append(
-                "The user has NOT finished speaking yet. If the spoken fragment is still "
-                "incomplete, ambiguous, or only a pause/negation without a concrete target, "
-                'emit {"action":"wait","duration_ms":500,"reason":"incomplete_speech"} to wait '
-                "and keep listening. ONLY if a clear, unambiguous, non-destructive target action "
-                "is already named in the partial speech, emit that single JSON action object now."
-            )
-            return "\n".join(lines)
-        steering = ctx.steering_text.strip()
-        is_passive_only = ctx.passive_frame and not steering
-        lines = [
-            f"Goal: {effective_goal}",
-            f"Step: {ctx.step}",
-            f"Foreground window: {ctx.frame.window_title or 'unknown'}",
-        ]
-        os_line = _format_target_os_line(ctx.platform_os)
-        if os_line:
-            lines.append(os_line)
-        if steering:
-            lines.append(f"[Live user steering]: {steering}")
-        if ctx.extra_instructions:
-            lines.append(f"Constraints: {ctx.extra_instructions}")
-        if not is_passive_only:
-            ax_block = _format_duplex_ax_tree(ctx.frame.ax_tree, skydive_17=False)
-            if ax_block:
-                lines.append(ax_block)
-        if ctx.history:
-            lines.append(
-                f"Recent receipts: {json.dumps(list(ctx.history[-4:]), ensure_ascii=False)}"
-            )
-        unchanged_last = not ctx.suppress_unchanged_warning and last_mutating_action_unchanged(
-            ctx.history
-        )
-        if not is_passive_only and (steering or (ctx.step >= 1 and effective_goal.strip())):
-            if steering:
-                lines.append(
-                    "Action required: follow the [Live user steering] instruction immediately. "
-                    "Do NOT output <|silent|>."
-                )
-            elif unchanged_last:
-                lines.append(
-                    "Warning: the last action produced NO screen or foreground window change. "
-                    "Check Foreground window and focus/activate the target app (click its visible "
-                    "window or use open_app) instead of repeating wait."
-                )
-            elif not _has_succeeded_mutating_history(ctx.history):
-                lines.append(
-                    "Action required: no mutating action has succeeded yet for this explicit user "
-                    "goal. Do NOT output <|silent|>. Verify Foreground window before sending "
-                    "shortcuts (visible != focused); use open_app (canonical macOS app name or "
-                    "https://... URL) or click the visible target window to launch/focus it first."
-                )
-            else:
-                lines.append(
-                    "Verify Recent receipts against the full Goal: if the goal is already visibly "
-                    'complete on screen, emit {"action":"done"} immediately instead of repeating '
-                    "wait; otherwise execute the next step now."
-                )
-        return "\n".join(lines)
+        return format_duplex_user_turn(ctx, effective_goal, skydive_17=self._uses_skydive_17())
 
     def _format_delta_turn(
         self,
@@ -487,63 +349,13 @@ class RealtimeDuplexPlanner(VisionPlanner):
         last_goal: str = "",
         omit_ax_tree: bool = False,
     ) -> str:
-        # `last_goal` is retained in signature for caller compatibility; always anchor `Goal:`.
-        steering = ctx.steering_text.strip()
-        if ctx.passive_frame and not steering:
-            return ""
-        lines: list[str] = []
-        cleaned_goal = effective_goal.strip()
-        if cleaned_goal:
-            lines.append(f"Goal: {effective_goal}")
-        lines.append(f"Step: {ctx.step}")
-        lines.append(f"Foreground window: {ctx.frame.window_title or 'unknown'}")
-        os_line = _format_target_os_line(ctx.platform_os)
-        if os_line:
-            lines.append(os_line)
-        if steering:
-            lines.append(f"[Live user steering]: {steering}")
-            lines.append(
-                "Action required: follow the [Live user steering] instruction immediately. "
-                "Do NOT output <|silent|>."
-            )
-        if ctx.extra_instructions:
-            lines.append(f"Constraints: {ctx.extra_instructions}")
-        if not omit_ax_tree:
-            ax_block = _format_duplex_ax_tree(ctx.frame.ax_tree, skydive_17=self._uses_skydive_17())
-            if ax_block:
-                lines.append(ax_block)
-        if ctx.history:
-            if self._uses_skydive_17():
-                lines.append(
-                    "Recent command: "
-                    f"{format_history_entry_skydive(ctx.history[-1], platform_os=ctx.platform_os)}"
-                )
-            else:
-                lines.append(f"Recent receipt: {json.dumps(ctx.history[-1], ensure_ascii=False)}")
-        unchanged_last = not ctx.suppress_unchanged_warning and last_mutating_action_unchanged(
-            ctx.history
+        return format_duplex_delta_turn(
+            ctx,
+            effective_goal,
+            skydive_17=self._uses_skydive_17(),
+            last_goal=last_goal,
+            omit_ax_tree=omit_ax_tree,
         )
-        if not steering and unchanged_last:
-            if self._uses_skydive_17():
-                lines.append(UNCHANGED_ACTION_WARNING)
-            else:
-                lines.append(
-                    "Warning: the last action produced NO screen or foreground window change. "
-                    "Check Foreground window and focus/activate the target app (click its visible "
-                    "window or use open_app) instead of repeating wait."
-                )
-        elif not steering and (ctx.history or ctx.step >= 2):
-            if self._uses_skydive_17():
-                lines.append(
-                    "If the goal is already visibly complete on screen, emit `stop` immediately "
-                    "(do NOT repeat `sleep`/`wait`)."
-                )
-            else:
-                lines.append(
-                    "If the goal is already visibly complete on screen, emit "
-                    '{"action":"done"} immediately instead of repeating wait.'
-                )
-        return "\n".join(lines)
 
     async def _send_aura_inputs(self, ws: Any, *, video_frames: list[str]) -> None:
         await _send_json(
@@ -1149,24 +961,15 @@ class RealtimeDuplexPlanner(VisionPlanner):
         platform_os: str,
         initial_pos: NormCoord | None = None,
     ) -> DesktopAction:
-        if self._uses_skydive_17():
-            return parse_skydive_to_desktop_action(
-                cleaned_text,
-                platform_os=platform_os,
-                initial_pos=initial_pos,
-            )
-        return parse_action_payload(cleaned_text)
+        return parse_duplex_action(
+            cleaned_text,
+            skydive_17=self._uses_skydive_17(),
+            platform_os=platform_os,
+            initial_pos=initial_pos,
+        )
 
     def _parse_retry_note(self, exc: ProtocolError) -> str:
-        if self._uses_skydive_17():
-            return (
-                f"Previous output failed Skydive-17 validation ({exc}). "
-                "Output ONLY valid Skydive-17 command line(s) (or `stop` if done)."
-            )
-        return (
-            f"Previous output failed schema validation ({exc}). "
-            "Output ONLY one valid mysky.v1 JSON action object."
-        )
+        return duplex_parse_retry_note(exc, skydive_17=self._uses_skydive_17())
 
     async def plan(self, ctx: TurnContext) -> PlannerResult:
         t0 = time.perf_counter()
@@ -1204,18 +1007,13 @@ class RealtimeDuplexPlanner(VisionPlanner):
                     break
                 parse_attempts += 1
                 retry_note = self._parse_retry_note(exc)
-                turn_ctx = _build_retry_ctx(ctx, retry_note=retry_note)
+                turn_ctx = build_retry_ctx(ctx, retry_note=retry_note)
 
         if self._uses_skydive_17():
             raise PlannerError(
                 f"Duplex model emitted invalid Skydive-17 action: {last_exc}"
             ) from last_exc
         raise PlannerError(f"Duplex model emitted invalid action JSON: {last_exc}") from last_exc
-
-
-def _frame_digest_and_b64(frame: FrameRecord) -> tuple[str, str]:
-    digest = frame.digest.strip() or hashlib.sha256(frame.jpeg_bytes).hexdigest()[:16]
-    return digest, base64.b64encode(frame.jpeg_bytes).decode("ascii")
 
 
 async def _send_json(ws: Any, payload: dict[str, Any]) -> None:
@@ -1279,11 +1077,6 @@ def _validate_aura_session_updated(sess_obj: Any) -> None:
     extra_body = sess_obj.get("extra_body")
     if isinstance(extra_body, dict) and extra_body.get("disable_tts") is False:
         raise PlannerError("Duplex session.updated reported disable_tts=False for aura_silent")
-
-
-def _build_retry_ctx(ctx: TurnContext, *, retry_note: str) -> TurnContext:
-    extra = f"{ctx.extra_instructions}\n{retry_note}".strip()
-    return replace(ctx, extra_instructions=extra)
 
 
 def _apply_text_done_event(

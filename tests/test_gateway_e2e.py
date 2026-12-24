@@ -499,7 +499,9 @@ def test_gateway_capabilities_advertise_live_steering_and_duplex_streaming() -> 
 
     # 2) Persistent RealtimeDuplexPlanner advertises duplex_streaming=True.
     duplex_cfg = replace(AppSettings(), model=ModelSettings(provider="duplex"))
-    persistent_planner = RealtimeDuplexPlanner(DuplexSettings(persistent_session=True))
+    persistent_planner = RealtimeDuplexPlanner(
+        DuplexSettings(profile="aura_silent", persistent_session=True)
+    )
     with TestClient(create_gateway_app(duplex_cfg, planner=persistent_planner)) as client:
         health = client.get("/healthz").json()
         assert health["live_steering"] is True
@@ -510,7 +512,9 @@ def test_gateway_capabilities_advertise_live_steering_and_duplex_streaming() -> 
             assert welcome["duplex_streaming"] is True
 
     # 3) Ephemeral RealtimeDuplexPlanner advertises duplex_streaming=False.
-    ephemeral_planner = RealtimeDuplexPlanner(DuplexSettings(persistent_session=False))
+    ephemeral_planner = RealtimeDuplexPlanner(
+        DuplexSettings(profile="aura_silent", persistent_session=False)
+    )
     with TestClient(create_gateway_app(duplex_cfg, planner=ephemeral_planner)) as client:
         health = client.get("/healthz").json()
         assert health["live_steering"] is True
@@ -1445,15 +1449,15 @@ def test_gateway_capabilities_advertise_duplex_and_action_format() -> None:
             assert "asr_configured" not in welcome
             assert "external_asr_configured" not in welcome
 
-    # 3) Default AppSettings() uses full-duplex (aura_silent, skydive_17, 1.5 FPS).
+    # 3) Default AppSettings() uses full-duplex (vllm_native, skydive_17, 1.5 FPS).
     default_cfg = AppSettings()
     assert default_cfg.model.provider == "duplex"
-    assert default_cfg.duplex.profile == "aura_silent"
+    assert default_cfg.duplex.profile == "vllm_native"
     assert default_cfg.duplex.action_format == "skydive_17"
     with TestClient(create_gateway_app(default_cfg)) as client:
         health = client.get("/healthz").json()
         assert health["provider"] == "duplex"
-        assert health["duplex_profile"] == "aura_silent"
+        assert health["duplex_profile"] == "vllm_native"
         assert health["action_format"] == "skydive_17"
         assert health["video_stream_fps"] == 1.5
         assert "native_audio_stream" not in health
