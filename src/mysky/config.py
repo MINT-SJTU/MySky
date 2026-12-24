@@ -115,6 +115,11 @@ DEFAULT_DUPLEX_MAX_IMAGE_ROUNDS = 6
 DEFAULT_DUPLEX_EVICT_IMAGE_ROUNDS = 3
 
 
+def _validate_api_key(api_key: str, *, label: str = "duplex api_key") -> None:
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in api_key):
+        raise ValueError(f"Invalid {label}: must not contain control characters")
+
+
 def validate_http_base_url(raw_url: str, *, label: str = "Duplex base URL") -> str:
     """Validate and normalize an HTTP(S) base URL using `parse_gateway_url` security rules."""
     cleaned = (raw_url or "").strip()
@@ -478,6 +483,7 @@ class DuplexSettings:
     enable_thinking: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
+        _validate_api_key(self.api_key)
         if isinstance(self.silent_token_id, bool) or self.silent_token_id < 0:
             raise ValueError(f"Invalid silent_token_id={self.silent_token_id!r}; must be >= 0")
         if isinstance(self.im_end_token_id, bool) or self.im_end_token_id < 0:

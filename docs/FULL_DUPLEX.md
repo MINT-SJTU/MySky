@@ -47,12 +47,12 @@ vllm serve syding9/MySky-9B-v2 \
   --limit-mm-per-prompt '{"image": 6, "video": 0}' \
   --trust-remote-code \
   --served-model-name syding9/MySky-9B-v2 \
-  --port 8000
+  --port 8001
 
-# Launch gateway targeting stock vLLM (use a distinct --port if on the same host)
+# Launch gateway (port 8000) targeting stock vLLM (port 8001)
 export MYSKY_MODEL_PROVIDER=duplex
 export MYSKY_DUPLEX_PROFILE=vllm_native
-export MYSKY_DUPLEX_BASE_URL="http://your-vllm-host:8000/v1"
+export MYSKY_DUPLEX_BASE_URL="http://127.0.0.1:8001/v1"
 export MYSKY_DUPLEX_MODEL="syding9/MySky-9B-v2"
 export MYSKY_DUPLEX_ACTION_FORMAT=skydive_17
 mysky gateway --host 127.0.0.1 --port 8000
