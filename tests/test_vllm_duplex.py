@@ -191,15 +191,26 @@ def test_vllm_native_config_env_cli_and_url_fail_closed(monkeypatch: pytest.Monk
     with pytest.raises(ValueError, match="vllm_native"):
         VllmDuplexPlanner(DuplexSettings(profile="aura_silent"))
 
-    # Endpoint resolution & URL fail-closed validation
+    # Endpoint resolution & URL fail-closed validation (strictly base_url; never hijacked by ws_url)
     p_default = VllmDuplexPlanner(DuplexSettings())
     assert p_default.endpoint == "http://127.0.0.1:8000/v1/chat/completions"
     p_exact = VllmDuplexPlanner(
         DuplexSettings(base_url="http://127.0.0.1:8000/v1/chat/completions/")
     )
     assert p_exact.endpoint == "http://127.0.0.1:8000/v1/chat/completions"
-    p_ws_fallback = VllmDuplexPlanner(DuplexSettings(ws_url="https://api.example.com/v1/"))
-    assert p_ws_fallback.endpoint == "https://api.example.com/v1/chat/completions"
+    p_ignore_ws = VllmDuplexPlanner(DuplexSettings(ws_url="https://stale.example.com/v1/"))
+    assert p_ignore_ws.endpoint == "http://127.0.0.1:8000/v1/chat/completions"
+
+    # Explicit MYSKY_DUPLEX_BASE_URL=http://127.0.0.1:8000/v1 MUST NOT be hijacked by stale WS_URL
+    monkeypatch.setenv("MYSKY_DUPLEX_BASE_URL", "http://127.0.0.1:8000/v1")
+    monkeypatch.setenv("MYSKY_DUPLEX_WS_URL", "https://stale.example.com/v1")
+    explicit_env_cfg = DuplexSettings.from_env()
+    assert explicit_env_cfg.base_url == "http://127.0.0.1:8000/v1"
+    assert (
+        VllmDuplexPlanner(explicit_env_cfg).endpoint == "http://127.0.0.1:8000/v1/chat/completions"
+    )
+    monkeypatch.delenv("MYSKY_DUPLEX_BASE_URL")
+    monkeypatch.delenv("MYSKY_DUPLEX_WS_URL")
 
     bad_port = 99999
     for bad_url in (
@@ -237,6 +248,18 @@ def test_vllm_native_config_env_cli_and_url_fail_closed(monkeypatch: pytest.Monk
     assert bench_defaults.profile == "vllm_native"
 
     assert main(["gateway", "--duplex-base-url", "ws://127.0.0.1:8000/v1"]) == 2
+    assert (
+        main(
+            [
+                "gateway",
+                "--duplex-profile",
+                "vllm_native",
+                "--duplex-url",
+                "ws://127.0.0.1:8000/v1/realtime?duplex=1",
+            ]
+        )
+        == 2
+    )
 
     # Ergonomic CLI fallback: --duplex-url http(s)://... populates base_url for vllm_native
     captured_app: list[Any] = []
@@ -256,6 +279,25 @@ def test_vllm_native_config_env_cli_and_url_fail_closed(monkeypatch: pytest.Monk
     assert (
         captured_app[0].state.mysky.planner.endpoint
         == "https://vllm.example.com/v1/chat/completions"
+    )
+
+    # Explicit CLI --duplex-base-url http://127.0.0.1:8000/v1 with stale HTTP MYSKY_DUPLEX_WS_URL
+    captured_app.clear()
+    monkeypatch.setenv("MYSKY_DUPLEX_WS_URL", "https://stale.example.com/v1")
+    rc2 = main(
+        [
+            "gateway",
+            "--duplex-profile",
+            "vllm_native",
+            "--duplex-base-url",
+            "http://127.0.0.1:8000/v1",
+        ]
+    )
+    monkeypatch.delenv("MYSKY_DUPLEX_WS_URL")
+    assert rc2 == 0
+    assert len(captured_app) == 1
+    assert (
+        captured_app[0].state.mysky.planner.endpoint == "http://127.0.0.1:8000/v1/chat/completions"
     )
 
 
@@ -661,7 +703,7 @@ async def test_vllm_native_fail_closed_errors_never_mutate_history() -> None:
                     include_done=False,
                 ),
             ),
-            "prematurely",
+            "terminate cleanly with stop",
         ),
         (
             "malformed_json",
@@ -711,7 +753,7 @@ async def test_vllm_native_fail_closed_errors_never_mutate_history() -> None:
                 200,
                 content=_single_chunk_sse("<|respond|>stop", finish_reason="abort"),
             ),
-            "aborted",
+            "terminate cleanly with stop",
         ),
         (
             "mid_stream_error_obj",
@@ -719,7 +761,7 @@ async def test_vllm_native_fail_closed_errors_never_mutate_history() -> None:
                 200,
                 content=_sse_bytes([{"error": {"message": "OOM"}}]),
             ),
-            "returned error",
+            "upstream error",
         ),
     ]
 
@@ -921,3 +963,305 @@ async def test_vllm_native_gateway_e2e_and_offline_bench() -> None:
         await gw_task
         vllm_srv.should_exit = True
         await vllm_task
+
+
+@pytest.mark.asyncio
+async def test_vllm_native_strict_finish_reason_allowlist_and_byte_utf8_limits() -> None:
+    """Reject non-'stop' finish_reason, missing finish_reason, oversized lines/bytes, and bad UTF-8."""
+    f1 = _mk_frame(1)
+    f2 = _mk_frame(2)
+
+    bad_streams: list[tuple[str, bytes, str]] = [
+        (
+            "length_click",
+            _single_chunk_sse("<|respond|>move 500,500\nclick", finish_reason="length"),
+            "terminate cleanly with stop",
+        ),
+        (
+            "length_text",
+            _single_chunk_sse("<|respond|>text order 12", finish_reason="length"),
+            "terminate cleanly with stop",
+        ),
+        (
+            "content_filter",
+            _single_chunk_sse("<|respond|>move 500,500\nclick", finish_reason="content_filter"),
+            "terminate cleanly with stop",
+        ),
+        (
+            "done_without_finish_reason",
+            _single_chunk_sse("<|respond|>move 500,500\nclick", finish_reason=None),
+            "terminate cleanly with stop",
+        ),
+        (
+            "oversize_single_comment_line",
+            b": " + (b"X" * 150_000) + b"\n\n" + _single_chunk_sse("<|respond|>stop"),
+            "maximum byte length",
+        ),
+        (
+            "oversize_total_stream_bytes",
+            (b": " + (b"Y" * 1024) + b"\n") * 600 + _single_chunk_sse("<|respond|>stop"),
+            "maximum byte size",
+        ),
+        (
+            "invalid_utf8_bytes",
+            _single_chunk_sse("<|respond|>text order X").replace(b"order X", b"order \xff"),
+            "invalid UTF-8",
+        ),
+    ]
+
+    for label, payload, match_pat in bad_streams:
+        calls = 0
+
+        def _handler(request: httpx.Request, raw: bytes = payload) -> httpx.Response:
+            nonlocal calls
+            _ = request
+            calls += 1
+            if calls == 1:
+                return httpx.Response(
+                    200, content=_single_chunk_sse("<|respond|>move 10,20\nclick")
+                )
+            return httpx.Response(200, content=raw, headers={"content-type": "text/event-stream"})
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+        planner = VllmDuplexPlanner(DuplexSettings(profile="vllm_native"), client=client)
+        r1 = await planner.plan(TurnContext(f"s-strict-{label}", 1, 1, "Click", f1))
+        assert r1.action.kind is ActionKind.CLICK
+        assert len(planner._sessions[f"s-strict-{label}"].turns) == 1
+
+        with pytest.raises(PlannerError, match=match_pat):
+            await planner.plan(TurnContext(f"s-strict-{label}", 1, 2, "Click", f2))
+        assert len(planner._sessions[f"s-strict-{label}"].turns) == 1, label
+        await planner.close()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_vllm_native_zero_secret_body_and_thought_leak(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Never reflect credentials, raw HTTP error bodies, SSE errors, or model <think> text."""
+    canary = "CANARY-SECRET-MARKER-9981"
+    thought = "INTERNAL_THOUGHT_LEAK_MARKER"
+
+    # 1) Control characters in api_key fail closed without echoing the secret
+    for bad_key in (f"{canary}\nX-Injected: 1", f"{canary}\r\n", f"{canary}\x00", f"{canary}\x7f"):
+        with pytest.raises(ValueError) as exc_info:
+            DuplexSettings(profile="vllm_native", api_key=bad_key)
+        assert canary not in str(exc_info.value)
+
+    monkeypatch.setenv("MYSKY_DUPLEX_API_KEY", f"{canary}\ninvalid")
+    with pytest.raises(ValueError) as env_exc:
+        DuplexSettings.from_env()
+    assert canary not in str(env_exc.value)
+    assert main(["gateway", "--duplex-profile", "vllm_native"]) == 2
+    monkeypatch.delenv("MYSKY_DUPLEX_API_KEY")
+
+    # 2) HTTP 503 body, SSE error payload, transport error, and <think> parse errors never echo
+    cases: list[tuple[str, str, Any]] = [
+        (
+            "http_503",
+            "skydive_17",
+            httpx.Response(503, content=f"Bearer {canary}\nsecret".encode()),
+        ),
+        (
+            "sse_error",
+            "skydive_17",
+            httpx.Response(200, content=_sse_bytes([{"error": {"message": f"Bearer {canary}"}}])),
+        ),
+        (
+            "thought_skydive",
+            "skydive_17",
+            httpx.Response(200, content=_single_chunk_sse(f"<think>{thought}</think>\nstop")),
+        ),
+        (
+            "thought_json",
+            "json",
+            httpx.Response(
+                200, content=_single_chunk_sse(f'<think>{thought}</think>\n{{"action":"done"}}')
+            ),
+        ),
+        ("transport_err", "skydive_17", httpx.ConnectError(f"failed with Bearer {canary}")),
+    ]
+    frame = _mk_frame(1)
+    for label, fmt, outcome in cases:
+
+        def _handler(request: httpx.Request, resp_or_exc: Any = outcome) -> httpx.Response:
+            _ = request
+            if isinstance(resp_or_exc, Exception):
+                raise resp_or_exc
+            return resp_or_exc
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+        planner = VllmDuplexPlanner(
+            DuplexSettings(profile="vllm_native", api_key=canary, action_format=fmt),  # type: ignore[arg-type]
+            client=client,
+        )
+        with pytest.raises(PlannerError) as err:
+            await planner.plan(TurnContext(f"s-leak-{label}", 1, 1, "Work", frame))
+        msg = str(err.value)
+        assert canary not in msg, label
+        assert thought not in msg, label
+        await planner.close()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_vllm_native_preserves_stable_ax_tree_across_batch_eviction() -> None:
+    """When foreground window & AX tree remain identical, Turn 7 re-injects AX after evicting Turn 1."""
+    for fmt in ("skydive_17", "json"):
+        captured_bodies: list[dict[str, Any]] = []
+        reply = (
+            "<|respond|>move 120,50\nclick<|im_end|>"
+            if fmt == "skydive_17"
+            else '<|respond|>{"action":"click","x":120,"y":50}<|im_end|>'
+        )
+
+        def _handler(
+            request: httpx.Request,
+            out: str = reply,
+            sink: list[dict[str, Any]] = captured_bodies,
+        ) -> httpx.Response:
+            sink.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, content=_single_chunk_sse(out))
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+        planner = VllmDuplexPlanner(
+            DuplexSettings(
+                profile="vllm_native",
+                action_format=fmt,  # type: ignore[arg-type]
+                max_image_rounds=6,
+                evict_image_rounds=3,
+            ),
+            client=client,
+        )
+        ax_counts: list[int] = []
+        for step in range(1, 11):
+            frame = _mk_frame(
+                step,
+                window_title="Editor",
+                ax_tree="[1] AXButton 'STABLE_AX_MARK' center=(120,50)",
+            )
+            res = await planner.plan(TurnContext(f"s-ax-{fmt}", 1, step, "Click button", frame))
+            assert res.action.kind is ActionKind.CLICK
+            ax_counts.append(json.dumps(captured_bodies[-1]["messages"]).count("STABLE_AX_MARK"))
+        assert ax_counts == [1] * 10, (fmt, ax_counts)
+        await planner.close()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_vllm_native_portable_dual_cancel_queued_waiters_and_close_guards() -> None:
+    """Verify close guard, queued waiter cancellation, dual cancel propagation, and boundary hook."""
+    # 1) Planner rejects calls after close() without recreating sessions
+    closed_planner = VllmDuplexPlanner(DuplexSettings(profile="vllm_native"))
+    await closed_planner.close()
+    with pytest.raises(PlannerError, match="closed"):
+        await closed_planner.plan(TurnContext("s-closed", 1, 1, "Click", _mk_frame(1)))
+    assert "s-closed" not in closed_planner._sessions
+
+    # 2) Real loopback socket: queued waiters + dual cancellation + boundary race
+    for mode in ("both", "both_cancel", "queue_revision", "queue_close"):
+        received = asyncio.Event()
+        released = asyncio.Event()
+        req_count = 0
+
+        async def _tcp_handle(
+            reader: asyncio.StreamReader,
+            writer: asyncio.StreamWriter,
+            ev_received: asyncio.Event = received,
+            ev_released: asyncio.Event = released,
+        ) -> None:
+            nonlocal req_count
+            try:
+                head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1")
+                clen = int(head.lower().split("content-length: ")[1].split("\r")[0])
+                await reader.readexactly(clen)
+                req_count += 1
+                hdr = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+                writer.write(hdr + b": ready\n\n")
+                await writer.drain()
+                ev_received.set()
+                try:
+                    await reader.read()
+                finally:
+                    ev_released.set()
+            except (ConnectionError, asyncio.IncompleteReadError):
+                pass
+            finally:
+                writer.close()
+
+        srv = await asyncio.start_server(_tcp_handle, "127.0.0.1", 0)
+        port = srv.sockets[0].getsockname()[1]
+        planner = VllmDuplexPlanner(
+            DuplexSettings(profile="vllm_native", base_url=f"http://127.0.0.1:{port}/v1")
+        )
+        t1 = asyncio.create_task(planner.plan(TurnContext("sid", 1, 1, "Goal", _mk_frame(1))))
+        await asyncio.wait_for(received.wait(), timeout=2.0)
+        queued: asyncio.Task[Any] | None = None
+        if mode.startswith("queue_"):
+            queued = asyncio.create_task(
+                planner.plan(TurnContext("sid", 1, 2, "Goal", _mk_frame(2)))
+            )
+            await asyncio.sleep(0)
+
+        if mode == "both":
+            planner.on_revision_reset("sid", 2)
+            t1.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(t1, timeout=2.0)
+        elif mode == "both_cancel":
+            t1.cancel()
+            await planner.cancel_inflight("sid")
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(t1, timeout=2.0)
+        elif mode == "queue_revision":
+            planner.on_revision_reset("sid", 2)
+            with pytest.raises(PlannerError, match="cancelled"):
+                await asyncio.wait_for(t1, timeout=2.0)
+            assert queued is not None
+            with pytest.raises(PlannerError, match="cancelled"):
+                await asyncio.wait_for(queued, timeout=2.0)
+            assert "sid" not in planner._sessions
+            assert req_count == 1
+        elif mode == "queue_close":
+            await planner.close()
+            with pytest.raises(PlannerError):
+                await asyncio.wait_for(t1, timeout=2.0)
+            assert queued is not None
+            with pytest.raises(PlannerError, match="closed"):
+                await asyncio.wait_for(queued, timeout=2.0)
+            assert "sid" not in planner._sessions
+            assert req_count == 1
+
+        await asyncio.wait_for(released.wait(), timeout=2.0)
+        await planner.close()
+        srv.close()
+        await srv.wait_closed()
+
+    # 3) Boundary race: cancel_inflight / reset right after stream_task finishes before plan resumes
+    for hook in ("cancel", "reset", "session"):
+
+        def _ok_handler(request: httpx.Request) -> httpx.Response:
+            _ = request
+            return httpx.Response(200, content=_single_chunk_sse("<|respond|>move 120,130\nclick"))
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(_ok_handler))
+        planner = VllmDuplexPlanner(DuplexSettings(profile="vllm_native"), client=client)
+        t = asyncio.create_task(planner.plan(TurnContext("sid", 1, 1, "Goal", _mk_frame(1))))
+        await asyncio.sleep(0)
+        sess = planner._sessions["sid"]
+        child = sess.active_task
+        assert child is not None
+        while not child.done():
+            await asyncio.sleep(0)
+        if hook == "cancel":
+            await planner.cancel_inflight("sid")
+        elif hook == "reset":
+            planner.on_revision_reset("sid", 2)
+        else:
+            planner.on_session_close("sid")
+        with pytest.raises(PlannerError, match="cancelled"):
+            await asyncio.wait_for(t, timeout=2.0)
+        assert len(sess.turns) == 0, hook
+        await planner.close()
+        await client.aclose()

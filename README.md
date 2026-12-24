@@ -219,7 +219,7 @@ vllm serve syding9/MySky-9B-v2 \
   --limit-mm-per-prompt '{"image": 6, "video": 0}' \
   --trust-remote-code \
   --served-model-name syding9/MySky-9B-v2 \
-  --port 8000
+  --port 8001
 
 # Option B (~21.3 GiB VRAM on 24 GB GPU): Pure BF16 (eager mode)
 vllm serve syding9/MySky-9B-v2 \
@@ -232,16 +232,16 @@ vllm serve syding9/MySky-9B-v2 \
   --limit-mm-per-prompt '{"image": 6, "video": 0}' \
   --trust-remote-code \
   --served-model-name syding9/MySky-9B-v2 \
-  --port 8000
+  --port 8001
 ```
 
-Then point `mysky gateway` at your stock `vLLM` server (if running `vllm serve` and `mysky gateway` on the same machine, pass a distinct `--port` to one of them):
+Then point `mysky gateway` (port `8000`) at your stock `vLLM` server (port `8001`):
 
 ```bash
 # Terminal 1: start local gateway (default provider=duplex, profile=vllm_native)
 export MYSKY_MODEL_PROVIDER=duplex
 export MYSKY_DUPLEX_PROFILE=vllm_native
-export MYSKY_DUPLEX_BASE_URL="http://your-vllm-host:8000/v1"
+export MYSKY_DUPLEX_BASE_URL="http://127.0.0.1:8001/v1"
 export MYSKY_DUPLEX_MODEL="syding9/MySky-9B-v2"
 mysky gateway --host 127.0.0.1 --port 8000
 

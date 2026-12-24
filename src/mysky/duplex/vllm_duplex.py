@@ -10,19 +10,20 @@ HTTP stream abort (`aclose()`) for barge-in cancellation.
 from __future__ import annotations
 
 import asyncio
+import codecs
 import contextlib
 import hashlib
 import json
-import re
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
-from ..config import DEFAULT_DUPLEX_BASE_URL, DuplexSettings, validate_http_base_url
+from ..config import DuplexSettings, validate_http_base_url
 from ..protocol import (
     ActionKind,
     DesktopAction,
@@ -45,16 +46,19 @@ from .gating import SILENT_TOKENS, is_silent_output, strip_duplex_control_tags
 
 _MAX_SESSIONS = 64
 _MAX_STREAM_CHARS = 65_536
-_MAX_ERROR_BODY_BYTES = 2048
-_MAX_ERROR_SNIPPET_CHARS = 300
-_WHITESPACE_CTRL_RE = re.compile(r"[\x00-\x1f\x7f\s]+")
-_ABORTED_FINISH_REASONS: frozenset[str] = frozenset({"error", "abort", "cancelled"})
+_MAX_STREAM_BYTES = 512 * 1024
+_MAX_SSE_LINE_BYTES = 128 * 1024
+_ALLOWED_FINISH_REASONS: frozenset[str] = frozenset({"stop"})
 _SSE_CONTROL_PREFIXES: tuple[str, ...] = ("event:", "id:", "retry:")
 _SSE_BARE_FIELDS: frozenset[str] = frozenset({"data", "event", "id", "retry"})
 
 
 class _TurnCancelledByClient(Exception):
     """Internal signal raised when an in-flight SSE stream is aborted by barge-in/reset."""
+
+
+class _TurnTimedOut(Exception):
+    """Internal signal raised when an in-flight SSE stream exceeds `turn_timeout_s`."""
 
 
 @dataclass
@@ -72,12 +76,14 @@ class _VllmSession:
     turns_used: int = 0
     last_goal: str = ""
     last_ax_key: str = ""
+    last_ax_turn_idx: int | None = None
     last_window_title: str = ""
     closed: bool = False
     in_flight: bool = False
     cancel_requested: bool = False
     active_response: httpx.Response | None = None
     active_task: asyncio.Task[Any] | None = None
+    active_task_cancelled: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -88,26 +94,19 @@ class _StreamOutcome:
     is_silent: bool
 
 
+def _validate_header_token(api_key: str) -> None:
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in api_key):
+        raise ValueError("Invalid duplex api_key: must not contain control characters")
+
+
 def _resolve_completions_endpoint(settings: DuplexSettings) -> str:
-    """Resolve and validate the `/chat/completions` HTTP(S) endpoint fail-closed."""
-    raw_base = (settings.base_url or "").strip()
-    raw_ws = (settings.ws_url or "").strip()
-    if raw_base == DEFAULT_DUPLEX_BASE_URL and raw_ws.lower().startswith(("http://", "https://")):
-        candidate = raw_ws
-    else:
-        candidate = raw_base
-    normalized = validate_http_base_url(candidate, label="Duplex base URL")
+    """Resolve and validate the `/chat/completions` HTTP(S) endpoint strictly from `base_url`."""
+    normalized = validate_http_base_url(settings.base_url, label="Duplex base URL")
     parsed = urlsplit(normalized)
     path = (parsed.path or "").rstrip("/")
     if not path.endswith("/chat/completions"):
         path = f"{path}/chat/completions"
     return urlunsplit((parsed.scheme, parsed.netloc, path, parsed.query, ""))
-
-
-def _sanitize_error_snippet(raw_bytes: bytes) -> str:
-    text = raw_bytes.decode("utf-8", errors="replace")
-    collapsed = _WHITESPACE_CTRL_RE.sub(" ", text).strip()
-    return collapsed[:_MAX_ERROR_SNIPPET_CHARS]
 
 
 async def _close_response(resp: httpx.Response, *, timeout: float = 1.0) -> None:
@@ -157,6 +156,7 @@ class VllmDuplexPlanner(VisionPlanner):
             raise ValueError(
                 f"VllmDuplexPlanner requires profile='vllm_native', got {settings.profile!r}"
             )
+        _validate_header_token(settings.api_key)
         self._endpoint = _resolve_completions_endpoint(settings)
         self.settings = settings
         self.model_name = settings.model
@@ -178,6 +178,7 @@ class VllmDuplexPlanner(VisionPlanner):
             pool=max(1.0, float(settings.connect_timeout_s)),
         )
         self._client = client or httpx.AsyncClient(timeout=timeout, follow_redirects=False)
+        self._closed = False
         self._sessions: OrderedDict[str, _VllmSession] = OrderedDict()
         self._last_stream_digests: OrderedDict[str, str] = OrderedDict()
         self._bg_close_tasks: set[asyncio.Task[None]] = set()
@@ -202,7 +203,7 @@ class VllmDuplexPlanner(VisionPlanner):
     async def push_video_frame(self, session_id: str, frame: FrameRecord) -> bool:
         """Lightweight digest deduplication without storing frames or bloating image budget."""
         sid = (session_id or "").strip()
-        if not sid or sid == "stateless" or not frame.jpeg_bytes:
+        if self._closed or not sid or sid == "stateless" or not frame.jpeg_bytes:
             return False
         digest = frame.digest.strip() or hashlib.sha256(frame.jpeg_bytes).hexdigest()[:16]
         if self._last_stream_digests.get(sid) == digest:
@@ -233,7 +234,8 @@ class VllmDuplexPlanner(VisionPlanner):
         sess.active_response = None
         task = sess.active_task
         sess.active_task = None
-        if task is not None and not task.done():
+        if task is not None and not sess.active_task_cancelled and not task.done():
+            sess.active_task_cancelled = True
             task.cancel()
         self._schedule_close_response(resp)
 
@@ -261,10 +263,12 @@ class VllmDuplexPlanner(VisionPlanner):
         task = sess.active_task
         if resp is not None:
             await _close_response(resp)
-        if task is not None and not task.done():
+        if task is not None and not sess.active_task_cancelled and not task.done():
+            sess.active_task_cancelled = True
             task.cancel()
 
     async def close(self) -> None:
+        self._closed = True
         sessions = list(self._sessions.values())
         self._sessions.clear()
         self._last_stream_digests.clear()
@@ -275,7 +279,8 @@ class VllmDuplexPlanner(VisionPlanner):
             sess.cancel_requested = True
             task = sess.active_task
             sess.active_task = None
-            if task is not None and not task.done():
+            if task is not None and not sess.active_task_cancelled and not task.done():
+                sess.active_task_cancelled = True
                 task.cancel()
             resp = sess.active_response
             sess.active_response = None
@@ -283,8 +288,8 @@ class VllmDuplexPlanner(VisionPlanner):
                 close_coros.append(_close_response(resp))
         if close_coros:
             await asyncio.gather(*close_coros, return_exceptions=True)
-        pending = list(self._bg_close_tasks)
-        if pending:
+        while self._bg_close_tasks:
+            pending = list(self._bg_close_tasks)
             await asyncio.gather(*pending, return_exceptions=True)
         if self._owns_client:
             await self._client.aclose()
@@ -332,6 +337,7 @@ class VllmDuplexPlanner(VisionPlanner):
         ctx: TurnContext,
         *,
         sess: _VllmSession | None,
+        evict_indices: set[int],
     ) -> tuple[str, str, bool, str, str]:
         """Return `(user_text, user_text_no_ax, ax_allowed, ax_key, window_title)`."""
         skydive_17 = self._uses_skydive_17()
@@ -342,7 +348,21 @@ class VllmDuplexPlanner(VisionPlanner):
         window_title = ctx.frame.window_title or ""
         ax_key = _ax_tree_state_key(window_title, cleaned_ax)
         reusing = sess is not None and len(sess.turns) > 0
-        omit_ax = bool(reusing and sess is not None and ax_key and ax_key == sess.last_ax_key)
+        ax_carried_in_live_prefix = (
+            sess is not None
+            and sess.last_ax_turn_idx is not None
+            and 0 <= sess.last_ax_turn_idx < len(sess.turns)
+            and sess.last_ax_turn_idx not in evict_indices
+            and sess.turns[sess.last_ax_turn_idx].user_text
+            != sess.turns[sess.last_ax_turn_idx].user_text_no_ax
+        )
+        omit_ax = bool(
+            reusing
+            and sess is not None
+            and ax_key
+            and ax_key == sess.last_ax_key
+            and ax_carried_in_live_prefix
+        )
 
         if reusing and sess is not None:
             user_text = format_duplex_delta_turn(
@@ -430,6 +450,7 @@ class VllmDuplexPlanner(VisionPlanner):
         return body
 
     def _request_headers(self) -> dict[str, str]:
+        _validate_header_token(self.settings.api_key)
         headers = {
             "Content-Type": "application/json",
             "Accept": "text/event-stream",
@@ -438,103 +459,171 @@ class VllmDuplexPlanner(VisionPlanner):
             headers["Authorization"] = f"Bearer {self.settings.api_key}"
         return headers
 
-    async def _read_bounded_error(self, resp: httpx.Response) -> str:
-        collected = bytearray()
-        async for chunk in resp.aiter_bytes():
-            remaining = _MAX_ERROR_BODY_BYTES - len(collected)
-            if remaining <= 0:
-                break
-            collected.extend(chunk[:remaining])
-            if len(collected) >= _MAX_ERROR_BODY_BYTES:
-                break
-        return _sanitize_error_snippet(bytes(collected))
+    def _is_turn_aborted(self, sess: _VllmSession | None, session_id: str) -> bool:
+        if self._closed:
+            return True
+        if sess is None:
+            return False
+        if sess.cancel_requested or sess.closed:
+            return True
+        return bool(session_id and self._sessions.get(session_id) is not sess)
+
+    def _process_sse_line(
+        self,
+        raw_line: str,
+        *,
+        chunks: list[str],
+        total_chars: int,
+        finish_reason: str | None,
+        stop_reason: Any,
+    ) -> tuple[bool, int, str | None, Any]:
+        """Parse one decoded SSE line; returns `(saw_done, total_chars, finish_reason, stop_reason)`."""
+        line = raw_line.strip()
+        if not line or line.startswith(":"):
+            return False, total_chars, finish_reason, stop_reason
+        if line in _SSE_BARE_FIELDS or line.startswith(_SSE_CONTROL_PREFIXES):
+            return False, total_chars, finish_reason, stop_reason
+        if not line.startswith("data:"):
+            raise PlannerError("vLLM duplex stream emitted unexpected non-SSE line")
+        data_str = line[5:].strip()
+        if not data_str:
+            return False, total_chars, finish_reason, stop_reason
+        if data_str == "[DONE]":
+            return True, total_chars, finish_reason, stop_reason
+        try:
+            chunk = json.loads(data_str)
+        except Exception:
+            raise PlannerError("vLLM duplex stream emitted malformed JSON chunk") from None
+        if not isinstance(chunk, dict):
+            raise PlannerError("vLLM duplex stream emitted non-object JSON chunk")
+        if chunk.get("error") is not None:
+            raise PlannerError("vLLM duplex stream returned an upstream error")
+
+        choices = chunk.get("choices")
+        if choices is None:
+            return False, total_chars, finish_reason, stop_reason
+        if not isinstance(choices, list):
+            raise PlannerError("vLLM duplex stream chunk 'choices' must be a list")
+        if not choices:
+            return False, total_chars, finish_reason, stop_reason
+        c0 = choices[0]
+        if not isinstance(c0, dict):
+            raise PlannerError("vLLM duplex stream choice entry must be an object")
+        delta = c0.get("delta")
+        if delta is not None:
+            if not isinstance(delta, dict):
+                raise PlannerError("vLLM duplex stream choice 'delta' must be an object")
+            if "content" in delta and delta["content"] is not None:
+                piece = delta["content"]
+                if not isinstance(piece, str):
+                    raise PlannerError("vLLM duplex stream delta 'content' must be a string")
+                total_chars += len(piece)
+                if total_chars > _MAX_STREAM_CHARS:
+                    raise PlannerError(
+                        f"vLLM duplex stream exceeded maximum length ({_MAX_STREAM_CHARS} chars)"
+                    )
+                chunks.append(piece)
+        fr = c0.get("finish_reason")
+        if fr is not None:
+            if not isinstance(fr, str):
+                raise PlannerError("vLLM duplex stream 'finish_reason' must be a string")
+            finish_reason = fr
+        sr = c0.get("stop_reason")
+        if sr is not None:
+            stop_reason = sr
+        return False, total_chars, finish_reason, stop_reason
 
     async def _consume_sse_response(
         self,
         resp: httpx.Response,
         *,
         sess: _VllmSession | None,
+        session_id: str,
     ) -> _StreamOutcome:
         if resp.status_code != 200:
-            snippet = await self._read_bounded_error(resp)
-            detail = f": {snippet}" if snippet else ""
-            raise PlannerError(f"vLLM duplex backend returned HTTP {resp.status_code}{detail}")
+            raise PlannerError(f"vLLM duplex backend returned HTTP {resp.status_code}")
 
         chunks: list[str] = []
         total_chars = 0
+        total_bytes = 0
+        raw_line_bytes = 0
         saw_done = False
         finish_reason: str | None = None
         stop_reason: Any = None
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
+        text_buf = ""
 
-        async for raw_line in resp.aiter_lines():
-            if sess is not None and (sess.cancel_requested or sess.closed):
+        async for raw_chunk in resp.aiter_bytes():
+            if self._is_turn_aborted(sess, session_id):
                 raise _TurnCancelledByClient()
-            line = raw_line.strip()
-            if not line or line.startswith(":"):
+            if not raw_chunk:
                 continue
-            if line in _SSE_BARE_FIELDS or line.startswith(_SSE_CONTROL_PREFIXES):
-                continue
-            if not line.startswith("data:"):
-                raise PlannerError("vLLM duplex stream emitted unexpected non-SSE line")
-            data_str = line[5:].strip()
-            if not data_str:
-                continue
-            if data_str == "[DONE]":
-                saw_done = True
-                break
-            try:
-                chunk = json.loads(data_str)
-            except Exception as exc:
+            total_bytes += len(raw_chunk)
+            if total_bytes > _MAX_STREAM_BYTES:
                 raise PlannerError(
-                    f"vLLM duplex stream emitted malformed JSON chunk: {exc}"
-                ) from exc
-            if not isinstance(chunk, dict):
-                raise PlannerError("vLLM duplex stream emitted non-object JSON chunk")
-            if chunk.get("error") is not None:
-                err_snippet = _WHITESPACE_CTRL_RE.sub(" ", str(chunk["error"])).strip()[
-                    :_MAX_ERROR_SNIPPET_CHARS
-                ]
-                raise PlannerError(f"vLLM duplex stream returned error: {err_snippet}")
+                    f"vLLM duplex stream exceeded maximum byte size ({_MAX_STREAM_BYTES} bytes)"
+                )
 
-            choices = chunk.get("choices")
-            if choices is None:
-                continue
-            if not isinstance(choices, list):
-                raise PlannerError("vLLM duplex stream chunk 'choices' must be a list")
-            if not choices:
-                continue
-            c0 = choices[0]
-            if not isinstance(c0, dict):
-                raise PlannerError("vLLM duplex stream choice entry must be an object")
-            delta = c0.get("delta")
-            if delta is not None:
-                if not isinstance(delta, dict):
-                    raise PlannerError("vLLM duplex stream choice 'delta' must be an object")
-                if "content" in delta and delta["content"] is not None:
-                    piece = delta["content"]
-                    if not isinstance(piece, str):
-                        raise PlannerError("vLLM duplex stream delta 'content' must be a string")
-                    total_chars += len(piece)
-                    if total_chars > _MAX_STREAM_CHARS:
+            pos = 0
+            chunk_len = len(raw_chunk)
+            while pos < chunk_len:
+                nl = raw_chunk.find(b"\n", pos)
+                if nl == -1:
+                    raw_line_bytes += chunk_len - pos
+                    if raw_line_bytes > _MAX_SSE_LINE_BYTES:
                         raise PlannerError(
-                            f"vLLM duplex stream exceeded maximum length ({_MAX_STREAM_CHARS} chars)"
+                            "vLLM duplex stream line exceeded maximum byte length "
+                            f"({_MAX_SSE_LINE_BYTES} bytes)"
                         )
-                    chunks.append(piece)
-            fr = c0.get("finish_reason")
-            if fr is not None:
-                if not isinstance(fr, str):
-                    raise PlannerError("vLLM duplex stream 'finish_reason' must be a string")
-                finish_reason = fr
-            sr = c0.get("stop_reason")
-            if sr is not None:
-                stop_reason = sr
+                    break
+                raw_line_bytes += nl - pos
+                if raw_line_bytes > _MAX_SSE_LINE_BYTES:
+                    raise PlannerError(
+                        "vLLM duplex stream line exceeded maximum byte length "
+                        f"({_MAX_SSE_LINE_BYTES} bytes)"
+                    )
+                raw_line_bytes = 0
+                pos = nl + 1
 
-        if sess is not None and (sess.cancel_requested or sess.closed):
+            try:
+                decoded = decoder.decode(raw_chunk, final=False)
+            except UnicodeDecodeError:
+                raise PlannerError("vLLM duplex stream emitted invalid UTF-8") from None
+            text_buf += decoded
+
+            while "\n" in text_buf:
+                raw_line, text_buf = text_buf.split("\n", 1)
+                saw_done, total_chars, finish_reason, stop_reason = self._process_sse_line(
+                    raw_line.rstrip("\r"),
+                    chunks=chunks,
+                    total_chars=total_chars,
+                    finish_reason=finish_reason,
+                    stop_reason=stop_reason,
+                )
+                if saw_done:
+                    break
+            if saw_done:
+                break
+
+        if not saw_done:
+            try:
+                tail = decoder.decode(b"", final=True)
+            except UnicodeDecodeError:
+                raise PlannerError("vLLM duplex stream emitted invalid UTF-8") from None
+            text_buf += tail
+            if text_buf:
+                saw_done, total_chars, finish_reason, stop_reason = self._process_sse_line(
+                    text_buf.rstrip("\r"),
+                    chunks=chunks,
+                    total_chars=total_chars,
+                    finish_reason=finish_reason,
+                    stop_reason=stop_reason,
+                )
+
+        if self._is_turn_aborted(sess, session_id):
             raise _TurnCancelledByClient()
-        if not saw_done and finish_reason is None:
-            raise PlannerError("vLLM duplex stream ended prematurely before completion")
-        if finish_reason is not None and finish_reason.strip().lower() in _ABORTED_FINISH_REASONS:
-            raise PlannerError(f"vLLM duplex stream aborted with finish_reason={finish_reason!r}")
+        if finish_reason is None or finish_reason.strip().lower() not in _ALLOWED_FINISH_REASONS:
+            raise PlannerError("vLLM duplex stream did not terminate cleanly with stop")
 
         raw_text = "".join(chunks)
         cleaned_text = strip_duplex_control_tags(raw_text)
@@ -556,6 +645,7 @@ class VllmDuplexPlanner(VisionPlanner):
         body: dict[str, Any],
         *,
         sess: _VllmSession | None,
+        session_id: str,
     ) -> _StreamOutcome:
         async with self._client.stream(
             "POST",
@@ -565,11 +655,11 @@ class VllmDuplexPlanner(VisionPlanner):
         ) as resp:
             if sess is not None:
                 sess.active_response = resp
-                if sess.cancel_requested or sess.closed:
+                if self._is_turn_aborted(sess, session_id):
                     await _close_response(resp)
                     raise _TurnCancelledByClient()
             try:
-                return await self._consume_sse_response(resp, sess=sess)
+                return await self._consume_sse_response(resp, sess=sess, session_id=session_id)
             finally:
                 if sess is not None and sess.active_response is resp:
                     sess.active_response = None
@@ -580,57 +670,86 @@ class VllmDuplexPlanner(VisionPlanner):
         *,
         deadline: float,
         sess: _VllmSession | None,
+        session_id: str,
     ) -> _StreamOutcome:
         remaining = deadline - time.monotonic()
         if remaining <= 0.0:
             raise PlannerError("vLLM duplex turn timed out")
 
-        stream_task: asyncio.Task[_StreamOutcome] = asyncio.create_task(
-            self._stream_sse_request(body, sess=sess)
-        )
+        timed_out = False
+
+        async def _run_stream() -> _StreamOutcome:
+            try:
+                return await self._stream_sse_request(body, sess=sess, session_id=session_id)
+            except asyncio.CancelledError:
+                if timed_out:
+                    raise _TurnTimedOut() from None
+                if self._is_turn_aborted(sess, session_id):
+                    raise _TurnCancelledByClient() from None
+                raise
+
+        stream_task: asyncio.Task[_StreamOutcome] = asyncio.create_task(_run_stream())
         if sess is not None:
             sess.in_flight = True
             sess.cancel_requested = False
             sess.active_task = stream_task
+            sess.active_task_cancelled = False
+
+        local_cancelled = False
+
+        def _cancel_stream_once() -> None:
+            nonlocal local_cancelled
+            if local_cancelled or stream_task.done():
+                return
+            if sess is not None:
+                if sess.active_task_cancelled:
+                    local_cancelled = True
+                    return
+                sess.active_task_cancelled = True
+            local_cancelled = True
+            stream_task.cancel()
 
         loop = asyncio.get_running_loop()
-        timed_out = False
 
         def _on_timeout() -> None:
             nonlocal timed_out
             if not stream_task.done():
                 timed_out = True
-                stream_task.cancel()
+                _cancel_stream_once()
 
         timer = loop.call_later(max(0.05, remaining), _on_timeout)
         try:
-            return await stream_task
+            # Shield keeps external parent-task cancellation (`t.cancel()`) orthogonal from
+            # internal stream cancellation (`cancel_inflight`, reset, close, timeout) on Py3.10+.
+            outcome = await asyncio.shield(stream_task)
+            if self._is_turn_aborted(sess, session_id):
+                raise PlannerError("Duplex turn cancelled")
+            return outcome
         except asyncio.CancelledError:
-            cur = asyncio.current_task()
-            outer_cancelled = cur is not None and getattr(cur, "cancelling", lambda: 0)() > 0
-            await self._cleanup_cancelled_stream(sess, stream_task)
-            if timed_out and not outer_cancelled:
-                raise PlannerError("vLLM duplex turn timed out") from None
-            if sess is not None and (sess.cancel_requested or sess.closed) and not outer_cancelled:
-                raise PlannerError("Duplex turn cancelled") from None
+            await self._cleanup_cancelled_stream(sess, stream_task, _cancel_stream_once)
             raise
-        except _TurnCancelledByClient as exc:
-            raise PlannerError("Duplex turn cancelled") from exc
+        except _TurnTimedOut:
+            await self._cleanup_cancelled_stream(sess, stream_task, _cancel_stream_once)
+            raise PlannerError("vLLM duplex turn timed out") from None
+        except _TurnCancelledByClient:
+            await self._cleanup_cancelled_stream(sess, stream_task, _cancel_stream_once)
+            raise PlannerError("Duplex turn cancelled") from None
         except PlannerError:
-            if sess is not None and (sess.cancel_requested or sess.closed):
+            if self._is_turn_aborted(sess, session_id):
                 raise PlannerError("Duplex turn cancelled") from None
             raise
-        except httpx.TimeoutException as exc:
-            raise PlannerError("vLLM duplex turn timed out") from exc
+        except httpx.TimeoutException:
+            raise PlannerError("vLLM duplex turn timed out") from None
         except Exception as exc:
-            if sess is not None and (sess.cancel_requested or sess.closed):
-                raise PlannerError("Duplex turn cancelled") from exc
-            raise PlannerError(f"vLLM duplex HTTP request failed: {exc}") from exc
+            if self._is_turn_aborted(sess, session_id):
+                raise PlannerError("Duplex turn cancelled") from None
+            raise PlannerError(f"vLLM duplex HTTP request failed ({type(exc).__name__})") from None
         finally:
             timer.cancel()
             if sess is not None:
                 if sess.active_task is stream_task:
                     sess.active_task = None
+                    sess.active_task_cancelled = False
                 sess.in_flight = False
                 if not sess.closed:
                     sess.cancel_requested = False
@@ -639,6 +758,7 @@ class VllmDuplexPlanner(VisionPlanner):
         self,
         sess: _VllmSession | None,
         stream_task: asyncio.Task[_StreamOutcome],
+        cancel_stream_once: Callable[[], None],
     ) -> None:
         if sess is not None:
             resp = sess.active_response
@@ -648,8 +768,7 @@ class VllmDuplexPlanner(VisionPlanner):
                     await _close_response(resp)
                 except asyncio.CancelledError:
                     self._schedule_close_response(resp)
-        if not stream_task.done():
-            stream_task.cancel()
+        cancel_stream_once()
         with contextlib.suppress(BaseException):
             await stream_task
 
@@ -685,6 +804,8 @@ class VllmDuplexPlanner(VisionPlanner):
             turn = sess.turns[idx]
             turn.image_b64 = None
             turn.user_text = turn.user_text_no_ax
+        if sess.last_ax_turn_idx is not None and sess.last_ax_turn_idx in evict_indices:
+            sess.last_ax_turn_idx = None
         sess.turns.append(
             _VllmHistoryTurn(
                 user_text=user_text,
@@ -693,13 +814,19 @@ class VllmDuplexPlanner(VisionPlanner):
                 assistant_content=f"<|respond|>{cleaned_text}",
             )
         )
+        new_turn_idx = len(sess.turns) - 1
         sess.turns_used += 1
         prev_title = sess.last_window_title
         sess.last_window_title = window_title
         if ax_allowed:
             sess.last_ax_key = ax_key
+            if user_text != user_text_no_ax:
+                sess.last_ax_turn_idx = new_turn_idx
+            elif not ax_key:
+                sess.last_ax_turn_idx = None
         elif window_title != prev_title:
             sess.last_ax_key = ""
+            sess.last_ax_turn_idx = None
         if effective_goal.strip():
             sess.last_goal = effective_goal.strip()
 
@@ -717,17 +844,17 @@ class VllmDuplexPlanner(VisionPlanner):
         force_respond = self._effective_force_respond(ctx)
         turn_ctx = ctx
         parse_attempts = 0
-        last_exc: ProtocolError | None = None
+        session_id = ctx.session_id if sess is not None else ""
 
         while True:
-            user_text, user_text_no_ax, ax_allowed, ax_key, window_title = (
-                self._prepare_turn_prompt(turn_ctx, sess=sess)
-            )
             turns = sess.turns if sess is not None else []
             evict_indices = _plan_eviction_indices(
                 turns,
                 max_image_rounds=self._max_image_rounds,
                 evict_image_rounds=self._evict_image_rounds,
+            )
+            user_text, user_text_no_ax, ax_allowed, ax_key, window_title = (
+                self._prepare_turn_prompt(turn_ctx, sess=sess, evict_indices=evict_indices)
             )
             messages = self._build_messages(
                 turns,
@@ -736,7 +863,14 @@ class VllmDuplexPlanner(VisionPlanner):
                 current_image_b64=image_b64,
             )
             body = self._build_request_body(messages, force_respond=force_respond)
-            outcome = await self._execute_stream_with_deadline(body, deadline=deadline, sess=sess)
+            outcome = await self._execute_stream_with_deadline(
+                body,
+                deadline=deadline,
+                sess=sess,
+                session_id=session_id,
+            )
+            if self._is_turn_aborted(sess, session_id):
+                raise PlannerError("Duplex turn cancelled")
             if outcome.is_silent:
                 # Never commit <|silent|> turns into persistent session history.
                 return self._make_result(
@@ -752,7 +886,6 @@ class VllmDuplexPlanner(VisionPlanner):
                     initial_pos=ctx.last_pointer_coord,
                 )
             except ProtocolError as exc:
-                last_exc = exc
                 if parse_attempts >= max_parse_retries:
                     break
                 parse_attempts += 1
@@ -760,7 +893,9 @@ class VllmDuplexPlanner(VisionPlanner):
                 turn_ctx = build_retry_ctx(ctx, retry_note=retry_note)
                 continue
 
-            if sess is not None and not sess.closed and self._sessions.get(ctx.session_id) is sess:
+            if self._is_turn_aborted(sess, session_id):
+                raise PlannerError("Duplex turn cancelled")
+            if sess is not None:
                 self._commit_turn(
                     sess,
                     evict_indices=evict_indices,
@@ -776,13 +911,13 @@ class VllmDuplexPlanner(VisionPlanner):
             return self._make_result(action, t0=t0, raw_text=outcome.raw_text)
 
         if skydive_17:
-            raise PlannerError(
-                f"Duplex model emitted invalid Skydive-17 action: {last_exc}"
-            ) from last_exc
-        raise PlannerError(f"Duplex model emitted invalid action JSON: {last_exc}") from last_exc
+            raise PlannerError("Duplex model emitted invalid Skydive-17 action") from None
+        raise PlannerError("Duplex model emitted invalid action JSON") from None
 
     async def plan(self, ctx: TurnContext) -> PlannerResult:
         t0 = time.perf_counter()
+        if self._closed:
+            raise PlannerError("Duplex planner is closed")
         if not ctx.frame.jpeg_bytes:
             raise PlannerError("Cannot run duplex vision turn without a valid image frame")
         _, image_b64 = frame_digest_and_b64(ctx.frame)
@@ -795,10 +930,14 @@ class VllmDuplexPlanner(VisionPlanner):
 
         max_turns = max(1, self.settings.max_session_turns)
         while True:
+            if self._closed:
+                raise PlannerError("Duplex planner is closed")
             sess = self._get_or_create_session(ctx.session_id, ctx.revision)
             async with sess.lock:
+                if self._closed:
+                    raise PlannerError("Duplex planner is closed")
                 if sess.closed or self._sessions.get(ctx.session_id) is not sess:
-                    continue
+                    raise PlannerError("Duplex turn cancelled")
                 if not self._can_reuse_session(sess, revision=ctx.revision, max_turns=max_turns):
                     self._evict_session_sync(ctx.session_id)
                     continue

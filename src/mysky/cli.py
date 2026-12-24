@@ -130,7 +130,7 @@ def build_parser() -> argparse.ArgumentParser:
     gw.add_argument(
         "--duplex-base-url",
         default=None,
-        help="Standard OpenAI-compatible vLLM base URL for vllm_native profile (e.g. http://127.0.0.1:8000/v1)",
+        help="Standard OpenAI-compatible vLLM base URL for vllm_native profile (e.g. http://127.0.0.1:8001/v1)",
     )
     gw.add_argument(
         "--duplex-url", default=None, help="External Realtime full-duplex WebSocket URL"
@@ -145,13 +145,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--duplex-persistent-session",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Reuse a persistent per-session duplex WebSocket across turns (default: env or true)",
+        help="Reuse a persistent per-session duplex session across turns (default: env or true)",
     )
     gw.add_argument(
         "--duplex-max-session-turns",
         type=int,
         default=None,
-        help="Maximum turns per persistent duplex WebSocket before rebase (default: env or 20)",
+        help="Maximum turns per persistent duplex session before rebase (default: env or 20)",
     )
     gw.add_argument(
         "--duplex-action-format",
@@ -434,12 +434,17 @@ def main(argv: list[str] | None = None) -> int:
         effective_base_url = settings.duplex.base_url
         if args.duplex_base_url:
             effective_base_url = args.duplex_base_url
-        elif (
-            args.duplex_url
-            and effective_profile == "vllm_native"
-            and args.duplex_url.strip().lower().startswith(("http://", "https://"))
-        ):
-            effective_base_url = args.duplex_url
+        elif args.duplex_url and effective_profile == "vllm_native":
+            if args.duplex_url.strip().lower().startswith(("http://", "https://")):
+                effective_base_url = args.duplex_url
+            else:
+                print(
+                    "Configuration error: --duplex-url with a non-HTTP(S) URL is not valid for "
+                    "profile='vllm_native'; pass --duplex-base-url http(s)://... or select "
+                    "--duplex-profile aura_silent|minicpm_tdm",
+                    file=sys.stderr,
+                )
+                return 2
         dpx = replace(
             settings.duplex,
             ws_url=args.duplex_url or settings.duplex.ws_url,

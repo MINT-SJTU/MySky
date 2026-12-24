@@ -219,7 +219,7 @@ vllm serve syding9/MySky-9B-v2 \
   --limit-mm-per-prompt '{"image": 6, "video": 0}' \
   --trust-remote-code \
   --served-model-name syding9/MySky-9B-v2 \
-  --port 8000
+  --port 8001
 
 # 方案 B（单卡 24 GB 实测约 21.3 GiB）：纯 BF16（Eager 模式）
 vllm serve syding9/MySky-9B-v2 \
@@ -232,16 +232,16 @@ vllm serve syding9/MySky-9B-v2 \
   --limit-mm-per-prompt '{"image": 6, "video": 0}' \
   --trust-remote-code \
   --served-model-name syding9/MySky-9B-v2 \
-  --port 8000
+  --port 8001
 ```
 
-随后启动 `mysky gateway` 对接上述 `vLLM` 服务（若 `vllm serve` 与 `mysky gateway` 运行在同一台机器，请为其中一方指定不同 `--port`）：
+随后启动 `mysky gateway`（端口 `8000`）对接上述 `vLLM` 服务（端口 `8001`，单机直跑零端口冲突）：
 
 ```bash
 # 终端 1：启动本地网关（默认 provider=duplex，profile=vllm_native）
 export MYSKY_MODEL_PROVIDER=duplex
 export MYSKY_DUPLEX_PROFILE=vllm_native
-export MYSKY_DUPLEX_BASE_URL="http://your-vllm-host:8000/v1"
+export MYSKY_DUPLEX_BASE_URL="http://127.0.0.1:8001/v1"
 export MYSKY_DUPLEX_MODEL="syding9/MySky-9B-v2"
 mysky gateway --host 127.0.0.1 --port 8000
 

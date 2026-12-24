@@ -73,7 +73,7 @@ FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ),
     (
         "non_template_service_port",
-        re.compile(r"(?:https?|wss?)://[^/\s]+:(?!8000\b|80\b|443\b)\d{1,5}\b"),
+        re.compile(r"(?:https?|wss?)://[^/\s]+:(?!8000\b|8001\b|80\b|443\b)\d{1,5}\b"),
     ),
     (
         "non_template_port_assignment",
