@@ -782,7 +782,6 @@ def test_issue20_and_21_os_normalization_completion_rule_and_delta_prompt() -> N
         ),
         "打开chrome",
         last_goal="打开chrome",
-        has_speech=False,
     )
     assert "Target OS: macOS (use `cmd`, never `ctrl`, for shortcuts)" in delta
     assert "emit `stop` immediately" in delta
@@ -802,7 +801,6 @@ def test_issue20_and_21_os_normalization_completion_rule_and_delta_prompt() -> N
         ),
         "打开chrome",
         last_goal="打开chrome",
-        has_speech=False,
     )
     assert "emit `stop` immediately" not in delta_steered
 
@@ -1174,7 +1172,6 @@ async def test_issue22_window_focus_prompt_unchanged_receipt_and_no_false_wait_s
         ),
         "chrome打开小红书",
         last_goal="chrome打开小红书",
-        has_speech=False,
     )
     assert UNCHANGED_ACTION_WARNING in delta_warn
     assert "emit `stop` immediately" not in delta_warn

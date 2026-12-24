@@ -20,18 +20,8 @@ async def _emit_mock_response(
     *,
     is_aura: bool,
     action_format: ActionFormat,
-    saw_speech: bool,
     user_text: str,
 ) -> None:
-    if saw_speech:
-        await ws.send(
-            json.dumps(
-                {
-                    "type": "conversation.item.input_audio_transcription.completed",
-                    "transcript": "Click CONFIRM button",
-                }
-            )
-        )
     if "SILENT_CHECK" in user_text:
         if is_aura:
             await ws.send(json.dumps({"type": "response.listen"}))
@@ -62,7 +52,6 @@ def _make_mock_realtime_handler(
         # Emit an unsolicited session.created to verify handshake resilience.
         await ws.send(json.dumps({"type": "session.created", "session": {"ready": True}}))
 
-        saw_speech = False
         is_aura = False
         aura_user_text = ""
         last_item_text = ""
@@ -78,10 +67,6 @@ def _make_mock_realtime_handler(
                     if "aura_user_text" in extra_body:
                         aura_user_text = str(extra_body.get("aura_user_text") or "")
                 await ws.send(json.dumps({"type": "session.updated", "session": session_cfg}))
-            elif mtype == "input_audio_buffer.append":
-                if not is_aura or msg.get("is_speech") is True:
-                    saw_speech = True
-                    stats["audio_uploads"] += 1
             elif mtype == "conversation.item.create":
                 item = msg.get("item") or {}
                 parts = item.get("content") or []
@@ -100,10 +85,8 @@ def _make_mock_realtime_handler(
                     ws,
                     is_aura=is_aura,
                     action_format=action_format,
-                    saw_speech=saw_speech,
                     user_text=aura_user_text if is_aura else last_item_text,
                 )
-                saw_speech = False
 
     return _handler
 
@@ -112,11 +95,10 @@ async def run_duplex_bench(
     *,
     profile: DuplexProfile = "aura_silent",
     action_format: ActionFormat = "skydive_17",
-    native_audio_input: bool = True,
     video_stream_fps: float = 1.5,
 ) -> dict[str, Any]:
-    """Run an offline 3-turn benchmark (silent gate + Step 1 audio + Step 2 cached visual)."""
-    stats = {"audio_uploads": 0, "ws_connections": 0}
+    """Run an offline 3-turn benchmark (silent gate + Step 1 text goal click + Step 2 visual follow-up)."""
+    stats = {"ws_connections": 0}
     async with websockets.serve(
         _make_mock_realtime_handler(stats, action_format=action_format), "127.0.0.1", 0
     ) as server:
@@ -126,7 +108,6 @@ async def run_duplex_bench(
             model=f"synthetic-{profile}",
             profile=profile,
             action_format=action_format,
-            native_audio_input=native_audio_input,
             video_stream_fps=max(0.0, min(4.0, video_stream_fps)),
         )
         planner = RealtimeDuplexPlanner(cfg)
@@ -134,15 +115,13 @@ async def run_duplex_bench(
 
         t0 = time.perf_counter()
         frame1 = runtime.capture_frame(1)
-        # Non-zero synthetic PCM16 utterance clip (RMS > 0.002) for realistic speech detection.
-        synthetic_speech = b"\x00\x04" * 320
 
         # Turn 0: cognitive silent gate check
         silent_res = await planner.plan(
             TurnContext(session_id="bench", revision=1, step=0, goal="SILENT_CHECK", frame=frame1)
         )
 
-        # Turn 1: initial spoken utterance (uploads synthetic PCM16 once)
+        # Turn 1: explicit text goal -> click CONFIRM
         step1_res = await planner.plan(
             TurnContext(
                 session_id="bench",
@@ -150,13 +129,11 @@ async def run_duplex_bench(
                 step=1,
                 goal="Click CONFIRM button",
                 frame=frame1,
-                utterance_id="utt-1",
-                audio_pcm16=synthetic_speech,
             )
         )
         runtime.dispatch(step1_res.action, "bench-1")
 
-        # Turn 2: visual follow-up reuses cached ASR transcript without re-uploading audio
+        # Turn 2: visual follow-up on updated screen -> stop/done on reused persistent WS
         frame2 = runtime.capture_frame(2)
         step2_res = await planner.plan(
             TurnContext(
@@ -165,12 +142,9 @@ async def run_duplex_bench(
                 step=2,
                 goal="Click CONFIRM button",
                 frame=frame2,
-                utterance_id="utt-1",
-                audio_pcm16=synthetic_speech,
             )
         )
         total_ms = (time.perf_counter() - t0) * 1000.0
-        cache_entries = len(planner.utterance_cache)
         await planner.close()
 
         return {
@@ -180,8 +154,6 @@ async def run_duplex_bench(
             "step1_action": step1_res.action.kind.value,
             "step2_action": step2_res.action.kind.value,
             "confirm_clicks": runtime.buttons[0].clicked_count,
-            "audio_uploads": stats["audio_uploads"],
             "ws_connections": stats["ws_connections"],
-            "utterance_cache_entries": cache_entries,
             "total_ms": round(total_ms, 2),
         }

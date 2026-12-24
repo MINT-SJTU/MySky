@@ -2,7 +2,6 @@ import type React from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { buildMicAudioConstraints, MicStreamCapture } from "../shared/audio";
 import {
-  DEFAULT_AUDIO_PARTIAL_INTERVAL_MS,
   LOCAL_AUDIO_PARTIAL_INTERVAL_MS,
   type AudioFinalPayload,
   type AudioStreamHandle,
@@ -16,7 +15,6 @@ import {
   isIdleVoiceNoise,
   isPureVoiceFiller,
   isShortActiveVoiceDraft,
-  STEER_APPLIED_TOAST,
 } from "../shared/copy";
 import type {
   HudStatus,
@@ -34,9 +32,9 @@ import {
   formatAudioFinalErrorToast,
   isConflictingStopPreviewFinal,
   isUnpromotedStreamingInitStatus,
-  MAX_TRACKED_UTTERANCE_IDS,
   mergeUtteranceChunk,
   quantizeAudioLevel,
+  rememberBoundedEntry,
   rememberBoundedId,
   shouldClearLocalBargeInOnStatus,
   shouldDispatchPartialSteer,
@@ -133,8 +131,6 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
   const drainingStreamRef = useRef<AudioStreamHandle | null>(null);
   const activeAudioBindingRef = useRef<{
     channel: VoiceChannel;
-    gatewayUrl: string;
-    endpointEpoch?: number;
     denoiseMode: VoiceDenoiseMode;
     sensitivity: VoiceSensitivity;
   } | null>(null);
@@ -209,6 +205,20 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     deferredVoiceTextRef.current = "";
   }, []);
 
+  const clearUtteranceRefs = useCallback((clearOpts?: { includeStopPreview?: boolean }) => {
+    openUtteranceIdsRef.current.clear();
+    utteranceOriginRunIdRef.current.clear();
+    utteranceStopEpochRef.current.clear();
+    if (clearOpts?.includeStopPreview) {
+      utteranceStopPreviewRef.current.clear();
+    }
+    lastPartialSteerTextRef.current.clear();
+    partialSteerStartedIdleRunRef.current.clear();
+    activeAnonPartialUidRef.current = null;
+    unnamedSpeechOriginRunIdRef.current = null;
+    activeSpeechUtteranceIdRef.current = null;
+  }, []);
+
   const resetCaptureSessionState = useCallback(() => {
     captureAbortRef.current.abort();
     captureAbortRef.current = new AbortController();
@@ -216,18 +226,10 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     clearDeferredVoiceAction();
     settledUtteranceIdsRef.current.clear();
     stoppedUtteranceIdsRef.current.clear();
-    openUtteranceIdsRef.current.clear();
-    utteranceOriginRunIdRef.current.clear();
-    utteranceStopEpochRef.current.clear();
-    utteranceStopPreviewRef.current.clear();
-    lastPartialSteerTextRef.current.clear();
-    partialSteerStartedIdleRunRef.current.clear();
-    activeAnonPartialUidRef.current = null;
-    unnamedSpeechOriginRunIdRef.current = null;
-    activeSpeechUtteranceIdRef.current = null;
+    clearUtteranceRefs({ includeStopPreview: true });
     poisonedUnidentifiedRef.current = false;
     droppedAudioInFlightRef.current = false;
-  }, [clearDeferredVoiceAction, clearPendingUtterance]);
+  }, [clearDeferredVoiceAction, clearPendingUtterance, clearUtteranceRefs]);
 
   const clearBargeInState = useCallback(() => {
     bargeInActiveRef.current = false;
@@ -308,12 +310,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       if (existing !== undefined) return existing;
       const curEpoch = statusRef.current?.stop_epoch;
       if (typeof curEpoch !== "number") return undefined;
-      utteranceStopEpochRef.current.set(previewKey, curEpoch);
-      while (utteranceStopEpochRef.current.size > MAX_TRACKED_UTTERANCE_IDS) {
-        const oldest = utteranceStopEpochRef.current.keys().next().value;
-        if (oldest === undefined) break;
-        utteranceStopEpochRef.current.delete(oldest);
-      }
+      rememberBoundedEntry(utteranceStopEpochRef.current, previewKey, curEpoch);
       return curEpoch;
     },
     [statusRef],
@@ -450,14 +447,6 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     ],
   );
 
-  const resolvePartialIntervalMs = useCallback(
-    () =>
-      settingsRef.current?.voice_channel === "local"
-        ? LOCAL_AUDIO_PARTIAL_INTERVAL_MS
-        : DEFAULT_AUDIO_PARTIAL_INTERVAL_MS,
-    [settingsRef],
-  );
-
   const resetForStop = useCallback(
     (stopOpts?: { keepMic?: boolean }) => {
       clearPendingUtterance();
@@ -467,7 +456,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       if (stopOpts?.keepMic) {
         setLivePartial("");
         clearRecognized();
-        audioStreamRef.current?.setActive(false, false, resolvePartialIntervalMs());
+        audioStreamRef.current?.setActive(false, false, LOCAL_AUDIO_PARTIAL_INTERVAL_MS);
         if (micOnRef.current) setVoiceHint("聆听中");
       } else {
         teardownAudio({ graceful: false, stoppingTask: true });
@@ -479,7 +468,6 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       clearPendingUtterance,
       clearRecognized,
       clearUserSpeaking,
-      resolvePartialIntervalMs,
       teardownAudio,
     ],
   );
@@ -537,15 +525,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       if (hadUnnamedSpeech) {
         poisonedUnidentifiedRef.current = true;
       }
-      openUtteranceIdsRef.current.clear();
-      utteranceOriginRunIdRef.current.clear();
-      utteranceStopEpochRef.current.clear();
-      utteranceStopPreviewRef.current.clear();
-      lastPartialSteerTextRef.current.clear();
-      partialSteerStartedIdleRunRef.current.clear();
-      activeAnonPartialUidRef.current = null;
-      unnamedSpeechOriginRunIdRef.current = null;
-      activeSpeechUtteranceIdRef.current = null;
+      clearUtteranceRefs({ includeStopPreview: true });
       clearPendingUtterance();
       clearDeferredVoiceAction();
       clearBargeInState();
@@ -579,6 +559,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     clearBargeInState,
     clearDeferredVoiceAction,
     clearPendingUtterance,
+    clearUtteranceRefs,
     markUtteranceSettled,
     statusActive,
     statusBargeIn,
@@ -588,8 +569,8 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
 
   // Report both active-run state and actual TTS playback state to the audio gate.
   useEffect(() => {
-    audioStreamRef.current?.setActive(isRunning, ttsSpeaking, resolvePartialIntervalMs());
-  }, [isRunning, resolvePartialIntervalMs, ttsSpeaking]);
+    audioStreamRef.current?.setActive(isRunning, ttsSpeaking, LOCAL_AUDIO_PARTIAL_INTERVAL_MS);
+  }, [isRunning, ttsSpeaking]);
 
   const rememberUtteranceOriginRun = useCallback(
     (utteranceId?: string) => {
@@ -599,12 +580,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       const runId = statusRef.current.run_id;
       if (utteranceId) {
         if (utteranceOriginRunIdRef.current.has(utteranceId)) return;
-        utteranceOriginRunIdRef.current.set(utteranceId, runId);
-        while (utteranceOriginRunIdRef.current.size > MAX_TRACKED_UTTERANCE_IDS) {
-          const oldest = utteranceOriginRunIdRef.current.keys().next().value;
-          if (oldest === undefined) break;
-          utteranceOriginRunIdRef.current.delete(oldest);
-        }
+        rememberBoundedEntry(utteranceOriginRunIdRef.current, utteranceId, runId);
       } else if (unnamedSpeechOriginRunIdRef.current === null) {
         unnamedSpeechOriginRunIdRef.current = runId;
       }
@@ -698,7 +674,6 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         voiceAutoSend,
         isStop,
         suppressed: false,
-        appliedSteer: false,
         isNoise: holdAsDraft ? false : isNoise,
         holdAsDraft,
         holdReason: bargeInHoldReasonRef.current,
@@ -928,7 +903,6 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
           isStop: false,
           audioError: true,
           suppressed: payload.suppressed,
-          appliedSteer: payload.appliedSteer,
           holdReason: bargeInHoldReasonRef.current,
           hasNewerActiveSpeech,
           bargeInRunId: bargeInRunIdRef.current,
@@ -984,7 +958,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         }
       };
 
-      // Gateway-suppressed noise/echo finals must never trigger steer/start or ack_applied;
+      // Suppressed noise/echo finals must never trigger steer/start;
       // route directly through `decideVoiceFinalRoute` so active barge-in resumes cleanly.
       // Never settle or resume on a mid-utterance `chunkTruncated` chunk: flow through
       // `mergeUtteranceChunk` with empty text so `lastIndex` and TTL stay intact until the end.
@@ -1020,7 +994,6 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
             voiceAutoSend: settingsRef.current?.voice_auto_send !== false,
             isStop: false,
             suppressed: true,
-            appliedSteer: payload.appliedSteer,
             holdReason: bargeInHoldReasonRef.current,
             hasNewerActiveSpeech,
             bargeInRunId: bargeInRunIdRef.current,
@@ -1194,7 +1167,6 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       // Rule A: stop-evidence conflict (stop partial or boundary stop without long continuation).
       const stopPreviewConflict = Boolean(
         !finalIsStop &&
-          !payload.appliedSteer &&
           !isMultiChunk &&
           (isAmbiguousStopDraft(finalText, { sawStopPreview: Boolean(stopPreview) }) ||
             (stopPreview &&
@@ -1208,7 +1180,6 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       // active-run interruptions always keep the task paused and place text in the draft box.
       const holdAsDraft = Boolean(
         !finalIsStop &&
-          !payload.appliedSteer &&
           !isMultiChunk &&
           !finalIsFiller &&
           finalText &&
@@ -1225,7 +1196,6 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         voiceAutoSend,
         isStop: finalIsStop,
         suppressed: Boolean(payload.suppressed && !finalText),
-        appliedSteer: payload.appliedSteer,
         isNoise: holdAsDraft ? false : finalIsNoise,
         holdAsDraft,
         holdReason: bargeInHoldReasonRef.current,
@@ -1248,17 +1218,6 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         deferredVoiceTextRef.current = deferredVoiceTextRef.current
           ? `${deferredVoiceTextRef.current} ${finalText}`
           : finalText;
-        return;
-      }
-      if (route === "ack_applied") {
-        clearDeferredVoiceAction();
-        clearBargeInState();
-        if (finalText) {
-          clearToast();
-          showRecognized(finalText, 3000);
-        } else {
-          showToast(STEER_APPLIED_TOAST, 2000, { tone: "info" });
-        }
         return;
       }
       if (route === "resume" || route === "ignore") {
@@ -1286,7 +1245,6 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       clearBargeInState,
       clearDeferredVoiceAction,
       clearPendingUtterance,
-      clearToast,
       clientRef,
       discardUnpromotedStreamingInit,
       dispatchResolvedVoiceText,
@@ -1296,7 +1254,6 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       preserveBargeInHoldOnError,
       resumeBargeInIfNeeded,
       settingsRef,
-      showRecognized,
       showToast,
       statusRef,
       triggerVoiceEmergencyStop,
@@ -1329,9 +1286,6 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     // back on never drops a trailing stop/correction or fires a premature `task.resume`.
     const draining = drainingStreamRef.current;
     let waitedForDrain = false;
-    let reopenAuthGatewayUrl: string | undefined;
-    let reopenAuthRevision: number | undefined;
-    let reopenAuthEndpointEpoch: number | undefined;
     if (draining) {
       const mustWaitForDrain = Boolean(
         draining.hasPendingDrain() ||
@@ -1345,15 +1299,6 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       if (mustWaitForDrain) {
         waitedForDrain = true;
         const reopenToken = ++pendingReopenTokenRef.current;
-        reopenAuthGatewayUrl = (settingsRef.current?.gateway_url ?? "").trim();
-        reopenAuthRevision =
-          typeof settingsRef.current?.revision === "number"
-            ? settingsRef.current.revision
-            : undefined;
-        reopenAuthEndpointEpoch =
-          typeof settingsRef.current?.gateway_endpoint_epoch === "number"
-            ? settingsRef.current.gateway_endpoint_epoch
-            : undefined;
         const drainSignal = captureAbortRef.current.signal;
         drainingReopenRef.current = true;
         setDrainingReopen(true);
@@ -1375,22 +1320,13 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
           }
         }
         const latestVoiceChannel: string | undefined = settingsRef.current?.voice_channel;
-        const latestGatewayUrl = (settingsRef.current?.gateway_url ?? "").trim();
-        const latestEndpointEpoch = settingsRef.current?.gateway_endpoint_epoch;
-        const gatewayChangedWhileDraining =
-          latestVoiceChannel === "gateway" &&
-          (latestGatewayUrl !== reopenAuthGatewayUrl ||
-            (reopenAuthEndpointEpoch !== undefined &&
-              latestEndpointEpoch !== undefined &&
-              latestEndpointEpoch !== reopenAuthEndpointEpoch));
         if (
           drainSignal.aborted ||
           pendingReopenTokenRef.current !== reopenToken ||
           !micStartingRef.current ||
           audioStreamRef.current ||
           audioRef.current ||
-          latestVoiceChannel === "off" ||
-          gatewayChangedWhileDraining
+          latestVoiceChannel === "off"
         ) {
           if (
             pendingReopenTokenRef.current === reopenToken &&
@@ -1456,7 +1392,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     const noiseSuppression = voiceDenoiseMode !== "off";
     let preStreamPromise: Promise<{ stream?: MediaStream; error?: string }> | null = null;
     // Defer getUserMedia until daemon `audio.ready` on automatic reopens (after settings change
-    // or graceful drain) so a rejected endpoint/revision handshake never even opens the mic.
+    // or graceful drain) so a rejected channel handshake never even opens the mic.
     if (!waitedForDrain && !isAutoReopen && navigator.mediaDevices?.getUserMedia) {
       const p = navigator.mediaDevices
         .getUserMedia({
@@ -1484,41 +1420,17 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     }
 
     const boundSettings = settingsRef.current;
+    const boundChannel: VoiceChannel =
+      boundSettings?.voice_channel === "off" ? "off" : "local";
     activeAudioBindingRef.current = boundSettings
       ? {
-          channel: boundSettings.voice_channel,
-          gatewayUrl: boundSettings.gateway_url,
-          endpointEpoch: boundSettings.gateway_endpoint_epoch,
+          channel: boundChannel,
           denoiseMode: voiceDenoiseMode,
           sensitivity: voiceSensitivity,
         }
       : null;
 
-    const openOpts = boundSettings
-      ? {
-          expectedVoiceChannel: boundSettings.voice_channel,
-          expectedGatewayUrl:
-            boundSettings.voice_channel === "gateway"
-              ? waitedForDrain && reopenAuthGatewayUrl
-                ? reopenAuthGatewayUrl
-                : boundSettings.gateway_url.trim()
-              : undefined,
-          expectedSettingsRevision:
-            waitedForDrain && typeof reopenAuthRevision === "number"
-              ? reopenAuthRevision
-              : typeof boundSettings.revision === "number"
-                ? boundSettings.revision
-                : undefined,
-          expectedEndpointEpoch:
-            boundSettings.voice_channel === "gateway"
-              ? waitedForDrain && typeof reopenAuthEndpointEpoch === "number"
-                ? reopenAuthEndpointEpoch
-                : typeof boundSettings.gateway_endpoint_epoch === "number"
-                  ? boundSettings.gateway_endpoint_epoch
-                  : undefined
-              : undefined,
-        }
-      : undefined;
+    const openOpts = boundSettings ? { expectedVoiceChannel: boundChannel } : undefined;
 
     let handle: AudioStreamHandle | null = null;
     handle = client.openAudioStream(
@@ -1585,7 +1497,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
           const running = Boolean(
             statusRef.current?.active && statusRef.current?.state === "running",
           );
-          handle?.setActive(running, ttsSpeakingRef.current, resolvePartialIntervalMs());
+          handle?.setActive(running, ttsSpeakingRef.current, LOCAL_AUDIO_PARTIAL_INTERVAL_MS);
           setVoiceHint(
             bargeInHoldReasonRef.current === "draft"
               ? BARGE_IN_DRAFT_HINT
@@ -1629,36 +1541,6 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         }
         setVoiceHint(bargeInActiveRef.current ? BARGE_IN_VOICE_HINT : "聆听中…");
       },
-      onHandover: (utteranceIds) => {
-        if (signal.aborted) return;
-        for (const id of utteranceIds) {
-          openUtteranceIdsRef.current.delete(id);
-          openUtteranceIdsRef.current.delete(`native:${id}`);
-          utteranceOriginRunIdRef.current.delete(id);
-          utteranceOriginRunIdRef.current.delete(`native:${id}`);
-          utteranceStopEpochRef.current.delete(id);
-          utteranceStopEpochRef.current.delete(`native:${id}`);
-          utteranceStopPreviewRef.current.delete(id);
-          utteranceStopPreviewRef.current.delete(`native:${id}`);
-          lastPartialSteerTextRef.current.delete(id);
-          lastPartialSteerTextRef.current.delete(`native:${id}`);
-          partialSteerStartedIdleRunRef.current.delete(id);
-          partialSteerStartedIdleRunRef.current.delete(`native:${id}`);
-          if (
-            activeSpeechUtteranceIdRef.current === id ||
-            activeSpeechUtteranceIdRef.current === `native:${id}`
-          ) {
-            activeSpeechUtteranceIdRef.current = null;
-          }
-          if (
-            pendingUtteranceRef.current?.key === id ||
-            pendingUtteranceRef.current?.key === `native:${id}`
-          ) {
-            clearPendingUtterance();
-          }
-          markUtteranceSettled(id);
-        }
-      },
       onBackpressureDrop: () => {
         if (signal.aborted) return;
         clearDeferredVoiceAction();
@@ -1693,14 +1575,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       onBackpressureRecovered: () => {
         if (signal.aborted) return;
         droppedAudioInFlightRef.current = false;
-        openUtteranceIdsRef.current.clear();
-        utteranceOriginRunIdRef.current.clear();
-        utteranceStopEpochRef.current.clear();
-        lastPartialSteerTextRef.current.clear();
-        partialSteerStartedIdleRunRef.current.clear();
-        activeAnonPartialUidRef.current = null;
-        unnamedSpeechOriginRunIdRef.current = null;
-        activeSpeechUtteranceIdRef.current = null;
+        clearUtteranceRefs();
       },
       onPartial: (text, utteranceId, audioIncomplete, voicedMs) => {
         if (signal.aborted) return;
@@ -1753,12 +1628,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
           { voicedMs },
         );
         if (nextPreview) {
-          utteranceStopPreviewRef.current.set(previewKey, nextPreview);
-          while (utteranceStopPreviewRef.current.size > MAX_TRACKED_UTTERANCE_IDS) {
-            const oldestKey = utteranceStopPreviewRef.current.keys().next().value;
-            if (oldestKey === undefined) break;
-            utteranceStopPreviewRef.current.delete(oldestKey);
-          }
+          rememberBoundedEntry(utteranceStopPreviewRef.current, previewKey, nextPreview);
         }
         if (utteranceId) {
           openUtteranceIdsRef.current.add(utteranceId);
@@ -1810,12 +1680,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
           }
           const audioSessionId = handle?.getSessionId() ?? audioStreamRef.current?.getSessionId();
           if (clientRef.current?.partialSteer(text, effectiveUid, uttStopEpoch, audioSessionId)) {
-            lastPartialSteerTextRef.current.set(previewKey, text);
-            while (lastPartialSteerTextRef.current.size > MAX_TRACKED_UTTERANCE_IDS) {
-              const oldestKey = lastPartialSteerTextRef.current.keys().next().value;
-              if (oldestKey === undefined) break;
-              lastPartialSteerTextRef.current.delete(oldestKey);
-            }
+            rememberBoundedEntry(lastPartialSteerTextRef.current, previewKey, text);
             if (wasIdle) {
               rememberBoundedId(partialSteerStartedIdleRunRef.current, previewKey);
               bargeInActiveRef.current = true;
@@ -1859,14 +1724,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
           clearPendingUtterance();
           setLivePartial("");
         }
-        openUtteranceIdsRef.current.clear();
-        utteranceOriginRunIdRef.current.clear();
-        utteranceStopEpochRef.current.clear();
-        lastPartialSteerTextRef.current.clear();
-        partialSteerStartedIdleRunRef.current.clear();
-        activeAnonPartialUidRef.current = null;
-        unnamedSpeechOriginRunIdRef.current = null;
-        activeSpeechUtteranceIdRef.current = null;
+        clearUtteranceRefs();
         if (hadDeferred || hadPendingChunk || info.hadUnfinalizedSpeech) {
           const preservedPause = preserveBargeInHoldOnError(hadIdleStreaming);
           const msg = preservedPause
@@ -1886,14 +1744,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         if (!isCurrentOrDraining) return;
         const hadIdleStreaming = partialSteerStartedIdleRunRef.current.size > 0;
         clearDeferredVoiceAction();
-        openUtteranceIdsRef.current.clear();
-        utteranceOriginRunIdRef.current.clear();
-        utteranceStopEpochRef.current.clear();
-        lastPartialSteerTextRef.current.clear();
-        partialSteerStartedIdleRunRef.current.clear();
-        activeAnonPartialUidRef.current = null;
-        unnamedSpeechOriginRunIdRef.current = null;
-        activeSpeechUtteranceIdRef.current = null;
+        clearUtteranceRefs();
         if (drainingStreamRef.current === handle) {
           drainingStreamRef.current = null;
         }
@@ -1929,14 +1780,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
           info?.hadUnfinalizedSpeech || hadDeferred || hadPendingChunk || hadLocalOpenSpeech,
         );
         clearDeferredVoiceAction();
-        openUtteranceIdsRef.current.clear();
-        utteranceOriginRunIdRef.current.clear();
-        utteranceStopEpochRef.current.clear();
-        lastPartialSteerTextRef.current.clear();
-        partialSteerStartedIdleRunRef.current.clear();
-        activeAnonPartialUidRef.current = null;
-        unnamedSpeechOriginRunIdRef.current = null;
-        activeSpeechUtteranceIdRef.current = null;
+        clearUtteranceRefs();
         if (drainingStreamRef.current === handle) {
           drainingStreamRef.current = null;
         }
@@ -1992,6 +1836,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     clearRecognized,
     clearToast,
     clearUserSpeaking,
+    clearUtteranceRefs,
     clientRef,
     discardUnpromotedStreamingInit,
     expandHud,
@@ -2004,7 +1849,6 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     rememberUtteranceOriginRun,
     rememberUtteranceStopEpoch,
     resetCaptureSessionState,
-    resolvePartialIntervalMs,
     resumeBargeInIfNeeded,
     setDispatchError,
     setNotice,
@@ -2022,7 +1866,12 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
   const handleVoiceSettingsChange = useCallback(
     (prev: UiSettings, next: UiSettings) => {
       const bound = activeAudioBindingRef.current;
-      const effectivePrevChannel = bound ? bound.channel : prev.voice_channel;
+      const effectivePrevChannel: VoiceChannel = bound
+        ? bound.channel
+        : prev.voice_channel === "off"
+          ? "off"
+          : "local";
+      const nextChannel: VoiceChannel = next.voice_channel === "off" ? "off" : "local";
       const effectivePrevDenoise: VoiceDenoiseMode = bound
         ? bound.denoiseMode
         : (prev.voice_denoise_mode ?? "balanced");
@@ -2031,22 +1880,12 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         : (prev.voice_sensitivity ?? "balanced");
       const nextDenoise: VoiceDenoiseMode = next.voice_denoise_mode ?? "balanced";
       const nextSensitivity: VoiceSensitivity = next.voice_sensitivity ?? "balanced";
-      const gatewayChanged = bound
-        ? bound.gatewayUrl !== next.gateway_url ||
-          (bound.endpointEpoch !== undefined &&
-            next.gateway_endpoint_epoch !== undefined &&
-            bound.endpointEpoch !== next.gateway_endpoint_epoch)
-        : prev.gateway_url !== next.gateway_url ||
-          (prev.gateway_endpoint_epoch !== undefined &&
-            next.gateway_endpoint_epoch !== undefined &&
-            prev.gateway_endpoint_epoch !== next.gateway_endpoint_epoch);
-      const channelChanged = effectivePrevChannel !== next.voice_channel;
+      const channelChanged = effectivePrevChannel !== nextChannel;
       const audioConfigChanged =
         effectivePrevDenoise !== nextDenoise || effectivePrevSensitivity !== nextSensitivity;
       const action = decideVoiceSettingsChangeAction({
         prevChannel: effectivePrevChannel,
-        nextChannel: next.voice_channel,
-        gatewayChanged,
+        nextChannel,
         audioConfigChanged,
         micOn: micOnRef.current,
         micStarting: micStartingRef.current,
@@ -2056,9 +1895,6 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         return;
       }
 
-      const nextChannelLabel =
-        next.voice_channel === "local" ? "本机极速识别" : "远端网关识别";
-
       if (action === "defer_reopen_off") {
         pendingReopenTokenRef.current += 1;
         drainingReopenRef.current = false;
@@ -2066,19 +1902,13 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         micStartingRef.current = false;
         setMicStarting(false);
         setVoiceHint("");
-        showToast(
-          next.voice_channel === "off"
-            ? "语音输入已关闭，当前语音收尾后将不再开麦"
-            : "网关地址已更新，当前语音收尾后将不再自动开麦，请手动重新开启",
-          2600,
-          { tone: next.voice_channel === "off" ? "info" : "warn" },
-        );
+        showToast("语音输入已关闭，当前语音收尾后将不再开麦", 2600, { tone: "info" });
         return;
       }
       if (action === "defer_reopen_switch") {
         showToast(
           channelChanged
-            ? `已切换为${nextChannelLabel}，收尾后自动重连`
+            ? "已切换为本机极速识别，收尾后自动重连"
             : "已更新降噪与收音设置，收尾后自动重连",
           2600,
           { tone: "info" },
@@ -2087,17 +1917,13 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       }
       if (action === "teardown_graceful" || action === "teardown_immediate") {
         teardownAudio({ graceful: action === "teardown_graceful" });
-        if (next.voice_channel === "off") {
-          showToast("语音输入已关闭，已安全关闭麦克风", 2600, { tone: "info" });
-        } else {
-          showToast("网关地址已更新，已安全关闭麦克风", 2600, { tone: "warn" });
-        }
+        showToast("语音输入已关闭，已安全关闭麦克风", 2600, { tone: "info" });
         return;
       }
       if (action === "reconnect_graceful" || action === "reconnect_immediate") {
         teardownAudio({ graceful: action === "reconnect_graceful" });
         void toggleVoiceImpl({ autoReopen: true });
-        showToast(channelChanged ? `已切换为${nextChannelLabel}` : "已更新降噪与收音设置", 2400, {
+        showToast(channelChanged ? "已切换为本机极速识别" : "已更新降噪与收音设置", 2400, {
           tone: "info",
         });
       }

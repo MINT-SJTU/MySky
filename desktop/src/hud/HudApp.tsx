@@ -745,7 +745,6 @@ export function HudApp() {
     status?.state,
     status?.barge_in,
     status?.action_format,
-    status?.native_audio_stream,
     status?.video_stream_fps,
     bargeInActive,
     drainingReopen,

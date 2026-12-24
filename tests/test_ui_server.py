@@ -1,4 +1,4 @@
-"""Comprehensive tests for MySky local UI daemon security, lifecycle, confirmations, and audio relay."""
+"""Comprehensive tests for MySky local UI daemon security, lifecycle, confirmations, and local audio."""
 
 from __future__ import annotations
 
@@ -35,7 +35,6 @@ from mysky.ui_server import (
     UiSettingsStore,
     _PendingConfirm,
     create_ui_app,
-    derive_gateway_audio_ws,
     derive_gateway_http_health,
     parse_gateway_url,
 )
@@ -54,15 +53,8 @@ def test_gateway_url_derivation_and_validation() -> None:
         == "http://127.0.0.1:8000/healthz"
     )
     assert (
-        derive_gateway_audio_ws("ws://127.0.0.1:8000/ws/session") == "ws://127.0.0.1:8000/ws/audio"
-    )
-    assert (
         derive_gateway_http_health("wss://gpu.example.com/proxy/ws/session")
         == "https://gpu.example.com/proxy/healthz"
-    )
-    assert (
-        derive_gateway_audio_ws("wss://gpu.example.com/proxy/ws/session")
-        == "wss://gpu.example.com/proxy/ws/audio"
     )
     with pytest.raises(ValueError, match="embedded credentials"):
         parse_gateway_url("wss://user:pass@gpu.example.com/ws/session")
@@ -517,7 +509,7 @@ async def test_ui_lifecycle_stop_supersede_and_disconnect_prevent_stale_clicks(
 
 
 @pytest.mark.asyncio
-async def test_ui_server_e2e_confirm_hit_deny_recording_and_audio_relay(
+async def test_ui_server_e2e_confirm_hit_deny_recording_and_local_audio(
     tmp_path: pathlib.Path,
 ) -> None:
     # (500, 500) hits VirtualButton("CONFIRM", 540..740, 310..410) on 1280x720.
@@ -534,7 +526,7 @@ async def test_ui_server_e2e_confirm_hit_deny_recording_and_audio_relay(
         ]
     )
     gw_cfg = replace(AppSettings(), model=replace(AppSettings().model, provider="mock"))
-    gw_app = create_gateway_app(gw_cfg, planner=planner, asr=MockASRBackend(["停下"]))
+    gw_app = create_gateway_app(gw_cfg, planner=planner)
     gw_server = uvicorn.Server(uvicorn.Config(gw_app, host="127.0.0.1", port=0, log_level="error"))
     gw_task = asyncio.create_task(gw_server.serve())
     while not gw_server.started:
@@ -553,6 +545,7 @@ async def test_ui_server_e2e_confirm_hit_deny_recording_and_audio_relay(
         virtual_runtime=True,
         runtime_factory=lambda: runtime,
         state_dir=state_dir,
+        local_asr=MockASRBackend(["停下"]),
     )
     ui_server = uvicorn.Server(uvicorn.Config(ui_app, host="127.0.0.1", port=0, log_level="error"))
     ui_task = asyncio.create_task(ui_server.serve())
@@ -648,11 +641,7 @@ async def test_ui_server_e2e_confirm_hit_deny_recording_and_audio_relay(
             assert any(e["event"] == "step" and e["action_kind"] == "click" for e in entries)
             assert entries[-1]["event"] == "run.end" and entries[-1]["completed"] is True
 
-        # Audio WS proxy streams synthetic speech via gateway channel and returns final stop transcript.
-        cur_gw = ui_app.state.mysky_ui_store.get()
-        ui_app.state.mysky_ui_store.update(
-            UiSettingsPatch(expected_revision=cur_gw.revision, voice_channel="gateway")
-        )
+        # Local audio WS streams synthetic speech on-device and returns final stop transcript.
         audio_url = f"ws://127.0.0.1:{ui_port}/ws/hud-audio"
         async with websockets.connect(
             audio_url,
@@ -693,87 +682,6 @@ async def test_ui_server_e2e_confirm_hit_deny_recording_and_audio_relay(
         ui_server.should_exit = True
         gw_server.should_exit = True
         await asyncio.gather(ui_task, gw_task)
-
-
-@pytest.mark.asyncio
-async def test_audio_relay_teardown_leaves_no_pending_tasks_on_cancel(
-    tmp_path: pathlib.Path,
-) -> None:
-    class _FakeWs:
-        def __init__(self, token: str) -> None:
-            self.headers = {"host": "127.0.0.1:8765", UI_TOKEN_HEADER: token}
-            self.query_params: dict[str, str] = {}
-            self.client = type("C", (), {"host": "127.0.0.1"})()
-            self.waiting = asyncio.Event()
-            self.sent: list[str] = []
-            self.closed = False
-
-        async def accept(self, subprotocol: str | None = None) -> None:
-            return None
-
-        async def send_json(self, msg: dict[str, Any]) -> None:
-            self.sent.append(str(msg.get("type")))
-
-        async def close(self, code: int = 1000) -> None:
-            self.closed = True
-
-        async def receive(self) -> dict[str, Any]:
-            self.waiting.set()
-            await asyncio.Event().wait()
-            return {"type": "websocket.disconnect"}
-
-    class _FakeUpstream:
-        def __init__(self) -> None:
-            self.waiting = asyncio.Event()
-            self.end = asyncio.Event()
-            self.closed = False
-            self.sent: list[Any] = []
-
-        async def send(self, msg: Any) -> None:
-            self.sent.append(msg)
-
-        async def __aenter__(self) -> _FakeUpstream:
-            return self
-
-        async def __aexit__(self, *args: Any) -> None:
-            self.closed = True
-            self.end.set()
-
-        def __aiter__(self) -> _FakeUpstream:
-            return self
-
-        async def __anext__(self) -> str:
-            self.waiting.set()
-            await self.end.wait()
-            raise StopAsyncIteration
-
-    for mode in ("normal", "cancel"):
-        app = create_ui_app(AppSettings(), virtual_runtime=True, state_dir=tmp_path / mode)
-        cur_rev = app.state.mysky_ui_store.get().revision
-        app.state.mysky_ui_store.update(
-            UiSettingsPatch(expected_revision=cur_rev, voice_channel="gateway")
-        )
-        endpoint = next(r.endpoint for r in app.routes if getattr(r, "name", "") == "ws_hud_audio")
-        fake_client = _FakeWs(app.state.mysky_ui_token)
-        fake_upstream = _FakeUpstream()
-        before_tasks = asyncio.all_tasks()
-        with patch("mysky.ui_server.websockets.connect", return_value=fake_upstream):
-            parent = asyncio.create_task(endpoint(fake_client))
-            await asyncio.wait_for(
-                asyncio.gather(fake_client.waiting.wait(), fake_upstream.waiting.wait()),
-                timeout=2.0,
-            )
-            if mode == "cancel":
-                parent.cancel()
-            else:
-                fake_upstream.end.set()
-            await asyncio.gather(parent, return_exceptions=True)
-            for _ in range(5):
-                await asyncio.sleep(0)
-        leaked = asyncio.all_tasks() - before_tasks
-        assert leaked == set(), f"mode={mode} leaked tasks: {leaked}"
-        assert fake_client.closed is True
-        assert fake_upstream.closed is True
 
 
 @pytest.mark.asyncio
@@ -1563,15 +1471,10 @@ async def test_ui_hub_barge_in_resume_steer_confirm_yield_idle_fallback_and_prob
 
 
 @pytest.mark.asyncio
-async def test_ui_native_audio_passthrough_status_capabilities_and_legacy_fallback(
+async def test_ui_gateway_probe_caches_duplex_capabilities_on_status(
     tmp_path: pathlib.Path,
 ) -> None:
-    """UI server exposes AV capabilities on /api/status & /ws/hud and routes active mic PCM natively."""
-    import websockets as ws_lib
-
-    from mysky.config import GatewaySettings, SafetySettings
-
-    # 1. /api/gateway/probe caches action_format, native_audio_stream, video_stream_fps onto /api/status.
+    """UI server caches duplex action_format and clamped video_stream_fps onto /api/status."""
     probe_app = create_ui_app(AppSettings(), virtual_runtime=True, state_dir=tmp_path / "av_probe")
 
     def _av_probe_handler(_req: httpx.Request) -> httpx.Response:
@@ -1583,8 +1486,6 @@ async def test_ui_native_audio_passthrough_status_capabilities_and_legacy_fallba
                 "duplex_streaming": True,
                 "live_steering": True,
                 "action_format": "compact",
-                "native_audio_stream": True,
-                "external_asr_configured": True,
                 "video_stream_fps": 6.0,  # clamped to 4.0
             },
         )
@@ -1602,8 +1503,9 @@ async def test_ui_native_audio_passthrough_status_capabilities_and_legacy_fallba
     ):
         st_before = client.get("/api/status", headers=_auth_headers(probe_app)).json()
         assert st_before["action_format"] == "json"
-        assert st_before["native_audio_stream"] is False
         assert st_before["video_stream_fps"] == 0.0
+        assert "native_audio_stream" not in st_before
+        assert "external_asr_configured" not in st_before
 
         r_probe = client.post(
             "/api/gateway/probe",
@@ -1613,256 +1515,15 @@ async def test_ui_native_audio_passthrough_status_capabilities_and_legacy_fallba
         assert r_probe.status_code == 200
         pj = r_probe.json()
         assert pj["action_format"] == "compact"
-        assert pj["native_audio_stream"] is True
-        assert pj["external_asr_configured"] is True
         assert pj["video_stream_fps"] == 4.0
+        assert "native_audio_stream" not in pj
+        assert "external_asr_configured" not in pj
 
         st_after = client.get("/api/status", headers=_auth_headers(probe_app)).json()
         assert st_after["action_format"] == "compact"
-        assert st_after["native_audio_stream"] is True
-        assert st_after["external_asr_configured"] is True
         assert st_after["video_stream_fps"] == 4.0
-
-    # 2. Live /ws/hud-audio routes active tasks natively and seamlessly falls back to upstream
-    #    /ws/audio on the SAME socket once the task ends.
-    wait_started = asyncio.Event()
-    audio_chunks_seen: list[dict[str, Any]] = []
-    audio_commits_seen: list[dict[str, Any]] = []
-    upstream_idle_bytes: list[int] = []
-
-    async def _native_gw(ws: Any) -> None:
-        req = getattr(ws, "request", None)
-        path = str(getattr(req, "path", "/ws/session") or "/ws/session")
-        if path.endswith("/ws/audio"):
-            buf_len = 0
-            async for raw in ws:
-                if isinstance(raw, bytes):
-                    buf_len += len(raw)
-                else:
-                    ctrl = json.loads(raw)
-                    if ctrl.get("type") == "reset":
-                        buf_len = 0
-                    elif ctrl.get("type") == "flush":
-                        upstream_idle_bytes.append(buf_len)
-                        buf_len = 0
-                        await ws.send(
-                            json.dumps(
-                                {
-                                    "type": "transcript.final",
-                                    "text": "空闲语音指令",
-                                    "is_stop": False,
-                                    "suppressed": False,
-                                    "utterance_id": 1,
-                                }
-                            )
-                        )
-            return
-
-        await ws.send(
-            json.dumps(
-                {
-                    "type": "welcome",
-                    "session_id": "ui-native-sess",
-                    "duplex_streaming": True,
-                    "live_steering": True,
-                    "action_format": "compact",
-                    "native_audio_stream": True,
-                    "video_stream_fps": 2.0,
-                }
-            )
-        )
-        seq = 0
-        turn_n = 0
-        steered = False
-        async for raw in ws:
-            msg = json.loads(raw)
-            mtype = msg["type"]
-            if mtype == "goal.set":
-                await ws.send(
-                    json.dumps(
-                        {
-                            "type": "goal.ack",
-                            "session_id": "ui-native-sess",
-                            "revision": msg["revision"],
-                        }
-                    )
-                )
-            elif mtype == "goal.barge_in":
-                await ws.send(
-                    json.dumps(
-                        {
-                            "type": "goal.barge_in.ack",
-                            "session_id": "ui-native-sess",
-                            "revision": msg["revision"],
-                        }
-                    )
-                )
-            elif mtype == "audio.chunk":
-                assert "pcm16_b64" in msg and "audio_b64" not in msg
-                audio_chunks_seen.append(msg)
-            elif mtype == "audio.commit":
-                assert msg.get("auto_steer") is True
-                assert msg.get("auto_plan") is False
-                audio_commits_seen.append(msg)
-                steered = True
-                await ws.send(
-                    json.dumps(
-                        {
-                            "type": "transcript.final",
-                            "text": "请点击确认",
-                            "is_stop": False,
-                            "native_audio": True,
-                            "applied_steer": True,
-                            "utterance_id": msg.get("utterance_id", ""),
-                        }
-                    )
-                )
-            elif mtype == "frame.push":
-                trig = msg.get("trigger")
-                if trig == "stream":
-                    await ws.send(
-                        json.dumps(
-                            {
-                                "type": "frame.ack",
-                                "frame_seq": msg["frame_seq"],
-                                "trigger": "stream",
-                            }
-                        )
-                    )
-                else:
-                    seq = msg["frame_seq"]
-                    await ws.send(json.dumps({"type": "frame.ack", "frame_seq": seq}))
-            elif mtype == "turn.request":
-                assert msg.get("frame_seq") == seq
-                turn_n += 1
-                if not steered:
-                    wait_started.set()
-                    act: dict[str, Any] = {"action": "wait", "duration_ms": 5000}
-                elif turn_n == 2:
-                    act = {"action": "click", "x": 500, "y": 500}
-                else:
-                    act = {"action": "done", "reason": "ui_native_done"}
-                await ws.send(
-                    json.dumps(
-                        {
-                            "type": "action.proposal",
-                            "session_id": "ui-native-sess",
-                            "revision": msg["revision"],
-                            "frame_seq": seq,
-                            "action_id": f"ui-na-{turn_n}",
-                            "action": act,
-                        }
-                    )
-                )
-
-    runtime = VirtualDesktopRuntime()
-    async with ws_lib.serve(_native_gw, "127.0.0.1", 0) as gw_srv:
-        gw_port = gw_srv.sockets[0].getsockname()[1]
-        ui_cfg = replace(
-            AppSettings(),
-            gateway=GatewaySettings(max_fps=15.0),
-            gateway_url=f"ws://127.0.0.1:{gw_port}/ws/session",
-            safety=SafetySettings(mode="autonomous", max_steps=6),
-        )
-        ui_app = create_ui_app(
-            ui_cfg,
-            virtual_runtime=True,
-            runtime_factory=lambda: runtime,
-            state_dir=tmp_path / "ui_native_state",
-        )
-        cur_native_rev = ui_app.state.mysky_ui_store.get().revision
-        ui_app.state.mysky_ui_store.update(
-            UiSettingsPatch(expected_revision=cur_native_rev, voice_channel="gateway")
-        )
-        ui_server = uvicorn.Server(
-            uvicorn.Config(ui_app, host="127.0.0.1", port=0, log_level="error")
-        )
-        ui_task = asyncio.create_task(ui_server.serve())
-        while not ui_server.started:
-            await asyncio.sleep(0.01)
-        ui_port = ui_server.servers[0].sockets[0].getsockname()[1]
-        token = ui_app.state.mysky_ui_token
-
-        try:
-            async with ws_lib.connect(
-                f"ws://127.0.0.1:{ui_port}/ws/hud",
-                additional_headers={UI_TOKEN_HEADER: token},
-            ) as hud_ws:
-                snap = json.loads(await asyncio.wait_for(hud_ws.recv(), timeout=3.0))
-                assert snap["type"] == "snapshot"
-                assert snap["status"]["native_audio_stream"] is False
-
-                await hud_ws.send(json.dumps({"type": "task.start", "goal": "等待语音纠偏"}))
-                await asyncio.wait_for(wait_started.wait(), timeout=3.0)
-
-                # Wait for HUD status to advertise welcome capabilities.
-                cap_status: dict[str, Any] = {}
-                for _ in range(15):
-                    ev = json.loads(await asyncio.wait_for(hud_ws.recv(), timeout=3.0))
-                    if ev.get("type") == "status" and ev["status"].get("native_audio_stream"):
-                        cap_status = ev["status"]
-                        break
-                assert cap_status.get("action_format") == "compact"
-                assert cap_status.get("native_audio_stream") is True
-                assert cap_status.get("video_stream_fps") == 2.0
-
-                # Open /ws/hud-audio while active and keep it open across task completion -> idle!
-                async with ws_lib.connect(
-                    f"ws://127.0.0.1:{ui_port}/ws/hud-audio",
-                    additional_headers={UI_TOKEN_HEADER: token},
-                ) as audio_ws:
-                    ready = json.loads(await asyncio.wait_for(audio_ws.recv(), timeout=3.0))
-                    assert ready["type"] == "audio.ready"
-                    assert ready.get("native_audio") is True
-
-                    pcm = (
-                        (np.sin(2 * np.pi * 440 * np.arange(5600) / 16000) * 6500)
-                        .astype("<i2")
-                        .tobytes()
-                    )
-                    await audio_ws.send(pcm)
-                    first_ev = json.loads(await asyncio.wait_for(audio_ws.recv(), timeout=3.0))
-                    assert first_ev["type"] in {"speech_start", "barge_in"}
-                    native_utt_id = str(first_ev.get("utterance_id") or "")
-                    assert native_utt_id.startswith("native-")
-                    assert native_utt_id.endswith("-1")
-
-                    await audio_ws.send(json.dumps({"type": "flush"}))
-                    final_ev = json.loads(await asyncio.wait_for(audio_ws.recv(), timeout=3.0))
-                    assert final_ev["type"] == "transcript.final"
-                    assert final_ev["native_audio"] is True
-                    assert final_ev["applied_steer"] is True
-                    assert final_ev["text"] == "请点击确认"
-                    assert final_ev["utterance_id"] == native_utt_id
-
-                    # Wait for task completion and return to idle on HUD.
-                    done_notice: dict[str, Any] = {}
-                    for _ in range(25):
-                        ev = json.loads(await asyncio.wait_for(hud_ws.recv(), timeout=3.0))
-                        if ev.get("type") == "notice" and ev.get("kind") == "done":
-                            done_notice = ev
-                        if ev.get("type") == "status" and ev["status"].get("state") == "idle":
-                            break
-                    assert done_notice.get("text") == "ui_native_done"
-
-                    # Now idle on the EXACT SAME /ws/hud-audio socket -> routes to upstream /ws/audio
-                    # with numeric utterance_id=1 which never collides with native-<hex>-1!
-                    await audio_ws.send(pcm)
-                    await audio_ws.send(json.dumps({"type": "flush"}))
-                    idle_ev = json.loads(await asyncio.wait_for(audio_ws.recv(), timeout=3.0))
-                    assert idle_ev["type"] == "transcript.final"
-                    assert idle_ev["text"] == "空闲语音指令"
-                    assert idle_ev.get("suppressed") is False
-                    assert str(idle_ev.get("utterance_id")) == "1"
-                    assert str(idle_ev.get("utterance_id")) != native_utt_id
-
-                assert runtime.buttons[0].clicked_count == 1
-                assert len(audio_chunks_seen) >= 1
-                assert len(audio_commits_seen) == 1
-                assert upstream_idle_bytes and upstream_idle_bytes[0] > 0
-        finally:
-            ui_server.should_exit = True
-            await ui_task
+        assert "native_audio_stream" not in st_after
+        assert "external_asr_configured" not in st_after
 
 
 @pytest.mark.asyncio
@@ -1889,195 +1550,6 @@ async def test_ui_stop_goal_broadcasts_info_notice_not_done(tmp_path: pathlib.Pa
     assert len(stop_notices) == 1
     assert stop_notices[0]["kind"] == "info"
     assert stop_notices[0]["ok"] is False
-
-
-@pytest.mark.asyncio
-async def test_ui_native_audio_draft_mode_and_idle_asr_unavailable_error(
-    tmp_path: pathlib.Path,
-) -> None:
-    """voice_auto_send=False sends auto_steer=False; missing upstream /ws/audio reports explicit error."""
-    import websockets as ws_lib
-
-    from mysky.config import GatewaySettings, SafetySettings
-
-    wait_started = asyncio.Event()
-    commits_seen: list[dict[str, Any]] = []
-
-    async def _session_only_gw(ws: Any) -> None:
-        req = getattr(ws, "request", None)
-        path = str(getattr(req, "path", "/ws/session") or "/ws/session")
-        if not path.endswith("/ws/session"):
-            await ws.close(code=1008)
-            return
-        await ws.send(
-            json.dumps(
-                {
-                    "type": "welcome",
-                    "session_id": "draft-only-sess",
-                    "duplex_streaming": True,
-                    "live_steering": True,
-                    "native_audio_stream": True,
-                }
-            )
-        )
-        seq = 0
-        async for raw in ws:
-            msg = json.loads(raw)
-            mtype = msg["type"]
-            if mtype == "goal.set":
-                await ws.send(
-                    json.dumps(
-                        {
-                            "type": "goal.ack",
-                            "session_id": "draft-only-sess",
-                            "revision": msg["revision"],
-                        }
-                    )
-                )
-            elif mtype == "goal.barge_in":
-                await ws.send(
-                    json.dumps(
-                        {
-                            "type": "goal.barge_in.ack",
-                            "session_id": "draft-only-sess",
-                            "revision": msg["revision"],
-                        }
-                    )
-                )
-            elif mtype == "audio.commit":
-                commits_seen.append(msg)
-                await ws.send(
-                    json.dumps(
-                        {
-                            "type": "transcript.final",
-                            "text": "草稿测试",
-                            "is_stop": False,
-                            "native_audio": True,
-                            "applied_steer": False,
-                            "utterance_id": msg.get("utterance_id", ""),
-                        }
-                    )
-                )
-            elif mtype == "frame.push":
-                seq = msg["frame_seq"]
-                await ws.send(json.dumps({"type": "frame.ack", "frame_seq": seq}))
-            elif mtype == "turn.request":
-                wait_started.set()
-                await ws.send(
-                    json.dumps(
-                        {
-                            "type": "action.proposal",
-                            "session_id": "draft-only-sess",
-                            "revision": msg["revision"],
-                            "frame_seq": seq,
-                            "action_id": "d-1",
-                            "action": {"action": "wait", "duration_ms": 5000},
-                        }
-                    )
-                )
-
-    def _reject_audio_http(_conn: Any, req: Any) -> Any:
-        if getattr(req, "path", "").endswith("/ws/audio"):
-            from websockets.http11 import Response as WsResponse
-
-            return WsResponse(404, "Not Found", ws_lib.Headers())
-        return None
-
-    runtime = VirtualDesktopRuntime()
-    async with ws_lib.serve(
-        _session_only_gw, "127.0.0.1", 0, process_request=_reject_audio_http
-    ) as gw_srv:
-        gw_port = gw_srv.sockets[0].getsockname()[1]
-        ui_cfg = replace(
-            AppSettings(),
-            gateway=GatewaySettings(max_fps=15.0),
-            gateway_url=f"ws://127.0.0.1:{gw_port}/ws/session",
-            safety=SafetySettings(mode="autonomous", max_steps=6),
-        )
-        ui_app = create_ui_app(
-            ui_cfg,
-            virtual_runtime=True,
-            runtime_factory=lambda: runtime,
-            state_dir=tmp_path / "draft_unavail_state",
-        )
-        cur_rev = ui_app.state.mysky_ui_store.get().revision
-        ui_app.state.mysky_ui_store.update(
-            UiSettingsPatch(
-                expected_revision=cur_rev, voice_channel="gateway", voice_auto_send=False
-            )
-        )
-        ui_server = uvicorn.Server(
-            uvicorn.Config(ui_app, host="127.0.0.1", port=0, log_level="error")
-        )
-        ui_task = asyncio.create_task(ui_server.serve())
-        while not ui_server.started:
-            await asyncio.sleep(0.01)
-        ui_port = ui_server.servers[0].sockets[0].getsockname()[1]
-        token = ui_app.state.mysky_ui_token
-
-        try:
-            async with ws_lib.connect(
-                f"ws://127.0.0.1:{ui_port}/ws/hud",
-                additional_headers={UI_TOKEN_HEADER: token},
-            ) as hud_ws:
-                await asyncio.wait_for(hud_ws.recv(), timeout=3.0)
-                await hud_ws.send(json.dumps({"type": "task.start", "goal": "草稿模式测试"}))
-                await asyncio.wait_for(wait_started.wait(), timeout=3.0)
-
-                # Wait for capabilities broadcast.
-                for _ in range(15):
-                    ev = json.loads(await asyncio.wait_for(hud_ws.recv(), timeout=3.0))
-                    if ev.get("type") == "status" and ev["status"].get("native_audio_stream"):
-                        break
-
-                # Upstream /ws/audio returns 404 -> falls into resilient native loop.
-                async with ws_lib.connect(
-                    f"ws://127.0.0.1:{ui_port}/ws/hud-audio",
-                    additional_headers={UI_TOKEN_HEADER: token},
-                ) as audio_ws:
-                    ready = json.loads(await asyncio.wait_for(audio_ws.recv(), timeout=3.0))
-                    assert ready["type"] == "audio.ready"
-                    assert ready["native_audio"] is True
-
-                    pcm = (
-                        (np.sin(2 * np.pi * 440 * np.arange(5600) / 16000) * 6500)
-                        .astype("<i2")
-                        .tobytes()
-                    )
-                    await audio_ws.send(pcm)
-                    first_ev = json.loads(await asyncio.wait_for(audio_ws.recv(), timeout=3.0))
-                    assert first_ev["type"] in {"speech_start", "barge_in"}
-                    await audio_ws.send(json.dumps({"type": "flush"}))
-                    draft_ev = json.loads(await asyncio.wait_for(audio_ws.recv(), timeout=3.0))
-                    assert draft_ev["type"] == "transcript.final"
-                    assert draft_ev["text"] == "草稿测试"
-                    assert draft_ev["applied_steer"] is False
-
-                    # Verify draft mode sent auto_steer=False and controller stayed paused (0 clicks).
-                    assert len(commits_seen) == 1
-                    assert commits_seen[0]["auto_steer"] is False
-                    assert commits_seen[0]["auto_plan"] is False
-                    assert runtime.buttons[0].clicked_count == 0
-
-                    # Stop the task -> speak again while idle -> reconnect fails -> explicit error!
-                    await hud_ws.send(json.dumps({"type": "task.stop", "reason": "done_draft"}))
-                    for _ in range(15):
-                        ev = json.loads(await asyncio.wait_for(hud_ws.recv(), timeout=3.0))
-                        if ev.get("type") == "status" and ev["status"].get("state") == "idle":
-                            break
-
-                    await audio_ws.send(pcm)
-                    ev2 = json.loads(await asyncio.wait_for(audio_ws.recv(), timeout=3.0))
-                    assert ev2["type"] in {"speech_start", "barge_in"}
-                    await audio_ws.send(json.dumps({"type": "flush"}))
-                    err_ev = json.loads(await asyncio.wait_for(audio_ws.recv(), timeout=3.0))
-                    assert err_ev["type"] == "transcript.final"
-                    assert err_ev["suppressed"] is False
-                    assert err_ev["error"] == "idle_asr_unavailable"
-                    assert str(err_ev.get("utterance_id") or "").startswith("native-")
-        finally:
-            ui_server.should_exit = True
-            await ui_task
 
 
 @pytest.mark.asyncio
@@ -2496,9 +1968,9 @@ async def test_ui_local_asr_prewarm_on_settings_switch_clean_close_and_error_red
     assert created[0].closed is True
     assert app_default.state.mysky_ui_hub._local_asr is None
 
-    # Starting in gateway mode skips startup prewarm, then switching to local triggers prewarm.
+    # Starting in off mode skips startup prewarm, then switching to local triggers prewarm.
     created.clear()
-    monkeypatch.setenv("MYSKY_VOICE_CHANNEL", "gateway")
+    monkeypatch.setenv("MYSKY_VOICE_CHANNEL", "off")
     app = create_ui_app(
         AppSettings(),
         virtual_runtime=True,
@@ -2626,12 +2098,16 @@ def test_doctor_checks_local_asr_status_and_conditional_warning(
     assert seen_dirs == [custom_model_dir]
     assert any("local ASR not ready" in w for w in rep_default["warnings"])
 
-    # Explicit gateway or off mode suppresses local ASR readiness warnings.
-    for non_local in ("gateway", "off"):
-        monkeypatch.setenv("MYSKY_VOICE_CHANNEL", non_local)
-        rep_non_local = desktop_mod.doctor_checks()
-        assert rep_non_local["local_asr_ready"] is False
-        assert not any("local ASR" in w for w in rep_non_local["warnings"])
+    # Explicit off mode suppresses local ASR readiness warnings; legacy gateway coerces to local.
+    monkeypatch.setenv("MYSKY_VOICE_CHANNEL", "off")
+    rep_off = desktop_mod.doctor_checks()
+    assert rep_off["local_asr_ready"] is False
+    assert not any("local ASR" in w for w in rep_off["warnings"])
+
+    monkeypatch.setenv("MYSKY_VOICE_CHANNEL", "gateway")
+    rep_legacy_gw = desktop_mod.doctor_checks()
+    assert rep_legacy_gw["local_asr_ready"] is False
+    assert any("local ASR not ready" in w for w in rep_legacy_gw["warnings"])
 
     monkeypatch.setenv("MYSKY_VOICE_CHANNEL", "local")
     rep_local_unready = desktop_mod.doctor_checks()
@@ -2793,7 +2269,7 @@ def test_ui_local_asr_e2e_barge_in_partial_flush_and_reset_drops_queued_final(
         assert len(asr_calls) == 2
 
 
-def test_audio_ws_flush_ack_in_local_and_gateway_modes(tmp_path: pathlib.Path) -> None:
+def test_audio_ws_flush_ack_in_local_mode(tmp_path: pathlib.Path) -> None:
     import socket
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -2860,30 +2336,6 @@ def test_audio_ws_flush_ack_in_local_and_gateway_modes(tmp_path: pathlib.Path) -
             ws.send_json({"type": "flush", "ack": True})
             assert ws.receive_json() == {"type": "audio.flushed"}
 
-    # 4. Gateway /ws/audio also honors flush(ack=True) without altering plain flush.
-    gw_app = create_gateway_app(
-        cfg,
-        planner=ScriptedPlanner([]),
-        asr=MockASRBackend(["网关句一", "网关句二"]),
-    )
-    with TestClient(gw_app) as client, client.websocket_connect("/ws/audio") as ws:
-        ws.send_bytes(pcm_300ms)
-        ws.send_json({"type": "flush", "ack": True})
-        assert ws.receive_json()["type"] == "speech_start"
-        gw_fin1 = ws.receive_json()
-        assert gw_fin1["type"] == "transcript.final"
-        assert gw_fin1["text"] == "网关句一"
-        assert ws.receive_json() == {"type": "audio.flushed"}
-
-        ws.send_bytes(pcm_300ms)
-        ws.send_json({"type": "flush"})
-        assert ws.receive_json()["type"] == "speech_start"
-        gw_fin2 = ws.receive_json()
-        assert gw_fin2["type"] == "transcript.final"
-        assert gw_fin2["text"] == "网关句二"
-        ws.send_json({"type": "flush", "ack": True})
-        assert ws.receive_json() == {"type": "audio.flushed"}
-
 
 @pytest.mark.asyncio
 async def test_ui_barge_in_hold_prevents_controller_auto_resume_and_isolates_run_id(
@@ -2913,7 +2365,6 @@ async def test_ui_barge_in_hold_prevents_controller_auto_resume_and_isolates_run
                     "session_id": "hold-test-sess",
                     "duplex_streaming": True,
                     "live_steering": True,
-                    "native_audio_stream": False,
                 }
             )
         )
@@ -3173,22 +2624,24 @@ async def test_ui_defaults_local_voice_ax_tree_off_and_live_hot_switches(
     assert from_app.use_ax_tree is False
     assert from_app.to_app_settings(app_cfg_default).ax_tree.enabled is False
 
-    # Env overrides still take effect cleanly.
-    monkeypatch.setenv("MYSKY_VOICE_CHANNEL", "gateway")
+    # Env overrides still take effect cleanly (and legacy "gateway" coerces to "local").
+    monkeypatch.setenv("MYSKY_VOICE_CHANNEL", "off")
     monkeypatch.setenv("MYSKY_AX_TREE_ENABLED", "1")
     monkeypatch.setenv("MYSKY_GATEWAY_ACCEPT_AX_TREE", "0")
     app_cfg_override = AppSettings.from_env()
     assert app_cfg_override.ax_tree.gateway_accept is False
     from_env_override = UiSettings.from_app_settings(app_cfg_override)
-    assert from_env_override.voice_channel == "gateway"
+    assert from_env_override.voice_channel == "off"
     assert from_env_override.use_ax_tree is True
     assert from_env_override.to_app_settings(app_cfg_default).ax_tree.enabled is True
+    monkeypatch.setenv("MYSKY_VOICE_CHANNEL", "gateway")
+    assert UiSettings.from_app_settings(app_cfg_override).voice_channel == "local"
     monkeypatch.delenv("MYSKY_VOICE_CHANNEL", raising=False)
     monkeypatch.delenv("MYSKY_AX_TREE_ENABLED", raising=False)
     monkeypatch.delenv("MYSKY_GATEWAY_ACCEPT_AX_TREE", raising=False)
 
     # 2. Settings API persists & hot-switches use_ax_tree on an active controller mid-run
-    #    and switches voice_channel ("local" <-> "gateway" <-> "off") with zero restart.
+    #    and switches voice_channel ("local" <-> "off") with zero restart.
     seen_ax: list[str] = []
     step1_done = asyncio.Event()
     step2_allow = asyncio.Event()
@@ -3309,8 +2762,13 @@ async def test_ui_defaults_local_voice_ax_tree_off_and_live_hot_switches(
             reloaded = UiSettingsStore(state_dir, UiSettings.from_app_settings(ui_cfg)).get()
             assert reloaded.use_ax_tree is True
 
-            # Hot-switch voice_channel across all 3 values cleanly without restart.
-            for ch in ("gateway", "off", "local"):
+            # Hot-switch voice_channel across supported values; removed "gateway" returns 422.
+            bad_ch = await client.put(
+                "/api/settings",
+                json={"expected_revision": store.get().revision, "voice_channel": "gateway"},
+            )
+            assert bad_ch.status_code == 422
+            for ch in ("off", "local"):
                 rch = await client.put(
                     "/api/settings",
                     json={"expected_revision": store.get().revision, "voice_channel": ch},
@@ -3324,240 +2782,54 @@ async def test_ui_defaults_local_voice_ax_tree_off_and_live_hot_switches(
         await gw_task
 
 
-@pytest.mark.asyncio
-async def test_audio_relay_handover_preserves_state_controls_across_native_transitions(
+def test_ui_settings_legacy_gateway_voice_channel_migration(
     tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Issue #28: _relay_audio_streams preserves state across native <-> non-native handovers."""
-    from mysky.audio import AudioGatePipeline
-    from mysky.ui_server import (
-        _apply_local_audio_control,
-        _relay_audio_streams,
-        _UiAppContext,
-        _WsTicketStore,
-    )
-
-    # 600 Hz moderate tone: RMS ~= 0.0145 (passes tts_active=False >= 0.012, suppressed by tts_active=True >= 0.0162).
-    tone_t = np.arange(6000) / 16000
-    moderate_pcm = (np.sin(2 * np.pi * 600 * tone_t) * 680).astype("<i2").tobytes()
-    loud_pcm = (np.sin(2 * np.pi * 600 * tone_t) * 6500).astype("<i2").tobytes()
-
-    class _ScriptedClientWs:
-        def __init__(self, steps: list[Any]) -> None:
-            self._steps = list(steps)
-            self.sent: list[dict[str, Any]] = []
-
-        async def receive(self) -> dict[str, Any]:
-            while self._steps:
-                nxt = self._steps.pop(0)
-                if callable(nxt):
-                    nxt()
-                    continue
-                return nxt
-            return {"type": "websocket.disconnect"}
-
-        async def send_json(self, payload: dict[str, Any]) -> None:
-            self.sent.append(payload)
-
-    class _CaptureUpstream:
-        def __init__(self) -> None:
-            self.sent: list[bytes | str] = []
-            self._done = asyncio.Event()
-
-        async def send(self, payload: bytes | str) -> None:
-            self.sent.append(payload)
-
-        def __aiter__(self) -> _CaptureUpstream:
-            return self
-
-        async def __anext__(self) -> str:
-            await self._done.wait()
-            raise StopAsyncIteration
-
-    def _make_ctx(name: str) -> _UiAppContext:
-        app = create_ui_app(AppSettings(), virtual_runtime=True, state_dir=tmp_path / name)
-        return _UiAppContext(
-            store=app.state.mysky_ui_store,
-            hub=app.state.mysky_ui_hub,
-            tickets=_WsTicketStore(),
-            ui_token="tok-relay",
-            instance_id=f"inst-{name}",
-            virtual_runtime=True,
-            dist_dir=tmp_path / "dist",
-        )
-
-    # Case 1: Entering native mode replays last_state_ctrl (tts_active + partial_interval_ms) into local_gate.
-    ctx1 = _make_ctx("case1")
-    native_flag1 = [False]
-    created_gates1: list[AudioGatePipeline] = []
-    orig_gate_cls = AudioGatePipeline
-
-    def _spy_gate(*args: Any, **kwargs: Any) -> AudioGatePipeline:
-        g = orig_gate_cls(*args, **kwargs)
-        created_gates1.append(g)
-        return g
-
-    state_tts_on = {"type": "state", "active": True, "tts_active": True, "partial_interval_ms": 250}
-    ws1 = _ScriptedClientWs(
-        [
-            {"type": "websocket.receive", "text": json.dumps(state_tts_on)},
-            lambda: native_flag1.__setitem__(0, True),
-            {"type": "websocket.receive", "bytes": moderate_pcm},
-        ]
-    )
-    up1 = _CaptureUpstream()
-    with (
-        patch.object(ctx1.hub, "native_audio_active", side_effect=lambda: native_flag1[0]),
-        patch.object(ctx1.hub, "barge_in", return_value=True),
-        patch("mysky.ui_server.AudioGatePipeline", side_effect=_spy_gate),
-    ):
-        await _relay_audio_streams(
-            ws1,  # type: ignore[arg-type]
-            up1,
-            ctx=ctx1,
-            send_lock=asyncio.Lock(),
-        )
-    assert len(created_gates1) == 1
-    assert created_gates1[0].active is True
-    assert created_gates1[0].tts_active is True
-    assert created_gates1[0].partial_interval_ms == 250
-    # Moderate speech was suppressed by replayed tts_active=True (no false barge_in).
-    assert not any(ev.get("type") in {"speech_start", "barge_in"} for ev in ws1.sent)
-
-    # Case 2: Leaving native mode with PCM-first replays unsynced last_state_ctrl strictly before leftover PCM.
-    ctx2 = _make_ctx("case2")
-    native_flag2 = [True]
-    state_native_changed = {
-        "type": "state",
-        "active": False,
-        "tts_active": False,
-        "partial_interval_ms": 300,
-    }
-    ws2 = _ScriptedClientWs(
-        [
-            {"type": "websocket.receive", "text": json.dumps(state_native_changed)},
-            {"type": "websocket.receive", "bytes": loud_pcm},
-            lambda: native_flag2.__setitem__(0, False),
-            {"type": "websocket.receive", "bytes": moderate_pcm},
-        ]
-    )
-    up2 = _CaptureUpstream()
-    with (
-        patch.object(ctx2.hub, "native_audio_active", side_effect=lambda: native_flag2[0]),
-        patch.object(ctx2.hub, "barge_in", return_value=True),
-    ):
-        await _relay_audio_streams(
-            ws2,  # type: ignore[arg-type]
-            up2,
-            ctx=ctx2,
-            send_lock=asyncio.Lock(),
-        )
-    state_indices2 = [
-        idx
-        for idx, item in enumerate(up2.sent)
-        if isinstance(item, str) and json.loads(item) == state_native_changed
-    ]
-    pcm_indices2 = [idx for idx, item in enumerate(up2.sent) if isinstance(item, bytes)]
-    assert len(state_indices2) == 1
-    assert len(pcm_indices2) >= 2  # flushed leftover PCM + arriving PCM
-    assert state_indices2[0] < pcm_indices2[0]
-
-    # Case 3: Leaving native mode with state-first sends arriving state ONCE strictly before leftover PCM,
-    # and a real upstream AudioGatePipeline captures the moderate leftover speech under tts_active=False.
-    ctx3 = _make_ctx("case3")
-    native_flag3 = [False]
-    state_idle_clear = {"type": "state", "active": False, "tts_active": False}
-    ws3 = _ScriptedClientWs(
-        [
+    """Persisted ui_settings.json with legacy voice_channel='gateway' migrates to 'local'."""
+    state_dir = tmp_path / "legacy_gateway_voice"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    (state_dir / "ui_settings.json").write_text(
+        json.dumps(
             {
-                "type": "websocket.receive",
-                "text": json.dumps({"type": "state", "active": True, "tts_active": True}),
-            },
-            lambda: native_flag3.__setitem__(0, True),
-            {
-                "type": "websocket.receive",
-                "text": json.dumps({"type": "state", "active": True, "tts_active": False}),
-            },
-            {"type": "websocket.receive", "bytes": moderate_pcm},
-            lambda: native_flag3.__setitem__(0, False),
-            {"type": "websocket.receive", "text": json.dumps(state_idle_clear)},
-            {"type": "websocket.receive", "text": json.dumps({"type": "flush"})},
-        ]
+                "gateway_url": "ws://127.0.0.1:8000/ws/session",
+                "voice_channel": "gateway",
+                "work_mode": "step",
+                "revision": 4,
+            }
+        ),
+        encoding="utf-8",
     )
-    up3 = _CaptureUpstream()
-    with (
-        patch.object(ctx3.hub, "native_audio_active", side_effect=lambda: native_flag3[0]),
-        patch.object(ctx3.hub, "barge_in", return_value=True),
-    ):
-        await _relay_audio_streams(
-            ws3,  # type: ignore[arg-type]
-            up3,
-            ctx=ctx3,
-            send_lock=asyncio.Lock(),
-        )
-    idle_state_indices3 = [
-        idx
-        for idx, item in enumerate(up3.sent)
-        if isinstance(item, str) and json.loads(item) == state_idle_clear
-    ]
-    pcm_indices3 = [idx for idx, item in enumerate(up3.sent) if isinstance(item, bytes)]
-    assert len(idle_state_indices3) == 1, f"arriving state duplicated or missing: {up3.sent}"
-    assert len(pcm_indices3) == 1
-    assert idle_state_indices3[0] < pcm_indices3[0]
 
-    # Replay exact upstream wire sequence into a real AudioGatePipeline to prove no stale tts_active suppression.
-    upstream_gate = AudioGatePipeline(settings=ctx3.hub.audio_settings)
-    upstream_events: list[Any] = []
-    for item in up3.sent:
-        if isinstance(item, str):
-            upstream_events.extend(_apply_local_audio_control(upstream_gate, json.loads(item)))
-        else:
-            upstream_events.extend(upstream_gate.push_pcm16(item))
-    utterance_ends = [ev for ev in upstream_events if ev.kind == "utterance_end" and ev.pcm16]
-    assert len(utterance_ends) == 1
+    # Coerces persisted "gateway" -> "local" even when env defaults to "off".
+    monkeypatch.setenv("MYSKY_VOICE_CHANNEL", "off")
+    store = UiSettingsStore(state_dir, UiSettings.from_app_settings(AppSettings()))
+    loaded = store.get()
+    assert loaded.voice_channel == "local"
+    assert loaded.work_mode == "step"
+    assert loaded.revision == 4
 
-    # Case 4: Unsubmitted native fallback replays unsynced last_state_ctrl before ev.pcm16 + flush.
-    ctx4 = _make_ctx("case4")
-    state_fallback = {
-        "type": "state",
-        "active": False,
-        "tts_active": False,
-        "partial_interval_ms": 350,
-    }
-    ws4 = _ScriptedClientWs(
-        [
-            {"type": "websocket.receive", "text": json.dumps(state_fallback)},
-            {"type": "websocket.receive", "bytes": loud_pcm},
-            {"type": "websocket.receive", "text": json.dumps({"type": "flush"})},
-        ]
+    # Env MYSKY_VOICE_CHANNEL=gateway also coerces cleanly to "local".
+    monkeypatch.setenv("MYSKY_VOICE_CHANNEL", "gateway")
+    assert UiSettings.from_app_settings(AppSettings()).voice_channel == "local"
+
+    # API writes reject removed "gateway" voice_channel with 422.
+    app = create_ui_app(
+        AppSettings(),
+        virtual_runtime=True,
+        state_dir=state_dir,
+        ui_token="tok-legacy-mig",
+        local_asr=MockASRBackend(["ok"]),
     )
-    up4 = _CaptureUpstream()
-    with (
-        patch.object(ctx4.hub, "native_audio_active", return_value=True),
-        patch.object(ctx4.hub, "barge_in", return_value=True),
-        patch.object(ctx4.hub, "submit_native_audio", return_value=False),
-    ):
-        await _relay_audio_streams(
-            ws4,  # type: ignore[arg-type]
-            up4,
-            ctx=ctx4,
-            send_lock=asyncio.Lock(),
+    with TestClient(app) as client:
+        cur = client.get("/api/settings", headers=_auth_headers(app)).json()
+        assert cur["voice_channel"] == "local"
+        bad = client.put(
+            "/api/settings",
+            headers=_auth_headers(app),
+            json={"expected_revision": cur["revision"], "voice_channel": "gateway"},
         )
-    fb_state_indices = [
-        idx
-        for idx, item in enumerate(up4.sent)
-        if isinstance(item, str) and json.loads(item) == state_fallback
-    ]
-    fb_pcm_indices = [idx for idx, item in enumerate(up4.sent) if isinstance(item, bytes)]
-    fb_flush_indices = [
-        idx
-        for idx, item in enumerate(up4.sent)
-        if isinstance(item, str) and json.loads(item) == {"type": "flush"}
-    ]
-    assert len(fb_state_indices) == 1
-    assert len(fb_pcm_indices) == 1
-    assert len(fb_flush_indices) == 1
-    assert fb_state_indices[0] < fb_pcm_indices[0] < fb_flush_indices[0]
+        assert bad.status_code == 422
 
 
 @pytest.mark.asyncio
@@ -3581,7 +2853,6 @@ async def test_ui_hub_reports_executed_steps_on_cancel_and_unexpected_exception(
         def __init__(self, _rt: Any, _cfg: Any, **kwargs: Any) -> None:
             self._on_step: Any = kwargs.get("on_step")
             self.has_active_session = False
-            self.supports_native_audio_stream = False
             self.action_format = "json"
             self.video_stream_fps = 0.0
 
@@ -3700,256 +2971,12 @@ async def test_ui_hub_reports_executed_steps_on_cancel_and_unexpected_exception(
 
 
 @pytest.mark.asyncio
-async def test_relay_audio_handover_partial_state_merge_and_mid_utterance_preservation(
-    tmp_path: pathlib.Path,
-) -> None:
-    """P1 B + P2 D + P2 E: handover retires native IDs, states merge, mid-speech survives."""
-    from mysky.audio import AudioGatePipeline
-    from mysky.ui_server import (
-        _apply_local_audio_control,
-        _relay_audio_streams,
-        _UiAppContext,
-        _WsTicketStore,
-    )
-
-    moderate_pcm = (np.sin(2 * np.pi * 600 * np.arange(6000) / 16000) * 680).astype("<i2").tobytes()
-    part_pcm = (np.sin(2 * np.pi * 465 * np.arange(2048) / 16000) * 7800).astype("<i2").tobytes()
-
-    class _ScriptedClientWs:
-        def __init__(self, script: list[Any]) -> None:
-            self._script = list(script)
-            self.sent: list[dict[str, Any]] = []
-
-        async def receive(self) -> dict[str, Any]:
-            while self._script:
-                nxt = self._script.pop(0)
-                if callable(nxt):
-                    nxt()
-                    continue
-                return nxt
-            return {"type": "websocket.disconnect"}
-
-        async def send_json(self, payload: dict[str, Any]) -> None:
-            self.sent.append(payload)
-
-    class _CaptureUpstream:
-        def __init__(self) -> None:
-            self.sent: list[bytes | str] = []
-            self._done = asyncio.Event()
-
-        async def send(self, payload: bytes | str) -> None:
-            self.sent.append(payload)
-
-        def __aiter__(self) -> _CaptureUpstream:
-            return self
-
-        async def __anext__(self) -> str:
-            await self._done.wait()
-            raise StopAsyncIteration
-
-    def _make_ctx(name: str) -> _UiAppContext:
-        app = create_ui_app(AppSettings(), virtual_runtime=True, state_dir=tmp_path / name)
-        return _UiAppContext(
-            store=app.state.mysky_ui_store,
-            hub=app.state.mysky_ui_hub,
-            tickets=_WsTicketStore(),
-            ui_token="tok-rev2",
-            instance_id=f"inst-{name}",
-            virtual_runtime=True,
-            dist_dir=tmp_path / "dist",
-        )
-
-    state_on = {"type": "state", "active": True, "tts_active": True, "partial_interval_ms": 450}
-    state_live = {"type": "state", "active": True, "tts_active": False, "partial_interval_ms": 250}
-    state_inc = {"type": "state", "active": True}
-
-    # 1. P2 D (enterPartial): partial state preserves tts_active=True & partial_interval_ms=450.
-    ctx_ep = _make_ctx("enter_partial")
-    flag_ep = [False]
-    ws_ep = _ScriptedClientWs(
-        [
-            {"type": "websocket.receive", "text": json.dumps(state_on)},
-            {"type": "websocket.receive", "text": json.dumps(state_inc)},
-            lambda: flag_ep.__setitem__(0, True),
-            {"type": "websocket.receive", "bytes": moderate_pcm},
-            {"type": "websocket.receive", "text": json.dumps({"type": "flush"})},
-        ]
-    )
-    up_ep = _CaptureUpstream()
-    with (
-        patch.object(ctx_ep.hub, "native_audio_active", side_effect=lambda: flag_ep[0]),
-        patch.object(ctx_ep.hub, "barge_in", return_value=True),
-    ):
-        await _relay_audio_streams(
-            ws_ep,  # type: ignore[arg-type]
-            up_ep,
-            ctx=ctx_ep,
-            send_lock=asyncio.Lock(),
-            native_utt_prefix="native-ep-",
-        )
-    assert not any(ev.get("type") in {"speech_start", "barge_in"} for ev in ws_ep.sent)
-
-    # 2. P1 B + P2 D (exitPartial): leaving native emits audio.handover & merged full state.
-    ctx_xp = _make_ctx("exit_partial")
-    flag_xp = [False]
-    ws_xp = _ScriptedClientWs(
-        [
-            {"type": "websocket.receive", "text": json.dumps(state_on)},
-            lambda: flag_xp.__setitem__(0, True),
-            {"type": "websocket.receive", "text": json.dumps(state_live)},
-            {"type": "websocket.receive", "bytes": moderate_pcm},
-            lambda: flag_xp.__setitem__(0, False),
-            {"type": "websocket.receive", "text": json.dumps(state_inc)},
-            {"type": "websocket.receive", "text": json.dumps({"type": "flush"})},
-        ]
-    )
-    up_xp = _CaptureUpstream()
-    with (
-        patch.object(ctx_xp.hub, "native_audio_active", side_effect=lambda: flag_xp[0]),
-        patch.object(ctx_xp.hub, "barge_in", return_value=True),
-    ):
-        await _relay_audio_streams(
-            ws_xp,  # type: ignore[arg-type]
-            up_xp,
-            ctx=ctx_xp,
-            send_lock=asyncio.Lock(),
-            native_utt_prefix="native-xp-",
-        )
-    handovers_xp = [ev for ev in ws_xp.sent if ev.get("type") == "audio.handover"]
-    assert handovers_xp == [{"type": "audio.handover", "utterance_ids": ["native-xp-1"]}]
-    merged_states_xp = [
-        idx
-        for idx, item in enumerate(up_xp.sent)
-        if isinstance(item, str) and json.loads(item) == state_live
-    ]
-    pcm_xp = [idx for idx, item in enumerate(up_xp.sent) if isinstance(item, bytes)]
-    assert len(merged_states_xp) == 1
-    assert len(pcm_xp) == 1 and merged_states_xp[0] < pcm_xp[0]
-    replay_gate_xp = AudioGatePipeline(settings=ctx_xp.hub.audio_settings)
-    replay_ev_xp: list[Any] = []
-    for item in up_xp.sent:
-        if isinstance(item, str):
-            replay_ev_xp.extend(_apply_local_audio_control(replay_gate_xp, json.loads(item)))
-        else:
-            replay_ev_xp.extend(replay_gate_xp.push_pcm16(item))
-    ends_xp = [ev for ev in replay_ev_xp if ev.kind == "utterance_end" and ev.pcm16]
-    assert len(ends_xp) == 1 and len(ends_xp[0].pcm16) == len(moderate_pcm)
-
-    # 3. P1 B (unsubmitted native fallback): audio.handover retires native ID before PCM upload.
-    ctx_fb = _make_ctx("fallback_handover")
-    timeline_fb: list[str] = []
-
-    class _OrderClientWs(_ScriptedClientWs):
-        async def send_json(self, payload: dict[str, Any]) -> None:
-            timeline_fb.append(f"hud:{payload.get('type')}")
-            await super().send_json(payload)
-
-    class _OrderUpstream(_CaptureUpstream):
-        async def send(self, payload: bytes | str) -> None:
-            timeline_fb.append("up:pcm" if isinstance(payload, bytes) else "up:ctrl")
-            await super().send(payload)
-
-    ws_fb = _OrderClientWs(
-        [
-            {"type": "websocket.receive", "text": json.dumps(state_live)},
-            {"type": "websocket.receive", "bytes": part_pcm},
-            {"type": "websocket.receive", "text": json.dumps({"type": "flush"})},
-        ]
-    )
-    up_fb = _OrderUpstream()
-    with (
-        patch.object(ctx_fb.hub, "native_audio_active", return_value=True),
-        patch.object(ctx_fb.hub, "barge_in", return_value=True),
-        patch.object(ctx_fb.hub, "submit_native_audio", return_value=False),
-    ):
-        await _relay_audio_streams(
-            ws_fb,  # type: ignore[arg-type]
-            up_fb,
-            ctx=ctx_fb,
-            send_lock=asyncio.Lock(),
-            native_utt_prefix="native-fb-",
-        )
-    handovers_fb = [ev for ev in ws_fb.sent if ev.get("type") == "audio.handover"]
-    assert handovers_fb == [{"type": "audio.handover", "utterance_ids": ["native-fb-1"]}]
-    assert timeline_fb.index("hud:audio.handover") < timeline_fb.index("up:pcm")
-
-    # 4. P2 E (split): entering native mid-speech defers until upstream utterance ends.
-    ctx_sp = _make_ctx("split_mid_speech")
-    flag_sp = [False]
-    ws_sp = _ScriptedClientWs(
-        [
-            {"type": "websocket.receive", "text": json.dumps(state_live)},
-            {"type": "websocket.receive", "bytes": part_pcm},
-            {"type": "websocket.receive", "bytes": part_pcm},
-            lambda: flag_sp.__setitem__(0, True),
-            {"type": "websocket.receive", "bytes": part_pcm},
-            {"type": "websocket.receive", "bytes": part_pcm},
-            {"type": "websocket.receive", "text": json.dumps({"type": "flush"})},
-        ]
-    )
-    up_sp = _CaptureUpstream()
-    with (
-        patch.object(ctx_sp.hub, "native_audio_active", side_effect=lambda: flag_sp[0]),
-        patch.object(ctx_sp.hub, "barge_in", return_value=True),
-    ):
-        await _relay_audio_streams(
-            ws_sp,  # type: ignore[arg-type]
-            up_sp,
-            ctx=ctx_sp,
-            send_lock=asyncio.Lock(),
-            native_utt_prefix="native-sp-",
-        )
-    up_pcm_sp = [len(item) for item in up_sp.sent if isinstance(item, bytes)]
-    up_ctrls_sp = [json.loads(item)["type"] for item in up_sp.sent if isinstance(item, str)]
-    assert up_pcm_sp == [4096, 4096, 4096, 4096]
-    assert "reset" not in up_ctrls_sp
-    assert up_ctrls_sp == ["state", "flush"]
-
-    # 5. P2 E (onset): leaving native with pre-onset buffered PCM forwards it ahead of tail.
-    ctx_on = _make_ctx("onset_handover")
-    flag_on = [True]
-    ws_on = _ScriptedClientWs(
-        [
-            {"type": "websocket.receive", "text": json.dumps(state_live)},
-            {"type": "websocket.receive", "bytes": part_pcm[:1024]},
-            lambda: flag_on.__setitem__(0, False),
-            {"type": "websocket.receive", "bytes": part_pcm[1024:]},
-            {"type": "websocket.receive", "text": json.dumps({"type": "flush"})},
-        ]
-    )
-    up_on = _CaptureUpstream()
-    with (
-        patch.object(ctx_on.hub, "native_audio_active", side_effect=lambda: flag_on[0]),
-        patch.object(ctx_on.hub, "barge_in", return_value=True),
-    ):
-        await _relay_audio_streams(
-            ws_on,  # type: ignore[arg-type]
-            up_on,
-            ctx=ctx_on,
-            send_lock=asyncio.Lock(),
-            native_utt_prefix="native-on-",
-        )
-    up_pcm_on = [len(item) for item in up_on.sent if isinstance(item, bytes)]
-    assert up_pcm_on == [1024, 3072]
-    replay_gate_on = AudioGatePipeline(settings=ctx_on.hub.audio_settings)
-    replay_ev_on: list[Any] = []
-    for item in up_on.sent:
-        if isinstance(item, str):
-            replay_ev_on.extend(_apply_local_audio_control(replay_gate_on, json.loads(item)))
-        else:
-            replay_ev_on.extend(replay_gate_on.push_pcm16(item))
-    ends_on = [ev for ev in replay_ev_on if ev.kind == "utterance_end" and ev.pcm16]
-    assert len(ends_on) == 1 and len(ends_on[0].pcm16) == len(part_pcm)
-
-
-@pytest.mark.asyncio
-async def test_stale_mid_task_utterance_suppressed_after_stop_on_local_and_gateway_paths(
+async def test_stale_mid_task_utterance_suppressed_after_stop_on_local_path(
     tmp_path: pathlib.Path,
 ) -> None:
     """P1 C: external stop invalidates mid-task ASR finals while post-stop speech works."""
     from mysky.audio import ASRBackend
     from mysky.ui_server import (
-        _relay_audio_streams,
         _run_local_asr_loop,
         _UiAppContext,
         _WsTicketStore,
@@ -3957,7 +2984,7 @@ async def test_stale_mid_task_utterance_suppressed_after_stop_on_local_and_gatew
 
     pcm_300ms = (np.sin(2 * np.pi * 440 * np.arange(4800) / 16000) * 6500).astype("<i2").tobytes()
 
-    # Part 1: Local SenseVoice path (_run_local_asr_loop).
+    # Local on-device ASR path (_run_local_asr_loop).
     first_started = asyncio.Event()
     release_first = asyncio.Event()
     call_idx = [0]
@@ -4038,147 +3065,6 @@ async def test_stale_mid_task_utterance_suppressed_after_stop_on_local_and_gatew
     assert finals_loc[0]["text"] == ""
     assert finals_loc[1]["text"] == "新任务指令"
     assert finals_loc[1].get("stale_after_stop") is None
-
-    # Part 2: Gateway relay path (_relay_audio_streams) + stopped native exit drops pre-stop PCM.
-    app_gw = create_ui_app(AppSettings(), virtual_runtime=True, state_dir=tmp_path / "stale_gw")
-    hub_gw = app_gw.state.mysky_ui_hub
-    hub_gw._run_id = 1
-    hub_gw._state = "running"
-    ctx_gw = _UiAppContext(
-        store=app_gw.state.mysky_ui_store,
-        hub=hub_gw,
-        tickets=_WsTicketStore(),
-        ui_token="tok-stale-gw",
-        instance_id="inst-stale-gw",
-        virtual_runtime=True,
-        dist_dir=tmp_path / "dist",
-    )
-    up_out_q: asyncio.Queue[str | None] = asyncio.Queue()
-    gw_in_q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-    sent_gw: list[dict[str, Any]] = []
-    gw_ev = asyncio.Event()
-
-    class _RelayClientWs:
-        async def receive(self) -> dict[str, Any]:
-            return await gw_in_q.get()
-
-        async def send_json(self, payload: dict[str, Any]) -> None:
-            sent_gw.append(payload)
-            gw_ev.set()
-
-    class _RelayUpstream:
-        def __init__(self) -> None:
-            self.sent: list[bytes | str] = []
-
-        async def send(self, payload: bytes | str) -> None:
-            self.sent.append(payload)
-
-        def __aiter__(self) -> _RelayUpstream:
-            return self
-
-        async def __anext__(self) -> str:
-            nxt = await up_out_q.get()
-            if nxt is None:
-                raise StopAsyncIteration
-            return nxt
-
-    up_gw = _RelayUpstream()
-    relay_task = asyncio.create_task(
-        _relay_audio_streams(
-            _RelayClientWs(),  # type: ignore[arg-type]
-            up_gw,
-            ctx=ctx_gw,
-            send_lock=asyncio.Lock(),
-            native_utt_prefix="native-stop-",
-        )
-    )
-    await up_out_q.put(json.dumps({"type": "barge_in", "utterance_id": 1}))
-    await asyncio.wait_for(gw_ev.wait(), timeout=2.0)
-    gw_ev.clear()
-
-    assert await hub_gw.stop_goal("emergency_stop") is True
-    await up_out_q.put(
-        json.dumps({"type": "transcript.final", "utterance_id": 1, "text": "停止前旧语音"})
-    )
-    await asyncio.wait_for(gw_ev.wait(), timeout=2.0)
-    gw_ev.clear()
-
-    await up_out_q.put(json.dumps({"type": "speech_start", "utterance_id": 2}))
-    await asyncio.wait_for(gw_ev.wait(), timeout=2.0)
-    gw_ev.clear()
-    await up_out_q.put(
-        json.dumps({"type": "transcript.final", "utterance_id": 2, "text": "停止后新语音"})
-    )
-    await asyncio.wait_for(gw_ev.wait(), timeout=2.0)
-    await gw_in_q.put({"type": "websocket.disconnect"})
-    await up_out_q.put(None)
-    await asyncio.wait_for(relay_task, timeout=2.0)
-
-    finals_gw = [m for m in sent_gw if m.get("type") == "transcript.final"]
-    assert len(finals_gw) == 2
-    assert finals_gw[0]["origin_run_id"] == 1
-    assert finals_gw[0]["stale_after_stop"] is True
-    assert finals_gw[0]["suppressed"] is True
-    assert finals_gw[0]["text"] == ""
-    assert finals_gw[1]["text"] == "停止后新语音"
-    assert finals_gw[1].get("stale_after_stop") is None
-
-    # Part 3: Stopped native run emits audio.handover and does NOT forward pre-stop native PCM.
-    app_nat = create_ui_app(AppSettings(), virtual_runtime=True, state_dir=tmp_path / "stale_nat")
-    hub_nat = app_nat.state.mysky_ui_hub
-    hub_nat._run_id = 1
-    hub_nat._state = "running"
-    ctx_nat = _UiAppContext(
-        store=app_nat.state.mysky_ui_store,
-        hub=hub_nat,
-        tickets=_WsTicketStore(),
-        ui_token="tok-stale-nat",
-        instance_id="inst-stale-nat",
-        virtual_runtime=True,
-        dist_dir=tmp_path / "dist",
-    )
-    nat_flag = [True]
-    nat_sent: list[dict[str, Any]] = []
-    nat_up = _RelayUpstream()
-    nat_script: list[Any] = [
-        {"type": "websocket.receive", "text": json.dumps({"type": "state", "active": True})},
-        {"type": "websocket.receive", "bytes": pcm_300ms},
-        lambda: (
-            nat_flag.__setitem__(0, False),
-            setattr(hub_nat, "_state", "idle"),
-            setattr(hub_nat, "_run_id", 2),
-        ),
-        {"type": "websocket.receive", "text": json.dumps({"type": "state", "active": False})},
-    ]
-
-    class _NatScriptWs:
-        async def receive(self) -> dict[str, Any]:
-            while nat_script:
-                nxt = nat_script.pop(0)
-                if callable(nxt):
-                    nxt()
-                    continue
-                return nxt
-            return {"type": "websocket.disconnect"}
-
-        async def send_json(self, payload: dict[str, Any]) -> None:
-            nat_sent.append(payload)
-
-    with (
-        patch.object(hub_nat, "native_audio_active", side_effect=lambda: nat_flag[0]),
-        patch.object(hub_nat, "barge_in", return_value=True),
-    ):
-        await _relay_audio_streams(
-            _NatScriptWs(),  # type: ignore[arg-type]
-            nat_up,
-            ctx=ctx_nat,
-            send_lock=asyncio.Lock(),
-            native_utt_prefix="native-stop-",
-        )
-    assert any(
-        ev == {"type": "audio.handover", "utterance_ids": ["native-stop-1"]} for ev in nat_sent
-    )
-    assert not any(isinstance(item, bytes) for item in nat_up.sent)
 
 
 @pytest.mark.asyncio
@@ -4343,240 +3229,14 @@ async def test_ui_hub_same_tick_cancel_emits_unique_run_end_and_records_inflight
 
 
 @pytest.mark.asyncio
-async def test_rev3_native_audio_handover_stale_reconnect_subframe_and_slow_dispatch_reconciliation(
+async def test_rev3_slow_dispatch_reconciliation(
     tmp_path: pathlib.Path,
 ) -> None:
-    """Rev 3 regression: P1 B (submitted native ID handover), P1 C (native loop stale reconnect),
-    P2 E (sub-frame <1024B carry on native entry), and P2 G (>1s slow dispatch receipt)."""
+    """Rev 3 P2 G: >1s slow dispatch keeps stop_goal() fast and reconciles step #2 in Trace/JSONL."""
     import contextlib
     import threading
     import time
 
-    from mysky.ui_server import (
-        _relay_audio_streams,
-        _run_native_audio_loop,
-        _UiAppContext,
-        _WsTicketStore,
-    )
-
-    tone_4096 = (np.sin(2 * np.pi * 465 * np.arange(2048) / 16000) * 7800).astype("<i2").tobytes()
-    assert len(tone_4096) == 4096
-    silence_1s = b"\x00" * 32768
-
-    def _make_ctx(name: str) -> _UiAppContext:
-        app = create_ui_app(AppSettings(), virtual_runtime=True, state_dir=tmp_path / name)
-        return _UiAppContext(
-            store=app.state.mysky_ui_store,
-            hub=app.state.mysky_ui_hub,
-            tickets=_WsTicketStore(),
-            ui_token=f"tok-{name}",
-            instance_id=f"inst-{name}",
-            virtual_runtime=True,
-            dist_dir=tmp_path / "dist",
-        )
-
-    class _ScriptWs:
-        def __init__(self, steps: list[Any]) -> None:
-            self._steps = list(steps)
-            self.sent: list[dict[str, Any]] = []
-
-        async def receive(self) -> dict[str, Any]:
-            while self._steps:
-                nxt = self._steps.pop(0)
-                if callable(nxt):
-                    nxt()
-                    continue
-                return nxt
-            return {"type": "websocket.disconnect"}
-
-        async def send_json(self, payload: dict[str, Any]) -> None:
-            self.sent.append(payload)
-
-    class _CapUpstream:
-        def __init__(self) -> None:
-            self.sent: list[bytes | str] = []
-            self._done = asyncio.Event()
-
-        async def send(self, payload: bytes | str) -> None:
-            self.sent.append(payload)
-
-        def __aiter__(self) -> _CapUpstream:
-            return self
-
-        async def __anext__(self) -> str:
-            await self._done.wait()
-            raise StopAsyncIteration
-
-        async def __aenter__(self) -> _CapUpstream:
-            return self
-
-        async def __aexit__(self, *args: Any) -> None:
-            self._done.set()
-
-    # 1. P1 B: Submitted native utterance stopped before transcript.final MUST be retired on exit.
-    ctx_b = _make_ctx("rev3_p1b")
-    ctx_b.hub._run_id = 1
-    ctx_b.hub._state = "running"
-    native_b = [True]
-    submitted_ids_b: list[str] = []
-
-    async def _accept_native(
-        pcm: bytes, *, sample_rate: int, utterance_id: str, auto_steer: bool
-    ) -> bool:
-        _ = (pcm, sample_rate, auto_steer)
-        submitted_ids_b.append(utterance_id)
-        return True
-
-    ws_b = _ScriptWs(
-        [
-            {"type": "websocket.receive", "text": json.dumps({"type": "state", "active": True})},
-            {"type": "websocket.receive", "bytes": tone_4096},
-            {"type": "websocket.receive", "bytes": silence_1s},
-            lambda: (
-                native_b.__setitem__(0, False),
-                setattr(ctx_b.hub, "_state", "idle"),
-                setattr(ctx_b.hub, "_run_id", 2),
-            ),
-            {"type": "websocket.receive", "text": json.dumps({"type": "state", "active": False})},
-        ]
-    )
-    up_b = _CapUpstream()
-    with (
-        patch.object(ctx_b.hub, "native_audio_active", side_effect=lambda: native_b[0]),
-        patch.object(ctx_b.hub, "barge_in", return_value=True),
-        patch.object(ctx_b.hub, "submit_native_audio", side_effect=_accept_native),
-    ):
-        await _relay_audio_streams(
-            ws_b,  # type: ignore[arg-type]
-            up_b,
-            ctx=ctx_b,
-            send_lock=asyncio.Lock(),
-            native_utt_prefix="native-sub-",
-        )
-    assert submitted_ids_b == ["native-sub-1"]
-    assert any(
-        ev == {"type": "audio.handover", "utterance_ids": ["native-sub-1"]} for ev in ws_b.sent
-    ), f"missing handover for submitted native uid: {ws_b.sent}"
-
-    # 2. P1 C: _run_native_audio_loop must NOT replay pre-stop PCM on flush or silence after stop,
-    #    yet MUST reconnect and forward a genuine new utterance started while idle.
-    ctx_c = _make_ctx("rev3_p1c")
-    ctx_c.hub._run_id = 1
-    ctx_c.hub._state = "running"
-    reconnect_calls = [0]
-    up_c = _CapUpstream()
-
-    def _fake_upstream_conn(_cfg: Any) -> _CapUpstream:
-        reconnect_calls[0] += 1
-        return up_c
-
-    ws_c = _ScriptWs(
-        [
-            {"type": "websocket.receive", "text": json.dumps({"type": "state", "active": True})},
-            {"type": "websocket.receive", "bytes": tone_4096},
-            lambda: (
-                setattr(ctx_c.hub, "_state", "idle"),
-                setattr(ctx_c.hub, "_run_id", 2),
-            ),
-            {"type": "websocket.receive", "text": json.dumps({"type": "state", "active": False})},
-            {"type": "websocket.receive", "text": json.dumps({"type": "flush", "ack": True})},
-        ]
-    )
-    with (
-        patch.object(ctx_c.hub, "barge_in", return_value=True),
-        patch.object(ctx_c.hub, "submit_native_audio", return_value=False),
-        patch("mysky.ui_server._build_upstream_audio_conn", side_effect=_fake_upstream_conn),
-    ):
-        await _run_native_audio_loop(
-            ws_c,  # type: ignore[arg-type]
-            asyncio.Lock(),
-            ctx_c,
-            native_utt_prefix="native-retry-",
-        )
-    assert reconnect_calls[0] == 0
-    assert up_c.sent == []
-    assert any(
-        ev == {"type": "audio.handover", "utterance_ids": ["native-retry-1"]} for ev in ws_c.sent
-    )
-    assert any(ev == {"type": "audio.flushed"} for ev in ws_c.sent)
-
-    # Genuine new idle utterance after stop STILL reconnects and forwards to upstream cleanly.
-    ctx_c2 = _make_ctx("rev3_p1c_idle")
-    ctx_c2.hub._run_id = 1
-    ctx_c2.hub._state = "running"
-    reconnect_calls2 = [0]
-    up_c2 = _CapUpstream()
-
-    def _fake_upstream_conn2(_cfg: Any) -> _CapUpstream:
-        reconnect_calls2[0] += 1
-        return up_c2
-
-    ws_c2 = _ScriptWs(
-        [
-            {"type": "websocket.receive", "text": json.dumps({"type": "state", "active": True})},
-            {"type": "websocket.receive", "bytes": tone_4096},
-            lambda: (
-                setattr(ctx_c2.hub, "_state", "idle"),
-                setattr(ctx_c2.hub, "_run_id", 2),
-            ),
-            {"type": "websocket.receive", "text": json.dumps({"type": "state", "active": False})},
-            {"type": "websocket.receive", "bytes": tone_4096},
-            {"type": "websocket.receive", "text": json.dumps({"type": "flush"})},
-        ]
-    )
-    with (
-        patch.object(ctx_c2.hub, "barge_in", return_value=True),
-        patch.object(ctx_c2.hub, "submit_native_audio", return_value=False),
-        patch("mysky.ui_server._build_upstream_audio_conn", side_effect=_fake_upstream_conn2),
-    ):
-        await _run_native_audio_loop(
-            ws_c2,  # type: ignore[arg-type]
-            asyncio.Lock(),
-            ctx_c2,
-            native_utt_prefix="native-retry2-",
-        )
-    assert reconnect_calls2[0] == 1
-    assert any(isinstance(item, bytes) and len(item) == 4096 for item in up_c2.sent)
-
-    # 3. P2 E: Sub-frame (<1024B) PCM buffered in upstream_gate before native entry is carried into local_gate.
-    ctx_e = _make_ctx("rev3_p2e")
-    ctx_e.hub._run_id = 1
-    ctx_e.hub._state = "running"
-    native_e = [False]
-    native_pcms_e: list[bytes] = []
-
-    async def _capture_native(
-        pcm: bytes, *, sample_rate: int, utterance_id: str, auto_steer: bool
-    ) -> bool:
-        _ = (sample_rate, utterance_id, auto_steer)
-        native_pcms_e.append(pcm)
-        return True
-
-    ws_e = _ScriptWs(
-        [
-            {"type": "websocket.receive", "text": json.dumps({"type": "state", "active": True})},
-            {"type": "websocket.receive", "bytes": tone_4096[:768]},
-            lambda: native_e.__setitem__(0, True),
-            {"type": "websocket.receive", "bytes": tone_4096[768:]},
-            {"type": "websocket.receive", "text": json.dumps({"type": "flush"})},
-        ]
-    )
-    up_e = _CapUpstream()
-    with (
-        patch.object(ctx_e.hub, "native_audio_active", side_effect=lambda: native_e[0]),
-        patch.object(ctx_e.hub, "barge_in", return_value=True),
-        patch.object(ctx_e.hub, "submit_native_audio", side_effect=_capture_native),
-    ):
-        await _relay_audio_streams(
-            ws_e,  # type: ignore[arg-type]
-            up_e,
-            ctx=ctx_e,
-            send_lock=asyncio.Lock(),
-            native_utt_prefix="native-subframe-",
-        )
-    assert [len(b) for b in native_pcms_e] == [4096]
-
-    # 4. P2 G: >1s post-dispatch return keeps stop_goal() fast (<=0.6s) AND reconciles step #2 in Trace + JSONL.
     dispatched_g: list[str] = []
     second_entered = threading.Event()
 
@@ -4655,43 +3315,13 @@ async def test_rev3_native_audio_handover_stale_reconnect_subframe_and_slow_disp
 
 
 @pytest.mark.asyncio
-async def test_rev4_triple_replace_shield_native_flush_defer_and_issue30_proxy_suppression(
+async def test_rev4_triple_replace_shield(
     tmp_path: pathlib.Path,
 ) -> None:
-    """Rev 4: triple-replace shield, lock-ordered native audio.flushed, and Issue #30 proxy guard."""
-    import math
-    import struct
+    """Rev 4: rapid R1 -> R2 -> R3 replacement serializes OS clicks and preserves R1 step #2."""
     import threading
     import time
 
-    from mysky.ui_server import (
-        _relay_audio_streams,
-        _run_native_audio_loop,
-        _UiAppContext,
-        _WsTicketStore,
-    )
-
-    def _make_ctx(name: str) -> _UiAppContext:
-        app_ctx = create_ui_app(AppSettings(), virtual_runtime=True, state_dir=tmp_path / name)
-        return _UiAppContext(
-            store=app_ctx.state.mysky_ui_store,
-            hub=app_ctx.state.mysky_ui_hub,
-            tickets=_WsTicketStore(),
-            ui_token=f"tok-{name}",
-            instance_id=f"inst-{name}",
-            virtual_runtime=True,
-            dist_dir=tmp_path / "dist",
-        )
-
-    def _tone_pcm16(n_bytes: int, amp: int = 8000, freq_hz: float = 440.0) -> bytes:
-        n_samples = n_bytes // 2
-        return b"".join(
-            struct.pack("<h", int(amp * math.sin(2.0 * math.pi * freq_hz * i / 16000.0)))
-            for i in range(n_samples)
-        )
-
-    # 1. Triple rapid replacement: R1 (1.25s slow click #2) -> R2 -> R3 must NOT drop R1 step #2
-    #    and must NOT overlap R3's physical click with R1's in-flight click.
     dispatch_lock = threading.Lock()
     in_flight = 0
     max_concurrent = 0
@@ -4792,185 +3422,6 @@ async def test_rev4_triple_replace_shield_native_flush_defer_and_issue30_proxy_s
     finally:
         gw_srv.should_exit = True
         await gw_task
-
-    # 2. _run_native_audio_loop must NOT emit premature audio.flushed while a submitted native UID
-    #    is unsettled — both when flush(ack=True) triggers submit AND when submit already happened.
-    class _QueueWs:
-        def __init__(self) -> None:
-            self.q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-            self.sent: list[dict[str, Any]] = []
-
-        async def receive(self) -> dict[str, Any]:
-            return await self.q.get()
-
-        async def send_json(self, payload: dict[str, Any]) -> None:
-            self.sent.append(payload)
-
-    tone_8192 = _tone_pcm16(8192)
-    silence_32768 = b"\x00" * 32768
-
-    for case_name in ("flush_triggers_submit", "already_submitted_before_flush"):
-        ctx_n = _make_ctx(f"rev4_nat_{case_name}")
-        ws_n = _QueueWs()
-        lock_n = asyncio.Lock()
-        ctx_n.hub.register_audio_client(ws_n, lock_n)
-        submitted_uids: list[str] = []
-
-        async def _submit_ok(
-            pcm: bytes,
-            *,
-            sample_rate: int = 16000,
-            utterance_id: str = "",
-            auto_steer: bool | None = None,
-            sink: list[str] = submitted_uids,
-        ) -> bool:
-            _ = (pcm, sample_rate, auto_steer)
-            sink.append(utterance_id)
-            return True
-
-        with (
-            patch.object(ctx_n.hub, "active_run_id", return_value=7),
-            patch.object(ctx_n.hub, "barge_in", return_value=True),
-            patch.object(ctx_n.hub, "submit_native_audio", side_effect=_submit_ok),
-        ):
-            loop_task = asyncio.create_task(
-                _run_native_audio_loop(
-                    ws_n,  # type: ignore[arg-type]
-                    lock_n,
-                    ctx_n,
-                    native_utt_prefix="native-r4-",
-                )
-            )
-            await ws_n.q.put(
-                {"type": "websocket.receive", "text": json.dumps({"type": "state", "active": True})}
-            )
-            await ws_n.q.put({"type": "websocket.receive", "bytes": tone_8192})
-            if case_name == "already_submitted_before_flush":
-                await ws_n.q.put({"type": "websocket.receive", "bytes": silence_32768})
-            await ws_n.q.put(
-                {"type": "websocket.receive", "text": json.dumps({"type": "flush", "ack": True})}
-            )
-            for _ in range(50):
-                if submitted_uids:
-                    break
-                await asyncio.sleep(0.01)
-            await asyncio.sleep(0.05)
-            assert len(submitted_uids) == 1
-            # Strictly NO premature audio.flushed before transcript.final arrives!
-            assert not any(m.get("type") == "audio.flushed" for m in ws_n.sent), case_name
-            await ctx_n.hub.broadcast_audio_transcript(
-                {
-                    "type": "transcript.final",
-                    "text": "请打开黄色文件夹",
-                    "utterance_id": submitted_uids[0],
-                    "native_audio": True,
-                    "is_stop": False,
-                    "suppressed": False,
-                }
-            )
-            await ws_n.q.put({"type": "websocket.disconnect"})
-            await loop_task
-        ctx_n.hub.unregister_audio_client(ws_n)
-        types = [m.get("type") for m in ws_n.sent]
-        assert "transcript.final" in types and "audio.flushed" in types
-        assert types.index("transcript.final") < types.index("audio.flushed")
-
-    # 3. _relay_audio_streams native branch flush(ack=True) symmetry + Issue #30 proxy suppression.
-    class _UpstreamMock:
-        def __init__(self, incoming: list[str] | None = None) -> None:
-            self.sent: list[Any] = []
-            self._incoming = list(incoming or [])
-
-        async def send(self, payload: Any) -> None:
-            self.sent.append(payload)
-
-        def __aiter__(self) -> _UpstreamMock:
-            return self
-
-        async def __anext__(self) -> str:
-            if not self._incoming:
-                await asyncio.sleep(10.0)
-                raise StopAsyncIteration
-            return self._incoming.pop(0)
-
-    # 3a: Native idle flush(ack=True) + fallback flush(ack=True) forwarding in _relay_audio_streams.
-    ctx_r = _make_ctx("rev4_relay")
-    ws_r = _QueueWs()
-    lock_r = asyncio.Lock()
-    ctx_r.hub.register_audio_client(ws_r, lock_r)
-    up_r = _UpstreamMock()
-    with (
-        patch.object(ctx_r.hub, "native_audio_active", return_value=True),
-        patch.object(ctx_r.hub, "active_run_id", return_value=3),
-        patch.object(ctx_r.hub, "barge_in", return_value=True),
-        patch.object(ctx_r.hub, "submit_native_audio", return_value=False),
-    ):
-        await ws_r.q.put(
-            {"type": "websocket.receive", "text": json.dumps({"type": "flush", "ack": True})}
-        )
-        await ws_r.q.put({"type": "websocket.receive", "bytes": tone_8192})
-        await ws_r.q.put(
-            {"type": "websocket.receive", "text": json.dumps({"type": "flush", "ack": True})}
-        )
-        await ws_r.q.put({"type": "websocket.disconnect"})
-        await _relay_audio_streams(
-            ws_r,  # type: ignore[arg-type]
-            up_r,
-            ctx=ctx_r,
-            send_lock=lock_r,
-            native_utt_prefix="native-sym-",
-        )
-    ctx_r.hub.unregister_audio_client(ws_r)
-    assert any(m.get("type") == "audio.flushed" for m in ws_r.sent)
-    up_ctrls = [json.loads(x) for x in up_r.sent if isinstance(x, str)]
-    assert {"type": "flush", "ack": True} in up_ctrls
-
-    # 3b: Issue #30 un-upgraded external gateway proxy guard in _upstream_to_client.
-    hotword_hallucination = (
-        "浏览器，Chrome，Safari，Firefox，Edge，哔哩哔哩，B站，小红书，知乎，微博，抖音，"
-        "淘宝，京东，微信，飞书，钉钉，GitHub，YouTube，Google，tab，标签页，关闭，停止，停下，打开。"
-    )
-    ws_h = _QueueWs()
-    lock_h = asyncio.Lock()
-    up_h = _UpstreamMock(
-        incoming=[
-            json.dumps({"type": "speech_start", "utterance_id": 1}),
-            json.dumps(
-                {"type": "transcript.partial", "text": hotword_hallucination, "utterance_id": 1}
-            ),
-            json.dumps(
-                {
-                    "type": "transcript.final",
-                    "text": hotword_hallucination,
-                    "is_stop": False,
-                    "suppressed": False,
-                    "utterance_id": 1,
-                }
-            ),
-        ]
-    )
-    with patch.object(ctx_r.hub, "native_audio_active", return_value=False):
-        relay_h = asyncio.create_task(
-            _relay_audio_streams(
-                ws_h,  # type: ignore[arg-type]
-                up_h,
-                ctx=ctx_r,
-                send_lock=lock_h,
-                native_utt_prefix="native-h-",
-            )
-        )
-        for _ in range(50):
-            if any(m.get("type") == "transcript.final" for m in ws_h.sent):
-                break
-            await asyncio.sleep(0.01)
-        await ws_h.q.put({"type": "websocket.disconnect"})
-        await relay_h
-    assert not any(m.get("type") == "transcript.partial" for m in ws_h.sent)
-    finals_h = [m for m in ws_h.sent if m.get("type") == "transcript.final"]
-    assert len(finals_h) == 1
-    assert finals_h[0]["suppressed"] is True
-    assert finals_h[0]["text"] == ""
-    assert finals_h[0]["is_stop"] is False
 
 
 def test_rev5_atomic_action_trace_wire_and_privacy_redaction() -> None:
@@ -5502,18 +3953,10 @@ def test_ui_denoise_modes_sensitivity_health_capabilities_and_audio_ready(
 
 
 @pytest.mark.asyncio
-async def test_review_p1_gateway_config_propagation_truthful_ready_and_monotonic_reconfig(
+async def test_review_p1_local_monotonic_reconfig(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from mysky.gateway.server import create_gateway_app
-    from mysky.ui_server import (
-        _relay_audio_streams,
-        _run_native_audio_loop,
-        _UiAppContext,
-        _WsTicketStore,
-    )
-
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "empty_xdg"))
     base_audio = replace(
         AppSettings().audio,
@@ -5523,8 +3966,8 @@ async def test_review_p1_gateway_config_propagation_truthful_ready_and_monotonic
         partial_interval_ms=250,
     )
 
-    # 1. [P1-2] Monotonic utterance_id + non-dropped partials + clean utt_origin_run across `config`
-    #    on local /ws/hud-audio.
+    # Monotonic utterance_id + non-dropped partials + clean utt_origin_run across `config`
+    # on local /ws/hud-audio.
     app_local = create_ui_app(
         replace(AppSettings(), audio=base_audio),
         virtual_runtime=True,
@@ -5612,246 +4055,34 @@ async def test_review_p1_gateway_config_propagation_truthful_ready_and_monotonic
             assert finals4[0]["utterance_id"] == 4
             assert finals4[0].get("stale_after_stop") is not True
 
-    # 2. [P1-2] Gateway /ws/audio also keeps utterance_id monotonic and emits partials after `config`.
-    gw_app = create_gateway_app(
-        replace(AppSettings(), audio=base_audio),
-        asr=MockASRBackend(["p1", "f1", "p2", "f2"]),
-    )
-    with (
-        TestClient(gw_app) as gw_client,
-        gw_client.websocket_connect("/ws/audio") as gw_ws,
-    ):
-        gw_ws.send_json({"type": "state", "active": False, "partial_interval_ms": 250})
-        gw_ws.send_bytes(pcm_500ms)
-        gw_ws.send_json({"type": "flush", "ack": True})
-        gw_msgs1: list[dict[str, Any]] = []
-        for _ in range(8):
-            ev = gw_ws.receive_json()
-            gw_msgs1.append(ev)
-            if ev.get("type") == "audio.flushed":
-                break
-        gw_f1 = [m for m in gw_msgs1 if m.get("type") == "transcript.final"]
-        assert len(gw_f1) == 1 and gw_f1[0]["utterance_id"] == 1
-
-        gw_ws.send_json({"type": "config", "denoise_mode": "off", "voice_sensitivity": "high"})
-        gw_ws.send_bytes(pcm_500ms)
-        gw_ws.send_json({"type": "flush", "ack": True})
-        gw_msgs2: list[dict[str, Any]] = []
-        for _ in range(8):
-            ev = gw_ws.receive_json()
-            gw_msgs2.append(ev)
-            if ev.get("type") == "audio.flushed":
-                break
-        gw_p2 = [m for m in gw_msgs2 if m.get("type") == "transcript.partial"]
-        gw_f2 = [m for m in gw_msgs2 if m.get("type") == "transcript.final"]
-        assert gw_p2 and gw_p2[0]["utterance_id"] == 2
-        assert len(gw_f2) == 1 and gw_f2[0]["utterance_id"] == 2
-
-    # 3. [P1-1] Remote gateway /ws/hud-audio sends initial config to upstream and reports truthful
-    #    audio.ready (no fabricated local effective_denoise_mode/vad_backend).
-    upstream_sent: list[bytes | str] = []
-
-    class _FakeUpstreamWs:
-        def __init__(self) -> None:
-            self._done = asyncio.Event()
-
-        async def __aenter__(self) -> _FakeUpstreamWs:
-            return self
-
-        async def __aexit__(self, *_a: object) -> None:
-            self._done.set()
-
-        async def send(self, payload: bytes | str) -> None:
-            upstream_sent.append(payload)
-
-        def __aiter__(self) -> _FakeUpstreamWs:
-            return self
-
-        async def __anext__(self) -> str:
-            await self._done.wait()
-            raise StopAsyncIteration
-
-    app_gw = create_ui_app(
-        replace(AppSettings(), audio=base_audio),
-        virtual_runtime=True,
-        state_dir=tmp_path / "state_gw_cfg",
-        ui_token="tok-gw-cfg",
-    )
-    cur_gw = app_gw.state.mysky_ui_store.get()
-    app_gw.state.mysky_ui_store.update(
-        UiSettingsPatch(
-            expected_revision=cur_gw.revision,
-            voice_channel="gateway",
-            voice_denoise_mode="neural",
-            voice_sensitivity="high",
-        )
-    )
-    with (
-        patch("mysky.ui_server._build_upstream_audio_conn", return_value=_FakeUpstreamWs()),
-        TestClient(app_gw) as client,
-    ):
-        tk_gw = client.post(
-            "/api/ws-ticket",
-            headers={UI_TOKEN_HEADER: "tok-gw-cfg"},
-            json={"scope": "audio"},
-        ).json()["ticket"]
-        with client.websocket_connect(
-            "/ws/hud-audio",
-            subprotocols=[WS_SUBPROTOCOL, f"{WS_TICKET_PREFIX}{tk_gw}"],
-        ) as ws:
-            ready_gw = ws.receive_json()
-            assert ready_gw["type"] == "audio.ready"
-            assert ready_gw["denoise_mode"] == "neural"
-            assert ready_gw["voice_sensitivity"] == "high"
-            assert "effective_denoise_mode" not in ready_gw
-            assert "vad_backend" not in ready_gw
-    assert upstream_sent
-    assert json.loads(str(upstream_sent[0])) == {
-        "type": "config",
-        "denoise_mode": "neural",
-        "voice_sensitivity": "high",
-    }
-
-    # 4. [P1-1] Native-mode `config` in `_relay_audio_streams` & on-demand reconnect in
-    #    `_run_native_audio_loop` both propagate `config` to upstream cleanly.
-    class _ScriptedWs:
-        def __init__(self, steps: list[Any]) -> None:
-            self._steps = list(steps)
-            self.sent: list[dict[str, Any]] = []
-
-        async def receive(self) -> dict[str, Any]:
-            while self._steps:
-                nxt = self._steps.pop(0)
-                if callable(nxt):
-                    nxt()
-                    continue
-                return nxt
-            return {"type": "websocket.disconnect"}
-
-        async def send_json(self, payload: dict[str, Any]) -> None:
-            self.sent.append(payload)
-
-    class _CapUp:
-        def __init__(self) -> None:
-            self.sent: list[bytes | str] = []
-            self._done = asyncio.Event()
-
-        async def __aenter__(self) -> _CapUp:
-            return self
-
-        async def __aexit__(self, *_a: object) -> None:
-            self._done.set()
-
-        async def send(self, payload: bytes | str) -> None:
-            self.sent.append(payload)
-
-        def __aiter__(self) -> _CapUp:
-            return self
-
-        async def __anext__(self) -> str:
-            await self._done.wait()
-            raise StopAsyncIteration
-
-    ctx_r = _UiAppContext(
-        store=app_gw.state.mysky_ui_store,
-        hub=app_gw.state.mysky_ui_hub,
-        tickets=_WsTicketStore(),
-        ui_token="tok-gw-cfg",
-        instance_id="inst-relay-cfg",
-        virtual_runtime=True,
-        dist_dir=tmp_path / "dist",
-    )
-    native_flag = [True]
-    up_relay = _CapUp()
-    ws_relay = _ScriptedWs(
-        [
-            {
-                "type": "websocket.receive",
-                "text": json.dumps(
-                    {"type": "config", "denoise_mode": "off", "voice_sensitivity": "strict"}
-                ),
-            },
-            lambda: native_flag.__setitem__(0, False),
-            {"type": "websocket.receive", "bytes": pcm_500ms},
-        ]
-    )
-    with patch.object(ctx_r.hub, "native_audio_active", side_effect=lambda: native_flag[0]):
-        await _relay_audio_streams(
-            ws_relay,  # type: ignore[arg-type]
-            up_relay,
-            ctx=ctx_r,
-            send_lock=asyncio.Lock(),
-        )
-    relay_cfgs = [
-        json.loads(item)
-        for item in up_relay.sent
-        if isinstance(item, str) and json.loads(item).get("type") == "config"
-    ]
-    assert relay_cfgs == [{"type": "config", "denoise_mode": "off", "voice_sensitivity": "strict"}]
-
-    up_reconn = _CapUp()
-    ws_reconn = _ScriptedWs(
-        [
-            {
-                "type": "websocket.receive",
-                "text": json.dumps(
-                    {"type": "config", "denoise_mode": "off", "voice_sensitivity": "strict"}
-                ),
-            },
-            {"type": "websocket.receive", "bytes": pcm_500ms},
-            {"type": "websocket.receive", "text": json.dumps({"type": "flush"})},
-        ]
-    )
-    with (
-        patch.object(ctx_r.hub, "submit_native_audio", return_value=False),
-        patch("mysky.ui_server._build_upstream_audio_conn", return_value=up_reconn),
-    ):
-        await _run_native_audio_loop(
-            ws_reconn,  # type: ignore[arg-type]
-            asyncio.Lock(),
-            ctx_r,
-        )
-    reconn_cfgs = [
-        json.loads(item)
-        for item in up_reconn.sent
-        if isinstance(item, str) and json.loads(item).get("type") == "config"
-    ]
-    assert reconn_cfgs == [{"type": "config", "denoise_mode": "off", "voice_sensitivity": "strict"}]
-
 
 @pytest.mark.asyncio
-async def test_rev4_hud_audio_endpoint_revision_guard_and_offline_gtcrn_reconfig_offloop(
+async def test_rev4_hud_audio_channel_guard_and_offline_gtcrn_reconfig_offloop(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Rev 4 P1-2 + P2-2: reject stale gateway/revision before upstream connect; keep deferred GTCRN."""
-    import asyncio
+    """Reject mismatched expected_voice_channel with 4409; keep offline GTCRN off-loop on reconfig."""
+    import threading
     from types import SimpleNamespace
-    from unittest.mock import patch
-
-    import numpy as np
 
     from mysky.audio import GtcrnOnnxDenoiser, build_audio_gate_pipeline
-    from mysky.config import AppSettings, AudioSettings
+    from mysky.config import AudioSettings
     from mysky.ui_server import (
-        UiSettingsPatch,
-        _relay_audio_streams,
+        _run_local_asr_loop,
         _run_ws_hud_audio,
         _UiAppContext,
         _WsTicketStore,
-        create_ui_app,
     )
 
-    monkeypatch.setenv("MYSKY_VOICE_CHANNEL", "gateway")
+    monkeypatch.delenv("MYSKY_VOICE_CHANNEL", raising=False)
     gtcrn_file = tmp_path / "gtcrn_simple.onnx"
     gtcrn_file.write_bytes(b"g" * 60_000)
-    gw1 = "ws://127.0.0.1:8000/ws/session"
-    gw2 = "ws://localhost:8000/ws/session"
     app = create_ui_app(
-        AppSettings(gateway_url=gw1, audio=AudioSettings(denoiser_model_path=str(gtcrn_file))),
+        AppSettings(audio=AudioSettings(denoiser_model_path=str(gtcrn_file))),
         virtual_runtime=True,
         state_dir=tmp_path / "state",
         dist_dir=tmp_path / "dist",
+        local_asr=MockASRBackend(["第一句", "第二句", "第三句"]),
     )
     store = app.state.mysky_ui_store
     ctx = _UiAppContext(
@@ -5890,110 +4121,30 @@ async def test_rev4_hud_audio_endpoint_revision_guard_and_offline_gtcrn_reconfig
         async def receive(self) -> dict[str, Any]:
             return {"type": "websocket.disconnect"}
 
-    # Step 1: Same-gateway denoise update (rev 1 -> 2) does NOT bump gateway_endpoint_revision.
-    cfg2 = store.update(UiSettingsPatch(voice_denoise_mode="off", voice_sensitivity="high"))
-    assert cfg2.revision == 2
-    assert store.get_with_endpoint_revision()[1] == 1
-
-    # Step 2: Switching gateway_url (rev 2 -> 3) bumps gateway_endpoint_revision to 3.
-    cfg3 = store.update(UiSettingsPatch(gateway_url=gw2))
-    assert cfg3.revision == 3
-    assert store.get_with_endpoint_revision()[1] == 3
-
-    upstream_calls = 0
-
-    def _forbid_upstream(_cfg: Any) -> Any:
-        nonlocal upstream_calls
-        upstream_calls += 1
-        raise AssertionError("upstream gateway audio socket must not be opened on stale auth")
-
-    # 1a. Delayed HUD reconnect carrying old gw1 + old rev 2 is rejected with 4409 (0 upstream calls).
-    ws_old_gw = _FakeAudioWs(
-        {
-            "expected_voice_channel": "gateway",
-            "expected_gateway_url": gw1,
-            "expected_settings_revision": "2",
-        }
-    )
-    with patch("mysky.ui_server._build_upstream_audio_conn", side_effect=_forbid_upstream):
-        await _run_ws_hud_audio(ws_old_gw, ctx)  # type: ignore[arg-type]
-    assert upstream_calls == 0
-    assert ws_old_gw.closed_code == 4409
-    assert ws_old_gw.sent and ws_old_gw.sent[0]["type"] == "audio.error"
-    assert ws_old_gw.sent[0]["code"] == "gateway_changed"
-
-    # 1b. Switching gw2 -> gw1 (rev 4) still rejects rev 2 even though URL matches gw1 again.
-    cfg4 = store.update(UiSettingsPatch(gateway_url=gw1))
-    assert cfg4.revision == 4
-    assert store.get_with_endpoint_revision()[1] == 4
-    ws_stale_rev = _FakeAudioWs(
-        {
-            "expected_voice_channel": "gateway",
-            "expected_gateway_url": gw1,
-            "expected_settings_revision": "2",
-        }
-    )
-    with patch("mysky.ui_server._build_upstream_audio_conn", side_effect=_forbid_upstream):
-        await _run_ws_hud_audio(ws_stale_rev, ctx)  # type: ignore[arg-type]
-    assert upstream_calls == 0
-    assert ws_stale_rev.closed_code == 4409
-
-    # 1c. Channel mismatch (local expected while server is gateway) is rejected before upstream.
-    ws_bad_chan = _FakeAudioWs({"expected_voice_channel": "local"})
-    with patch("mysky.ui_server._build_upstream_audio_conn", side_effect=_forbid_upstream):
-        await _run_ws_hud_audio(ws_bad_chan, ctx)  # type: ignore[arg-type]
-    assert upstream_calls == 0
+    # 1. Channel mismatch (off expected while server is local) is rejected with 4409.
+    ws_bad_chan = _FakeAudioWs({"expected_voice_channel": "off"})
+    await _run_ws_hud_audio(ws_bad_chan, ctx)  # type: ignore[arg-type]
     assert ws_bad_chan.closed_code == 4409
+    assert ws_bad_chan.sent and ws_bad_chan.sent[0]["type"] == "audio.error"
     assert ws_bad_chan.sent[0]["code"] == "settings_mismatch"
 
-    # 1d. Same-gateway denoise change (rev 4 -> 5) STILL permits rev 4 + gw1 hot-switch!
-    cfg5 = store.update(UiSettingsPatch(voice_denoise_mode="neural"))
-    assert cfg5.revision == 5
-    assert store.get_with_endpoint_revision()[1] == 4
+    # Matching expected_voice_channel="local" succeeds and emits audio.ready.
+    ws_ok_chan = _FakeAudioWs({"expected_voice_channel": "local"})
+    await _run_ws_hud_audio(ws_ok_chan, ctx)  # type: ignore[arg-type]
+    assert ws_ok_chan.closed_code != 4409
+    assert any(m.get("type") == "audio.ready" for m in ws_ok_chan.sent)
 
-    class _OkUpstream:
-        def __init__(self) -> None:
-            self.sent: list[bytes | str] = []
-            self._done = asyncio.Event()
-
-        async def __aenter__(self) -> _OkUpstream:
-            return self
-
-        async def __aexit__(self, *_a: object) -> None:
-            self._done.set()
-
-        async def send(self, payload: bytes | str) -> None:
-            self.sent.append(payload)
-
-        def __aiter__(self) -> _OkUpstream:
-            return self
-
-        async def __anext__(self) -> str:
-            await self._done.wait()
-            raise StopAsyncIteration
-
-    ws_same_gw = _FakeAudioWs(
-        {
-            "expected_voice_channel": "gateway",
-            "expected_gateway_url": gw1,
-            "expected_settings_revision": "4",
-        }
+    # 2. Reconfiguring local gate (neural -> balanced -> neural) preserves
+    #    defer_utterance_enhance=True so offline GTCRN runs strictly off the event loop.
+    store.update(
+        UiSettingsPatch(expected_revision=store.get().revision, voice_denoise_mode="neural")
     )
-    ok_up = _OkUpstream()
-    with patch("mysky.ui_server._build_upstream_audio_conn", return_value=ok_up):
-        await _run_ws_hud_audio(ws_same_gw, ctx)  # type: ignore[arg-type]
-    assert ws_same_gw.closed_code != 4409
-    assert any(m.get("type") == "audio.ready" for m in ws_same_gw.sent)
-
-    # 2. [P2-2 Rev 4] Reconfiguring upstream_gate (neural -> balanced -> neural) in
-    #    _relay_audio_streams preserves defer_utterance_enhance=True so offline GTCRN
-    #    NEVER runs synchronously on the UI event loop.
-    offline_calls = 0
+    main_tid = threading.current_thread().ident
+    call_tids: list[int | None] = []
 
     def _offline_factory(**_kw: object) -> Any:
         def _run(samples: np.ndarray, _sr: int) -> SimpleNamespace:
-            nonlocal offline_calls
-            offline_calls += 1
+            call_tids.append(threading.current_thread().ident)
             return SimpleNamespace(samples=samples.copy(), sample_rate=16000)
 
         return _run
@@ -6016,22 +4167,26 @@ async def test_rev4_hud_audio_endpoint_revision_guard_and_offline_gtcrn_reconfig
             gate.denoiser = offline_denoiser
         return gate, meta
 
-    class _RelayWs:
+    class _LocalReconfigWs:
         def __init__(self, items: list[dict[str, Any]]) -> None:
             self._items = list(items)
             self.sent: list[dict[str, Any]] = []
+            self._flushed = asyncio.Event()
 
         async def receive(self) -> dict[str, Any]:
             if self._items:
                 return self._items.pop(0)
+            await asyncio.wait_for(self._flushed.wait(), timeout=3.0)
             return {"type": "websocket.disconnect"}
 
         async def send_json(self, payload: dict[str, Any]) -> None:
             self.sent.append(payload)
+            if payload.get("type") == "audio.flushed":
+                self._flushed.set()
 
-    ws_hot = _RelayWs(
+    ws_hot = _LocalReconfigWs(
         [
-            {"type": "websocket.receive", "text": json.dumps({"type": "state", "active": True})},
+            {"type": "websocket.receive", "text": json.dumps({"type": "state", "active": False})},
             {"type": "websocket.receive", "bytes": utterance_pcm},
             {"type": "websocket.receive", "text": json.dumps({"type": "flush"})},
             {
@@ -6049,85 +4204,15 @@ async def test_rev4_hud_audio_endpoint_revision_guard_and_offline_gtcrn_reconfig
                 ),
             },
             {"type": "websocket.receive", "bytes": utterance_pcm},
-            {"type": "websocket.receive", "text": json.dumps({"type": "flush"})},
+            {"type": "websocket.receive", "text": json.dumps({"type": "flush", "ack": True})},
         ]
     )
-    hot_up = _OkUpstream()
-    with (
-        patch("mysky.ui_server.build_audio_gate_pipeline", side_effect=_wrapped_build),
-        patch.object(ctx.hub, "native_audio_active", return_value=False),
-    ):
-        await _relay_audio_streams(
+    with patch("mysky.ui_server.build_audio_gate_pipeline", side_effect=_wrapped_build):
+        await _run_local_asr_loop(
             ws_hot,  # type: ignore[arg-type]
-            hot_up,
-            ctx=ctx,
-            send_lock=asyncio.Lock(),
+            asyncio.Lock(),
+            ctx,
         )
     assert built_defers == [True, True, True]
-    assert offline_calls == 0
-
-    # 3. [P2-3 Rev 5] External deletion/reset of ui_settings.json keeps `gateway_endpoint_epoch`
-    #    strictly monotonic while resyncing generation revision so brand-new HUDs succeed with
-    #    `audio.ready` AND pre-reset stale HUD views are still rejected with 4409.
-    cur_before_reset = store.get()
-    epoch_before_reset = cur_before_reset.gateway_endpoint_epoch
-    assert epoch_before_reset >= 2
-    store.file_path.unlink()
-    fresh_after_reset = store.get()
-    assert fresh_after_reset.gateway_url == gw1
-    assert fresh_after_reset.revision == 1
-    assert fresh_after_reset.gateway_endpoint_epoch == epoch_before_reset + 1
-
-    # Fresh HUD reading post-reset settings succeeds (both with and without explicit epoch).
-    ws_fresh_with_epoch = _FakeAudioWs(
-        {
-            "expected_voice_channel": "gateway",
-            "expected_gateway_url": gw1,
-            "expected_settings_revision": str(fresh_after_reset.revision),
-            "expected_endpoint_epoch": str(fresh_after_reset.gateway_endpoint_epoch),
-        }
-    )
-    ws_fresh_rev_only = _FakeAudioWs(
-        {
-            "expected_voice_channel": "gateway",
-            "expected_gateway_url": gw1,
-            "expected_settings_revision": str(fresh_after_reset.revision),
-        }
-    )
-    # Stale pre-reset HUD holding initial (rev=1, epoch=1) or rolled-back rev=2 is rejected!
-    ws_stale_epoch = _FakeAudioWs(
-        {
-            "expected_voice_channel": "gateway",
-            "expected_gateway_url": gw1,
-            "expected_settings_revision": "1",
-            "expected_endpoint_epoch": "1",
-        }
-    )
-    ws_stale_higher_rev = _FakeAudioWs(
-        {
-            "expected_voice_channel": "gateway",
-            "expected_gateway_url": gw1,
-            "expected_settings_revision": "2",
-        }
-    )
-    dials_post_reset = 0
-
-    def _dial_post_reset(_cfg: Any) -> _OkUpstream:
-        nonlocal dials_post_reset
-        dials_post_reset += 1
-        return _OkUpstream()
-
-    with patch("mysky.ui_server._build_upstream_audio_conn", side_effect=_dial_post_reset):
-        await _run_ws_hud_audio(ws_stale_epoch, ctx)  # type: ignore[arg-type]
-        await _run_ws_hud_audio(ws_stale_higher_rev, ctx)  # type: ignore[arg-type]
-        assert dials_post_reset == 0
-        await _run_ws_hud_audio(ws_fresh_with_epoch, ctx)  # type: ignore[arg-type]
-        await _run_ws_hud_audio(ws_fresh_rev_only, ctx)  # type: ignore[arg-type]
-
-    assert ws_stale_epoch.closed_code == 4409
-    assert ws_stale_epoch.sent[-1]["code"] == "gateway_changed"
-    assert ws_stale_higher_rev.closed_code == 4409
-    assert ws_stale_higher_rev.sent[-1]["code"] == "gateway_changed"
-    assert dials_post_reset == 2
-    assert ws_fresh_with_epoch.closed_code != 4409
-    assert ws_fresh_rev_only.closed_code != 4409
+    assert len(call_tids) >= 1
+    assert main_tid not in call_tids

@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 
+import { bootMainShell } from "./helpers/mockElectron.mjs";
 import { buildMicAudioConstraints } from "../src/shared/audio.ts";
 import {
   buildSparsePatch,
@@ -16,6 +17,7 @@ import {
   isSafeExternalHttpsUrl,
   normalizeUpdateChannel,
   normalizeUpdateIntervalHours,
+  normalizeVoiceChannel,
   rebaseDraftOnRemote,
   SAFETY_KEYS,
   shouldApplyRemoteSnapshot,
@@ -31,7 +33,6 @@ import {
   isIdleVoiceNoise,
   isPureVoiceFiller,
   isShortActiveVoiceDraft,
-  STEER_APPLIED_TOAST,
   STEER_SENT_TOAST,
 } from "../src/shared/copy.ts";
 import {
@@ -73,6 +74,7 @@ import {
   MIN_PARTIAL_STEER_CHARS,
   MIN_PARTIAL_STEER_DELTA_CHARS,
   quantizeAudioLevel,
+  rememberBoundedEntry,
   rememberBoundedId,
   sanitizeHudNoticeText,
   shouldClearLocalBargeInOnStatus,
@@ -272,6 +274,19 @@ test("hudHelpers pure helpers handle utterance reassembly, bounded IDs, and key 
   assert.equal(ids.has("u-0"), false);
   assert.equal(ids.has("u-69"), true);
 
+  const entries = new Map();
+  for (let i = 0; i < 70; i += 1) {
+    rememberBoundedEntry(entries, `k-${i}`, i);
+  }
+  assert.equal(entries.size, 64);
+  assert.equal(entries.has("k-0"), false);
+  assert.equal(entries.get("k-69"), 69);
+  rememberBoundedEntry(entries, "k-6", 600);
+  rememberBoundedEntry(entries, "k-70", 70);
+  assert.equal(entries.size, 64);
+  assert.equal(entries.get("k-6"), 600);
+  assert.equal(entries.has("k-7"), false);
+
   const m1 = mergeUtteranceChunk(null, { utteranceId: "u1", chunkIndex: 0, text: "hello" });
   assert.equal(m1.ok, true);
   if (m1.ok) {
@@ -381,159 +396,20 @@ test("humanizeProbeError localizes backend probe failure strings into Chinese", 
 });
 
 test("Electron main shell steals/yields macOS HUD focus and honors MYSKY_ELECTRON_DATA", async () => {
-  const source = fs.readFileSync(new URL("../electron/main.cjs", import.meta.url), "utf8");
-  const trace = [];
-  const paths = {};
-  const handlers = {};
-  let boot;
-  let hudWin = null;
-  const electron = {
-    app: {
-      setPath(k, v) {
-        paths[k] = v;
-      },
-      focus(opts) {
-        trace.push(["app.focus", opts]);
-      },
-      hide() {
-        trace.push(["app.hide"]);
-      },
-      whenReady() {
-        return {
-          then(fn) {
-            return {
-              catch(err) {
-                boot = fn().catch(err);
-              },
-            };
-          },
-        };
-      },
-      on() {},
-      quit() {},
-    },
-    screen: { getPrimaryDisplay: () => ({ workArea: { width: 1280, height: 720, x: 0, y: 0 } }) },
-    dialog: { showErrorBox() {} },
-    globalShortcut: { register: () => true },
-    Menu: {
-      buildFromTemplate(items) {
-        trace.push(["menu.build", items.map((it) => it.label || it.type)]);
-        return {
-          popup() {},
-        };
-      },
-    },
-    ipcMain: {
-      handle(k, fn) {
-        handlers[k] = fn;
-      },
-      on(k, fn) {
-        handlers[k] = fn;
-      },
-    },
-    BrowserWindow: class {
-      constructor() {
-        hudWin = this;
-        this.webContents = {
-          mainFrame: {},
-          send(ch, payload) {
-            trace.push(["wc.send", ch, payload]);
-          },
-          focus() {
-            trace.push(["wc.focus"]);
-          },
-          setWindowOpenHandler() {},
-          on() {},
-        };
-      }
-      isDestroyed() {
-        return false;
-      }
-      setFocusable(v) {
-        trace.push(["hud.setFocusable", v]);
-      }
-      show() {
-        trace.push(["hud.show"]);
-      }
-      showInactive() {
-        trace.push(["hud.showInactive"]);
-      }
-      focus() {
-        trace.push(["hud.focus"]);
-      }
-      blur() {
-        trace.push(["hud.blur"]);
-      }
-      setAlwaysOnTop() {}
-      setVisibleOnAllWorkspaces() {}
-      setContentProtection(v) {
-        this.contentProtection = v;
-        trace.push(["hud.setContentProtection", v]);
-      }
-      loadURL(u) {
-        this.webContents.mainFrame.url = u;
-      }
-      once() {}
-      on() {}
-    },
-  };
-  const modules = {
-    electron,
-    "node:path": path,
-    "node:crypto": { randomBytes: () => Buffer.from("0123456789abcdef0123456789abcdef") },
-    "node:child_process": { spawn: () => ({ once() {}, kill() {} }) },
-    "node:net": {
-      createServer: () => ({
-        unref() {},
-        on() {},
-        listen(_p, _h, cb) {
-          cb();
-        },
-        address: () => ({ port: 8000 }),
-        close: (cb) => cb?.(),
-      }),
-    },
-    "node:fs": { mkdirSync() {}, existsSync: () => false },
-    "node:http": {
-      request: () => ({ on() {}, end() {} }),
-      get(_u, _o, cb) {
-        const obj = { ok: true, service: "mysky-ui", runtime: "virtual" };
-        cb({
-          statusCode: 200,
-          on(k, fn) {
-            if (k === "data") fn(Buffer.from(JSON.stringify(obj)));
-            if (k === "end") fn();
-          },
-        });
-        return { on() {} };
-      },
-    },
-  };
-  vm.runInNewContext(source, {
-    require: (k) => modules[k],
-    process: {
-      env: {
-        MYSKY_VIRTUAL: "1",
-        MYSKY_UI_HTTP: "http://127.0.0.1:8000",
-        MYSKY_UI_TOKEN: "tok",
-        MYSKY_ELECTRON_DATA: "/tmp/mysky-isolated-data",
-      },
-      platform: "darwin",
-    },
-    console: { log() {}, error() {} },
-    __dirname: "/fixture/desktop/electron",
-    URL,
-    Buffer,
-    setTimeout,
+  const { handlers, hudWin, trace, paths, getLastMenuItems, makeIpcEvent } = await bootMainShell({
+    supportsClickThrough: false,
+    displays: [{ workArea: { width: 1280, height: 720, x: 0, y: 0 } }],
   });
-  await boot;
   assert.equal(paths.userData, path.resolve("/tmp/mysky-isolated-data"));
   assert.equal(paths.sessionData, path.resolve("/tmp/mysky-isolated-data"));
   // HUD overlay excludes itself from OS screen captures so its spinner never pollutes frame_digest.
   assert.equal(hudWin.contentProtection, true);
-  assert.deepEqual(JSON.parse(JSON.stringify(trace)), [["hud.setContentProtection", true]]);
+  assert.ok(
+    hudWin.ops.some((op) => op[0] === "setContentProtection" && op[1] === true),
+    "expected HUD contentProtection enabled",
+  );
   trace.length = 0;
-  const ev = { sender: hudWin.webContents, senderFrame: hudWin.webContents.mainFrame };
+  const ev = makeIpcEvent(hudWin);
   handlers["hud:focus"](ev);
   assert.deepEqual(JSON.parse(JSON.stringify(trace.slice(0, 5))), [
     ["hud.setFocusable", true],
@@ -560,18 +436,19 @@ test("Electron main shell steals/yields macOS HUD focus and honors MYSKY_ELECTRO
   // HUD menu contains only the core controls (no reasoning-mode switcher items).
   trace.length = 0;
   handlers["hud:show-menu"](ev, { recording: false, active: false });
-  const built = trace.find((item) => item[0] === "menu.build");
-  assert.ok(built && Array.isArray(built[1]));
-  assert.deepEqual(Array.from(built[1]), [
-    "✓ 置顶悬浮",
-    "✓ 屏幕跟随动效与字幕",
-    "开始录制本次会话",
-    "separator",
-    "模型返回日志…",
-    "偏好设置…",
-    "separator",
-    "退出 MySky",
-  ]);
+  assert.deepEqual(
+    getLastMenuItems().map((it) => it.label || it.type),
+    [
+      "✓ 置顶悬浮",
+      "✓ 屏幕跟随动效与字幕",
+      "开始录制本次会话",
+      "separator",
+      "模型返回日志…",
+      "偏好设置…",
+      "separator",
+      "退出 MySky",
+    ],
+  );
 });
 
 test("duplex HUD voice & text routing: idle start, active barge-in/steer/stop/resume", () => {
@@ -1158,304 +1035,12 @@ test("graceful mic-off drain defers resume, guards run_id cross-talk, and syncs 
   }
 });
 
-test("native audio applied_steer deduplicates steer/resume, respects stop/suppressed priority, and drains cleanly", async () => {
-  // 1. Active run with `appliedSteer: true` returns `ack_applied` (never duplicate `steer` or `resume`),
-  //    whether `bargeInActive` is true/false, `voiceAutoSend` is true/false, or ASR text is empty.
-  assert.equal(
-    decideVoiceFinalRoute({
-      text: "改点左边那个按钮",
-      statusActive: true,
-      bargeInActive: true,
-      voiceAutoSend: true,
-      isStop: false,
-      suppressed: false,
-      appliedSteer: true,
-      bargeInRunId: 9,
-      currentRunId: 9,
-    }),
-    "ack_applied",
-  );
-  assert.equal(
-    decideVoiceFinalRoute({
-      text: "改点左边那个按钮",
-      statusActive: true,
-      bargeInActive: false,
-      voiceAutoSend: false,
-      isStop: false,
-      suppressed: false,
-      appliedSteer: true,
-    }),
-    "ack_applied",
-  );
-  assert.equal(
-    decideVoiceFinalRoute({
-      text: "",
-      statusActive: true,
-      bargeInActive: true,
-      voiceAutoSend: true,
-      isStop: false,
-      suppressed: false,
-      appliedSteer: true,
-    }),
-    "ack_applied",
-  );
-  // If the task already became inactive before an `applied_steer` final arrived, NEVER start a new run.
-  assert.equal(
-    decideVoiceFinalRoute({
-      text: "改点左边那个按钮",
-      statusActive: false,
-      bargeInActive: false,
-      voiceAutoSend: true,
-      isStop: false,
-      suppressed: false,
-      appliedSteer: true,
-    }),
-    "ignore",
-  );
-
-  // 2. Priority: `isStop: true` ALWAYS beats `appliedSteer: true` and `suppressed: true`.
-  assert.equal(
-    decideVoiceFinalRoute({
-      text: "停止",
-      statusActive: true,
-      bargeInActive: true,
-      voiceAutoSend: true,
-      isStop: true,
-      suppressed: false,
-      appliedSteer: true,
-    }),
-    "stop",
-  );
-  assert.equal(
-    decideVoiceFinalRoute({
-      text: "停止",
-      statusActive: true,
-      bargeInActive: true,
-      voiceAutoSend: true,
-      isStop: true,
-      suppressed: true,
-      appliedSteer: true,
-    }),
-    "stop",
-  );
-
-  // 3. Priority: `suppressed: true` ALWAYS beats `appliedSteer: true` (resumes active barge-in on same run).
-  assert.equal(
-    decideVoiceFinalRoute({
-      text: "嗯",
-      statusActive: true,
-      bargeInActive: true,
-      voiceAutoSend: true,
-      isStop: false,
-      suppressed: true,
-      appliedSteer: true,
-      bargeInRunId: 9,
-      currentRunId: 9,
-    }),
-    "resume",
-  );
-  assert.equal(
-    decideVoiceFinalRoute({
-      text: "",
-      statusActive: true,
-      bargeInActive: true,
-      voiceAutoSend: true,
-      isStop: false,
-      suppressed: true,
-      appliedSteer: true,
-      bargeInRunId: 9,
-      currentRunId: 10,
-    }),
-    "ignore",
-  );
-  assert.equal(
-    decideVoiceFinalRoute({
-      text: "",
-      statusActive: true,
-      bargeInActive: false,
-      voiceAutoSend: true,
-      isStop: false,
-      suppressed: true,
-    }),
-    "ignore",
-  );
-
-  // 4. Legacy / fallback (`appliedSteer` false or omitted) keeps 100% original `steer` / `draft` behavior.
-  assert.equal(
-    decideVoiceFinalRoute({
-      text: "点下面那个",
-      statusActive: true,
-      bargeInActive: true,
-      voiceAutoSend: true,
-      isStop: false,
-      appliedSteer: false,
-    }),
-    "steer",
-  );
-  assert.equal(
-    decideVoiceFinalRoute({
-      text: "点下面那个",
-      statusActive: true,
-      bargeInActive: true,
-      voiceAutoSend: true,
-      isStop: false,
-    }),
-    "steer",
-  );
-  assert.equal(
-    decideVoiceFinalRoute({
-      text: "点下面那个",
-      statusActive: true,
-      bargeInActive: true,
-      voiceAutoSend: false,
-      isStop: false,
-      appliedSteer: false,
-    }),
-    "draft",
-  );
-  assert.equal(STEER_APPLIED_TOAST, "已按新指令调整");
-
-  // 5. Graceful mic-off drain window + AudioStreamHandle wire parsing for `applied_steer: true` / `native_audio: true`:
-  //    receives final, clears local bargeInActive, sends ZERO `task.steer` and ZERO `task.resume`.
-  const origWs = globalThis.WebSocket;
-  const origWin = globalThis.window;
-  let lastSocket = null;
-  class FakeAudioSocket {
-    static OPEN = 1;
-    static CLOSED = 3;
-    constructor() {
-      this.readyState = FakeAudioSocket.OPEN;
-      this.sent = [];
-      lastSocket = this;
-    }
-    send(data) {
-      this.sent.push(data);
-    }
-    close() {
-      this.readyState = FakeAudioSocket.CLOSED;
-      this.onclose?.();
-    }
-  }
-  globalThis.WebSocket = FakeAudioSocket;
-  globalThis.window = { setTimeout, clearTimeout };
-
-  try {
-    let bargeInActive = true;
-    let bargeInRunId = 12;
-    const currentRunId = 12;
-    let steerSent = 0;
-    let resumeSent = 0;
-    let closeCount = 0;
-    let receivedPayload = null;
-    let recognizedCopy = "";
-
-    const handle = new AudioStreamHandle("http://127.0.0.1:8000", "ws://127.0.0.1:8000/ws/hud-audio", {
-      onReady() {},
-      onSpeechStart() {},
-      onPartial() {},
-      onFinal(payload) {
-        receivedPayload = payload;
-        const route = decideVoiceFinalRoute({
-          text: payload.text,
-          statusActive: true,
-          bargeInActive,
-          voiceAutoSend: true,
-          isStop: payload.isStop,
-          suppressed: payload.suppressed,
-          appliedSteer: payload.appliedSteer,
-          bargeInRunId,
-          currentRunId,
-        });
-        if (route === "ack_applied") {
-          bargeInActive = false;
-          bargeInRunId = null;
-          recognizedCopy = payload.text || STEER_APPLIED_TOAST;
-        } else if (route === "steer") {
-          steerSent += 1;
-        } else if (route === "resume") {
-          bargeInActive = false;
-          bargeInRunId = null;
-          resumeSent += 1;
-        }
-      },
-      onUnavailable() {},
-      onClose() {
-        closeCount += 1;
-        if (
-          shouldResumeBargeInOnTeardown({
-            statusActive: true,
-            bargeInActive,
-            gracefulDrainActive: false,
-            bargeInRunId,
-            currentRunId,
-          })
-        ) {
-          resumeSent += 1;
-        }
-      },
-    });
-
-    // Enter graceful mic-off drain window: must defer resume.
-    const draining = handle.close({ graceful: true, drainTimeoutMs: 40 });
-    assert.equal(draining, true);
-    assert.equal(
-      shouldResumeBargeInOnTeardown({
-        statusActive: true,
-        bargeInActive,
-        gracefulDrainActive: draining,
-        bargeInRunId,
-        currentRunId,
-      }),
-      false,
-    );
-
-    // Gateway emits native-audio applied_steer final during drain.
-    lastSocket.onmessage?.({
-      data: JSON.stringify({
-        type: "transcript.final",
-        text: "点右边那个",
-        is_stop: false,
-        suppressed: false,
-        native_audio: true,
-        applied_steer: true,
-        utterance_id: "u-native-1",
-      }),
-    });
-
-    await new Promise((r) => setTimeout(r, 60));
-    assert.equal(receivedPayload?.nativeAudio, true);
-    assert.equal(receivedPayload?.appliedSteer, true);
-    assert.equal(receivedPayload?.suppressed, false);
-    assert.equal(recognizedCopy, "点右边那个");
-    assert.equal(bargeInActive, false);
-    assert.equal(steerSent, 0);
-    assert.equal(resumeSent, 0);
-    assert.equal(closeCount, 0);
-    // Re-armed for subsequent speech onset and safe against any late teardown.
-    assert.equal(decideSpeechStartAction({ statusActive: true, bargeInActive }), "barge_in");
-    assert.equal(
-      shouldResumeBargeInOnTeardown({
-        statusActive: true,
-        bargeInActive,
-        gracefulDrainActive: false,
-        bargeInRunId,
-        currentRunId,
-      }),
-      false,
-    );
-  } finally {
-    globalThis.WebSocket = origWs;
-    globalThis.window = origWin;
-  }
-});
-
-test("formatNativeAvCapability returns compact read-only summary only for Skydive-17 / native AV", () => {
+test("formatNativeAvCapability returns compact read-only summary for Skydive-17 / video stream", () => {
   assert.equal(formatNativeAvCapability(null), null);
   assert.equal(formatNativeAvCapability(undefined), null);
   assert.equal(
     formatNativeAvCapability({
       action_format: "json",
-      native_audio_stream: false,
       video_stream_fps: 0,
     }),
     null,
@@ -1463,26 +1048,25 @@ test("formatNativeAvCapability returns compact read-only summary only for Skydiv
 
   const full = formatNativeAvCapability({
     action_format: "skydive_17",
-    native_audio_stream: true,
     video_stream_fps: 2,
   });
   assert.deepEqual(full, {
-    label: "Skydive-17 · 原生音频 · 2fps",
-    title: "全双工能力：Skydive-17 原生动作协议 · 原生全双工音频直通 · 视频流 2 FPS",
+    label: "Skydive-17 · 2fps",
+    title: "全双工能力：Skydive-17 原生动作协议 · 视频流 2 FPS",
   });
 
-  const audioOnly = formatNativeAvCapability({
-    native_audio_stream: true,
+  const videoOnly = formatNativeAvCapability({
+    video_stream_fps: 1.5,
   });
-  assert.deepEqual(audioOnly, {
-    label: "原生音频",
-    title: "全双工能力：原生全双工音频直通",
+  assert.deepEqual(videoOnly, {
+    label: "1.5fps",
+    title: "全双工能力：视频流 1.5 FPS",
   });
 });
 
-test("audioError never auto-resumes active barge-in, yields to isStop, and draft mode stays editable for native audio", async () => {
-  // 1. `audioError: true` ALWAYS returns `ignore` (never `resume`, `steer`, `start`, `draft`, or `ack_applied`),
-  //    even when `statusActive && bargeInActive`, `suppressed: true`, or `appliedSteer: true`.
+test("audioError never auto-resumes active barge-in, yields to isStop, and suppressed finals resume same-run barge-in", async () => {
+  // 1. `audioError: true` ALWAYS returns `ignore` (never `resume`, `steer`, `start`, or `draft`),
+  //    even when `statusActive && bargeInActive` or `suppressed: true`.
   assert.equal(
     decideVoiceFinalRoute({
       text: "",
@@ -1492,7 +1076,6 @@ test("audioError never auto-resumes active barge-in, yields to isStop, and draft
       isStop: false,
       audioError: true,
       suppressed: false,
-      appliedSteer: false,
       bargeInRunId: 4,
       currentRunId: 4,
     }),
@@ -1507,7 +1090,6 @@ test("audioError never auto-resumes active barge-in, yields to isStop, and draft
       isStop: false,
       audioError: true,
       suppressed: true,
-      appliedSteer: true,
       bargeInRunId: 4,
       currentRunId: 4,
     }),
@@ -1524,7 +1106,7 @@ test("audioError never auto-resumes active barge-in, yields to isStop, and draft
     }),
     "ignore",
   );
-  // 2. `isStop: true` ALWAYS outranks `audioError: true`.
+  // 2. `isStop: true` ALWAYS outranks `audioError: true` and `suppressed: true`.
   assert.equal(
     decideVoiceFinalRoute({
       text: "停止",
@@ -1536,8 +1118,47 @@ test("audioError never auto-resumes active barge-in, yields to isStop, and draft
     }),
     "stop",
   );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "停止",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: true,
+      suppressed: true,
+    }),
+    "stop",
+  );
 
-  // 3. Error copy distinguishes paused barge-in, idle_asr_unavailable, and generic failures.
+  // 3. `suppressed: true` resumes same-run active barge-in and ignores mismatched runs.
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "嗯",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: false,
+      suppressed: true,
+      bargeInRunId: 9,
+      currentRunId: 9,
+    }),
+    "resume",
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: false,
+      suppressed: true,
+      bargeInRunId: 9,
+      currentRunId: 10,
+    }),
+    "ignore",
+  );
+
+  // 4. Error copy distinguishes paused barge-in from generic recognition failures.
   assert.equal(
     formatAudioFinalErrorToast("audio_chunk_rejected", {
       statusActive: true,
@@ -1546,39 +1167,15 @@ test("audioError never auto-resumes active barge-in, yields to isStop, and draft
     "语音传输异常，任务已保持暂停，请重试或改用文字",
   );
   assert.equal(
-    formatAudioFinalErrorToast("idle_asr_unavailable", {
-      statusActive: false,
-      bargeInActive: false,
-    }),
-    "当前仅支持任务中语音打断，请先文字输入目标",
-  );
-  assert.equal(
-    formatAudioFinalErrorToast("no_valid_video_frame", {
+    formatAudioFinalErrorToast("local_asr_failed", {
       statusActive: true,
       bargeInActive: false,
     }),
     "语音识别异常，请重试",
   );
 
-  // 4. Draft mode (`voice_auto_send === false`) + `native_audio: true` + `applied_steer: false`
-  //    routes strictly to `draft` (never auto-dispatches `task.steer` or `task.resume`).
-  assert.equal(
-    decideVoiceFinalRoute({
-      text: "改点右侧按钮",
-      statusActive: true,
-      bargeInActive: true,
-      voiceAutoSend: false,
-      isStop: false,
-      suppressed: false,
-      appliedSteer: false,
-      bargeInRunId: 8,
-      currentRunId: 8,
-    }),
-    "draft",
-  );
-
   // 5. AudioStreamHandle parses `error` cleanly and keeps active barge-in paused on error finals
-  //    (even during graceful mic-off drain), and routes non-applied native-audio finals to `draft`.
+  //    (even during graceful mic-off drain).
   const origWs = globalThis.WebSocket;
   const origWin = globalThis.window;
   let lastSocket = null;
@@ -1602,7 +1199,6 @@ test("audioError never auto-resumes active barge-in, yields to isStop, and draft
   globalThis.window = { setTimeout, clearTimeout };
 
   try {
-    // Case A: error final during active barge-in drain -> zero resume, zero steer, bargeIn stays true.
     let bargeInActive = true;
     let resumeSent = 0;
     let steerSent = 0;
@@ -1622,7 +1218,6 @@ test("audioError never auto-resumes active barge-in, yields to isStop, and draft
           isStop: payload.isStop,
           audioError: Boolean(payload.error),
           suppressed: payload.suppressed,
-          appliedSteer: payload.appliedSteer,
         });
         if (route === "resume") {
           bargeInActive = false;
@@ -1654,61 +1249,13 @@ test("audioError never auto-resumes active barge-in, yields to isStop, and draft
     assert.equal(resumeSent, 0);
     assert.equal(steerSent, 0);
     assert.equal(closeCount, 0);
-
-    // Case B: draft mode receives native_audio=true, applied_steer=false, empty error -> `draft`, zero auto-dispatch.
-    let draftText = "";
-    let autoDispatchCount = 0;
-    let draftPayload = null;
-    new AudioStreamHandle("http://127.0.0.1:8000", "ws://127.0.0.1:8000/ws/hud-audio", {
-      onReady() {},
-      onSpeechStart() {},
-      onPartial() {},
-      onFinal(payload) {
-        draftPayload = payload;
-        const route = decideVoiceFinalRoute({
-          text: payload.text,
-          statusActive: true,
-          bargeInActive: true,
-          voiceAutoSend: false,
-          isStop: payload.isStop,
-          audioError: Boolean(payload.error),
-          suppressed: payload.suppressed,
-          appliedSteer: payload.appliedSteer,
-        });
-        if (route === "draft") {
-          draftText = payload.text;
-        } else if (route === "steer" || route === "resume" || route === "start") {
-          autoDispatchCount += 1;
-        }
-      },
-      onUnavailable() {},
-      onClose() {},
-    });
-    lastSocket.onmessage?.({
-      data: JSON.stringify({
-        type: "transcript.final",
-        text: "改点右侧按钮",
-        is_stop: false,
-        suppressed: false,
-        applied_steer: false,
-        native_audio: true,
-        error: "   ",
-        utterance_id: "u-draft-1",
-      }),
-    });
-    assert.equal(draftPayload?.nativeAudio, true);
-    assert.equal(draftPayload?.appliedSteer, false);
-    assert.equal(draftPayload?.error, undefined);
-    assert.equal(draftText, "改点右侧按钮");
-    assert.equal(autoDispatchCount, 0);
   } finally {
     globalThis.WebSocket = origWs;
     globalThis.window = origWin;
   }
 });
 
-test("barge-in holdReason blocks teardown/noise resume for draft & error and isolates native utteranceId namespace", () => {
-  // 1. Both `draft` and `error` hold reasons forbid automatic `task.resume` on mic-off / disconnect / drain end.
+test("barge-in holdReason blocks teardown/noise resume for draft & error while yielding to stop", () => {
   for (const holdReason of ["draft", "error"]) {
     assert.equal(
       shouldResumeBargeInOnTeardown({
@@ -1778,78 +1325,6 @@ test("barge-in holdReason blocks teardown/noise resume for draft & error and iso
     }),
     true,
   );
-
-  // 2. Native-audio `utterance_id="1"` is namespaced as `native:1` and never collides with external `/ws/audio` id `1`,
-  //    while already-prefixed `native-<hex>-1` / `native:2` IDs are preserved verbatim.
-  const origWs = globalThis.WebSocket;
-  const origWin = globalThis.window;
-  let lastSocket = null;
-  class FakeAudioSocket {
-    static OPEN = 1;
-    static CLOSED = 3;
-    constructor() {
-      this.readyState = FakeAudioSocket.OPEN;
-      lastSocket = this;
-    }
-    send() {}
-    close() {
-      this.readyState = FakeAudioSocket.CLOSED;
-    }
-  }
-  globalThis.WebSocket = FakeAudioSocket;
-  globalThis.window = { setTimeout, clearTimeout };
-
-  try {
-    const receivedIds = [];
-    new AudioStreamHandle("http://127.0.0.1:8000", "ws://127.0.0.1:8000/ws/hud-audio", {
-      onReady() {},
-      onSpeechStart() {},
-      onPartial() {},
-      onFinal(payload) {
-        receivedIds.push(payload.utteranceId);
-      },
-      onUnavailable() {},
-      onClose() {},
-    });
-
-    lastSocket.onmessage?.({
-      data: JSON.stringify({ type: "transcript.final", text: "外部语音", utterance_id: 1 }),
-    });
-    lastSocket.onmessage?.({
-      data: JSON.stringify({
-        type: "transcript.final",
-        text: "原生语音",
-        utterance_id: "1",
-        native_audio: true,
-      }),
-    });
-    lastSocket.onmessage?.({
-      data: JSON.stringify({
-        type: "transcript.final",
-        text: "已带横杠前缀",
-        utterance_id: "native-abc123-1",
-        native_audio: true,
-      }),
-    });
-    lastSocket.onmessage?.({
-      data: JSON.stringify({
-        type: "transcript.final",
-        text: "已带冒号前缀",
-        utterance_id: "native:2",
-        native_audio: true,
-      }),
-    });
-
-    assert.deepEqual(receivedIds, ["1", "native:1", "native-abc123-1", "native:2"]);
-    const settled = new Set();
-    rememberBoundedId(settled, receivedIds[0]);
-    assert.equal(settled.has(receivedIds[1]), false);
-    rememberBoundedId(settled, receivedIds[1]);
-    assert.equal(settled.size, 2);
-  } finally {
-    globalThis.WebSocket = origWs;
-    globalThis.window = origWin;
-  }
 });
 
 test("computeHudLayout pre-accounts for capability badge height and hud:set-layout-async resizes before focusing", async () => {
@@ -1871,150 +1346,12 @@ test("computeHudLayout pre-accounts for capability badge height and hud:set-layo
     { expanded: true, width: 392, height: 90 },
   );
 
-  const source = fs.readFileSync(new URL("../electron/main.cjs", import.meta.url), "utf8");
-  const trace = [];
-  const handlers = {};
-  let boot;
-  let hudWin = null;
-  let bounds = { x: 1164, y: 650, width: 96, height: 50 };
-  const electron = {
-    app: {
-      setPath() {},
-      focus(opts) {
-        trace.push(["app.focus", opts]);
-      },
-      hide() {
-        trace.push(["app.hide"]);
-      },
-      whenReady() {
-        return {
-          then(fn) {
-            return {
-              catch(err) {
-                boot = fn().catch(err);
-              },
-            };
-          },
-        };
-      },
-      on() {},
-      quit() {},
-    },
-    screen: {
-      getPrimaryDisplay: () => ({ workArea: { width: 1280, height: 720, x: 0, y: 0 } }),
-      getDisplayMatching: () => ({ workArea: { width: 1280, height: 720, x: 0, y: 0 } }),
-    },
-    dialog: { showErrorBox() {} },
-    globalShortcut: { register: () => true },
-    Menu: { buildFromTemplate: () => ({ popup() {} }) },
-    ipcMain: {
-      handle(k, fn) {
-        handlers[k] = fn;
-      },
-      on(k, fn) {
-        handlers[k] = fn;
-      },
-    },
-    BrowserWindow: class {
-      constructor() {
-        hudWin = this;
-        this.webContents = {
-          mainFrame: {},
-          send() {},
-          focus() {
-            trace.push(["wc.focus"]);
-          },
-          setWindowOpenHandler() {},
-          on() {},
-        };
-      }
-      isDestroyed() {
-        return false;
-      }
-      getBounds() {
-        return { ...bounds };
-      }
-      setBounds(next) {
-        bounds = { ...next };
-        trace.push(["hud.setBounds", next.width, next.height]);
-      }
-      setFocusable(v) {
-        trace.push(["hud.setFocusable", v]);
-      }
-      show() {
-        trace.push(["hud.show"]);
-      }
-      showInactive() {
-        trace.push(["hud.showInactive"]);
-      }
-      focus() {
-        trace.push(["hud.focus"]);
-      }
-      blur() {
-        trace.push(["hud.blur"]);
-      }
-      setAlwaysOnTop() {}
-      setVisibleOnAllWorkspaces() {}
-      setContentProtection() {}
-      loadURL(u) {
-        this.webContents.mainFrame.url = u;
-      }
-      once() {}
-      on() {}
-    },
-  };
-  const modules = {
-    electron,
-    "node:path": path,
-    "node:crypto": { randomBytes: () => Buffer.from("0123456789abcdef0123456789abcdef") },
-    "node:child_process": { spawn: () => ({ once() {}, kill() {} }) },
-    "node:net": {
-      createServer: () => ({
-        unref() {},
-        on() {},
-        listen(_p, _h, cb) {
-          cb();
-        },
-        address: () => ({ port: 8000 }),
-        close: (cb) => cb?.(),
-      }),
-    },
-    "node:fs": { mkdirSync() {}, existsSync: () => false },
-    "node:http": {
-      request: () => ({ on() {}, end() {} }),
-      get(_u, _o, cb) {
-        const obj = { ok: true, service: "mysky-ui", runtime: "virtual" };
-        cb({
-          statusCode: 200,
-          on(k, fn) {
-            if (k === "data") fn(Buffer.from(JSON.stringify(obj)));
-            if (k === "end") fn();
-          },
-        });
-        return { on() {} };
-      },
-    },
-  };
-  vm.runInNewContext(source, {
-    require: (k) => modules[k],
-    process: {
-      env: {
-        MYSKY_VIRTUAL: "1",
-        MYSKY_UI_HTTP: "http://127.0.0.1:8000",
-        MYSKY_UI_TOKEN: "tok",
-        MYSKY_ELECTRON_DATA: "/tmp/mysky-isolated-data",
-      },
-      platform: "darwin",
-    },
-    console: { log() {}, error() {} },
-    __dirname: "/fixture/desktop/electron",
-    URL,
-    Buffer,
-    setTimeout,
+  const { handlers, hudWin, trace, makeIpcEvent } = await bootMainShell({
+    supportsClickThrough: false,
+    displays: [{ workArea: { width: 1280, height: 720, x: 0, y: 0 } }],
   });
-  await boot;
 
-  const ev = { sender: hudWin.webContents, senderFrame: hudWin.webContents.mainFrame };
+  const ev = makeIpcEvent(hudWin);
   trace.length = 0;
 
   // Expanding resizes bounds FIRST, then steals focus atomically.
@@ -2326,222 +1663,33 @@ test("macOS fixed HUD canvas avoids setBounds jitter on expand/collapse and togg
   assert.equal(isPointInHudRegions(Number.NaN, 275, regions), false);
 
   // 2) Electron main.cjs on darwin with setIgnoreMouseEvents keeps fixed 392x300 canvas.
-  const source = fs.readFileSync(new URL("../electron/main.cjs", import.meta.url), "utf8");
-  const trace = [];
-  const handlers = {};
-  const winEvents = {};
-  let boot;
-  let hudWin = null;
-  let bounds = null;
-  let cursorPoint = { x: 100, y: 100 };
-  let menuCallback = null;
-  const sentMessages = [];
-  const displays = [
-    { workArea: { width: 1470, height: 855, x: 0, y: 25 } },
-    { workArea: { width: 1920, height: 1055, x: 1470, y: 25 } },
-  ];
-
-  const electron = {
-    app: {
-      setPath() {},
-      focus(opts) {
-        trace.push(["app.focus", opts]);
-      },
-      hide() {
-        trace.push(["app.hide"]);
-      },
-      whenReady() {
-        return {
-          then(fn) {
-            return {
-              catch(err) {
-                boot = fn().catch(err);
-              },
-            };
-          },
-        };
-      },
-      on() {},
-      quit() {},
-    },
-    screen: {
-      getPrimaryDisplay: () => displays[0],
-      getAllDisplays: () => displays,
-      getDisplayMatching: (rect) => {
-        const cx = rect.x + rect.width / 2;
-        const cy = rect.y + rect.height / 2;
-        let best = displays[0];
-        let bestDist = Infinity;
-        for (const d of displays) {
-          const wa = d.workArea;
-          const dx = cx < wa.x ? wa.x - cx : cx > wa.x + wa.width ? cx - (wa.x + wa.width) : 0;
-          const dy = cy < wa.y ? wa.y - cy : cy > wa.y + wa.height ? cy - (wa.y + wa.height) : 0;
-          const dist = dx * dx + dy * dy;
-          if (dist < bestDist) {
-            bestDist = dist;
-            best = d;
-          }
-        }
-        return best;
-      },
-      getDisplayNearestPoint: (pt) => {
-        let best = displays[0];
-        let bestDist = Infinity;
-        for (const d of displays) {
-          const wa = d.workArea;
-          const dx = pt.x < wa.x ? wa.x - pt.x : pt.x > wa.x + wa.width ? pt.x - (wa.x + wa.width) : 0;
-          const dy = pt.y < wa.y ? wa.y - pt.y : pt.y > wa.y + wa.height ? pt.y - (wa.y + wa.height) : 0;
-          const dist = dx * dx + dy * dy;
-          if (dist < bestDist) {
-            bestDist = dist;
-            best = d;
-          }
-        }
-        return best;
-      },
-      getCursorScreenPoint: () => ({ ...cursorPoint }),
-    },
-    dialog: { showErrorBox() {} },
-    globalShortcut: { register: () => true },
-    Menu: {
-      buildFromTemplate: () => ({
-        popup(opts) {
-          menuCallback = opts?.callback ?? null;
-        },
-      }),
-    },
-    ipcMain: {
-      handle(k, fn) {
-        handlers[k] = fn;
-      },
-      on(k, fn) {
-        handlers[k] = fn;
-      },
-    },
-    BrowserWindow: class {
-      constructor(opts) {
-        hudWin = this;
-        bounds = { x: opts.x, y: opts.y, width: opts.width, height: opts.height };
-        this.webContents = {
-          mainFrame: {},
-          send(channel, payload) {
-            sentMessages.push([channel, payload]);
-          },
-          focus() {
-            trace.push(["wc.focus"]);
-          },
-          setWindowOpenHandler() {},
-          on() {},
-        };
-      }
-      isDestroyed() {
-        return false;
-      }
-      getBounds() {
-        return { ...bounds };
-      }
-      setBounds(next) {
-        bounds = { ...next };
-        trace.push(["hud.setBounds", next.x, next.y, next.width, next.height]);
-      }
-      setPosition(x, y) {
-        bounds = { ...bounds, x, y };
-        trace.push(["hud.setPosition", x, y]);
-      }
-      setIgnoreMouseEvents(ignore, opts) {
-        trace.push(["hud.setIgnoreMouseEvents", ignore, Boolean(opts?.forward)]);
-      }
-      setFocusable(v) {
-        trace.push(["hud.setFocusable", v]);
-      }
-      show() {
-        trace.push(["hud.show"]);
-      }
-      showInactive() {
-        trace.push(["hud.showInactive"]);
-      }
-      focus() {
-        trace.push(["hud.focus"]);
-      }
-      blur() {
-        trace.push(["hud.blur"]);
-      }
-      setAlwaysOnTop() {}
-      setVisibleOnAllWorkspaces() {}
-      setContentProtection() {}
-      loadURL(u) {
-        this.webContents.mainFrame.url = u;
-      }
-      once(evName, fn) {
-        winEvents[evName] = fn;
-      }
-      on() {}
-    },
-  };
-  const modules = {
-    electron,
-    "node:path": path,
-    "node:crypto": { randomBytes: () => Buffer.from("0123456789abcdef0123456789abcdef") },
-    "node:child_process": { spawn: () => ({ once() {}, kill() {} }) },
-    "node:net": {
-      createServer: () => ({
-        unref() {},
-        on() {},
-        listen(_p, _h, cb) {
-          cb();
-        },
-        address: () => ({ port: 8000 }),
-        close: (cb) => cb?.(),
-      }),
-    },
-    "node:fs": { mkdirSync() {}, existsSync: () => false },
-    "node:http": {
-      request: () => ({ on() {}, end() {} }),
-      get(_u, _o, cb) {
-        const obj = { ok: true, service: "mysky-ui", runtime: "virtual" };
-        cb({
-          statusCode: 200,
-          on(k, fn) {
-            if (k === "data") fn(Buffer.from(JSON.stringify(obj)));
-            if (k === "end") fn();
-          },
-        });
-        return { on() {} };
-      },
-    },
-  };
-  vm.runInNewContext(source, {
-    require: (k) => modules[k],
-    process: {
-      env: {
-        MYSKY_VIRTUAL: "1",
-        MYSKY_UI_HTTP: "http://127.0.0.1:8000",
-        MYSKY_UI_TOKEN: "tok",
-        MYSKY_ELECTRON_DATA: "/tmp/mysky-isolated-data",
-      },
-      platform: "darwin",
-    },
-    console: { log() {}, error() {} },
-    __dirname: "/fixture/desktop/electron",
-    URL,
-    Buffer,
-    setTimeout,
+  const {
+    handlers,
+    hudWin,
+    trace,
+    getMenuCallback,
+    setCursorPoint,
+    makeIpcEvent,
+  } = await bootMainShell({
+    displays: [
+      { workArea: { width: 1470, height: 855, x: 0, y: 25 } },
+      { workArea: { width: 1920, height: 1055, x: 1470, y: 25 } },
+    ],
   });
-  await boot;
 
   // Initial fixed canvas is anchored bottom-right at 392x300 with click-through enabled.
-  assert.deepEqual(bounds, { x: 1058, y: 560, width: 392, height: 300 });
+  assert.deepEqual(hudWin.bounds, { x: 1058, y: 560, width: 392, height: 300 });
   assert.deepEqual(trace, [["hud.setIgnoreMouseEvents", true, true]]);
 
   // ready-to-show shows inactive and re-asserts click-through.
   trace.length = 0;
-  winEvents["ready-to-show"]?.();
+  hudWin._winEvents["ready-to-show"]?.();
   assert.deepEqual(trace, [
     ["hud.showInactive"],
     ["hud.setIgnoreMouseEvents", true, true],
   ]);
 
-  const ev = { sender: hudWin.webContents, senderFrame: hudWin.webContents.mainFrame };
+  const ev = makeIpcEvent(hudWin);
   const badEv = { sender: {}, senderFrame: hudWin.webContents.mainFrame };
 
   // Unauthorized sender cannot toggle click-through.
@@ -2599,30 +1747,30 @@ test("macOS fixed HUD canvas avoids setBounds jitter on expand/collapse and togg
   // AND notifies renderer with live cursor coordinates (covering transparent-area dismissal too).
   handlers["hud:set-ignore-mouse"](ev, false);
   trace.length = 0;
-  sentMessages.length = 0;
+  hudWin.sent.length = 0;
   handlers["hud:show-menu"](ev, { recording: false, active: false });
-  cursorPoint = { x: 100, y: 100 };
-  menuCallback?.();
+  setCursorPoint({ x: 100, y: 100 });
+  getMenuCallback()?.();
   assert.deepEqual(trace, [["hud.setIgnoreMouseEvents", true, true]]);
-  assert.deepEqual(JSON.parse(JSON.stringify(sentMessages)), [
+  assert.deepEqual(JSON.parse(JSON.stringify(hudWin.sent)), [
     ["hud:sync-mouse-passthrough", { inside: false, clientX: -958, clientY: -460 }],
   ]);
 
   // Menu dismissed over transparent area inside HUD bounds forwards local coords to renderer for re-hit-test.
   handlers["hud:set-ignore-mouse"](ev, false);
   trace.length = 0;
-  sentMessages.length = 0;
+  hudWin.sent.length = 0;
   handlers["hud:show-menu"](ev, { recording: false, active: false });
-  cursorPoint = { x: bounds.x + 120, y: bounds.y + 40 };
-  menuCallback?.();
-  assert.deepEqual(JSON.parse(JSON.stringify(sentMessages)), [
+  setCursorPoint({ x: hudWin.bounds.x + 120, y: hudWin.bounds.y + 40 });
+  getMenuCallback()?.();
+  assert.deepEqual(JSON.parse(JSON.stringify(hudWin.sent)), [
     ["hud:sync-mouse-passthrough", { inside: true, clientX: 120, clientY: 40 }],
   ]);
 
   // Dragging collapsed pill can reach top-left visible edge (x=8, y=33) instead of canvas-edge (318, 264).
   handlers["hud:move-by"](ev, { dx: -2000, dy: -2000 });
-  assert.equal(bounds.x + bounds.width, 8 + 96);
-  assert.equal(bounds.y + bounds.height, 25 + 8 + 50);
+  assert.equal(hudWin.bounds.x + hudWin.bounds.width, 8 + 96);
+  assert.equal(hudWin.bounds.y + hudWin.bounds.height, 25 + 8 + 50);
 
   // Expanding while parked at top-left clamps visible 392x90 panel completely inside workArea.
   handlers["hud:set-layout-async"](ev, {
@@ -2632,8 +1780,8 @@ test("macOS fixed HUD canvas avoids setBounds jitter on expand/collapse and togg
     focus: true,
     epoch: 3,
   });
-  assert.equal(bounds.x, 8);
-  assert.equal(bounds.y + bounds.height, 25 + 8 + 90);
+  assert.equal(hudWin.bounds.x, 8);
+  assert.equal(hudWin.bounds.y + hudWin.bounds.height, 25 + 8 + 90);
 
   // Collapsing returns to top-left parking spot cleanly, and dragging right crosses into Display 2.
   handlers["hud:set-layout-async"](ev, {
@@ -2643,17 +1791,20 @@ test("macOS fixed HUD canvas avoids setBounds jitter on expand/collapse and togg
     releaseFocus: true,
     epoch: 4,
   });
-  assert.equal(bounds.x + bounds.width, 8 + 96);
+  assert.equal(hudWin.bounds.x + hudWin.bounds.width, 8 + 96);
   handlers["hud:move-by"](ev, { dx: 1360, dy: 200 }); // near Display 1 right seam (1464)
   handlers["hud:move-by"](ev, { dx: 20, dy: 0 }); // crosses seam into Display 2 smoothly
-  assert.ok(bounds.x + bounds.width > 1470, `expected anchorRight > 1470, got ${bounds.x + bounds.width}`);
+  assert.ok(
+    hudWin.bounds.x + hudWin.bounds.width > 1470,
+    `expected anchorRight > 1470, got ${hudWin.bounds.x + hudWin.bounds.width}`,
+  );
 
   // Regression: dragging down into taller Display 2's overhang below Display 1 and back left
   // must stay inside Display 2 (never escape into off-screen dead zone under shorter Display 1).
   const stepDrag = (targetRight, targetBottom) => {
     for (let i = 0; i < 600; i += 1) {
-      const curR = bounds.x + bounds.width;
-      const curB = bounds.y + bounds.height;
+      const curR = hudWin.bounds.x + hudWin.bounds.width;
+      const curB = hudWin.bounds.y + hudWin.bounds.height;
       const dx = Math.max(-8, Math.min(8, targetRight - curR));
       const dy = Math.max(-8, Math.min(8, targetBottom - curB));
       if (dx === 0 && dy === 0) break;
@@ -2663,187 +1814,26 @@ test("macOS fixed HUD canvas avoids setBounds jitter on expand/collapse and togg
   stepDrag(1850, 835);
   stepDrag(3382, 1040);
   stepDrag(1470, 1040);
-  const visLeft = bounds.x + bounds.width - 96;
-  const visRight = bounds.x + bounds.width;
-  const visTop = bounds.y + bounds.height - 50;
-  const visBottom = bounds.y + bounds.height;
+  const visLeft = hudWin.bounds.x + hudWin.bounds.width - 96;
+  const visRight = hudWin.bounds.x + hudWin.bounds.width;
+  const visTop = hudWin.bounds.y + hudWin.bounds.height - 50;
+  const visBottom = hudWin.bounds.y + hudWin.bounds.height;
   assert.ok(visLeft >= 1470 + 8 && visRight <= 3390 - 8, `expected x inside Display 2, got [${visLeft}..${visRight}]`);
   assert.ok(visTop >= 25 + 8 && visBottom <= 1080 - 8, `expected y inside Display 2, got [${visTop}..${visBottom}]`);
 });
 
 test("macOS HUD release with Settings visible focuses Settings on ordinary collapse but yields to external target on task handoff", async () => {
-  const source = fs.readFileSync(new URL("../electron/main.cjs", import.meta.url), "utf8");
-  const trace = [];
-  const handlers = {};
-  let boot;
-  let hudWin = null;
-  let settingsWin = null;
-  let lastMenuItems = [];
-
-  const electron = {
-    app: {
-      setPath() {},
-      focus(opts) {
-        trace.push(["app.focus", opts]);
-      },
-      hide() {
-        trace.push(["app.hide"]);
-      },
-      whenReady() {
-        return {
-          then(fn) {
-            return {
-              catch(err) {
-                boot = fn().catch(err);
-              },
-            };
-          },
-        };
-      },
-      on() {},
-      quit() {},
-    },
-    screen: {
-      getPrimaryDisplay: () => ({ workArea: { width: 1470, height: 855, x: 0, y: 25 } }),
-      getDisplayMatching: () => ({ workArea: { width: 1470, height: 855, x: 0, y: 25 } }),
-      getAllDisplays: () => [{ workArea: { width: 1470, height: 855, x: 0, y: 25 } }],
-      getDisplayNearestPoint: () => ({ workArea: { width: 1470, height: 855, x: 0, y: 25 } }),
-    },
-    dialog: { showErrorBox() {} },
-    globalShortcut: { register: () => true },
-    Menu: {
-      buildFromTemplate(items) {
-        lastMenuItems = items;
-        return { popup() {} };
-      },
-    },
-    ipcMain: {
-      handle(k, fn) {
-        handlers[k] = fn;
-      },
-      on(k, fn) {
-        handlers[k] = fn;
-      },
-    },
-    BrowserWindow: class {
-      constructor(opts) {
-        this._kind = !hudWin ? "hud" : "settings";
-        if (this._kind === "hud") hudWin = this;
-        else settingsWin = this;
-        this._visible = true;
-        this._bounds = { x: opts.x || 0, y: opts.y || 0, width: opts.width, height: opts.height };
-        this.webContents = {
-          mainFrame: {},
-          send() {},
-          focus() {
-            trace.push([`${this._kind}.wc.focus`]);
-          },
-          setWindowOpenHandler() {},
-          on() {},
-        };
-      }
-      isDestroyed() {
-        return false;
-      }
-      isVisible() {
-        return this._visible;
-      }
-      isMinimized() {
-        return false;
-      }
-      getBounds() {
-        return { ...this._bounds };
-      }
-      setBounds(next) {
-        this._bounds = { ...next };
-      }
-      setIgnoreMouseEvents(ignore, opts) {
-        trace.push([`${this._kind}.setIgnoreMouseEvents`, ignore, Boolean(opts?.forward)]);
-      }
-      setFocusable(v) {
-        trace.push([`${this._kind}.setFocusable`, v]);
-      }
-      show() {
-        this._visible = true;
-        trace.push([`${this._kind}.show`]);
-      }
-      showInactive() {
-        this._visible = true;
-        trace.push([`${this._kind}.showInactive`]);
-      }
-      focus() {
-        trace.push([`${this._kind}.focus`]);
-      }
-      blur() {
-        trace.push([`${this._kind}.blur`]);
-      }
-      setAlwaysOnTop() {}
-      setVisibleOnAllWorkspaces() {}
-      setContentProtection() {}
-      loadURL(u) {
-        this.webContents.mainFrame.url = u;
-      }
-      once() {}
-      on() {}
-    },
-  };
-  const modules = {
-    electron,
-    "node:path": path,
-    "node:crypto": { randomBytes: () => Buffer.from("0123456789abcdef0123456789abcdef") },
-    "node:child_process": { spawn: () => ({ once() {}, kill() {} }) },
-    "node:net": {
-      createServer: () => ({
-        unref() {},
-        on() {},
-        listen(_p, _h, cb) {
-          cb();
-        },
-        address: () => ({ port: 8000 }),
-        close: (cb) => cb?.(),
-      }),
-    },
-    "node:fs": { mkdirSync() {}, existsSync: () => false },
-    "node:http": {
-      request: () => ({ on() {}, end() {} }),
-      get(_u, _o, cb) {
-        const obj = { ok: true, service: "mysky-ui", runtime: "virtual" };
-        cb({
-          statusCode: 200,
-          on(k, fn) {
-            if (k === "data") fn(Buffer.from(JSON.stringify(obj)));
-            if (k === "end") fn();
-          },
-        });
-        return { on() {} };
-      },
-    },
-  };
-  vm.runInNewContext(source, {
-    require: (k) => modules[k],
-    process: {
-      env: {
-        MYSKY_VIRTUAL: "1",
-        MYSKY_UI_HTTP: "http://127.0.0.1:8000",
-        MYSKY_UI_TOKEN: "tok",
-        MYSKY_ELECTRON_DATA: "/tmp/mysky-isolated-data",
-      },
-      platform: "darwin",
-    },
-    console: { log() {}, error() {} },
-    __dirname: "/fixture/desktop/electron",
-    URL,
-    Buffer,
-    setTimeout,
+  const { handlers, windows, hudWin, trace, getLastMenuItems, makeIpcEvent } = await bootMainShell({
+    displays: [{ workArea: { width: 1470, height: 855, x: 0, y: 25 } }],
   });
-  await boot;
 
-  const ev = { sender: hudWin.webContents, senderFrame: hudWin.webContents.mainFrame };
+  const ev = makeIpcEvent(hudWin);
   // Open Preferences window via HUD menu so settingsVisible === true.
   handlers["hud:show-menu"](ev, { recording: false, active: false });
-  const prefItem = lastMenuItems.find((i) => i.label && i.label.includes("偏好设置"));
+  const prefItem = getLastMenuItems().find((i) => i.label && i.label.includes("偏好设置"));
   assert.ok(prefItem, "expected Preferences menu item");
   prefItem.click();
+  const settingsWin = windows[1];
   assert.ok(settingsWin && settingsWin.isVisible());
 
   // 1) Ordinary collapse (yieldToExternal omitted/false): keeps Settings open, focuses Settings, no app.hide(), no hud.blur().
@@ -3199,185 +2189,15 @@ test("voice activity phase, quantization, and screen overlay helpers handle coor
 });
 
 test("Electron main shell lazily creates click-through overlay window, toggles via menu, and binds voice hotkey", async () => {
-  const source = fs.readFileSync(new URL("../electron/main.cjs", import.meta.url), "utf8");
-  const handlers = {};
-  const shortcuts = {};
-  const screenHandlers = {};
-  const windows = [];
-  let lastMenuItems = [];
-  let primaryDisplay = {
-    bounds: { x: 0, y: 0, width: 1440, height: 900 },
-    workArea: { x: 0, y: 25, width: 1440, height: 855 },
-  };
-  let boot;
-
-  const electron = {
-    app: {
-      setPath() {},
-      focus() {},
-      hide() {},
-      whenReady() {
-        return {
-          then(fn) {
-            return {
-              catch(err) {
-                boot = fn().catch(err);
-              },
-            };
-          },
-        };
-      },
-      on() {},
-      quit() {},
-    },
-    screen: {
-      getPrimaryDisplay: () => primaryDisplay,
-      on(evName, fn) {
-        screenHandlers[evName] = fn;
-      },
-    },
-    dialog: { showErrorBox() {} },
-    globalShortcut: {
-      register(accel, cb) {
-        shortcuts[accel] = cb;
-        return true;
-      },
-      unregisterAll() {},
-    },
-    Menu: {
-      buildFromTemplate(items) {
-        lastMenuItems = items;
-        return { popup() {} };
-      },
-    },
-    ipcMain: {
-      handle(k, fn) {
-        handlers[k] = fn;
-      },
-      on(k, fn) {
-        handlers[k] = fn;
-      },
-    },
-    BrowserWindow: class {
-      constructor(opts) {
-        this.opts = opts;
-        this.bounds = { x: opts.x, y: opts.y, width: opts.width, height: opts.height };
-        this.sent = [];
-        this.ops = [];
-        this._winEvents = {};
-        this._wcEvents = {};
-        this.webContents = {
-          mainFrame: {},
-          send: (ch, payload) => {
-            this.sent.push([ch, payload]);
-          },
-          focus() {},
-          setWindowOpenHandler() {},
-          on: (k, fn) => {
-            this._wcEvents[k] = fn;
-          },
-          once: (k, fn) => {
-            this._wcEvents[k] = fn;
-          },
-        };
-        windows.push(this);
-      }
-      isDestroyed() {
-        return false;
-      }
-      getBounds() {
-        return { ...this.bounds };
-      }
-      setBounds(next) {
-        this.bounds = { ...next };
-        this.ops.push(["setBounds", next]);
-      }
-      setIgnoreMouseEvents(ignore, opts) {
-        this.ops.push(["setIgnoreMouseEvents", ignore, Boolean(opts?.forward)]);
-      }
-      setContentProtection(v) {
-        this.ops.push(["setContentProtection", v]);
-      }
-      setAlwaysOnTop(v, level) {
-        this.ops.push(["setAlwaysOnTop", v, level]);
-      }
-      setVisibleOnAllWorkspaces() {}
-      setFocusable() {}
-      show() {
-        this.ops.push(["show"]);
-      }
-      showInactive() {
-        this.ops.push(["showInactive"]);
-      }
-      hide() {
-        this.ops.push(["hide"]);
-      }
-      focus() {}
-      blur() {}
-      loadURL(u) {
-        this.loadedUrl = u;
-        this.webContents.mainFrame.url = u;
-      }
-      once(k, fn) {
-        this._winEvents[k] = fn;
-      }
-      on(k, fn) {
-        this._winEvents[k] = fn;
-      }
-    },
-  };
-
-  const modules = {
-    electron,
-    "node:path": path,
-    "node:crypto": { randomBytes: () => Buffer.from("0123456789abcdef0123456789abcdef") },
-    "node:child_process": { spawn: () => ({ once() {}, kill() {} }) },
-    "node:net": {
-      createServer: () => ({
-        unref() {},
-        on() {},
-        listen(_p, _h, cb) {
-          cb();
-        },
-        address: () => ({ port: 8000 }),
-        close: (cb) => cb?.(),
-      }),
-    },
-    "node:fs": { mkdirSync() {}, existsSync: () => false },
-    "node:http": {
-      request: () => ({ on() {}, end() {} }),
-      get(_u, _o, cb) {
-        const obj = { ok: true, service: "mysky-ui", runtime: "virtual" };
-        cb({
-          statusCode: 200,
-          on(k, fn) {
-            if (k === "data") fn(Buffer.from(JSON.stringify(obj)));
-            if (k === "end") fn();
-          },
-        });
-        return { on() {} };
-      },
-    },
-  };
-
-  vm.runInNewContext(source, {
-    require: (k) => modules[k],
-    process: {
-      env: {
-        MYSKY_VIRTUAL: "1",
-        MYSKY_UI_HTTP: "http://127.0.0.1:8000",
-        MYSKY_UI_TOKEN: "tok",
-        MYSKY_ELECTRON_DATA: "/tmp/mysky-isolated-data",
-      },
-      platform: "darwin",
-    },
-    console: { log() {}, error() {} },
-    __dirname: "/fixture/desktop/electron",
-    URL,
-    Buffer,
-    setTimeout,
-  });
-  await boot;
+  const {
+    handlers,
+    windows,
+    shortcuts,
+    screenHandlers,
+    getLastMenuItems,
+    setPrimaryDisplay,
+    makeIpcEvent,
+  } = await bootMainShell();
 
   // Cold boot creates only HUD; overlay stays lazy until needed.
   assert.equal(windows.length, 1);
@@ -3389,7 +2209,7 @@ test("Electron main shell lazily creates click-through overlay window, toggles v
   shortcuts["CommandOrControl+Shift+M"]();
   assert.deepEqual(hudWin.sent, [["hud:toggle-voice", undefined]]);
 
-  const ev = { sender: hudWin.webContents, senderFrame: hudWin.webContents.mainFrame };
+  const ev = makeIpcEvent(hudWin);
   const badEv = { sender: {}, senderFrame: hudWin.webContents.mainFrame };
 
   // Unauthorized sender & passive clear events do NOT create overlay.
@@ -3416,10 +2236,10 @@ test("Electron main shell lazily creates click-through overlay window, toggles v
   assert.deepEqual(JSON.parse(JSON.stringify(overlayWin.sent)), [["overlay:event", clickEv]]);
 
   // Display resize re-syncs overlay bounds.
-  primaryDisplay = {
+  setPrimaryDisplay({
     bounds: { x: 0, y: 0, width: 1728, height: 1117 },
     workArea: { x: 0, y: 37, width: 1728, height: 1080 },
-  };
+  });
   screenHandlers["display-metrics-changed"]?.();
   assert.deepEqual(overlayWin.bounds, { x: 0, y: 0, width: 1728, height: 1117 });
 
@@ -3427,7 +2247,7 @@ test("Electron main shell lazily creates click-through overlay window, toggles v
   overlayWin.sent.length = 0;
   overlayWin.ops.length = 0;
   handlers["hud:show-menu"](ev, { recording: false, active: false });
-  const toggleItem = lastMenuItems.find((it) => it.label === "✓ 屏幕跟随动效与字幕");
+  const toggleItem = getLastMenuItems().find((it) => it.label === "✓ 屏幕跟随动效与字幕");
   assert.ok(toggleItem, "expected overlay toggle menu item");
   toggleItem.click();
   assert.deepEqual(JSON.parse(JSON.stringify(overlayWin.sent)), [["overlay:event", { type: "overlay.reset" }]]);
@@ -3439,7 +2259,7 @@ test("Electron main shell lazily creates click-through overlay window, toggles v
 
   // Re-enabling via menu restores overlay and forwards new events.
   handlers["hud:show-menu"](ev, { recording: false, active: false });
-  const enableItem = lastMenuItems.find((it) => it.label === "屏幕跟随动效与字幕");
+  const enableItem = getLastMenuItems().find((it) => it.label === "屏幕跟随动效与字幕");
   assert.ok(enableItem);
   enableItem.click();
   assert.ok(overlayWin.ops.some((op) => op[0] === "showInactive"));
@@ -3481,226 +2301,18 @@ test("AudioStreamHandle.setActive sends partial_interval_ms when provided", () =
 });
 
 test("main.cjs toggles Trace click-through while running and yields Settings/Trace focus when collapsed", async () => {
-  const source = fs.readFileSync(
-    path.resolve(import.meta.dirname, "..", "electron", "main.cjs"),
-    "utf8",
-  );
-  const handlers = {};
-  const windows = [];
-  const appOps = [];
-  let focusedWindow = null;
-  let boot = null;
-
-  class MockBrowserWindow {
-    static getFocusedWindow() {
-      return focusedWindow;
-    }
-    constructor(opts) {
-      this.opts = opts;
-      this.bounds = { x: opts.x || 0, y: opts.y || 0, width: opts.width || 96, height: opts.height || 50 };
-      this.focused = false;
-      this.visible = Boolean(opts.show);
-      this.sent = [];
-      this.ops = [];
-      this._winEvents = {};
-      this._wcEvents = {};
-      this.webContents = {
-        mainFrame: {},
-        send: (ch, payload) => {
-          this.sent.push([ch, payload]);
-        },
-        focus() {},
-        setWindowOpenHandler() {},
-        on: (k, fn) => {
-          this._wcEvents[k] = fn;
-        },
-        once: (k, fn) => {
-          this._wcEvents[k] = fn;
-        },
-      };
-      windows.push(this);
-    }
-    isDestroyed() {
-      return false;
-    }
-    isFocused() {
-      return this.focused;
-    }
-    isVisible() {
-      return this.visible;
-    }
-    isMinimized() {
-      return false;
-    }
-    getBounds() {
-      return { ...this.bounds };
-    }
-    setBounds(next) {
-      this.bounds = { ...next };
-    }
-    setPosition(x, y) {
-      this.bounds.x = x;
-      this.bounds.y = y;
-    }
-    setIgnoreMouseEvents(ignore, opts) {
-      this.ops.push(["setIgnoreMouseEvents", Boolean(ignore), Boolean(opts?.forward)]);
-    }
-    setContentProtection() {}
-    setAlwaysOnTop() {}
-    setVisibleOnAllWorkspaces() {}
-    setFocusable() {}
-    show() {
-      this.visible = true;
-      this.ops.push(["show"]);
-    }
-    showInactive() {
-      this.visible = true;
-      this.ops.push(["showInactive"]);
-    }
-    hide() {
-      this.visible = false;
-      this.ops.push(["hide"]);
-    }
-    focus() {
-      this.focused = true;
-      focusedWindow = this;
-      this.ops.push(["focus"]);
-    }
-    blur() {
-      this.focused = false;
-      if (focusedWindow === this) focusedWindow = null;
-      this.ops.push(["blur"]);
-    }
-    loadURL(u) {
-      this.loadedUrl = u;
-      this.webContents.mainFrame.url = u;
-    }
-    once(k, fn) {
-      this._winEvents[k] = fn;
-    }
-    on(k, fn) {
-      this._winEvents[k] = fn;
-    }
-  }
-
-  let lastMenuItems = [];
-  const electron = {
-    app: {
-      setPath() {},
-      whenReady() {
-        return {
-          then(fn) {
-            return {
-              catch(err) {
-                boot = fn().catch(err);
-              },
-            };
-          },
-        };
+  const { handlers, windows, hudWin, appOps, getLastMenuItems, makeIpcEvent } = await bootMainShell({
+    trackFocus: true,
+    initialVisible: "fromOpts",
+    displays: [
+      {
+        bounds: { x: 0, y: 0, width: 1470, height: 956 },
+        workArea: { x: 0, y: 33, width: 1470, height: 923 },
       },
-      on() {},
-      hide() {
-        appOps.push("hide");
-        for (const w of windows) {
-          w.focused = false;
-        }
-        focusedWindow = null;
-      },
-      focus() {
-        appOps.push("focus");
-      },
-      quit() {},
-    },
-    screen: {
-      getPrimaryDisplay() {
-        return {
-          bounds: { x: 0, y: 0, width: 1470, height: 956 },
-          workArea: { x: 0, y: 33, width: 1470, height: 923 },
-        };
-      },
-      getAllDisplays() {
-        return [this.getPrimaryDisplay()];
-      },
-      getDisplayMatching() {
-        return this.getPrimaryDisplay();
-      },
-      on() {},
-    },
-    clipboard: { writeText() {} },
-    dialog: { showErrorBox() {} },
-    session: { defaultSession: { setPermissionRequestHandler() {} } },
-    globalShortcut: { register: () => true, unregisterAll() {} },
-    Menu: {
-      buildFromTemplate(items) {
-        lastMenuItems = items;
-        return { popup() {} };
-      },
-    },
-    ipcMain: {
-      handle(k, fn) {
-        handlers[k] = fn;
-      },
-      on(k, fn) {
-        handlers[k] = fn;
-      },
-    },
-    BrowserWindow: MockBrowserWindow,
-  };
-
-  const modules = {
-    electron,
-    "node:path": path,
-    "node:crypto": { randomBytes: () => Buffer.from("0123456789abcdef0123456789abcdef") },
-    "node:child_process": { spawn: () => ({ once() {}, kill() {} }) },
-    "node:net": {
-      createServer: () => ({
-        unref() {},
-        on() {},
-        listen(_p, _h, cb) {
-          cb();
-        },
-        address: () => ({ port: 8000 }),
-        close: (cb) => cb?.(),
-      }),
-    },
-    "node:fs": { mkdirSync() {}, existsSync: () => false },
-    "node:http": {
-      request: () => ({ on() {}, end() {} }),
-      get(_u, _o, cb) {
-        const obj = { ok: true, service: "mysky-ui", runtime: "virtual" };
-        cb({
-          statusCode: 200,
-          on(k, fn) {
-            if (k === "data") fn(Buffer.from(JSON.stringify(obj)));
-            if (k === "end") fn();
-          },
-        });
-        return { on() {} };
-      },
-    },
-  };
-
-  vm.runInNewContext(source, {
-    require: (k) => modules[k],
-    process: {
-      env: {
-        MYSKY_VIRTUAL: "1",
-        MYSKY_UI_HTTP: "http://127.0.0.1:8000",
-        MYSKY_UI_TOKEN: "tok",
-        MYSKY_ELECTRON_DATA: "/tmp/mysky-isolated-data",
-      },
-      platform: "darwin",
-    },
-    console: { log() {}, error() {} },
-    __dirname: "/fixture/desktop/electron",
-    URL,
-    Buffer,
-    setTimeout,
+    ],
   });
-  await boot;
 
-  const hudWin = windows[0];
-  const hudEv = { sender: hudWin.webContents, senderFrame: hudWin.webContents.mainFrame };
+  const hudEv = makeIpcEvent(hudWin);
 
   // Enable Trace click-through BEFORE opening Trace; opening mid-run must use showInactive + click-through.
   handlers["hud:set-trace-passthrough"](hudEv, true);
@@ -3715,7 +2327,7 @@ test("main.cjs toggles Trace click-through while running and yields Settings/Tra
   assert.deepEqual(traceWin.sent.at(-1), ["trace:passthrough", true]);
 
   // Unauthorized sender (Trace itself) cannot flip Trace passthrough.
-  const traceEv = { sender: traceWin.webContents, senderFrame: traceWin.webContents.mainFrame };
+  const traceEv = makeIpcEvent(traceWin);
   traceWin.ops.length = 0;
   handlers["hud:set-trace-passthrough"](traceEv, false);
   assert.equal(traceWin.ops.length, 0);
@@ -3723,7 +2335,7 @@ test("main.cjs toggles Trace click-through while running and yields Settings/Tra
   // Open Settings and focus it; yielding focus from a collapsed HUD must still call app.hide()
   // and re-apply Trace click-through after trace.showInactive().
   handlers["hud:show-menu"](hudEv, { recording: false, active: true });
-  const prefItem = lastMenuItems.find((it) => it.label === "偏好设置…");
+  const prefItem = getLastMenuItems().find((it) => it.label === "偏好设置…");
   assert.ok(prefItem);
   prefItem.click();
   const settingsWin = windows[2];
@@ -3742,7 +2354,7 @@ test("main.cjs toggles Trace click-through while running and yields Settings/Tra
     epoch: 1,
   });
   assert.equal(syncEv.returnValue, true);
-  assert.deepEqual(appOps, ["hide"]);
+  assert.deepEqual(JSON.parse(JSON.stringify(appOps)), [["app.hide"]]);
   assert.deepEqual(traceWin.ops, [
     ["showInactive"],
     ["setIgnoreMouseEvents", true, false],
@@ -3916,178 +2528,12 @@ test("deriveBriefText suppresses duplicate voice transcripts when center overlay
 });
 
 test("macOS full-screen Space pinning hides Dock, uses NSPanel windows, and re-pins HUD/overlay/trace", async () => {
-  const source = fs.readFileSync(new URL("../electron/main.cjs", import.meta.url), "utf8");
-  const handlers = {};
-  const windows = [];
-  const appOps = [];
-  let lastMenuItems = [];
-  let boot;
-
-  const electron = {
-    app: {
-      dock: {
-        hide() {
-          appOps.push(["dock.hide"]);
-        },
-      },
-      setPath() {},
-      focus(opts) {
-        appOps.push(["app.focus", opts]);
-      },
-      hide() {
-        appOps.push(["app.hide"]);
-      },
-      whenReady() {
-        return {
-          then(fn) {
-            return {
-              catch(err) {
-                boot = fn().catch(err);
-              },
-            };
-          },
-        };
-      },
-      on() {},
-      quit() {},
-    },
-    screen: {
-      getPrimaryDisplay: () => ({
-        bounds: { x: 0, y: 0, width: 1440, height: 900 },
-        workArea: { x: 0, y: 25, width: 1440, height: 855 },
-      }),
-    },
-    dialog: { showErrorBox() {} },
-    globalShortcut: { register: () => true, unregisterAll() {} },
-    Menu: {
-      buildFromTemplate(items) {
-        lastMenuItems = items;
-        return { popup() {} };
-      },
-    },
-    ipcMain: {
-      handle(k, fn) {
-        handlers[k] = fn;
-      },
-      on(k, fn) {
-        handlers[k] = fn;
-      },
-    },
-    BrowserWindow: class {
-      constructor(opts) {
-        this.opts = opts;
-        this.ops = [];
-        this._winEvents = {};
-        this._wcEvents = {};
-        this.webContents = {
-          mainFrame: {},
-          send() {},
-          focus() {},
-          setWindowOpenHandler() {},
-          on: (k, fn) => {
-            this._wcEvents[k] = fn;
-          },
-          once: (k, fn) => {
-            this._wcEvents[k] = fn;
-          },
-        };
-        windows.push(this);
-      }
-      isDestroyed() {
-        return false;
-      }
-      isVisible() {
-        return true;
-      }
-      isMinimized() {
-        return false;
-      }
-      setVisibleOnAllWorkspaces(visible, opts) {
-        this.ops.push(["setVisibleOnAllWorkspaces", visible, opts]);
-      }
-      setAlwaysOnTop(flag, level, rel) {
-        this.ops.push(["setAlwaysOnTop", flag, level, rel]);
-      }
-      setIgnoreMouseEvents() {}
-      setContentProtection() {}
-      setFocusable() {}
-      show() {
-        this.ops.push(["show"]);
-      }
-      showInactive() {
-        this.ops.push(["showInactive"]);
-      }
-      hide() {}
-      focus() {}
-      blur() {}
-      loadURL(u) {
-        this.loadedUrl = u;
-        this.webContents.mainFrame.url = u;
-      }
-      once(k, fn) {
-        this._winEvents[k] = fn;
-      }
-      on(k, fn) {
-        this._winEvents[k] = fn;
-      }
-    },
-  };
-
-  const modules = {
-    electron,
-    "node:path": path,
-    "node:crypto": { randomBytes: () => Buffer.from("0123456789abcdef0123456789abcdef") },
-    "node:child_process": { spawn: () => ({ once() {}, kill() {} }) },
-    "node:net": {
-      createServer: () => ({
-        unref() {},
-        on() {},
-        listen(_p, _h, cb) {
-          cb();
-        },
-        address: () => ({ port: 8000 }),
-        close: (cb) => cb?.(),
-      }),
-    },
-    "node:fs": { mkdirSync() {}, existsSync: () => false },
-    "node:http": {
-      request: () => ({ on() {}, end() {} }),
-      get(_u, _o, cb) {
-        const obj = { ok: true, service: "mysky-ui", runtime: "virtual" };
-        cb({
-          statusCode: 200,
-          on(k, fn) {
-            if (k === "data") fn(Buffer.from(JSON.stringify(obj)));
-            if (k === "end") fn();
-          },
-        });
-        return { on() {} };
-      },
-    },
-  };
-
-  vm.runInNewContext(source, {
-    require: (k) => modules[k],
-    process: {
-      env: {
-        MYSKY_VIRTUAL: "1",
-        MYSKY_UI_HTTP: "http://127.0.0.1:8000",
-        MYSKY_UI_TOKEN: "tok",
-        MYSKY_ELECTRON_DATA: "/tmp/mysky-isolated-data",
-      },
-      platform: "darwin",
-    },
-    console: { log() {}, error() {} },
-    __dirname: "/fixture/desktop/electron",
-    URL,
-    Buffer,
-    setTimeout,
+  const { handlers, windows, hudWin, appOps, getLastMenuItems, makeIpcEvent } = await bootMainShell({
+    recordPinningOps: true,
   });
-  await boot;
 
   // 1) macOS hides Dock icon to run as an accessory agent app before creating panels.
   assert.deepEqual(JSON.parse(JSON.stringify(appOps)), [["dock.hide"]]);
-  const hudWin = windows[0];
   assert.equal(hudWin.opts.type, "panel");
   assert.ok(
     hudWin.ops.some(
@@ -4103,7 +2549,7 @@ test("macOS full-screen Space pinning hides Dock, uses NSPanel windows, and re-p
   );
 
   // 2) Overlay window uses NSPanel at screen-saver level 0 (above full-screen apps, below HUD level 1).
-  const ev = { sender: hudWin.webContents, senderFrame: hudWin.webContents.mainFrame };
+  const ev = makeIpcEvent(hudWin);
   handlers["hud:overlay-event"](ev, { type: "pointer.action", action: "click", label: "点击", x: 500, y: 500 });
   const overlayWin = windows[1];
   assert.equal(overlayWin.opts.type, "panel");
@@ -4150,7 +2596,7 @@ test("macOS full-screen Space pinning hides Dock, uses NSPanel windows, and re-p
   // 4) Unpinning via HUD menu clears full-screen Space pinning; re-pinning restores it.
   hudWin.ops.length = 0;
   handlers["hud:show-menu"](ev, { recording: false, active: false });
-  const unpinItem = lastMenuItems.find((it) => it.label === "✓ 置顶悬浮");
+  const unpinItem = getLastMenuItems().find((it) => it.label === "✓ 置顶悬浮");
   assert.ok(unpinItem);
   unpinItem.click();
   assert.ok(
@@ -4167,7 +2613,7 @@ test("macOS full-screen Space pinning hides Dock, uses NSPanel windows, and re-p
   // 5) Opening Preferences steals macOS app focus so Settings surfaces even with Dock hidden.
   appOps.length = 0;
   handlers["hud:show-menu"](ev, { recording: false, active: false });
-  const prefItem = lastMenuItems.find((it) => it.label === "偏好设置…");
+  const prefItem = getLastMenuItems().find((it) => it.label === "偏好设置…");
   assert.ok(prefItem);
   prefItem.click();
   const settingsWin = windows[2];
@@ -4546,13 +2992,12 @@ test("superseding voice final defers until newer utterance resolves, flush_ack d
   }
 });
 
-test("decideVoiceSettingsChangeAction supports seamless hot-switch without leaking audio to old endpoint", () => {
+test("decideVoiceSettingsChangeAction handles local/off teardown and audio config reconnects cleanly", () => {
   // 1. Mic off -> no-op.
   assert.equal(
     decideVoiceSettingsChangeAction({
       prevChannel: "local",
-      nextChannel: "gateway",
-      gatewayChanged: false,
+      nextChannel: "off",
       micOn: false,
       micStarting: false,
       drainingReopen: false,
@@ -4560,12 +3005,12 @@ test("decideVoiceSettingsChangeAction supports seamless hot-switch without leaki
     "none",
   );
 
-  // 2. Changing gateway_url while staying on local SenseVoice keeps local mic untouched.
+  // 2. Unchanged local channel without audio config change keeps local mic untouched.
   assert.equal(
     decideVoiceSettingsChangeAction({
       prevChannel: "local",
       nextChannel: "local",
-      gatewayChanged: true,
+      audioConfigChanged: false,
       micOn: true,
       micStarting: false,
       drainingReopen: false,
@@ -4578,7 +3023,6 @@ test("decideVoiceSettingsChangeAction supports seamless hot-switch without leaki
     decideVoiceSettingsChangeAction({
       prevChannel: "local",
       nextChannel: "off",
-      gatewayChanged: false,
       micOn: true,
       micStarting: false,
       drainingReopen: false,
@@ -4589,7 +3033,6 @@ test("decideVoiceSettingsChangeAction supports seamless hot-switch without leaki
     decideVoiceSettingsChangeAction({
       prevChannel: "local",
       nextChannel: "off",
-      gatewayChanged: false,
       micOn: false,
       micStarting: true,
       drainingReopen: false,
@@ -4597,89 +3040,38 @@ test("decideVoiceSettingsChangeAction supports seamless hot-switch without leaki
     "teardown_immediate",
   );
 
-  // 4. Switching local <-> gateway while mic is open immediately starts graceful drain & reconnect
-  //    (decoupled from task barge-in/draft pause so zero subsequent audio leaks to the old endpoint).
-  assert.equal(
-    decideVoiceSettingsChangeAction({
-      prevChannel: "local",
-      nextChannel: "gateway",
-      gatewayChanged: false,
-      micOn: true,
-      micStarting: false,
-      drainingReopen: false,
-    }),
-    "reconnect_graceful",
-  );
-  assert.equal(
-    decideVoiceSettingsChangeAction({
-      prevChannel: "gateway",
-      nextChannel: "local",
-      gatewayChanged: false,
-      micOn: true,
-      micStarting: false,
-      drainingReopen: false,
-    }),
-    "reconnect_graceful",
-  );
-  assert.equal(
-    decideVoiceSettingsChangeAction({
-      prevChannel: "local",
-      nextChannel: "gateway",
-      gatewayChanged: false,
-      micOn: false,
-      micStarting: true,
-      drainingReopen: false,
-    }),
-    "reconnect_immediate",
-  );
-
-  // 5. Active drainingReopen lets the old drain settle before opening on the latest channel (or stopping).
-  assert.equal(
-    decideVoiceSettingsChangeAction({
-      prevChannel: "local",
-      nextChannel: "gateway",
-      gatewayChanged: false,
-      micOn: false,
-      micStarting: true,
-      drainingReopen: true,
-    }),
-    "defer_reopen_switch",
-  );
+  // 4. Active drainingReopen cancels queued reopen when switched off, or reconnects on local config change.
   assert.equal(
     decideVoiceSettingsChangeAction({
       prevChannel: "local",
       nextChannel: "off",
-      gatewayChanged: false,
       micOn: false,
       micStarting: true,
       drainingReopen: true,
     }),
     "defer_reopen_off",
   );
-
-  // 6. Changing gateway_url while on gateway tears down gracefully (never leaking new audio to Gateway A).
   assert.equal(
     decideVoiceSettingsChangeAction({
-      prevChannel: "gateway",
-      nextChannel: "gateway",
-      gatewayChanged: true,
-      micOn: true,
-      micStarting: false,
-      drainingReopen: false,
+      prevChannel: "local",
+      nextChannel: "local",
+      audioConfigChanged: true,
+      micOn: false,
+      micStarting: true,
+      drainingReopen: true,
     }),
-    "teardown_graceful",
+    "defer_reopen_switch",
   );
 });
 
-test("Rev 3 P1 A/B/C: decoupled voice switch cuts old capture immediately, audio.handover retires native IDs, and stale post-stop finals never start tasks", async () => {
-  // Wiring guard in useHudVoice.ts: no deferred barge-in coupling; immediate graceful teardown/reconnect,
-  // audio.handover cleanup, and origin_run_id stale-final suppression.
+test("Rev 3 P1 A/C: decoupled voice switch cuts old capture immediately and stale post-stop finals never start tasks", async () => {
+  // Wiring guard in useHudVoice.ts: no deferred barge-in coupling; immediate graceful teardown/reconnect
+  // and origin_run_id stale-final suppression.
   const voiceSrc = fs.readFileSync(new URL("../src/hud/useHudVoice.ts", import.meta.url), "utf8");
   assert.ok(!voiceSrc.includes("pendingVoiceSwitchRef"), "useHudVoice.ts should not defer voice switch across barge-in");
   assert.ok(!voiceSrc.includes("defer_barge_in"), "useHudVoice.ts should not keep defer_barge_in");
   for (const symbol of [
     "activeAudioBindingRef",
-    "onHandover:",
     "utteranceOriginRunIdRef",
     "staleFromEndedRun",
     "bargeInActiveRef.current && !bargeInHoldReasonRef.current",
@@ -4687,7 +3079,7 @@ test("Rev 3 P1 A/B/C: decoupled voice switch cuts old capture immediately, audio
     assert.ok(voiceSrc.includes(symbol), `useHudVoice.ts missing ${symbol}`);
   }
 
-  // P1 B & P1 C: AudioStreamHandle handles audio.handover & parses origin_run_id / stale_after_stop.
+  // P1 C: AudioStreamHandle parses origin_run_id / stale_after_stop and drains cleanly on audio.flushed.
   const origWs = globalThis.WebSocket;
   const origWin = globalThis.window;
   let lastSocket = null;
@@ -4716,16 +3108,12 @@ test("Rev 3 P1 A/B/C: decoupled voice switch cuts old capture immediately, audio
   };
 
   try {
-    const handedOffLog = [];
     const finalsLog = [];
     const flushedLog = [];
     const handle = new AudioStreamHandle("http://127.0.0.1:8000", "ws://127.0.0.1:8000/ws/hud-audio", {
       onReady() {},
       onSpeechStart() {},
       onPartial() {},
-      onHandover(ids) {
-        handedOffLog.push(ids);
-      },
       onFinal(payload) {
         finalsLog.push(payload);
       },
@@ -4737,17 +3125,8 @@ test("Rev 3 P1 A/B/C: decoupled voice switch cuts old capture immediately, audio
     });
     const sock = lastSocket;
     sock.onmessage?.({ data: JSON.stringify({ type: "audio.ready", flush_ack: true }) });
-    sock.onmessage?.({ data: JSON.stringify({ type: "barge_in", utterance_id: "native-abcd-1" }) });
-    assert.equal(handle.hasUnfinalizedSpeech(), true);
 
-    // audio.handover clears orphaned native ID so subsequent upstream finals & mic-off never wedge.
-    sock.onmessage?.({
-      data: JSON.stringify({ type: "audio.handover", utterance_ids: ["native-abcd-1"] }),
-    });
-    assert.deepEqual(handedOffLog, [["native-abcd-1"]]);
-    assert.equal(handle.hasUnfinalizedSpeech(), false);
-
-    // Upstream utterance arrives with origin_run_id & stale_after_stop fields parsed cleanly.
+    // Utterance arrives with origin_run_id & stale_after_stop fields parsed cleanly.
     sock.onmessage?.({ data: JSON.stringify({ type: "barge_in", utterance_id: 1 }) });
     assert.equal(handle.hasUnfinalizedSpeech(), true);
     sock.onmessage?.({
@@ -4990,181 +3369,15 @@ test("Rev 5: trace viewer renders atomic action DSL, useHudVoice preserves multi
 });
 
 test("macOS releaseHudFocus tracks appActive when Electron is frontmost without a focused window", async () => {
-  const source = fs.readFileSync(new URL("../electron/main.cjs", import.meta.url), "utf8");
-  const handlers = {};
-  const appEvents = {};
-  const windows = [];
-  const appOps = [];
-  let lastMenuItems = [];
-  let boot;
+  const { handlers, windows, hudWin, appOps, appEvents, getLastMenuItems, makeIpcEvent } =
+    await bootMainShell();
 
-  class MockWindow {
-    static getFocusedWindow() {
-      return null;
-    }
-    constructor(opts) {
-      this.opts = opts;
-      this.visible = true;
-      this._winEvents = {};
-      this.webContents = {
-        mainFrame: {},
-        send() {},
-        focus() {},
-        setWindowOpenHandler() {},
-        on() {},
-        once() {},
-      };
-      windows.push(this);
-    }
-    isDestroyed() {
-      return false;
-    }
-    isVisible() {
-      return this.visible;
-    }
-    isFocused() {
-      return false;
-    }
-    isMinimized() {
-      return false;
-    }
-    setVisibleOnAllWorkspaces() {}
-    setAlwaysOnTop() {}
-    setIgnoreMouseEvents() {}
-    setContentProtection() {}
-    setFocusable() {}
-    show() {
-      this.visible = true;
-    }
-    showInactive() {
-      this.visible = true;
-    }
-    hide() {
-      this.visible = false;
-    }
-    focus() {}
-    blur() {}
-    loadURL(u) {
-      this.webContents.mainFrame.url = u;
-    }
-    once(k, fn) {
-      this._winEvents[k] = fn;
-    }
-    on(k, fn) {
-      this._winEvents[k] = fn;
-    }
-  }
-
-  const electron = {
-    app: {
-      dock: { hide() {} },
-      setPath() {},
-      focus(opts) {
-        appOps.push(["app.focus", opts]);
-      },
-      hide() {
-        appOps.push(["app.hide"]);
-      },
-      whenReady() {
-        return {
-          then(fn) {
-            return {
-              catch(err) {
-                boot = fn().catch(err);
-              },
-            };
-          },
-        };
-      },
-      on(k, fn) {
-        appEvents[k] = fn;
-      },
-      quit() {},
-    },
-    screen: {
-      getPrimaryDisplay: () => ({
-        bounds: { x: 0, y: 0, width: 1440, height: 900 },
-        workArea: { x: 0, y: 25, width: 1440, height: 855 },
-      }),
-    },
-    dialog: { showErrorBox() {} },
-    globalShortcut: { register: () => true, unregisterAll() {} },
-    Menu: {
-      buildFromTemplate(items) {
-        lastMenuItems = items;
-        return { popup() {} };
-      },
-    },
-    ipcMain: {
-      handle(k, fn) {
-        handlers[k] = fn;
-      },
-      on(k, fn) {
-        handlers[k] = fn;
-      },
-    },
-    BrowserWindow: MockWindow,
-  };
-
-  const modules = {
-    electron,
-    "node:path": path,
-    "node:crypto": { randomBytes: () => Buffer.from("0123456789abcdef0123456789abcdef") },
-    "node:child_process": { spawn: () => ({ once() {}, kill() {} }) },
-    "node:net": {
-      createServer: () => ({
-        unref() {},
-        on() {},
-        listen(_p, _h, cb) {
-          cb();
-        },
-        address: () => ({ port: 8000 }),
-        close: (cb) => cb?.(),
-      }),
-    },
-    "node:fs": { mkdirSync() {}, existsSync: () => false },
-    "node:http": {
-      request: () => ({ on() {}, end() {} }),
-      get(_u, _o, cb) {
-        const obj = { ok: true, service: "mysky-ui", runtime: "virtual" };
-        cb({
-          statusCode: 200,
-          on(k, fn) {
-            if (k === "data") fn(Buffer.from(JSON.stringify(obj)));
-            if (k === "end") fn();
-          },
-        });
-        return { on() {} };
-      },
-    },
-  };
-
-  vm.runInNewContext(source, {
-    require: (k) => modules[k],
-    process: {
-      env: {
-        MYSKY_VIRTUAL: "1",
-        MYSKY_UI_HTTP: "http://127.0.0.1:8000",
-        MYSKY_UI_TOKEN: "tok",
-        MYSKY_ELECTRON_DATA: "/tmp/mysky-isolated-data",
-      },
-      platform: "darwin",
-    },
-    console: { log() {}, error() {} },
-    __dirname: "/fixture/desktop/electron",
-    URL,
-    Buffer,
-    setTimeout,
-  });
-  await boot;
-
-  const hudWin = windows[0];
-  const ev = { sender: hudWin.webContents, senderFrame: hudWin.webContents.mainFrame };
+  const ev = makeIpcEvent(hudWin);
 
   // 1) Opening Preferences steals macOS app focus; closing/hiding it leaves zero focused windows,
   //    yet Electron stays frontmost until releaseHudFocus calls app.hide().
   handlers["hud:show-menu"](ev, { recording: false, active: false });
-  lastMenuItems.find((it) => it.label === "偏好设置…").click();
+  getLastMenuItems().find((it) => it.label === "偏好设置…").click();
   const settingsWin = windows[1];
   settingsWin._winEvents["ready-to-show"]?.();
   settingsWin._winEvents["close"]?.({ preventDefault() {} });
@@ -5188,7 +3401,7 @@ test("macOS releaseHudFocus tracks appActive when Electron is frontmost without 
   // 4) When the user switches to an external app (did-resign-active), stale focus flags clear
   //    so subsequent voice starts do not redundantly call app.hide().
   handlers["hud:show-menu"](ev, { recording: false, active: false });
-  lastMenuItems.find((it) => it.label === "偏好设置…").click();
+  getLastMenuItems().find((it) => it.label === "偏好设置…").click();
   appEvents["did-resign-active"]?.();
   appOps.length = 0;
   handlers["hud:release-focus"](ev, { yieldToExternal: true, epoch: 4 });
@@ -5196,127 +3409,21 @@ test("macOS releaseHudFocus tracks appActive when Electron is frontmost without 
 });
 
 test("macOS MYSKY_ALLOW_SCREEN_CAPTURE=1 syncs exact overlay window_ids and clears on quit", async () => {
-  const source = fs.readFileSync(
-    path.resolve(import.meta.dirname, "../electron/main.cjs"),
-    "utf8",
-  );
-  const handlers = {};
-  const appEvents = {};
-  const windows = [];
   const postedExclusions = [];
-  let nextWid = 4100;
-  let bootDone;
-  const boot = new Promise((r) => {
-    bootDone = r;
-  });
-
-  class FakeBrowserWindow {
-    constructor(opts) {
-      this._opts = opts;
-      this._wid = nextWid++;
-      this._winEvents = {};
-      this._destroyed = false;
-      this.contentProtection = null;
-      this.webContents = {
-        mainFrame: { url: "http://127.0.0.1:8000/hud.html" },
-        send() {},
-        setWindowOpenHandler() {},
-        on() {},
-        once() {},
-        focus() {},
-      };
-      windows.push(this);
-    }
-    getMediaSourceId() {
-      return `window:${this._wid}:0`;
-    }
-    setContentProtection(v) {
-      this.contentProtection = v;
-    }
-    setAlwaysOnTop() {}
-    setVisibleOnAllWorkspaces() {}
-    setFullScreenable() {}
-    setIgnoreMouseEvents() {}
-    setBounds() {}
-    setFocusable() {}
-    showInactive() {}
-    show() {}
-    focus() {}
-    hide() {}
-    isDestroyed() {
-      return this._destroyed;
-    }
-    destroy() {
-      this._destroyed = true;
-      this._winEvents.closed?.();
-    }
-    once(k, fn) {
-      this._winEvents[k] = fn;
-    }
-    on(k, fn) {
-      this._winEvents[k] = fn;
-    }
-    loadURL() {}
-  }
-
-  let lastMenuItems = [];
-  const modules = {
-    "node:crypto": { randomBytes: () => Buffer.from("0123456789abcdef") },
-    "node:fs": { mkdirSync() {}, existsSync: () => false },
-    "node:net": { createServer() {} },
-    "node:path": path,
-    "node:child_process": { spawn() {} },
-    electron: {
-      app: {
-        setPath() {},
-        dock: { hide() {} },
-        focus() {},
-        hide() {},
-        on(k, fn) {
-          appEvents[k] = fn;
-        },
-        whenReady: () => ({
-          then(fn) {
-            Promise.resolve()
-              .then(fn)
-              .then(() => bootDone());
-            return { catch() {} };
-          },
-        }),
-        quit() {},
+  const { handlers, windows, hudWin, appEvents, getLastMenuItems, makeIpcEvent } =
+    await bootMainShell({
+      pid: 24680,
+      env: {
+        MYSKY_ALLOW_SCREEN_CAPTURE: "1",
+        MYSKY_ELECTRON_DATA: "/tmp/mysky-capture-excl-data",
       },
-      BrowserWindow: FakeBrowserWindow,
-      Menu: {
-        buildFromTemplate(items) {
-          lastMenuItems = items;
-          return { popup() {} };
-        },
-      },
-      clipboard: { writeText() {} },
-      ipcMain: {
-        handle(ch, fn) {
-          handlers[ch] = fn;
-        },
-        on(ch, fn) {
-          handlers[ch] = fn;
-        },
-      },
-      screen: {
-        getPrimaryDisplay: () => ({
+      displays: [
+        {
           workArea: { x: 0, y: 0, width: 1440, height: 900 },
           bounds: { x: 0, y: 0, width: 1440, height: 900 },
-        }),
-        getAllDisplays: () => [],
-        on() {},
-      },
-      dialog: { showErrorBox() {} },
-      globalShortcut: { register() {}, unregisterAll() {} },
-      session: {
-        defaultSession: { setPermissionCheckHandler() {}, setPermissionRequestHandler() {} },
-      },
-    },
-    "node:http": {
-      request(opts, cb) {
+        },
+      ],
+      httpRequest(opts, cb) {
         return {
           on() {},
           destroy() {},
@@ -5329,43 +3436,9 @@ test("macOS MYSKY_ALLOW_SCREEN_CAPTURE=1 syncs exact overlay window_ids and clea
           },
         };
       },
-      get(_u, _o, cb) {
-        const obj = { ok: true, service: "mysky-ui", runtime: "virtual" };
-        cb({
-          statusCode: 200,
-          on(k, fn) {
-            if (k === "data") fn(Buffer.from(JSON.stringify(obj)));
-            if (k === "end") fn();
-          },
-        });
-        return { on() {} };
-      },
-    },
-  };
-
-  vm.runInNewContext(source, {
-    require: (k) => modules[k],
-    process: {
-      pid: 24680,
-      env: {
-        MYSKY_VIRTUAL: "1",
-        MYSKY_UI_HTTP: "http://127.0.0.1:8000",
-        MYSKY_UI_TOKEN: "tok",
-        MYSKY_ALLOW_SCREEN_CAPTURE: "1",
-        MYSKY_ELECTRON_DATA: "/tmp/mysky-capture-excl-data",
-      },
-      platform: "darwin",
-    },
-    console: { log() {}, error() {} },
-    __dirname: "/fixture/desktop/electron",
-    URL,
-    Buffer,
-    setTimeout,
-  });
-  await boot;
+    });
   await new Promise((r) => setTimeout(r, 0));
 
-  const hudWin = windows[0];
   assert.equal(hudWin.contentProtection, false);
   assert.deepEqual(JSON.parse(JSON.stringify(postedExclusions.at(-1))), {
     window_ids: [4100],
@@ -5373,7 +3446,7 @@ test("macOS MYSKY_ALLOW_SCREEN_CAPTURE=1 syncs exact overlay window_ids and clea
   });
 
   // Opening Trace and Overlay appends their exact window_ids; Preferences window is NOT excluded.
-  const ev = { sender: hudWin.webContents, senderFrame: hudWin.webContents.mainFrame };
+  const ev = makeIpcEvent(hudWin);
   handlers["hud:open-trace"](ev);
   await new Promise((r) => setTimeout(r, 0));
   assert.equal(windows[1].contentProtection, false);
@@ -5391,7 +3464,7 @@ test("macOS MYSKY_ALLOW_SCREEN_CAPTURE=1 syncs exact overlay window_ids and clea
   });
 
   handlers["hud:show-menu"](ev, { recording: false, active: false });
-  lastMenuItems.find((it) => it.label === "偏好设置…").click();
+  getLastMenuItems().find((it) => it.label === "偏好设置…").click();
   await new Promise((r) => setTimeout(r, 0));
   assert.deepEqual(JSON.parse(JSON.stringify(postedExclusions.at(-1))), {
     window_ids: [4100, 4101, 4102],
@@ -6085,6 +4158,9 @@ test("issue #32: selectable denoise modes, sensitivity controls, FireRedASR2 sin
   const draft0 = toDraft(baseSettings);
   assert.equal(draft0.voice_denoise_mode, "balanced");
   assert.equal(draft0.voice_sensitivity, "balanced");
+  assert.equal(normalizeVoiceChannel("gateway"), "local");
+  assert.equal(normalizeVoiceChannel("off"), "off");
+  assert.equal(toDraft({ ...baseSettings, voice_channel: "gateway" }).voice_channel, "local");
 
   const draftEdited = {
     ...draft0,
@@ -6143,7 +4219,6 @@ test("issue #32: selectable denoise modes, sensitivity controls, FireRedASR2 sin
     decideVoiceSettingsChangeAction({
       prevChannel: "local",
       nextChannel: "local",
-      gatewayChanged: false,
       audioConfigChanged: true,
       micOn: true,
       micStarting: false,
@@ -6155,7 +4230,6 @@ test("issue #32: selectable denoise modes, sensitivity controls, FireRedASR2 sin
     decideVoiceSettingsChangeAction({
       prevChannel: "local",
       nextChannel: "local",
-      gatewayChanged: false,
       audioConfigChanged: true,
       micOn: false,
       micStarting: true,
@@ -6167,7 +4241,6 @@ test("issue #32: selectable denoise modes, sensitivity controls, FireRedASR2 sin
     decideVoiceSettingsChangeAction({
       prevChannel: "local",
       nextChannel: "local",
-      gatewayChanged: false,
       audioConfigChanged: true,
       micOn: false,
       micStarting: false,
@@ -6175,83 +4248,16 @@ test("issue #32: selectable denoise modes, sensitivity controls, FireRedASR2 sin
     }),
     "none",
   );
-
-  // 4b. [P1-3] Simultaneous gateway_url + audioConfigChanged on gateway MUST tear down
-  //     (never auto-reconnect and stream audio to an unconfirmed new remote gateway).
   assert.equal(
     decideVoiceSettingsChangeAction({
-      prevChannel: "gateway",
-      nextChannel: "gateway",
-      gatewayChanged: true,
-      audioConfigChanged: true,
-      micOn: true,
-      micStarting: false,
-      drainingReopen: false,
-    }),
-    "teardown_graceful",
-  );
-  assert.equal(
-    decideVoiceSettingsChangeAction({
-      prevChannel: "gateway",
-      nextChannel: "gateway",
-      gatewayChanged: true,
-      audioConfigChanged: true,
-      micOn: false,
-      micStarting: true,
-      drainingReopen: false,
-    }),
-    "teardown_immediate",
-  );
-  // 4c. [P1-3 Rev 3] Changing gateway_url while a drainingReopen is queued MUST revoke auto-reopen
-  //     (whether alone or combined with audioConfigChanged), never auto-connecting to the new gateway.
-  assert.equal(
-    decideVoiceSettingsChangeAction({
-      prevChannel: "gateway",
-      nextChannel: "gateway",
-      gatewayChanged: true,
-      audioConfigChanged: false,
-      micOn: false,
-      micStarting: true,
-      drainingReopen: true,
-    }),
-    "defer_reopen_off",
-  );
-  assert.equal(
-    decideVoiceSettingsChangeAction({
-      prevChannel: "gateway",
-      nextChannel: "gateway",
-      gatewayChanged: true,
-      audioConfigChanged: true,
-      micOn: false,
-      micStarting: true,
-      drainingReopen: true,
-    }),
-    "defer_reopen_off",
-  );
-  assert.equal(
-    decideVoiceSettingsChangeAction({
-      prevChannel: "gateway",
-      nextChannel: "gateway",
-      gatewayChanged: false,
+      prevChannel: "local",
+      nextChannel: "local",
       audioConfigChanged: true,
       micOn: false,
       micStarting: true,
       drainingReopen: true,
     }),
     "defer_reopen_switch",
-  );
-  // While staying on local ASR, changing gateway_url + audioConfigChanged still reconnects local mic.
-  assert.equal(
-    decideVoiceSettingsChangeAction({
-      prevChannel: "local",
-      nextChannel: "local",
-      gatewayChanged: true,
-      audioConfigChanged: true,
-      micOn: true,
-      micStarting: false,
-      drainingReopen: false,
-    }),
-    "reconnect_graceful",
   );
 
   // 5. SettingsApp.tsx & useHudVoice.ts wiring checks: FireRedASR2 single local model, no language dropdown.
@@ -6262,6 +4268,7 @@ test("issue #32: selectable denoise modes, sensitivity controls, FireRedASR2 sin
   assert.ok(settingsTsx.includes("FireRedASR2 离线"), "expected FireRedASR2 local label");
   assert.ok(!settingsTsx.includes("SenseVoice"), "SettingsApp should not reference SenseVoice");
   assert.ok(!settingsTsx.includes("local_asr_language"), "SettingsApp must not expose language selector");
+  assert.ok(!settingsTsx.includes("远端网关识别"), "SettingsApp must not expose removed remote gateway voice option");
   assert.ok(settingsTsx.includes('aria-label="降噪模式"'), "expected denoise mode selector");
   assert.ok(settingsTsx.includes('aria-label="收音灵敏度"'), "expected voice sensitivity selector");
   assert.ok(
@@ -6279,10 +4286,8 @@ test("issue #32: selectable denoise modes, sensitivity controls, FireRedASR2 sin
   assert.ok(voiceHookSrc.includes("audioConfigChanged"), "useHudVoice must reconnect on audio config change");
   assert.ok(
     voiceHookSrc.includes("pendingReopenTokenRef") &&
-      voiceHookSrc.includes("gatewayChangedWhileDraining") &&
-      voiceHookSrc.includes("expectedGatewayUrl") &&
-      voiceHookSrc.includes("expectedSettingsRevision"),
-    "useHudVoice must revoke queued reopen and bind daemon-verified gateway/revision on open",
+      voiceHookSrc.includes("expectedVoiceChannel"),
+    "useHudVoice must revoke queued reopen and bind expected voice channel on open",
   );
   assert.ok(
     voiceHookSrc.includes("isAmbiguousStopDraft(") &&
@@ -6572,7 +4577,7 @@ test("issue #32: selectable denoise modes, sensitivity controls, FireRedASR2 sin
     "useHudVoice must preserve confirmed non-filler drafts, dedup stops per utterance ID, and guard partial_steer with Rule A/B",
   );
 
-  // 7. [P1-2 Rev 4] HudClient.openAudioStream encodes authorized endpoint/channel/revision query params.
+  // 7. HudClient.openAudioStream encodes expected_voice_channel without remote-voice query params.
   const origWsOpen = globalThis.WebSocket;
   const openedUrls = [];
   class CaptureUrlWs {
@@ -6608,20 +4613,17 @@ test("issue #32: selectable denoise modes, sensitivity controls, FireRedASR2 sin
         onClose() {},
       },
       {
-        expectedVoiceChannel: "gateway",
-        expectedGatewayUrl: "ws://127.0.0.1:8000/ws/session",
-        expectedSettingsRevision: 2,
-        expectedEndpointEpoch: 3,
+        expectedVoiceChannel: "local",
       },
     );
     stream.closeImmediate();
     assert.equal(openedUrls.length, 1);
     const parsedUrl = new URL(openedUrls[0]);
     assert.equal(parsedUrl.pathname, "/ws/hud-audio");
-    assert.equal(parsedUrl.searchParams.get("expected_voice_channel"), "gateway");
-    assert.equal(parsedUrl.searchParams.get("expected_gateway_url"), "ws://127.0.0.1:8000/ws/session");
-    assert.equal(parsedUrl.searchParams.get("expected_settings_revision"), "2");
-    assert.equal(parsedUrl.searchParams.get("expected_endpoint_epoch"), "3");
+    assert.equal(parsedUrl.searchParams.get("expected_voice_channel"), "local");
+    assert.equal(parsedUrl.searchParams.get("expected_gateway_url"), null);
+    assert.equal(parsedUrl.searchParams.get("expected_settings_revision"), null);
+    assert.equal(parsedUrl.searchParams.get("expected_endpoint_epoch"), null);
   } finally {
     globalThis.WebSocket = origWsOpen;
   }

@@ -151,12 +151,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Duplex action format (default: env or skydive_17)",
     )
     gw.add_argument(
-        "--duplex-native-audio",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="Enable native PCM16 audio streaming on persistent duplex sessions (default: env or true)",
-    )
-    gw.add_argument(
         "--duplex-video-stream-fps",
         type=float,
         default=None,
@@ -193,12 +187,6 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["skydive_17", "json"],
         default="skydive_17",
         help="Duplex action format to benchmark (default: skydive_17)",
-    )
-    bench.add_argument(
-        "--duplex-native-audio",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Enable native audio streaming in benchmark settings (default: true)",
     )
     bench.add_argument(
         "--duplex-video-stream-fps",
@@ -387,7 +375,6 @@ def main(argv: list[str] | None = None) -> int:
             run_duplex_bench(
                 profile=args.profile,
                 action_format=args.duplex_action_format,
-                native_audio_input=args.duplex_native_audio,
                 video_stream_fps=args.duplex_video_stream_fps,
             )
         )
@@ -395,8 +382,8 @@ def main(argv: list[str] | None = None) -> int:
         ok = (
             report["silent_gate_noop"]
             and report["confirm_clicks"] == 1
-            and report["audio_uploads"] == 1
-            and report["utterance_cache_entries"] == 1
+            and report["step1_action"] == "click"
+            and report["step2_action"] == "done"
             and report["ws_connections"] == 1
         )
         return 0 if ok else 1
@@ -441,11 +428,6 @@ def main(argv: list[str] | None = None) -> int:
                 else settings.duplex.max_session_turns
             ),
             action_format=args.duplex_action_format or settings.duplex.action_format,
-            native_audio_input=(
-                args.duplex_native_audio
-                if args.duplex_native_audio is not None
-                else settings.duplex.native_audio_input
-            ),
             video_stream_fps=(
                 args.duplex_video_stream_fps
                 if args.duplex_video_stream_fps is not None

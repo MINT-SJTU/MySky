@@ -1169,7 +1169,6 @@ def test_issue30_asr_hallucination_suppression_and_verbose_json_guard(
     from mysky.audio import (
         AudioEvent,
         AudioStreamSession,
-        HttpASRBackend,
         is_asr_hallucination,
         should_suppress_transcript,
     )
@@ -1256,52 +1255,8 @@ def test_issue30_asr_hallucination_suppression_and_verbose_json_guard(
             assert should_suppress_transcript(real_cmd, active=False, prompt_hints=hints) is False
             assert should_suppress_transcript(real_cmd, active=True, prompt_hints=hints) is False
 
-    # 4. HttpASRBackend filters verbose_json segments with high no_speech_prob or compression_ratio.
-    class _Resp:
-        def __init__(self, body: dict[str, object]) -> None:
-            self._body = body
-
-        def raise_for_status(self) -> None:
-            return None
-
-        def json(self) -> dict[str, object]:
-            return self._body
-
-    class _FakeClient:
-        def __init__(self, responses: list[dict[str, object]]) -> None:
-            self._responses = list(responses)
-
-        async def post(self, *_args: object, **_kwargs: object) -> _Resp:
-            return _Resp(self._responses.pop(0))
-
-        async def aclose(self) -> None:
-            return None
-
     async def _exercise_http_and_session() -> None:
-        backend = HttpASRBackend("http://127.0.0.1:8000/v1/audio/transcriptions")
-        backend._client = _FakeClient(  # type: ignore[assignment]
-            [
-                {
-                    "text": issue30_prompt,
-                    "segments": [{"no_speech_prob": 0.94, "compression_ratio": 1.4}],
-                },
-                {
-                    "text": "repeating hallucination",
-                    "segments": [{"no_speech_prob": 0.20, "compression_ratio": 3.4}],
-                },
-                {
-                    "text": "打开小红书",
-                    "segments": [{"no_speech_prob": 0.04, "compression_ratio": 1.1}],
-                },
-            ]
-        )
-        pcm = b"\x01\x02" * 800
-        assert await backend.transcribe(pcm) == ""
-        assert await backend.transcribe(pcm) == ""
-        assert await backend.transcribe(pcm) == "打开小红书"
-        await backend.close()
-
-        # 5. AudioStreamSession suppresses hallucinated partials AND finals (even truncated).
+        # 4. AudioStreamSession suppresses hallucinated partials AND finals (even truncated).
         class _EchoAsr:
             async def transcribe(self, _pcm: bytes, *, sample_rate: int = 16000) -> str:
                 _ = sample_rate
@@ -1312,6 +1267,7 @@ def test_issue30_asr_hallucination_suppression_and_verbose_json_guard(
         async def _send(msg: dict[str, object]) -> None:
             sent.append(msg)
 
+        pcm = b"\x01\x00" * 1600
         session = AudioStreamSession(send_json=_send, asr=_EchoAsr(), sample_rate=16000)
         await session.emit(
             AudioEvent(kind="utterance_partial", pcm16=pcm, utterance_id=1), active=False

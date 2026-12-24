@@ -156,7 +156,6 @@ async def test_duplex_adapter_streaming_partial_ephemeral_and_cancellation() -> 
         closed_ev = asyncio.Event()
         ws_closed_events.append(closed_ev)
         last_user_text = ""
-        last_was_speech = False
         try:
             async for raw in ws:
                 msg = json.loads(raw)
@@ -170,7 +169,6 @@ async def test_duplex_adapter_streaming_partial_ephemeral_and_cancellation() -> 
                     )
                 elif mtype == "input_audio_buffer.append":
                     captured_appends.append(msg)
-                    last_was_speech = bool(msg.get("is_speech"))
                 elif mtype == "input_audio_buffer.commit":
                     if "SLOW_CANCEL_PARTIAL" in last_user_text:
                         partial_in_flight.set()
@@ -182,15 +180,6 @@ async def test_duplex_adapter_streaming_partial_ephemeral_and_cancellation() -> 
                         delta = "sleep 500"
                     else:
                         delta = "move 500,500\nclick"
-                    if last_was_speech:
-                        await ws.send(
-                            json.dumps(
-                                {
-                                    "type": "conversation.item.input_audio_transcription.completed",
-                                    "transcript": "Click CONFIRM",
-                                }
-                            )
-                        )
                     await ws.send(json.dumps({"type": "response.text.delta", "delta": delta}))
                     await ws.send(
                         json.dumps({"type": "response.done", "response": {"status": "completed"}})
@@ -211,7 +200,7 @@ async def test_duplex_adapter_streaming_partial_ephemeral_and_cancellation() -> 
         rt = VirtualDesktopRuntime()
         frame = rt.capture_frame(1)
         try:
-            # 1. Persistent main turn establishes WS #1 and caches utterance_id="utt-main".
+            # 1. Persistent main turn establishes WS #1.
             res_main = await planner.plan(
                 TurnContext(
                     session_id="sess-p",
@@ -220,17 +209,15 @@ async def test_duplex_adapter_streaming_partial_ephemeral_and_cancellation() -> 
                     goal="Click CONFIRM",
                     frame=frame,
                     utterance_id="utt-main",
-                    audio_pcm16=b"\x01\x02" * 400,
                 )
             )
             assert res_main.action.kind is ActionKind.CLICK
             assert ws_connections == 1
             assert "sess-p" in planner._sessions
-            assert planner.utterance_cache.get("sess-p", 1, "utt-main") == "Click CONFIRM"
             main_session_obj = planner._sessions["sess-p"]
 
             # 2. Streaming partial turn MUST use a fresh ephemeral WS (WS #2),
-            #    force_respond=False, upload_audio=False, and NOT pollute persistent session/cache.
+            #    force_respond=False, and NOT pollute persistent session state.
             res_wait = await planner.plan(
                 TurnContext(
                     session_id="sess-p",
@@ -245,7 +232,6 @@ async def test_duplex_adapter_streaming_partial_ephemeral_and_cancellation() -> 
             assert res_wait.action.kind is ActionKind.WAIT
             assert ws_connections == 2
             assert planner._sessions["sess-p"] is main_session_obj
-            assert planner.utterance_cache.get("sess-p", 1, "utt-main") == "Click CONFIRM"
             assert captured_extra_bodies[-1]["aura_force_respond"] is False
             partial_prompt = captured_extra_bodies[-1]["aura_user_text"]
             assert "[Live streaming speech — user is STILL speaking]" in partial_prompt
@@ -267,7 +253,6 @@ async def test_duplex_adapter_streaming_partial_ephemeral_and_cancellation() -> 
             assert res_click.action.kind is ActionKind.CLICK
             assert res_click.action.target == NormCoord(500, 500)
             assert ws_connections == 3
-            assert planner.utterance_cache.get("sess-p", 1, "utt-2") is None
 
             # 4. Cancelling an in-flight streaming partial cleanly closes its ephemeral WS
             #    without breaking the pooled persistent session.

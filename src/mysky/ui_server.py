@@ -40,7 +40,6 @@ from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
-import websockets
 from fastapi import Body, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -55,7 +54,6 @@ from .audio import (
     coerce_denoise_mode,
     coerce_voice_sensitivity,
     extract_utterance_enhancer,
-    is_asr_hallucination,
     public_local_audio_capabilities,
 )
 from .audio.asr import resolve_local_firered_files
@@ -88,7 +86,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
 WorkMode = Literal["continuous", "step"]
-VoiceChannel = Literal["local", "gateway", "off"]
+VoiceChannel = Literal["local", "off"]
 SafetyMode = Literal["supervised", "guide", "autonomous"]
 AuthTokenSource = Literal["none", "env", "user", "cleared"]
 WsScope = Literal["hud", "audio"]
@@ -153,8 +151,8 @@ def _chmod_best_effort(path: pathlib.Path, mode: int) -> None:
         os.chmod(path, mode)
 
 
-def derive_gateway_endpoints(gateway_url: str) -> tuple[str, str]:
-    """Derive `(health_http_url, audio_ws_url)` from a canonical MySky gateway URL."""
+def derive_gateway_http_health(gateway_url: str) -> str:
+    """Derive the gateway HTTP `/healthz` URL from a canonical MySky gateway URL."""
     is_tls, _, _, normalized = parse_gateway_url(gateway_url)
     parsed = urlsplit(normalized)
     base_path = parsed.path or ""
@@ -165,18 +163,7 @@ def derive_gateway_endpoints(gateway_url: str) -> tuple[str, str]:
     base_path = base_path.rstrip("/")
 
     http_scheme = "https" if is_tls else "http"
-    ws_scheme = "wss" if is_tls else "ws"
-    health_url = urlunsplit((http_scheme, parsed.netloc, f"{base_path}/healthz", "", ""))
-    audio_ws_url = urlunsplit((ws_scheme, parsed.netloc, f"{base_path}/ws/audio", "", ""))
-    return health_url, audio_ws_url
-
-
-def derive_gateway_http_health(gateway_url: str) -> str:
-    return derive_gateway_endpoints(gateway_url)[0]
-
-
-def derive_gateway_audio_ws(gateway_url: str) -> str:
-    return derive_gateway_endpoints(gateway_url)[1]
+    return urlunsplit((http_scheme, parsed.netloc, f"{base_path}/healthz", "", ""))
 
 
 def _normalize_host_header(host_header: str | None) -> tuple[str, int | None] | None:
@@ -339,12 +326,10 @@ class _WsTicketStore:
 
 def _env_voice_channel(default: VoiceChannel = "local") -> VoiceChannel:
     raw = os.environ.get("MYSKY_VOICE_CHANNEL", "").strip().lower()
-    if raw == "local":
-        return "local"
-    if raw == "gateway":
-        return "gateway"
     if raw == "off":
         return "off"
+    if raw in {"local", "gateway"}:
+        return "local"
     return default
 
 
@@ -376,7 +361,6 @@ class UiSettings(BaseModel):
     auto_update_interval_hours: int = 24
     auto_update_channel: UpdateChannel = "release"
     revision: int = Field(default=1, ge=1)
-    gateway_endpoint_epoch: int = Field(default=1, ge=1)
 
     @field_validator("auto_update_interval_hours", mode="before")
     @classmethod
@@ -433,9 +417,7 @@ class UiSettings(BaseModel):
 
     def disk_dict(self) -> dict[str, Any]:
         """Serialize settings for disk persistence without accidentally writing env-default tokens."""
-        data = self.model_dump(
-            exclude={"gateway_auth_token", "auth_token_source", "gateway_endpoint_epoch"}
-        )
+        data = self.model_dump(exclude={"gateway_auth_token", "auth_token_source"})
         if self.auth_token_source == "user" and self.gateway_auth_token:
             data["gateway_auth_token"] = self.gateway_auth_token
             data["auth_token_cleared"] = False
@@ -595,33 +577,7 @@ class UiSettingsStore:
         self._defaults = defaults
         self._lock = threading.Lock()
         self._disk_stamp: tuple[int, int, int] | None = None
-        self._gateway_endpoint_epoch: int = 1
-        self._settings = self._load_from_disk().model_copy(
-            update={"gateway_endpoint_epoch": self._gateway_endpoint_epoch}
-        )
-        self._gateway_endpoint_revision: int = self._settings.revision
-
-    def _sync_endpoint_tracking_locked(
-        self,
-        prev_url: str,
-        prev_token: str,
-        prev_revision: int,
-        *,
-        new_settings: UiSettings,
-    ) -> UiSettings:
-        """Keep daemon-monotonic endpoint epoch and generation-scoped endpoint revision in sync."""
-        endpoint_changed = (
-            new_settings.gateway_url != prev_url or new_settings.gateway_auth_token != prev_token
-        )
-        rolled_back = new_settings.revision < prev_revision
-        if endpoint_changed or rolled_back:
-            self._gateway_endpoint_epoch += 1
-            self._gateway_endpoint_revision = new_settings.revision
-        elif new_settings.revision < self._gateway_endpoint_revision:
-            self._gateway_endpoint_revision = new_settings.revision
-        return new_settings.model_copy(
-            update={"gateway_endpoint_epoch": self._gateway_endpoint_epoch}
-        )
+        self._settings = self._load_from_disk()
 
     def _stat_stamp(self) -> tuple[int, int, int] | None:
         try:
@@ -657,7 +613,14 @@ class UiSettingsStore:
             if key not in raw:
                 continue
             trial = dict(merged)
-            trial[key] = raw[key]
+            raw_val = raw[key]
+            if (
+                key == "voice_channel"
+                and isinstance(raw_val, str)
+                and raw_val.strip().lower() == "gateway"
+            ):
+                raw_val = "local"
+            trial[key] = raw_val
             try:
                 validated = UiSettings.model_validate(trial)
                 merged[key] = getattr(validated, key)
@@ -728,38 +691,23 @@ class UiSettingsStore:
                 tmp_path.unlink(missing_ok=True)
             raise
 
-    def get_with_endpoint_revision(self) -> tuple[UiSettings, int]:
+    def get(self) -> UiSettings:
         with self._lock:
             current_stamp = self._stat_stamp()
             if current_stamp != self._disk_stamp:
-                prev_url = self._settings.gateway_url
-                prev_token = self._settings.gateway_auth_token
-                prev_revision = self._settings.revision
                 if current_stamp is None:
-                    reloaded = self._defaults.model_copy(deep=True)
+                    self._settings = self._defaults.model_copy(deep=True)
                     self._disk_stamp = None
                 else:
                     with self._file_lock():
-                        reloaded = self._load_from_disk()
-                self._settings = self._sync_endpoint_tracking_locked(
-                    prev_url, prev_token, prev_revision, new_settings=reloaded
-                )
-            return self._settings.model_copy(deep=True), self._gateway_endpoint_revision
-
-    def get(self) -> UiSettings:
-        return self.get_with_endpoint_revision()[0]
+                        self._settings = self._load_from_disk()
+            return self._settings.model_copy(deep=True)
 
     def update(self, patch: UiSettingsPatch) -> UiSettings:
         with self._lock, self._file_lock():
             # Always reload from disk (including when externally deleted) so stale clients cannot
             # bypass revision checks or resurrect a deleted gateway_auth_token.
-            prev_url = self._settings.gateway_url
-            prev_token = self._settings.gateway_auth_token
-            prev_revision = self._settings.revision
-            reloaded = self._load_from_disk()
-            self._settings = self._sync_endpoint_tracking_locked(
-                prev_url, prev_token, prev_revision, new_settings=reloaded
-            )
+            self._settings = self._load_from_disk()
             cur = self._settings
             if patch.expected_revision is not None and patch.expected_revision != cur.revision:
                 raise ValueError("stale_revision")
@@ -806,9 +754,7 @@ class UiSettingsStore:
             data["revision"] = cur.revision + 1
             candidate = UiSettings.model_validate(data)
             self._persist_locked(candidate)
-            self._settings = self._sync_endpoint_tracking_locked(
-                cur.gateway_url, cur.gateway_auth_token, cur.revision, new_settings=candidate
-            )
+            self._settings = candidate
             self._disk_stamp = self._stat_stamp()
             return self._settings.model_copy(deep=True)
 
@@ -1078,14 +1024,6 @@ def _sanitize_trace_event(event: dict[str, Any], *, verbose: bool) -> dict[str, 
     return clean
 
 
-@dataclass
-class _AudioClientState:
-    send_lock: asyncio.Lock
-    open_native_uids: set[str] = field(default_factory=set)
-    submitted_native_uids: set[str] = field(default_factory=set)
-    pending_flush_ack: bool = False
-
-
 class UiControlHub:
     """Coordinates active controller execution, HUD WebSocket clients, and confirmations."""
 
@@ -1137,13 +1075,10 @@ class UiControlHub:
         self._active_partial_keys: set[tuple[int, str, str]] = set()
         self._confirm_lock = threading.Lock()
         self._pending_confirm: _PendingConfirm | None = None
-        self._audio_clients: dict[Any, _AudioClientState] = {}
         self._cached_gw_url: str = ""
         self._cached_action_format: str = "json"
-        self._cached_native_audio_stream: bool = False
         self._cached_video_stream_fps: float = 0.0
         self._cached_act_while_speaking: bool = False
-        self._cached_external_asr_configured: bool | None = None
         self._traces: collections.deque[dict[str, Any]] = collections.deque(maxlen=250)
         self._trace_lock = threading.Lock()
         self._trace_seq: int = 0
@@ -1541,121 +1476,31 @@ class UiControlHub:
         """Return the active run generation when a task is in progress, else `None`."""
         return self._run_id if self._state != "idle" else None
 
-    def native_audio_active(self) -> bool:
-        ctrl = self._controller
-        return bool(
-            self._state in {"running", "waiting_user"}
-            and ctrl is not None
-            and ctrl.supports_native_audio_stream
-        )
-
-    def register_audio_client(
-        self, ws: Any, send_lock: asyncio.Lock, state: _AudioClientState | None = None
-    ) -> _AudioClientState:
-        client_state = state if state is not None else _AudioClientState(send_lock=send_lock)
-        self._audio_clients[ws] = client_state
-        return client_state
-
-    def get_audio_client_state(self, ws: Any) -> _AudioClientState | None:
-        return self._audio_clients.get(ws)
-
-    def unregister_audio_client(self, ws: Any) -> None:
-        self._audio_clients.pop(ws, None)
-
-    async def broadcast_audio_transcript(self, msg: dict[str, Any]) -> None:
-        is_terminal = msg.get("type") in {"transcript.final", "transcript.error"} and not msg.get(
-            "chunk_truncated"
-        )
-        raw_uid = msg.get("utterance_id")
-        uid = str(raw_uid).strip() if raw_uid is not None else ""
-        dead: list[Any] = []
-        for ws, state in list(self._audio_clients.items()):
-            try:
-                async with state.send_lock:
-                    await asyncio.wait_for(ws.send_json(msg), timeout=5.0)
-                    if is_terminal and uid:
-                        state.submitted_native_uids.discard(uid)
-                    if (
-                        state.pending_flush_ack
-                        and not state.open_native_uids
-                        and not state.submitted_native_uids
-                    ):
-                        state.pending_flush_ack = False
-                        with contextlib.suppress(Exception):
-                            await asyncio.wait_for(
-                                ws.send_json({"type": "audio.flushed"}), timeout=5.0
-                            )
-            except Exception:
-                dead.append(ws)
-        for ws in dead:
-            self._audio_clients.pop(ws, None)
-
-    async def submit_native_audio(
-        self,
-        pcm16: bytes,
-        *,
-        sample_rate: int = 16000,
-        utterance_id: str = "",
-        auto_steer: bool | None = None,
-    ) -> bool:
-        ctrl = self._controller
-        if (
-            self._state not in {"running", "waiting_user"}
-            or ctrl is None
-            or not ctrl.supports_native_audio_stream
-        ):
-            return False
-        effective_auto_steer = (
-            bool(self._store.get().voice_auto_send) if auto_steer is None else bool(auto_steer)
-        )
-        return await ctrl.submit_native_audio(
-            pcm16,
-            sample_rate=sample_rate,
-            utterance_id=utterance_id,
-            auto_steer=effective_auto_steer,
-        )
-
     def update_gateway_capabilities(
         self,
         gateway_url: str,
         *,
         action_format: Any = None,
-        native_audio_stream: Any = None,
         video_stream_fps: Any = None,
         act_while_speaking: Any = None,
-        external_asr_configured: Any = None,
     ) -> bool:
         try:
             _, _, _, normalized_url = parse_gateway_url(gateway_url)
         except ValueError:
             normalized_url = (gateway_url or "").strip()
         new_fmt = _normalize_action_format(action_format)
-        new_native = native_audio_stream is True
         new_fps = _clamp_video_stream_fps(video_stream_fps)
         new_aws = act_while_speaking is True
-        new_ext_asr: bool | None = (
-            external_asr_configured
-            if isinstance(external_asr_configured, bool)
-            else (
-                self._cached_external_asr_configured
-                if self._cached_gw_url == normalized_url
-                else None
-            )
-        )
         changed = (
             self._cached_gw_url != normalized_url
             or self._cached_action_format != new_fmt
-            or self._cached_native_audio_stream != new_native
             or self._cached_video_stream_fps != new_fps
             or self._cached_act_while_speaking != new_aws
-            or self._cached_external_asr_configured != new_ext_asr
         )
         self._cached_gw_url = normalized_url
         self._cached_action_format = new_fmt
-        self._cached_native_audio_stream = new_native
         self._cached_video_stream_fps = new_fps
         self._cached_act_while_speaking = new_aws
-        self._cached_external_asr_configured = new_ext_asr
         return changed
 
     def _bump_status_seq(self) -> int:
@@ -1729,20 +1574,17 @@ class UiControlHub:
         ctrl = self._controller
         if ctrl is not None and ctrl.has_active_session:
             action_format = ctrl.action_format
-            native_audio_stream = ctrl.supports_native_audio_stream
             video_stream_fps = ctrl.video_stream_fps
             act_while_speaking = ctrl.supports_act_while_speaking
         elif self._cached_gw_url and self._cached_gw_url == ui_cfg.gateway_url:
             action_format = self._cached_action_format
-            native_audio_stream = self._cached_native_audio_stream
             video_stream_fps = self._cached_video_stream_fps
             act_while_speaking = self._cached_act_while_speaking
         else:
             action_format = "json"
-            native_audio_stream = False
             video_stream_fps = 0.0
             act_while_speaking = False
-        status_payload: dict[str, Any] = {
+        return {
             "state": self._state,
             "active": self._state in {"running", "waiting_user"},
             "barge_in": self._barge_in,
@@ -1754,7 +1596,6 @@ class UiControlHub:
             "gateway_url": ui_cfg.gateway_url,
             "work_mode": ui_cfg.work_mode,
             "action_format": action_format,
-            "native_audio_stream": native_audio_stream,
             "video_stream_fps": video_stream_fps,
             "act_while_speaking": act_while_speaking,
             "confirmation": confirm_payload,
@@ -1762,11 +1603,6 @@ class UiControlHub:
             "status_seq": self._status_seq,
             "client_req_id": self._active_client_req_id,
         }
-        if self._cached_gw_url == ui_cfg.gateway_url and isinstance(
-            self._cached_external_asr_configured, bool
-        ):
-            status_payload["external_asr_configured"] = self._cached_external_asr_configured
-        return status_payload
 
     def observer_status_dict(self) -> dict[str, Any]:
         """Minimal redacted status for read-only trace observers (no goal or gateway URL)."""
@@ -2162,7 +1998,6 @@ class UiControlHub:
                     self.update_gateway_capabilities(
                         ui_cfg.gateway_url,
                         action_format=caps.get("action_format"),
-                        native_audio_stream=caps.get("native_audio_stream"),
                         video_stream_fps=caps.get("video_stream_fps"),
                         act_while_speaking=caps.get("act_while_speaking"),
                     )
@@ -2170,61 +2005,6 @@ class UiControlHub:
                     await self._broadcast_status()
 
                 asyncio.run_coroutine_threadsafe(_sync_caps(), loop)
-
-            async def _on_transcript(msg: dict[str, Any]) -> None:
-                enriched = dict(msg)
-                enriched["origin_run_id"] = run_id
-                mtype = enriched.get("type")
-                raw_text = str(enriched.get("text") or "")
-                prompt_hints = self._base_settings.audio.asr_suppress_prompts
-                is_stale = run_id != self._run_id or self._state == "idle"
-                if (
-                    mtype == "transcript.partial"
-                    and raw_text
-                    and is_asr_hallucination(raw_text, prompt_hints=prompt_hints)
-                ):
-                    return
-                if (
-                    mtype == "transcript.final"
-                    and not enriched.get("suppressed")
-                    and raw_text
-                    and is_asr_hallucination(raw_text, prompt_hints=prompt_hints)
-                ):
-                    enriched["text"] = ""
-                    enriched["suppressed"] = True
-                    enriched["is_stop"] = False
-                    enriched["applied_steer"] = False
-                elif is_stale and not enriched.get("is_stop"):
-                    enriched["text"] = ""
-                    enriched["suppressed"] = True
-                    enriched["stale_after_stop"] = True
-                await self.broadcast_audio_transcript(enriched)
-                if is_stale or enriched.get("suppressed") is True:
-                    return
-                raw_err = msg.get("error")
-                has_err = isinstance(raw_err, str) and bool(raw_err.strip())
-                if msg.get("applied_steer") is True and not msg.get("is_stop") and not has_err:
-                    steered_text = str(msg.get("text") or "").strip()
-                    self._barge_in = False
-                    denied_native = self._deny_pending_confirm_sync()
-                    if self._state == "waiting_user":
-                        self._state = "running"
-                    if steered_text:
-                        self._goal = steered_text
-                    self._bump_status_seq()
-                    if denied_native is not None:
-                        await self._broadcast_confirm_resolved(denied_native[0], False)
-                    await self._broadcast_status()
-                    if steered_text:
-                        await self.broadcast(
-                            {
-                                "type": "notice",
-                                "kind": "action",
-                                "step": self._step,
-                                "text": f"已按新指令调整：{steered_text}",
-                                "ok": True,
-                            }
-                        )
 
             def _on_trace(ev: dict[str, Any]) -> None:
                 if ev.get("speculative") is True:
@@ -2252,7 +2032,6 @@ class UiControlHub:
                     loop, run_id, last_ask, recorder, executed_steps, speculative_action_ids
                 ),
                 on_barge_in_change=_on_barge_in_change,
-                on_transcript=_on_transcript,
                 on_capabilities_change=_on_capabilities_change,
                 on_trace=_on_trace,
             )
@@ -2882,7 +2661,6 @@ async def _probe_gateway_impl(store: UiSettingsStore, req: GatewayProbeRequest) 
             "protocol": str(data.get("protocol", "")),
             "provider": str(data.get("provider", "")),
             "model": str(data.get("model", "")),
-            "asr_configured": bool(data.get("asr_configured", False)),
             "duplex_profile": str(data.get("duplex_profile", "")),
         }
         if isinstance(data.get("duplex_streaming"), bool):
@@ -2894,10 +2672,6 @@ async def _probe_gateway_impl(store: UiSettingsStore, req: GatewayProbeRequest) 
         raw_action_fmt = data.get("action_format")
         if isinstance(raw_action_fmt, str) and raw_action_fmt.strip():
             result["action_format"] = raw_action_fmt.strip()
-        if isinstance(data.get("native_audio_stream"), bool):
-            result["native_audio_stream"] = data["native_audio_stream"]
-        if isinstance(data.get("external_asr_configured"), bool):
-            result["external_asr_configured"] = data["external_asr_configured"]
         raw_video_fps = data.get("video_stream_fps")
         if not isinstance(raw_video_fps, bool) and isinstance(raw_video_fps, int | float):
             result["video_stream_fps"] = _clamp_video_stream_fps(raw_video_fps)
@@ -3025,10 +2799,8 @@ def _register_api_routes(app: FastAPI, ctx: _UiAppContext) -> None:
                 changed = ctx.hub.update_gateway_capabilities(
                     normalized_target,
                     action_format=result.get("action_format"),
-                    native_audio_stream=result.get("native_audio_stream"),
                     video_stream_fps=result.get("video_stream_fps"),
                     act_while_speaking=result.get("act_while_speaking"),
-                    external_asr_configured=result.get("external_asr_configured"),
                 )
                 if changed:
                     ctx.hub._bump_status_seq()
@@ -3138,17 +2910,6 @@ async def _send_audio_json(ws: WebSocket, send_lock: asyncio.Lock, payload: dict
         await ws.send_json(payload)
 
 
-def _build_audio_config_ctrl(
-    denoise_mode: DenoiseMode,
-    voice_sensitivity: VoiceSensitivity,
-) -> dict[str, Any]:
-    return {
-        "type": "config",
-        "denoise_mode": denoise_mode,
-        "voice_sensitivity": voice_sensitivity,
-    }
-
-
 def _build_ui_audio_gate(
     ctx: _UiAppContext,
     *,
@@ -3232,39 +2993,7 @@ def _apply_local_audio_control(gate: AudioGatePipeline, ctrl: dict[str, Any]) ->
     return []
 
 
-def _build_upstream_audio_conn(ui_cfg: UiSettings) -> Any:
-    audio_url = derive_gateway_audio_ws(ui_cfg.gateway_url)
-    headers: dict[str, str] = {}
-    if ui_cfg.gateway_auth_token:
-        headers["Authorization"] = f"Bearer {ui_cfg.gateway_auth_token}"
-    ws_conn = websockets.connect(audio_url, additional_headers=headers, open_timeout=5.0)
-    if hasattr(ws_conn, "process_redirect"):
-        ws_conn.process_redirect = lambda exc: exc  # type: ignore[method-assign]
-    return ws_conn
-
-
 _MAX_AUDIO_ORIGIN_TRACKED = 64
-
-
-def _merge_audio_state_ctrl(
-    prev: dict[str, Any] | None, incoming: dict[str, Any]
-) -> dict[str, Any]:
-    """Merge an incremental `type=='state'` control packet into effective gate state."""
-    merged: dict[str, Any] = dict(prev) if prev is not None else {}
-    merged["type"] = "state"
-    active = bool(incoming.get("active", False))
-    merged["active"] = active
-    if "tts_active" in incoming:
-        merged["tts_active"] = bool(incoming.get("tts_active"))
-    elif not active:
-        merged["tts_active"] = False
-    raw_partial = incoming.get("partial_interval_ms")
-    if isinstance(raw_partial, int) and not isinstance(raw_partial, bool):
-        merged["partial_interval_ms"] = raw_partial
-    for key, val in incoming.items():
-        if key not in {"type", "active", "tts_active", "partial_interval_ms"} and val is not None:
-            merged[key] = val
-    return merged
 
 
 def _remember_utt_origin_run(
@@ -3345,847 +3074,6 @@ def _apply_stale_run_guard(
         payload["stale_from_ended_run"] = True
 
 
-async def _emit_audio_handover(
-    ws: WebSocket,
-    client_state: _AudioClientState,
-    extra_uids: list[str] | None = None,
-    *,
-    include_submitted: bool = True,
-    defer_flush_ack: bool = False,
-) -> None:
-    """Atomically retire open/submitted `native-...` utterance IDs under `send_lock`."""
-    async with client_state.send_lock:
-        handed_off = set(client_state.open_native_uids)
-        client_state.open_native_uids.clear()
-        if include_submitted:
-            handed_off.update(client_state.submitted_native_uids)
-            client_state.submitted_native_uids.clear()
-        if extra_uids:
-            handed_off.update(uid for uid in extra_uids if uid)
-        if handed_off:
-            await ws.send_json({"type": "audio.handover", "utterance_ids": sorted(handed_off)})
-        if defer_flush_ack:
-            client_state.pending_flush_ack = False
-        elif (
-            client_state.pending_flush_ack
-            and not client_state.open_native_uids
-            and not client_state.submitted_native_uids
-        ):
-            client_state.pending_flush_ack = False
-            await ws.send_json({"type": "audio.flushed"})
-
-
-async def _maybe_send_audio_flushed(ws: WebSocket, client_state: _AudioClientState) -> bool:
-    """Send `audio.flushed` once no native utterance is open/submitted; else arm deferred ack."""
-    async with client_state.send_lock:
-        if client_state.open_native_uids or client_state.submitted_native_uids:
-            client_state.pending_flush_ack = True
-            return False
-        client_state.pending_flush_ack = False
-        await ws.send_json({"type": "audio.flushed"})
-        return True
-
-
-def _build_stale_native_final(ev: Any, utt_id: str, origin_run: int) -> dict[str, Any]:
-    return {
-        "type": "transcript.final",
-        "text": "",
-        "is_stop": False,
-        "suppressed": True,
-        "stale_after_stop": True,
-        "origin_run_id": origin_run,
-        "native_audio": True,
-        "applied_steer": False,
-        "bytes": len(ev.pcm16),
-        "reason": ev.reason or "silence",
-        "chunk_index": ev.chunk_index,
-        "chunk_truncated": bool(ev.truncated),
-        "utterance_id": utt_id,
-        "audio_incomplete": bool(getattr(ev, "damaged", False)),
-    }
-
-
-def _drop_native_origin_keys(origins: dict[str, int | None], prefix: str) -> None:
-    if not prefix:
-        origins.clear()
-        return
-    for key in [k for k in origins if k.startswith(prefix)]:
-        origins.pop(key, None)
-
-
-async def _emit_local_audio_events(
-    ws: WebSocket,
-    client_state: _AudioClientState,
-    ctx: _UiAppContext,
-    events: list[Any],
-    sample_rate: int,
-    *,
-    native_utt_prefix: str = "",
-    utt_origin_run: dict[str, int | None] | None = None,
-) -> list[Any]:
-    """Process local VAD events for native audio passthrough; return unsubmitted `utterance_end`s."""
-    unsubmitted: list[Any] = []
-    send_lock = client_state.send_lock
-    for ev in events:
-        utt_id = f"{native_utt_prefix}{ev.utterance_id}"
-        if ev.kind in {"speech_start", "barge_in"}:
-            if utt_origin_run is not None:
-                _remember_utt_origin_run(utt_origin_run, utt_id, ctx.hub.active_run_id())
-            async with send_lock:
-                client_state.pending_flush_ack = False
-                client_state.open_native_uids.add(utt_id)
-                await ws.send_json(
-                    {
-                        "type": ev.kind,
-                        "rms": round(ev.rms, 5),
-                        "vad_prob": round(ev.vad_prob, 3),
-                        "snr_ratio": round(ev.snr_ratio, 2),
-                        "utterance_id": utt_id,
-                    }
-                )
-            await ctx.hub.barge_in()
-        elif ev.kind == "utterance_end":
-            origin_run = utt_origin_run.get(utt_id) if utt_origin_run is not None else None
-            if origin_run is not None and ctx.hub.active_run_id() != origin_run:
-                if not ev.truncated and utt_origin_run is not None:
-                    utt_origin_run.pop(utt_id, None)
-                async with send_lock:
-                    if not ev.truncated:
-                        client_state.open_native_uids.discard(utt_id)
-                        client_state.submitted_native_uids.discard(utt_id)
-                    await ws.send_json(_build_stale_native_final(ev, utt_id, origin_run))
-                continue
-            if ev.pcm16:
-                auto_steer = bool(ctx.store.get().voice_auto_send)
-                pre_registered = not ev.truncated
-                if pre_registered:
-                    async with send_lock:
-                        client_state.submitted_native_uids.add(utt_id)
-                try:
-                    submitted = await ctx.hub.submit_native_audio(
-                        ev.pcm16,
-                        sample_rate=sample_rate,
-                        utterance_id=utt_id,
-                        auto_steer=auto_steer,
-                    )
-                except BaseException:
-                    if pre_registered:
-                        async with send_lock:
-                            client_state.submitted_native_uids.discard(utt_id)
-                    raise
-                if submitted:
-                    if not ev.truncated:
-                        if utt_origin_run is not None:
-                            utt_origin_run.pop(utt_id, None)
-                        async with send_lock:
-                            client_state.open_native_uids.discard(utt_id)
-                else:
-                    if pre_registered:
-                        async with send_lock:
-                            client_state.submitted_native_uids.discard(utt_id)
-                    unsubmitted.append(ev)
-            elif not ev.truncated:
-                if utt_origin_run is not None:
-                    utt_origin_run.pop(utt_id, None)
-                async with send_lock:
-                    client_state.open_native_uids.discard(utt_id)
-    return unsubmitted
-
-
-def _parse_audio_ctrl_json(raw_text: str) -> dict[str, Any] | None:
-    try:
-        parsed = json.loads(raw_text)
-    except ValueError:
-        return None
-    return parsed if isinstance(parsed, dict) else None
-
-
-async def _run_native_audio_loop(
-    ws: WebSocket,
-    send_lock: asyncio.Lock,
-    ctx: _UiAppContext,
-    *,
-    native_utt_prefix: str = "",
-    audio_session_id: str = "",
-    client_state: _AudioClientState | None = None,
-) -> None:
-    """Resilient local VAD loop when upstream `/ws/audio` was unavailable at connect time.
-
-    Retries upstream `/ws/audio` on demand if an utterance finishes while idle; if still
-    unreachable, reports explicit `error="idle_asr_unavailable"` instead of silent suppression,
-    and remains alive so subsequent active native-audio tasks can reuse the same mic stream.
-    """
-    audio_cfg = ctx.hub.audio_settings
-    sample_rate = audio_cfg.sample_rate
-    gate, gate_meta = _build_ui_audio_gate(ctx)
-    last_state_ctrl: dict[str, Any] | None = None
-    last_config_ctrl: dict[str, Any] = _build_audio_config_ctrl(
-        gate_meta.requested_denoise_mode, gate_meta.voice_sensitivity
-    )
-    state = (
-        client_state
-        if client_state is not None
-        else (ctx.hub.get_audio_client_state(ws) or _AudioClientState(send_lock=send_lock))
-    )
-    utt_origin_run: dict[str, int | None] = {}
-    native_active_run_id: int | None = ctx.hub.active_run_id()
-    await _send_audio_json(
-        ws,
-        state.send_lock,
-        {
-            "type": "audio.ready",
-            "sample_rate": sample_rate,
-            "native_audio": True,
-            "audio_session_id": audio_session_id or f"as-{secrets.token_hex(4)}",
-            "denoise_mode": gate_meta.requested_denoise_mode,
-            "effective_denoise_mode": gate_meta.effective_denoise_mode,
-            "vad_backend": gate_meta.vad_backend,
-            "voice_sensitivity": gate_meta.voice_sensitivity,
-        },
-    )
-    while True:
-        pkt = await ws.receive()
-        if pkt.get("type") == "websocket.disconnect":
-            return
-        cur_run_id = ctx.hub.active_run_id()
-        if native_active_run_id is not None and cur_run_id != native_active_run_id:
-            await _emit_audio_handover(ws, state)
-            utt_origin_run.clear()
-            gate.reset()
-        native_active_run_id = cur_run_id
-
-        events: list[Any] = []
-        flush_ack = False
-        if pkt.get("text") is not None:
-            ctrl = _parse_audio_ctrl_json(pkt["text"])
-            if ctrl is not None:
-                if ctrl.get("type") == "config":
-                    gate, gate_meta, changed = _maybe_reconfigure_ui_gate(
-                        ctx, gate, gate_meta, ctrl
-                    )
-                    if changed:
-                        last_config_ctrl = _build_audio_config_ctrl(
-                            gate_meta.requested_denoise_mode, gate_meta.voice_sensitivity
-                        )
-                        async with state.send_lock:
-                            state.open_native_uids.clear()
-                            state.submitted_native_uids.clear()
-                            state.pending_flush_ack = False
-                        utt_origin_run.clear()
-                elif ctrl.get("type") == "state":
-                    last_state_ctrl = _merge_audio_state_ctrl(last_state_ctrl, ctrl)
-                elif ctrl.get("type") == "reset":
-                    async with state.send_lock:
-                        state.open_native_uids.clear()
-                        state.submitted_native_uids.clear()
-                        state.pending_flush_ack = False
-                    utt_origin_run.clear()
-                flush_ack = ctrl.get("type") == "flush" and ctrl.get("ack") is True
-                events = _apply_local_audio_control(gate, ctrl)
-        elif pkt.get("bytes") is not None:
-            events = gate.push_pcm16(pkt["bytes"])
-        if not events:
-            if flush_ack:
-                await _maybe_send_audio_flushed(ws, state)
-            continue
-        unsubmitted = await _emit_local_audio_events(
-            ws,
-            state,
-            ctx,
-            events,
-            sample_rate,
-            native_utt_prefix=native_utt_prefix,
-            utt_origin_run=utt_origin_run,
-        )
-        if not unsubmitted:
-            if flush_ack:
-                await _maybe_send_audio_flushed(ws, state)
-            continue
-
-        # Filter out any utterance whose origin run ended during `submit_native_audio` before reconnecting.
-        pre_live_run_id = ctx.hub.active_run_id()
-        pending_reconnect: list[Any] = []
-        for ev in unsubmitted:
-            utt_id = f"{native_utt_prefix}{ev.utterance_id}"
-            origin_run = utt_origin_run.get(utt_id)
-            if origin_run is not None and pre_live_run_id != origin_run:
-                if not ev.truncated:
-                    utt_origin_run.pop(utt_id, None)
-                async with state.send_lock:
-                    if not ev.truncated:
-                        state.open_native_uids.discard(utt_id)
-                        state.submitted_native_uids.discard(utt_id)
-                    await ws.send_json(_build_stale_native_final(ev, utt_id, origin_run))
-            else:
-                pending_reconnect.append(ev)
-        if not pending_reconnect:
-            if flush_ack:
-                await _maybe_send_audio_flushed(ws, state)
-            continue
-
-        # Attempt one on-demand upstream `/ws/audio` reconnect so genuine idle utterances work.
-        reconnected = False
-        try:
-            fresh_cfg = ctx.store.get()
-            ws_conn = _build_upstream_audio_conn(fresh_cfg)
-            async with ws_conn as upstream:
-                reconnected = True
-                fresh_unsubmitted: list[Any] = []
-                live_run_id = ctx.hub.active_run_id()
-                for ev in pending_reconnect:
-                    utt_id = f"{native_utt_prefix}{ev.utterance_id}"
-                    origin_run = (
-                        utt_origin_run.get(utt_id)
-                        if ev.truncated
-                        else utt_origin_run.pop(utt_id, None)
-                    )
-                    if origin_run is not None and live_run_id != origin_run:
-                        async with state.send_lock:
-                            state.open_native_uids.discard(utt_id)
-                            state.submitted_native_uids.discard(utt_id)
-                            await ws.send_json(_build_stale_native_final(ev, utt_id, origin_run))
-                    else:
-                        fresh_unsubmitted.append(ev)
-                await _emit_audio_handover(
-                    ws,
-                    state,
-                    [f"{native_utt_prefix}{ev.utterance_id}" for ev in fresh_unsubmitted],
-                    defer_flush_ack=bool(fresh_unsubmitted and flush_ack),
-                )
-                await upstream.send(json.dumps(last_config_ctrl))
-                if last_state_ctrl is not None:
-                    await upstream.send(json.dumps(last_state_ctrl))
-                for idx, ev in enumerate(fresh_unsubmitted):
-                    await upstream.send(ev.pcm16)
-                    send_ack = flush_ack and idx == len(fresh_unsubmitted) - 1
-                    await upstream.send(
-                        json.dumps(
-                            {"type": "flush", "ack": True} if send_ack else {"type": "flush"}
-                        )
-                    )
-                if not fresh_unsubmitted and flush_ack:
-                    await _maybe_send_audio_flushed(ws, state)
-                await _relay_audio_streams(
-                    ws,
-                    upstream,
-                    ctx=ctx,
-                    send_lock=state.send_lock,
-                    native_utt_prefix=native_utt_prefix,
-                    initial_state_ctrl=last_state_ctrl,
-                    initial_config_ctrl=last_config_ctrl,
-                    client_state=state,
-                )
-                return
-        except (WebSocketDisconnect, asyncio.CancelledError):
-            raise
-        except Exception:
-            if reconnected:
-                return
-
-        live_run_id = ctx.hub.active_run_id()
-        for ev in pending_reconnect:
-            utt_id = f"{native_utt_prefix}{ev.utterance_id}"
-            origin_run = (
-                utt_origin_run.get(utt_id) if ev.truncated else utt_origin_run.pop(utt_id, None)
-            )
-            if origin_run is not None and live_run_id != origin_run:
-                async with state.send_lock:
-                    state.open_native_uids.discard(utt_id)
-                    state.submitted_native_uids.discard(utt_id)
-                    await ws.send_json(_build_stale_native_final(ev, utt_id, origin_run))
-                continue
-            async with state.send_lock:
-                state.open_native_uids.discard(utt_id)
-                await ws.send_json(
-                    {
-                        "type": "transcript.final",
-                        "text": "",
-                        "is_stop": False,
-                        "suppressed": False,
-                        "native_audio": True,
-                        "applied_steer": False,
-                        "error": "idle_asr_unavailable",
-                        "bytes": len(ev.pcm16),
-                        "reason": ev.reason or "silence",
-                        "chunk_index": ev.chunk_index,
-                        "chunk_truncated": bool(ev.truncated),
-                        "utterance_id": utt_id,
-                        "audio_incomplete": bool(getattr(ev, "damaged", False)),
-                    }
-                )
-        if flush_ack:
-            await _maybe_send_audio_flushed(ws, state)
-
-
-async def _relay_audio_streams(
-    ws: WebSocket,
-    upstream: Any,
-    *,
-    ctx: _UiAppContext,
-    send_lock: asyncio.Lock,
-    native_utt_prefix: str = "",
-    initial_state_ctrl: dict[str, Any] | None = None,
-    initial_config_ctrl: dict[str, Any] | None = None,
-    client_state: _AudioClientState | None = None,
-) -> None:
-    audio_cfg = ctx.hub.audio_settings
-    sample_rate = audio_cfg.sample_rate
-    ui_init = ctx.store.get()
-    cur_denoise: DenoiseMode = coerce_denoise_mode(
-        initial_config_ctrl.get("denoise_mode") if initial_config_ctrl is not None else None,
-        ui_init.voice_denoise_mode,
-    )
-    cur_sens: VoiceSensitivity = coerce_voice_sensitivity(
-        initial_config_ctrl.get("voice_sensitivity") if initial_config_ctrl is not None else None,
-        ui_init.voice_sensitivity,
-    )
-    last_config_ctrl: dict[str, Any] = _build_audio_config_ctrl(cur_denoise, cur_sens)
-    upstream_config_synced = True
-    local_gate: AudioGatePipeline | None = None
-    local_gate_meta: AudioPipelineMeta | None = None
-    upstream_gate: AudioGatePipeline | None = None
-    upstream_gate_meta: AudioPipelineMeta | None = None
-    in_native_mode = False
-    native_active_run_id: int | None = None
-    last_state_ctrl: dict[str, Any] | None = (
-        _merge_audio_state_ctrl(None, initial_state_ctrl)
-        if initial_state_ctrl is not None
-        else None
-    )
-    upstream_state_synced = True
-    state = (
-        client_state
-        if client_state is not None
-        else (ctx.hub.get_audio_client_state(ws) or _AudioClientState(send_lock=send_lock))
-    )
-    upstream_open_uids: set[str] = set()
-    utt_origin_run: dict[str, int | None] = {}
-    utt_stop_epoch: dict[str, int] = {}
-    upstream_gate_speech_run: int | None = None
-    upstream_gate_stop_epoch: int | None = None
-    upstream_final_seen_for_gate: bool = False
-
-    def _feed_upstream_gate_pcm(pcm: bytes) -> None:
-        nonlocal upstream_gate, upstream_gate_meta, upstream_gate_speech_run
-        nonlocal upstream_gate_stop_epoch, upstream_final_seen_for_gate
-        if upstream_gate is None:
-            upstream_gate, upstream_gate_meta = _build_ui_audio_gate(
-                ctx,
-                denoise_mode=cur_denoise,
-                voice_sensitivity=cur_sens,
-                defer_utterance_enhance=True,
-            )
-            if last_state_ctrl is not None:
-                _apply_local_audio_control(upstream_gate, last_state_ctrl)
-        for ev in upstream_gate.push_pcm16(pcm):
-            if ev.kind in {"speech_start", "barge_in"}:
-                upstream_gate_speech_run = ctx.hub.active_run_id()
-                upstream_gate_stop_epoch = ctx.hub.stop_epoch
-                upstream_final_seen_for_gate = False
-            elif (
-                ev.kind == "utterance_end"
-                and upstream_final_seen_for_gate
-                and not upstream_open_uids
-            ):
-                upstream_gate_speech_run = None
-                upstream_gate_stop_epoch = None
-                upstream_final_seen_for_gate = False
-
-    def _feed_upstream_gate_ctrl(ctrl: dict[str, Any]) -> None:
-        nonlocal cur_denoise, cur_sens, last_config_ctrl
-        nonlocal upstream_gate, upstream_gate_meta, upstream_gate_speech_run
-        nonlocal upstream_gate_stop_epoch, upstream_final_seen_for_gate
-        ctype = ctrl.get("type")
-        if ctype == "config":
-            next_denoise = coerce_denoise_mode(ctrl.get("denoise_mode"), cur_denoise)
-            next_sens = coerce_voice_sensitivity(ctrl.get("voice_sensitivity"), cur_sens)
-            if next_denoise != cur_denoise or next_sens != cur_sens:
-                cur_denoise = next_denoise
-                cur_sens = next_sens
-                last_config_ctrl = _build_audio_config_ctrl(cur_denoise, cur_sens)
-            if upstream_gate is not None and upstream_gate_meta is not None:
-                upstream_gate, upstream_gate_meta, changed = _maybe_reconfigure_ui_gate(
-                    ctx,
-                    upstream_gate,
-                    upstream_gate_meta,
-                    last_config_ctrl,
-                    defer_utterance_enhance=True,
-                )
-                if changed:
-                    upstream_open_uids.clear()
-                    utt_stop_epoch.clear()
-                    upstream_gate_speech_run = None
-                    upstream_gate_stop_epoch = None
-                    upstream_final_seen_for_gate = False
-            return
-        if ctype == "reset":
-            upstream_open_uids.clear()
-            utt_stop_epoch.clear()
-            upstream_gate_speech_run = None
-            upstream_gate_stop_epoch = None
-            upstream_final_seen_for_gate = False
-        if upstream_gate is not None:
-            _apply_local_audio_control(upstream_gate, ctrl)
-
-    async def _client_to_upstream() -> None:
-        nonlocal local_gate, local_gate_meta, upstream_gate, upstream_gate_meta
-        nonlocal in_native_mode, native_active_run_id
-        nonlocal cur_denoise, cur_sens, last_config_ctrl, upstream_config_synced
-        nonlocal last_state_ctrl, upstream_state_synced, upstream_gate_speech_run
-        nonlocal upstream_gate_stop_epoch, upstream_final_seen_for_gate
-        while True:
-            pkt = await ws.receive()
-            if pkt.get("type") == "websocket.disconnect":
-                return
-
-            want_native = ctx.hub.native_audio_active()
-            if (
-                want_native
-                and not in_native_mode
-                and upstream_gate is not None
-                and upstream_gate.has_active_speech
-            ):
-                # Keep an in-flight upstream utterance intact before switching into native mode.
-                want_native = False
-
-            if want_native:
-                carry_pcm = b""
-                if not in_native_mode:
-                    in_native_mode = True
-                    native_active_run_id = ctx.hub.active_run_id()
-                    if local_gate is None:
-                        local_gate, local_gate_meta = _build_ui_audio_gate(
-                            ctx,
-                            denoise_mode=cur_denoise,
-                            voice_sensitivity=cur_sens,
-                        )
-                    elif local_gate_meta is not None and (
-                        local_gate_meta.requested_denoise_mode != cur_denoise
-                        or local_gate_meta.voice_sensitivity != cur_sens
-                    ):
-                        local_gate, local_gate_meta = _build_ui_audio_gate(
-                            ctx,
-                            denoise_mode=cur_denoise,
-                            voice_sensitivity=cur_sens,
-                            initial_utterance_id=local_gate.utterance_id,
-                        )
-                    else:
-                        local_gate.reset()
-                    if last_state_ctrl is not None:
-                        _apply_local_audio_control(local_gate, last_state_ctrl)
-                    if not upstream_open_uids:
-                        with contextlib.suppress(Exception):
-                            await upstream.send(json.dumps({"type": "reset"}))
-                        if upstream_gate is not None:
-                            carry_pcm = upstream_gate.drain_pre_onset_pcm()
-                            upstream_gate.reset()
-                            upstream_gate_speech_run = None
-                            upstream_gate_stop_epoch = None
-                            upstream_final_seen_for_gate = False
-                else:
-                    cur_run_id = ctx.hub.active_run_id()
-                    if native_active_run_id is not None and cur_run_id != native_active_run_id:
-                        await _emit_audio_handover(ws, state)
-                        _drop_native_origin_keys(utt_origin_run, native_utt_prefix)
-                        if local_gate is not None:
-                            local_gate.reset()
-                        native_active_run_id = cur_run_id
-                    elif native_active_run_id is None:
-                        native_active_run_id = cur_run_id
-                assert local_gate is not None
-                events: list[Any] = []
-                flush_ack = False
-                if pkt.get("text") is not None:
-                    ctrl = _parse_audio_ctrl_json(pkt["text"])
-                    if ctrl is not None:
-                        ctype = ctrl.get("type")
-                        flush_ack = ctype == "flush" and ctrl.get("ack") is True
-                        if ctype == "config":
-                            next_denoise = coerce_denoise_mode(
-                                ctrl.get("denoise_mode"), cur_denoise
-                            )
-                            next_sens = coerce_voice_sensitivity(
-                                ctrl.get("voice_sensitivity"), cur_sens
-                            )
-                            if next_denoise != cur_denoise or next_sens != cur_sens:
-                                cur_denoise = next_denoise
-                                cur_sens = next_sens
-                                last_config_ctrl = _build_audio_config_ctrl(cur_denoise, cur_sens)
-                                upstream_config_synced = False
-                                assert local_gate_meta is not None
-                                local_gate, local_gate_meta, _ = _maybe_reconfigure_ui_gate(
-                                    ctx, local_gate, local_gate_meta, last_config_ctrl
-                                )
-                                if upstream_gate is not None and upstream_gate_meta is not None:
-                                    upstream_gate, upstream_gate_meta, _ = (
-                                        _maybe_reconfigure_ui_gate(
-                                            ctx,
-                                            upstream_gate,
-                                            upstream_gate_meta,
-                                            last_config_ctrl,
-                                            defer_utterance_enhance=True,
-                                        )
-                                    )
-                                async with state.send_lock:
-                                    state.open_native_uids.clear()
-                                    state.submitted_native_uids.clear()
-                                    state.pending_flush_ack = False
-                                _drop_native_origin_keys(utt_origin_run, native_utt_prefix)
-                            if carry_pcm:
-                                events.extend(local_gate.push_pcm16(carry_pcm))
-                        elif ctype == "state":
-                            last_state_ctrl = _merge_audio_state_ctrl(last_state_ctrl, ctrl)
-                            upstream_state_synced = False
-                            events = _apply_local_audio_control(local_gate, ctrl)
-                            if carry_pcm:
-                                events.extend(local_gate.push_pcm16(carry_pcm))
-                        elif ctype == "reset":
-                            async with state.send_lock:
-                                state.open_native_uids.clear()
-                                state.submitted_native_uids.clear()
-                                state.pending_flush_ack = False
-                            _drop_native_origin_keys(utt_origin_run, native_utt_prefix)
-                            events = _apply_local_audio_control(local_gate, ctrl)
-                        else:
-                            if carry_pcm:
-                                events.extend(local_gate.push_pcm16(carry_pcm))
-                            events.extend(_apply_local_audio_control(local_gate, ctrl))
-                    elif carry_pcm:
-                        events = local_gate.push_pcm16(carry_pcm)
-                elif pkt.get("bytes") is not None:
-                    pcm_in = carry_pcm + pkt["bytes"] if carry_pcm else pkt["bytes"]
-                    events = local_gate.push_pcm16(pcm_in)
-                if not events:
-                    if flush_ack:
-                        await _maybe_send_audio_flushed(ws, state)
-                    continue
-                unsubmitted = await _emit_local_audio_events(
-                    ws,
-                    state,
-                    ctx,
-                    events,
-                    sample_rate,
-                    native_utt_prefix=native_utt_prefix,
-                    utt_origin_run=utt_origin_run,
-                )
-                if not unsubmitted:
-                    if flush_ack:
-                        await _maybe_send_audio_flushed(ws, state)
-                    continue
-                live_run_id = ctx.hub.active_run_id()
-                fresh_unsubmitted: list[Any] = []
-                for ev in unsubmitted:
-                    utt_id = f"{native_utt_prefix}{ev.utterance_id}"
-                    origin_run = (
-                        utt_origin_run.get(utt_id)
-                        if ev.truncated
-                        else utt_origin_run.pop(utt_id, None)
-                    )
-                    if origin_run is not None and live_run_id != origin_run:
-                        async with state.send_lock:
-                            state.open_native_uids.discard(utt_id)
-                            state.submitted_native_uids.discard(utt_id)
-                            await ws.send_json(_build_stale_native_final(ev, utt_id, origin_run))
-                    else:
-                        fresh_unsubmitted.append(ev)
-                if not fresh_unsubmitted:
-                    if flush_ack:
-                        await _maybe_send_audio_flushed(ws, state)
-                    continue
-                await _emit_audio_handover(
-                    ws,
-                    state,
-                    [f"{native_utt_prefix}{ev.utterance_id}" for ev in fresh_unsubmitted],
-                    defer_flush_ack=flush_ack,
-                )
-                upstream_gate_speech_run = live_run_id
-                if not upstream_config_synced:
-                    await upstream.send(json.dumps(last_config_ctrl))
-                    _feed_upstream_gate_ctrl(last_config_ctrl)
-                    upstream_config_synced = True
-                if last_state_ctrl is not None and not upstream_state_synced:
-                    await upstream.send(json.dumps(last_state_ctrl))
-                    _feed_upstream_gate_ctrl(last_state_ctrl)
-                    upstream_state_synced = True
-                for idx, ev in enumerate(fresh_unsubmitted):
-                    await upstream.send(ev.pcm16)
-                    send_ack = flush_ack and idx == len(fresh_unsubmitted) - 1
-                    await upstream.send(
-                        json.dumps(
-                            {"type": "flush", "ack": True} if send_ack else {"type": "flush"}
-                        )
-                    )
-                if upstream_gate is not None:
-                    upstream_gate.reset()
-                continue
-
-            arriving_ctrl: dict[str, Any] | None = None
-            arriving_state = False
-            arriving_config = False
-            if pkt.get("text") is not None:
-                arriving_ctrl = _parse_audio_ctrl_json(pkt["text"])
-                if arriving_ctrl is not None and arriving_ctrl.get("type") == "state":
-                    arriving_state = True
-                    last_state_ctrl = _merge_audio_state_ctrl(last_state_ctrl, arriving_ctrl)
-                elif arriving_ctrl is not None and arriving_ctrl.get("type") == "config":
-                    arriving_config = True
-                    next_denoise = coerce_denoise_mode(
-                        arriving_ctrl.get("denoise_mode"), cur_denoise
-                    )
-                    next_sens = coerce_voice_sensitivity(
-                        arriving_ctrl.get("voice_sensitivity"), cur_sens
-                    )
-                    cur_denoise = next_denoise
-                    cur_sens = next_sens
-                    last_config_ctrl = _build_audio_config_ctrl(cur_denoise, cur_sens)
-                    upstream_config_synced = False
-
-            if in_native_mode:
-                in_native_mode = False
-                stopped_native_run = (
-                    native_active_run_id is not None
-                    and ctx.hub.active_run_id() != native_active_run_id
-                )
-                native_active_run_id = None
-                arriving_flush_ack = (
-                    arriving_ctrl is not None
-                    and arriving_ctrl.get("type") == "flush"
-                    and arriving_ctrl.get("ack") is True
-                )
-                await _emit_audio_handover(ws, state, defer_flush_ack=arriving_flush_ack)
-                _drop_native_origin_keys(utt_origin_run, native_utt_prefix)
-                if arriving_config or not upstream_config_synced:
-                    await upstream.send(json.dumps(last_config_ctrl))
-                    _feed_upstream_gate_ctrl(last_config_ctrl)
-                    upstream_config_synced = True
-                if last_state_ctrl is not None and (arriving_state or not upstream_state_synced):
-                    await upstream.send(json.dumps(last_state_ctrl))
-                    _feed_upstream_gate_ctrl(last_state_ctrl)
-                    upstream_state_synced = True
-                if local_gate is not None:
-                    if stopped_native_run or arriving_config:
-                        local_gate.reset()
-                    else:
-                        pre_onset = local_gate.drain_pre_onset_pcm()
-                        handover_chunks = (
-                            [pre_onset]
-                            if pre_onset
-                            else [
-                                ev.pcm16
-                                for ev in local_gate.flush()
-                                if ev.kind == "utterance_end" and ev.pcm16
-                            ]
-                        )
-                        for chunk in handover_chunks:
-                            await upstream.send(chunk)
-                            _feed_upstream_gate_pcm(chunk)
-                if arriving_state or arriving_config:
-                    continue
-
-            if pkt.get("bytes") is not None:
-                await upstream.send(pkt["bytes"])
-                _feed_upstream_gate_pcm(pkt["bytes"])
-            elif pkt.get("text") is not None:
-                await upstream.send(pkt["text"])
-                if arriving_ctrl is not None:
-                    _feed_upstream_gate_ctrl(arriving_ctrl)
-                if arriving_state:
-                    upstream_state_synced = True
-                if arriving_config:
-                    upstream_config_synced = True
-
-    async def _upstream_to_client() -> None:
-        nonlocal upstream_gate_speech_run, upstream_gate_stop_epoch
-        nonlocal upstream_final_seen_for_gate
-        async for raw_msg in upstream:
-            if isinstance(raw_msg, bytes):
-                continue
-            try:
-                parsed = json.loads(raw_msg)
-            except ValueError:
-                continue
-            if not isinstance(parsed, dict):
-                continue
-            mtype = parsed.get("type")
-            raw_uid = parsed.get("utterance_id")
-            uid_key = str(raw_uid).strip() if raw_uid is not None else ""
-            if mtype in {"speech_start", "barge_in", "transcript.partial"}:
-                if uid_key:
-                    upstream_open_uids.add(uid_key)
-                cur_run = ctx.hub.active_run_id()
-                origin = cur_run if cur_run is not None else upstream_gate_speech_run
-                _remember_utt_origin_run(utt_origin_run, raw_uid, origin)
-                epoch_val = (
-                    upstream_gate_stop_epoch
-                    if upstream_gate_stop_epoch is not None
-                    else ctx.hub.stop_epoch
-                )
-                _remember_utt_stop_epoch(utt_stop_epoch, raw_uid, epoch_val)
-                if mtype == "transcript.partial" and (
-                    is_asr_hallucination(
-                        str(parsed.get("text") or ""),
-                        prompt_hints=audio_cfg.asr_suppress_prompts,
-                    )
-                    or _is_utt_stale(
-                        raw_uid,
-                        utt_origin_run,
-                        cur_run,
-                        stop_epochs=utt_stop_epoch,
-                        current_stop_epoch=ctx.hub.stop_epoch,
-                    )
-                ):
-                    continue
-            elif mtype == "transcript.final":
-                if uid_key and not parsed.get("chunk_truncated"):
-                    upstream_open_uids.discard(uid_key)
-                    if not upstream_open_uids:
-                        if upstream_gate is not None and upstream_gate.has_active_speech:
-                            upstream_final_seen_for_gate = True
-                        else:
-                            upstream_gate_speech_run = None
-                            upstream_gate_stop_epoch = None
-                            upstream_final_seen_for_gate = False
-                if not parsed.get("suppressed") and is_asr_hallucination(
-                    str(parsed.get("text") or ""),
-                    prompt_hints=audio_cfg.asr_suppress_prompts,
-                ):
-                    parsed["text"] = ""
-                    parsed["suppressed"] = True
-                    parsed["is_stop"] = False
-                _apply_stale_run_guard(
-                    parsed,
-                    utt_origin_run,
-                    ctx.hub.active_run_id(),
-                    stop_epochs=utt_stop_epoch,
-                    current_stop_epoch=ctx.hub.stop_epoch,
-                )
-            elif mtype == "transcript.error":
-                if uid_key:
-                    upstream_open_uids.discard(uid_key)
-                    utt_origin_run.pop(uid_key, None)
-                    utt_stop_epoch.pop(uid_key, None)
-                if not upstream_open_uids:
-                    upstream_gate_speech_run = None
-                    upstream_gate_stop_epoch = None
-                    upstream_final_seen_for_gate = False
-            elif mtype == "audio.flushed":
-                upstream_open_uids.clear()
-                upstream_gate_speech_run = None
-                upstream_gate_stop_epoch = None
-                upstream_final_seen_for_gate = False
-            await _send_audio_json(ws, send_lock, parsed)
-
-    t_up = asyncio.create_task(_client_to_upstream())
-    t_down = asyncio.create_task(_upstream_to_client())
-    try:
-        await asyncio.wait({t_up, t_down}, return_when=asyncio.FIRST_COMPLETED)
-    finally:
-        for task in (t_up, t_down):
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(t_up, t_down, return_exceptions=True)
-
-
 async def _run_local_asr_loop(
     ws: WebSocket,
     send_lock: asyncio.Lock,
@@ -4261,7 +3149,6 @@ async def _run_local_asr_loop(
         {
             "type": "audio.ready",
             "sample_rate": sample_rate,
-            "native_audio": False,
             "asr_mode": "local",
             "asr_backend": "firered",
             "flush_ack": True,
@@ -4321,21 +3208,18 @@ async def _run_local_asr_loop(
 
 
 async def _run_ws_hud_audio(ws: WebSocket, ctx: _UiAppContext) -> None:
-    """Authenticated bidirectional proxy between HUD microphone PCM and local/native/gateway audio."""
+    """Authenticated local on-device voice channel between HUD microphone PCM and FireRedASR2-CTC."""
     ok, code, subprotocol = _verify_ws_caller(ws, "audio", ctx)
     if not ok:
         await ws.close(code=code)
         return
     await ws.accept(subprotocol=subprotocol)
-    ui_cfg, gateway_endpoint_rev = ctx.store.get_with_endpoint_revision()
+    ui_cfg = ctx.store.get()
     if ui_cfg.voice_channel == "off":
         await ws.send_json({"type": "audio.error", "detail": "voice_channel is disabled"})
         await ws.close(code=1008)
         return
 
-    # Verify any HUD-authorized voice channel / gateway endpoint / settings revision BEFORE
-    # opening an upstream gateway audio socket so delayed `settings.updated` broadcasts can
-    # never auto-connect or stream microphone audio to a newly saved gateway endpoint.
     expected_channel = (ws.query_params.get("expected_voice_channel") or "").strip()
     if expected_channel and expected_channel != ui_cfg.voice_channel:
         await ws.send_json(
@@ -4347,132 +3231,11 @@ async def _run_ws_hud_audio(ws: WebSocket, ctx: _UiAppContext) -> None:
         )
         await ws.close(code=4409)
         return
-    raw_expected_epoch = (ws.query_params.get("expected_endpoint_epoch") or "").strip()
-    if raw_expected_epoch:
-        if not raw_expected_epoch.isdigit():
-            await ws.send_json(
-                {
-                    "type": "audio.error",
-                    "code": "settings_mismatch",
-                    "detail": "语音设置版本无效，请重新开启麦克风。",
-                }
-            )
-            await ws.close(code=4409)
-            return
-        expected_epoch = int(raw_expected_epoch)
-        if ui_cfg.voice_channel == "gateway" and expected_epoch != ui_cfg.gateway_endpoint_epoch:
-            await ws.send_json(
-                {
-                    "type": "audio.error",
-                    "code": "gateway_changed",
-                    "detail": "网关地址已更新，已取消自动重连，请手动重新开启麦克风。",
-                }
-            )
-            await ws.close(code=4409)
-            return
-    raw_expected_rev = (ws.query_params.get("expected_settings_revision") or "").strip()
-    if raw_expected_rev:
-        if not raw_expected_rev.isdigit():
-            await ws.send_json(
-                {
-                    "type": "audio.error",
-                    "code": "settings_mismatch",
-                    "detail": "语音设置版本无效，请重新开启麦克风。",
-                }
-            )
-            await ws.close(code=4409)
-            return
-        expected_rev = int(raw_expected_rev)
-        if ui_cfg.voice_channel == "gateway" and (
-            expected_rev < gateway_endpoint_rev or expected_rev > ui_cfg.revision
-        ):
-            await ws.send_json(
-                {
-                    "type": "audio.error",
-                    "code": "gateway_changed",
-                    "detail": "网关地址已更新，已取消自动重连，请手动重新开启麦克风。",
-                }
-            )
-            await ws.close(code=4409)
-            return
-    expected_gateway = (ws.query_params.get("expected_gateway_url") or "").strip()
-    if expected_gateway and ui_cfg.voice_channel == "gateway":
-        try:
-            _, _, _, normalized_expected = parse_gateway_url(expected_gateway)
-        except ValueError:
-            normalized_expected = ""
-        if not normalized_expected or normalized_expected != ui_cfg.gateway_url:
-            await ws.send_json(
-                {
-                    "type": "audio.error",
-                    "code": "gateway_changed",
-                    "detail": "网关地址已更新，已取消自动重连，请手动重新开启麦克风。",
-                }
-            )
-            await ws.close(code=4409)
-            return
 
     send_lock = asyncio.Lock()
     audio_session_id = f"as-{secrets.token_hex(4)}"
-    native_utt_prefix = f"native-{secrets.token_hex(4)}-"
-    client_state = ctx.hub.register_audio_client(ws, send_lock)
     try:
-        if ui_cfg.voice_channel == "local":
-            await _run_local_asr_loop(ws, send_lock, ctx, audio_session_id=audio_session_id)
-            return
-        upstream_connected = False
-        try:
-            ws_conn = _build_upstream_audio_conn(ui_cfg)
-            async with ws_conn as upstream:
-                upstream_connected = True
-                initial_config_ctrl = _build_audio_config_ctrl(
-                    ui_cfg.voice_denoise_mode, ui_cfg.voice_sensitivity
-                )
-                await upstream.send(json.dumps(initial_config_ctrl))
-                await _send_audio_json(
-                    ws,
-                    send_lock,
-                    {
-                        "type": "audio.ready",
-                        "sample_rate": ctx.hub.audio_settings.sample_rate,
-                        "native_audio": ctx.hub.native_audio_active(),
-                        "audio_session_id": audio_session_id,
-                        "denoise_mode": ui_cfg.voice_denoise_mode,
-                        "voice_sensitivity": ui_cfg.voice_sensitivity,
-                    },
-                )
-                await _relay_audio_streams(
-                    ws,
-                    upstream,
-                    ctx=ctx,
-                    send_lock=send_lock,
-                    native_utt_prefix=native_utt_prefix,
-                    initial_config_ctrl=initial_config_ctrl,
-                    client_state=client_state,
-                )
-                return
-        except (WebSocketDisconnect, asyncio.CancelledError):
-            raise
-        except Exception as exc:
-            if upstream_connected or not ctx.hub.native_audio_active():
-                with contextlib.suppress(Exception):
-                    await _send_audio_json(
-                        ws,
-                        send_lock,
-                        {
-                            "type": "audio.error",
-                            "detail": f"语音通道连接失败：{type(exc).__name__}",
-                        },
-                    )
-                return
-        await _run_native_audio_loop(
-            ws,
-            send_lock,
-            ctx,
-            native_utt_prefix=native_utt_prefix,
-            audio_session_id=audio_session_id,
-            client_state=client_state,
-        )
+        await _run_local_asr_loop(ws, send_lock, ctx, audio_session_id=audio_session_id)
     except WebSocketDisconnect:
         return
     except asyncio.CancelledError:
@@ -4485,7 +3248,6 @@ async def _run_ws_hud_audio(ws: WebSocket, ctx: _UiAppContext) -> None:
                 {"type": "audio.error", "detail": f"语音通道连接失败：{type(exc).__name__}"},
             )
     finally:
-        ctx.hub.unregister_audio_client(ws)
         with contextlib.suppress(Exception):
             await ws.close(code=1000)
 

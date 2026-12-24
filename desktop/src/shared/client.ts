@@ -123,8 +123,6 @@ export interface AudioFinalPayload {
   chunkIndex?: number;
   utteranceId?: string;
   audioIncomplete?: boolean;
-  nativeAudio?: boolean;
-  appliedSteer?: boolean;
   originRunId?: number;
   staleAfterStop?: boolean;
   error?: string;
@@ -139,9 +137,6 @@ export type AudioErrorSource = "audio.error" | "transcript.error";
 
 export interface AudioStreamOpenOptions {
   expectedVoiceChannel?: VoiceChannel;
-  expectedGatewayUrl?: string;
-  expectedSettingsRevision?: number;
-  expectedEndpointEpoch?: number;
 }
 
 export interface AudioStreamCallbacks {
@@ -154,7 +149,6 @@ export interface AudioStreamCallbacks {
     voicedMs?: number,
   ) => void;
   onFinal: (payload: AudioFinalPayload) => void;
-  onHandover?: (utteranceIds: string[]) => void;
   onFlushed?: (info: { hadUnfinalizedSpeech: boolean }) => void;
   onBackpressureDrop?: () => void;
   onBackpressureRecovered?: () => void;
@@ -242,17 +236,10 @@ export class AudioStreamHandle {
       }
       const mtype = String(msg.type || "");
       const rawUttId = msg.utterance_id;
-      const baseUtteranceId =
+      const utteranceId =
         typeof rawUttId === "number" || typeof rawUttId === "string"
           ? String(rawUttId).trim() || undefined
           : undefined;
-      const utteranceId =
-        baseUtteranceId &&
-        msg.native_audio === true &&
-        !baseUtteranceId.startsWith("native-") &&
-        !baseUtteranceId.startsWith("native:")
-          ? `native:${baseUtteranceId}`
-          : baseUtteranceId;
       if (mtype === "audio.ready") {
         this.supportsFlushAck = msg.flush_ack === true || msg.asr_mode === "local";
         if (typeof msg.audio_session_id === "string" && msg.audio_session_id.trim()) {
@@ -268,21 +255,6 @@ export class AudioStreamHandle {
           } finally {
             this.resolveDrainWaiters();
           }
-        }
-      } else if (mtype === "audio.handover") {
-        const rawIds = Array.isArray(msg.utterance_ids) ? msg.utterance_ids : [];
-        const handedOff: string[] = [];
-        for (const item of rawIds) {
-          if (typeof item === "string" || typeof item === "number") {
-            const id = String(item).trim();
-            if (!id) continue;
-            handedOff.push(id);
-            this.openUtteranceIds.delete(id);
-            this.openUtteranceIds.delete(`native:${id}`);
-          }
-        }
-        if (handedOff.length > 0) {
-          this.cb.onHandover?.(handedOff);
         }
       } else if (mtype === "speech_start") {
         if (utteranceId) this.openUtteranceIds.add(utteranceId);
@@ -328,10 +300,6 @@ export class AudioStreamHandle {
               typeof finalMsg.chunk_index === "number" ? finalMsg.chunk_index : undefined,
             utteranceId,
             audioIncomplete: Boolean(finalMsg.audio_incomplete),
-            nativeAudio:
-              typeof finalMsg.native_audio === "boolean" ? finalMsg.native_audio : undefined,
-            appliedSteer:
-              typeof finalMsg.applied_steer === "boolean" ? finalMsg.applied_steer : undefined,
             originRunId:
               typeof finalMsg.origin_run_id === "number" && Number.isInteger(finalMsg.origin_run_id)
                 ? finalMsg.origin_run_id
@@ -791,33 +759,10 @@ export class MySkyHudClient {
   ): AudioStreamHandle {
     const wsBase = this.httpBase.replace(/^http/, "ws").replace(/\/+$/, "");
     let audioWs = wsBase ? `${wsBase}/ws/hud-audio` : "/ws/hud-audio";
-    if (opts) {
+    if (opts?.expectedVoiceChannel) {
       const params = new URLSearchParams();
-      if (opts.expectedVoiceChannel) {
-        params.set("expected_voice_channel", opts.expectedVoiceChannel);
-      }
-      const cleanGw = (opts.expectedGatewayUrl || "").trim();
-      if (cleanGw) {
-        params.set("expected_gateway_url", cleanGw);
-      }
-      if (
-        typeof opts.expectedSettingsRevision === "number" &&
-        Number.isInteger(opts.expectedSettingsRevision) &&
-        opts.expectedSettingsRevision >= 0
-      ) {
-        params.set("expected_settings_revision", String(opts.expectedSettingsRevision));
-      }
-      if (
-        typeof opts.expectedEndpointEpoch === "number" &&
-        Number.isInteger(opts.expectedEndpointEpoch) &&
-        opts.expectedEndpointEpoch >= 1
-      ) {
-        params.set("expected_endpoint_epoch", String(opts.expectedEndpointEpoch));
-      }
-      const qs = params.toString();
-      if (qs) {
-        audioWs = `${audioWs}?${qs}`;
-      }
+      params.set("expected_voice_channel", opts.expectedVoiceChannel);
+      audioWs = `${audioWs}?${params.toString()}`;
     }
     return new AudioStreamHandle(this.httpBase, audioWs, callbacks, this.uiToken);
   }

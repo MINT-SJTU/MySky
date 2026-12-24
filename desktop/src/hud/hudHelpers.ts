@@ -255,7 +255,6 @@ export type SpeechStartAction = "barge_in" | "listen";
 export type VoiceFinalRoute =
   | "stop"
   | "steer"
-  | "ack_applied"
   | "start"
   | "draft"
   | "resume"
@@ -277,7 +276,7 @@ export type VoiceSettingsChangeAction =
 
 /**
  * Pure transition policy when `settings.voice_channel`, `settings.voice_denoise_mode`,
- * `settings.voice_sensitivity`, or `settings.gateway_url` updates while the HUD is running.
+ * or `settings.voice_sensitivity` updates while the HUD is running.
  * Decouples microphone capture/routing from active barge-in pause so old capture stops
  * immediately while any in-flight utterance drains safely and any barge-in pause or editable
  * draft stays intact.
@@ -285,7 +284,6 @@ export type VoiceSettingsChangeAction =
 export function decideVoiceSettingsChangeAction(params: {
   prevChannel: VoiceChannel;
   nextChannel: VoiceChannel;
-  gatewayChanged: boolean;
   audioConfigChanged?: boolean;
   micOn: boolean;
   micStarting: boolean;
@@ -294,31 +292,17 @@ export function decideVoiceSettingsChangeAction(params: {
   const channelChanged = params.prevChannel !== params.nextChannel;
   const audioConfigChanged = Boolean(params.audioConfigChanged);
   const affectsLiveAudio =
-    channelChanged ||
-    (audioConfigChanged && params.nextChannel !== "off") ||
-    (params.gatewayChanged && params.nextChannel === "gateway");
+    channelChanged || (audioConfigChanged && params.nextChannel !== "off");
   if (!affectsLiveAudio || (!params.micOn && !params.micStarting)) {
     return "none";
   }
   if (params.drainingReopen) {
-    if (
-      params.nextChannel === "off" ||
-      (params.gatewayChanged && params.nextChannel === "gateway")
-    ) {
-      return "defer_reopen_off";
-    }
-    return "defer_reopen_switch";
+    return params.nextChannel === "off" ? "defer_reopen_off" : "defer_reopen_switch";
   }
   if (params.nextChannel === "off") {
     return params.micOn ? "teardown_graceful" : "teardown_immediate";
   }
-  if (params.gatewayChanged && params.nextChannel === "gateway" && !channelChanged) {
-    return params.micOn ? "teardown_graceful" : "teardown_immediate";
-  }
-  if (channelChanged || audioConfigChanged) {
-    return params.micOn ? "reconnect_graceful" : "reconnect_immediate";
-  }
-  return params.micOn ? "teardown_graceful" : "teardown_immediate";
+  return params.micOn ? "reconnect_graceful" : "reconnect_immediate";
 }
 
 /**
@@ -348,17 +332,14 @@ function isMatchingBargeInRun(
  * Priority order:
  * 1. Deterministic emergency stop ALWAYS wins (active or idle).
  * 2. Explicit audio transport/chunk/model errors (`audioError`) ALWAYS return `ignore`
- *    (outranking `suppressed`, `appliedSteer`, and `dropped`) so an audio error can NEVER
+ *    (outranking `suppressed` and `dropped`) so an audio error can NEVER
  *    auto-resume a paused barge-in task or dispatch a steer/start.
- * 3. Gateway-suppressed finals resume a prior active barge-in for the SAME run
- *    (unless a newer speech onset is already active), even if `appliedSteer` is set.
- * 4. Native-audio `appliedSteer` finals (already merged on the persistent WS by the gateway)
- *    return `ack_applied` while active so HUD updates copy and clears local `bargeInActive`
- *    without duplicating `task.steer` or prematurely sending `task.resume` (and `ignore` if idle).
- * 5. Empty / noise / incomplete / discarded utterances resume a prior active barge-in
+ * 3. Suppressed finals resume a prior active barge-in for the SAME run
+ *    (unless a newer speech onset is already active).
+ * 4. Empty / noise / incomplete / discarded utterances resume a prior active barge-in
  *    for the SAME run (unless a newer speech onset is already active) so coughs never freeze a task.
- * 6. Valid utterances respect `voiceAutoSend` (`draft` vs immediate dispatch).
- * 7. Immediate dispatch sends `steer` when a task is active (never restarting via `start`),
+ * 5. Valid utterances respect `voiceAutoSend` (`draft` vs immediate dispatch).
+ * 6. Immediate dispatch sends `steer` when a task is active (never restarting via `start`),
  *    and `start` only when idle.
  */
 export function decideVoiceFinalRoute(params: {
@@ -369,7 +350,6 @@ export function decideVoiceFinalRoute(params: {
   isStop: boolean;
   audioError?: boolean;
   suppressed?: boolean;
-  appliedSteer?: boolean;
   isNoise?: boolean;
   audioIncomplete?: boolean;
   discarded?: boolean;
@@ -407,9 +387,6 @@ export function decideVoiceFinalRoute(params: {
   if (params.suppressed) {
     return canResumeBargeIn ? "resume" : "ignore";
   }
-  if (params.appliedSteer && !params.audioIncomplete && !params.discarded) {
-    return params.statusActive ? "ack_applied" : "ignore";
-  }
   const clean = params.text.trim();
   const dropped =
     Boolean(params.audioIncomplete) ||
@@ -433,14 +410,11 @@ export function decideVoiceFinalRoute(params: {
  * releasing an active barge-in pause.
  */
 export function formatAudioFinalErrorToast(
-  error: string,
+  _error: string,
   opts: { statusActive: boolean; bargeInActive: boolean },
 ): string {
   if (opts.statusActive && opts.bargeInActive) {
     return "语音传输异常，任务已保持暂停，请重试或改用文字";
-  }
-  if (error.trim() === "idle_asr_unavailable") {
-    return "当前仅支持任务中语音打断，请先文字输入目标";
   }
   return "语音识别异常，请重试";
 }
@@ -527,6 +501,23 @@ export function rememberBoundedId(set: Set<string>, id: string): void {
     const oldest = set.values().next().value;
     if (oldest === undefined) break;
     set.delete(oldest);
+  }
+}
+
+export function rememberBoundedEntry<K, V>(
+  map: Map<K, V>,
+  key: K,
+  value: V,
+  maxSize: number = MAX_TRACKED_UTTERANCE_IDS,
+): void {
+  if (map.has(key)) {
+    map.delete(key);
+  }
+  map.set(key, value);
+  while (map.size > maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
   }
 }
 
@@ -810,16 +801,15 @@ export interface NativeAvCapabilitySummary {
  */
 export function formatNativeAvCapability(
   status:
-    | Pick<HudStatus, "action_format" | "native_audio_stream" | "video_stream_fps">
+    | Pick<HudStatus, "action_format" | "video_stream_fps">
     | null
     | undefined,
 ): NativeAvCapabilitySummary | null {
   if (!status) return null;
   const isSkydive17 = status.action_format === "skydive_17";
-  const hasNativeAudio = status.native_audio_stream === true;
   const rawFps = status.video_stream_fps;
   const hasVideoFps = typeof rawFps === "number" && Number.isFinite(rawFps) && rawFps > 0;
-  if (!isSkydive17 && !hasNativeAudio && !hasVideoFps) {
+  if (!isSkydive17 && !hasVideoFps) {
     return null;
   }
   const labelParts: string[] = [];
@@ -827,10 +817,6 @@ export function formatNativeAvCapability(
   if (isSkydive17) {
     labelParts.push("Skydive-17");
     titleParts.push("Skydive-17 原生动作协议");
-  }
-  if (hasNativeAudio) {
-    labelParts.push("原生音频");
-    titleParts.push("原生全双工音频直通");
   }
   if (hasVideoFps) {
     const fpsText = Number.isInteger(rawFps) ? String(rawFps) : String(Number(rawFps.toFixed(1)));

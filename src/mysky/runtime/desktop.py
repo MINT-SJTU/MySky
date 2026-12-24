@@ -667,7 +667,7 @@ def doctor_checks() -> dict[str, Any]:
         audio_caps["vad_backend"] = "energy"
         if local_asr_ready:
             local_asr_ready = False
-            local_asr_detail = "未安装 sherpa-onnx（运行 pip install 'mysky[local-asr]'，或在设置里切回远端网关识别）"
+            local_asr_detail = "未安装 sherpa-onnx（运行 pip install 'mysky[local-asr]'）"
     checks: dict[str, Any] = {
         "platform": system,
         "python": sys.version.split()[0],
@@ -687,7 +687,7 @@ def doctor_checks() -> dict[str, Any]:
             "mss is not installed; screen capture requires `pip install 'mysky[desktop]'`"
         )
     raw_voice_ch = os.environ.get("MYSKY_VOICE_CHANNEL", "").strip().lower()
-    voice_channel = raw_voice_ch if raw_voice_ch in {"local", "gateway", "off"} else "local"
+    voice_channel = "off" if raw_voice_ch == "off" else "local"
     if voice_channel == "local" and not local_asr_ready:
         warnings.append(f"local ASR not ready (MYSKY_VOICE_CHANNEL=local): {local_asr_detail}")
     if system == "linux":
