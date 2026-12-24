@@ -14,7 +14,7 @@ from .protocol import DEFAULT_AX_MAX_DEPTH, MAX_AX_MAX_DEPTH
 
 SafetyMode = Literal["supervised", "guide", "autonomous"]
 ProviderKind = Literal["openai_compat", "mock", "duplex"]
-DuplexProfile = Literal["aura_silent", "minicpm_tdm"]
+DuplexProfile = Literal["vllm_native", "aura_silent", "minicpm_tdm"]
 ActionFormat = Literal["skydive_17", "json"]
 DenoiseMode = Literal["off", "balanced", "neural"]
 VoiceSensitivity = Literal["high", "balanced", "strict"]
@@ -104,6 +104,29 @@ def same_gateway_origin(url_a: str, url_b: str) -> bool:
         return gateway_origin_key(url_a) == gateway_origin_key(url_b)
     except ValueError:
         return False
+
+
+DEFAULT_DUPLEX_WS_URL = "ws://your-realtime-backend:8000/v1/realtime?duplex=1"
+DEFAULT_DUPLEX_BASE_URL = "http://127.0.0.1:8000/v1"
+DEFAULT_DUPLEX_MODEL = "syding9/MySky-9B-v2"
+DEFAULT_DUPLEX_SILENT_TOKEN_ID = 248070
+DEFAULT_DUPLEX_IM_END_TOKEN_ID = 248046
+DEFAULT_DUPLEX_MAX_IMAGE_ROUNDS = 6
+DEFAULT_DUPLEX_EVICT_IMAGE_ROUNDS = 3
+
+
+def validate_http_base_url(raw_url: str, *, label: str = "Duplex base URL") -> str:
+    """Validate and normalize an HTTP(S) base URL using `parse_gateway_url` security rules."""
+    cleaned = (raw_url or "").strip()
+    if not cleaned or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError(f"{label} must be a non-empty URL without whitespace or control chars")
+    _, _, _, normalized = parse_gateway_url(cleaned)
+    parsed = urlsplit(normalized)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in {"http", "https"}:
+        raise ValueError(f"Unsupported {label} scheme: {scheme!r}; expected http or https")
+    path = (parsed.path or "").rstrip("/")
+    return urlunsplit((scheme, parsed.netloc, path, parsed.query or "", ""))
 
 
 def validate_update_repo(raw_repo: str) -> str:
@@ -426,11 +449,16 @@ class AxTreeSettings:
 
 @dataclass(frozen=True)
 class DuplexSettings:
-    """Environment-driven settings for an external Realtime full-duplex Omni server."""
+    """Environment-driven settings for full-duplex vision-action backends.
 
-    ws_url: str = "ws://your-realtime-backend:8000/v1/realtime?duplex=1"
-    model: str = "your-duplex-omni-model"
-    profile: DuplexProfile = "aura_silent"
+    Default `vllm_native` targets any stock OpenAI-compatible `vllm serve` endpoint over HTTP SSE
+    (`/v1/chat/completions`) with zero custom server patches. Legacy WebSocket Realtime profiles
+    (`aura_silent`, `minicpm_tdm`) remain supported via `MYSKY_DUPLEX_PROFILE`.
+    """
+
+    ws_url: str = DEFAULT_DUPLEX_WS_URL
+    model: str = DEFAULT_DUPLEX_MODEL
+    profile: DuplexProfile = "vllm_native"
     api_key: str = ""
     temperature: float = 0.0
     max_tokens: int = 160
@@ -442,12 +470,28 @@ class DuplexSettings:
     max_session_turns: int = 20
     action_format: ActionFormat = "skydive_17"
     video_stream_fps: float = 1.5
+    base_url: str = DEFAULT_DUPLEX_BASE_URL
+    max_image_rounds: int = field(default=DEFAULT_DUPLEX_MAX_IMAGE_ROUNDS, kw_only=True)
+    evict_image_rounds: int = field(default=DEFAULT_DUPLEX_EVICT_IMAGE_ROUNDS, kw_only=True)
+    silent_token_id: int = field(default=DEFAULT_DUPLEX_SILENT_TOKEN_ID, kw_only=True)
+    im_end_token_id: int = field(default=DEFAULT_DUPLEX_IM_END_TOKEN_ID, kw_only=True)
+    enable_thinking: bool = field(default=False, kw_only=True)
+
+    def __post_init__(self) -> None:
+        if isinstance(self.silent_token_id, bool) or self.silent_token_id < 0:
+            raise ValueError(f"Invalid silent_token_id={self.silent_token_id!r}; must be >= 0")
+        if isinstance(self.im_end_token_id, bool) or self.im_end_token_id < 0:
+            raise ValueError(f"Invalid im_end_token_id={self.im_end_token_id!r}; must be >= 0")
 
     @classmethod
     def from_env(cls) -> DuplexSettings:
         profile = cast(
             DuplexProfile,
-            _env_choice("MYSKY_DUPLEX_PROFILE", ("aura_silent", "minicpm_tdm"), "aura_silent"),
+            _env_choice(
+                "MYSKY_DUPLEX_PROFILE",
+                ("vllm_native", "aura_silent", "minicpm_tdm"),
+                "vllm_native",
+            ),
         )
         action_format = cast(
             ActionFormat,
@@ -457,11 +501,30 @@ class DuplexSettings:
         if not math.isfinite(raw_video_fps):
             raise ValueError(f"Invalid MYSKY_VIDEO_STREAM_FPS={raw_video_fps!r}; must be finite")
         video_stream_fps = max(0.0, min(4.0, raw_video_fps))
-        return cls(
-            ws_url=_env_str(
-                "MYSKY_DUPLEX_WS_URL", "ws://your-realtime-backend:8000/v1/realtime?duplex=1"
+        raw_ws_url = _env_str("MYSKY_DUPLEX_WS_URL", DEFAULT_DUPLEX_WS_URL)
+        raw_base_url = _env_str("MYSKY_DUPLEX_BASE_URL", "")
+        if raw_base_url:
+            base_url = validate_http_base_url(raw_base_url)
+        elif raw_ws_url.lower().startswith(("http://", "https://")):
+            base_url = validate_http_base_url(raw_ws_url)
+        else:
+            base_url = DEFAULT_DUPLEX_BASE_URL
+        max_image_rounds = max(
+            1, min(16, _env_int("MYSKY_DUPLEX_MAX_IMAGE_ROUNDS", DEFAULT_DUPLEX_MAX_IMAGE_ROUNDS))
+        )
+        evict_image_rounds = max(
+            1,
+            min(
+                max_image_rounds,
+                _env_int("MYSKY_DUPLEX_EVICT_IMAGE_ROUNDS", DEFAULT_DUPLEX_EVICT_IMAGE_ROUNDS),
             ),
-            model=_env_str("MYSKY_DUPLEX_MODEL", "your-duplex-omni-model"),
+        )
+        silent_token_id = _env_int("MYSKY_DUPLEX_SILENT_TOKEN_ID", DEFAULT_DUPLEX_SILENT_TOKEN_ID)
+        im_end_token_id = _env_int("MYSKY_DUPLEX_IM_END_TOKEN_ID", DEFAULT_DUPLEX_IM_END_TOKEN_ID)
+        return cls(
+            ws_url=raw_ws_url,
+            base_url=base_url,
+            model=_env_str("MYSKY_DUPLEX_MODEL", DEFAULT_DUPLEX_MODEL),
             profile=profile,
             api_key=_env_str("MYSKY_DUPLEX_API_KEY", ""),
             temperature=_env_float("MYSKY_DUPLEX_TEMPERATURE", 0.0),
@@ -474,6 +537,11 @@ class DuplexSettings:
             max_session_turns=max(1, _env_int("MYSKY_DUPLEX_MAX_SESSION_TURNS", 20)),
             action_format=action_format,
             video_stream_fps=video_stream_fps,
+            max_image_rounds=max_image_rounds,
+            evict_image_rounds=evict_image_rounds,
+            silent_token_id=silent_token_id,
+            im_end_token_id=im_end_token_id,
+            enable_thinking=_env_bool("MYSKY_DUPLEX_ENABLE_THINKING", False),
         )
 
 

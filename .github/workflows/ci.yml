@@ -91,6 +91,8 @@ jobs:
       - name: Run offline virtual desktop demo and duplex benchmarks
         run: |
           mysky demo
+          mysky duplex-bench --profile vllm_native --action-format skydive_17
+          mysky duplex-bench --profile vllm_native --action-format json
           mysky duplex-bench --profile aura_silent --action-format skydive_17
           mysky duplex-bench --profile aura_silent --action-format json
           mysky duplex-bench --profile minicpm_tdm --action-format skydive_17

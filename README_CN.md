@@ -43,7 +43,7 @@
 <div align="center">
 <table>
   <tr>
-    <td align="center" width="25%"><strong>9B 本地部署</strong><br><sub>vLLM-Omni 私有推理</sub></td>
+    <td align="center" width="25%"><strong>9B 本地部署</strong><br><sub>原版 <code>vllm serve</code> · 单卡 24 GB 可跑</sub></td>
     <td align="center" width="25%"><strong>约 350 ms / 步</strong><br><sub>Apple Silicon 连续 9 步实测</sub></td>
     <td align="center" width="25%"><strong>2.8 万+ 轨迹微调</strong><br><sub>含 1,600+ 条长程任务</sub></td>
     <td align="center" width="25%"><strong>0 B 上传公网</strong><br><sub>本地 SafetyGuard 护栏</sub></td>
@@ -53,6 +53,7 @@
 
 ## 最新动态
 
+- **`[2026-12]`** 上线 **原版 stock `vLLM` 原生全双工（`profile=vllm_native`）**：零 `vLLM-Omni`、零 AURA、零服务端补丁，直接用未修改的 `vllm serve` 在单张 24 GB RTX 3090 / 4090 上运行 `MySky-9B-v2`（在线 FP8 约 **16.5 GiB** / 纯 BF16 约 **21.3 GiB**），支持 KV 前缀缓存批量淘汰与毫秒级 HTTP 流中断。
 - **`[2026-12]`** 重磅上线 **「边说边动」（Act-While-Speaking）** 抢先执行：依托本机语音实时流式字幕，MySky 在你**话还没说完前**即可抢先点击执行（中途打断提前 **+3.92 s**，空闲态起手提前 **+1.91 s**，话毕 **0 重复点击**无缝衔接）。
 - **`[2026-12]`** 在 [Hugging Face MySky 项目合集](https://huggingface.co/collections/syding9/mysky-6b2a9ead38ca2fa26bff670f) 正式公开 **[`MySky-9B-v2`](https://huggingface.co/syding9/MySky-9B-v2)**（中文界面理解、零冗余思考低延迟与多步自主执行全面升级）及 **[`MySky-9B-v1`](https://huggingface.co/syding9/MySky-9B-v1)** 已合并完整权重。
 - **`[2026-12]`** 以 MIT 协议开源 MySky Electron 桌面客户端、持久化 WebSocket 网关（`mysky.v1`）、本机 `FireRedASR2-CTC` 语音识别与本地 `SafetyGuard` 安全层。
@@ -183,7 +184,7 @@
 </p>
 
 - **01 · 本地输入**：仅推变化帧的纯视觉抓屏（`Quartz` / `X11`）+ 默认本机 FireRedASR2-CTC INT8 语音识别（`voice_channel=local`）与 5 层抗噪门控（`src/mysky/audio/pipeline.py`）。
-- **02 · 本地 9B 模型**：单条持久化 WebSocket（`src/mysky/duplex/realtime_adapter.py`）直连本地 `vLLM-Omni`，保持热 KV 缓存、原生 `<|silent|>` / `<|respond|>` 门控与在途 `response.cancel` 抢占。
+- **02 · 本地 9B 模型**：默认直连原版 `vllm serve` 的 HTTP/SSE 原生全双工适配器（`src/mysky/duplex/vllm_duplex.py`，默认 `profile=vllm_native`），具备热 KV 前缀缓存、图像/AX 批量淘汰、原生 `<|silent|>` / `<|respond|>` 门控与在途 HTTP 流秒级中断（同时兼容传统 `vLLM-Omni` / AURA WebSocket 协议 `src/mysky/duplex/realtime_adapter.py`）。
 - **03 · 安全执行**：确定性本地 `SafetyGuard`（`src/mysky/safety.py`）在真正触发系统键鼠前完成受保护窗口屏蔽、防死循环与高危确认；在 macOS 上支持翡翠绿独立光标通过辅助功能（`AXPress`）直接点击当前已校验前台窗口内的受支持控件而不移动系统鼠标，遇到密码输入框或受保护窗口时严格 fail-closed 暂停。
 
 深入阅读：[架构说明](docs/ARCHITECTURE.md) · [全双工协议详解](docs/FULL_DUPLEX.md)
@@ -202,14 +203,45 @@ mysky setup-voice                       # 一键下载本机 FireRedASR2-CTC + S
 cp .env.example .env
 ```
 
-### 2. 对接本地 `MySky-9B-v2` 全双工服务
+### 2. 用原版 `vLLM` 部署 `MySky-9B-v2`（单卡 24 GB RTX 3090 / 4090）
 
-所有地址与凭据均通过 `MYSKY_*` 环境变量注入，零硬编码：
+MySky 默认使用 **`profile=vllm_native`**，直接对接未修改的原版 `vllm serve`（零 `vLLM-Omni`、零服务端魔改）。可根据显存选择 **在线 FP8**（推荐，约 16.5 GiB，Marlin W8A16 + CUDA Graphs）或 **纯 BF16**（约 21.3 GiB）：
 
 ```bash
-# 终端 1：启动本地网关（默认 provider=duplex）
+# 方案 A（推荐，单卡 24 GB 实测约 16.5 GiB）：在线 FP8 Marlin W8A16
+vllm serve syding9/MySky-9B-v2 \
+  --dtype bfloat16 \
+  --quantization fp8_per_tensor \
+  --enable-prefix-caching \
+  --max-model-len 12288 \
+  --max-num-seqs 2 \
+  --max-num-batched-tokens 4096 \
+  --limit-mm-per-prompt '{"image": 6, "video": 0}' \
+  --trust-remote-code \
+  --served-model-name syding9/MySky-9B-v2 \
+  --port 8000
+
+# 方案 B（单卡 24 GB 实测约 21.3 GiB）：纯 BF16（Eager 模式）
+vllm serve syding9/MySky-9B-v2 \
+  --dtype bfloat16 \
+  --enforce-eager \
+  --enable-prefix-caching \
+  --max-model-len 12288 \
+  --max-num-seqs 2 \
+  --max-num-batched-tokens 4096 \
+  --limit-mm-per-prompt '{"image": 6, "video": 0}' \
+  --trust-remote-code \
+  --served-model-name syding9/MySky-9B-v2 \
+  --port 8000
+```
+
+随后启动 `mysky gateway` 对接上述 `vLLM` 服务（若 `vllm serve` 与 `mysky gateway` 运行在同一台机器，请为其中一方指定不同 `--port`）：
+
+```bash
+# 终端 1：启动本地网关（默认 provider=duplex，profile=vllm_native）
 export MYSKY_MODEL_PROVIDER=duplex
-export MYSKY_DUPLEX_WS_URL="ws://your-realtime-backend:8000/v1/realtime?duplex=1"
+export MYSKY_DUPLEX_PROFILE=vllm_native
+export MYSKY_DUPLEX_BASE_URL="http://your-vllm-host:8000/v1"
 export MYSKY_DUPLEX_MODEL="syding9/MySky-9B-v2"
 mysky gateway --host 127.0.0.1 --port 8000
 
@@ -225,12 +257,25 @@ cd desktop && npm install && MYSKY_VIRTUAL=1 npm start
 ```bash
 # 离线演示、全双工协议自检与权限诊断
 mysky demo
-mysky duplex-bench --profile aura_silent --action-format skydive_17
+mysky duplex-bench --profile vllm_native --action-format skydive_17
 mysky doctor
 
 # 启动 Mock 网关与虚拟沙盒桌面端
 mysky gateway --host 127.0.0.1 --port 8000 --provider mock
 cd desktop && npm install && MYSKY_VIRTUAL=1 npm start
+```
+
+</details>
+
+<details>
+<summary><strong>可选：兼容传统 Realtime WebSocket 后端（<code>aura_silent</code> / <code>minicpm_tdm</code>）</strong></summary>
+
+```bash
+export MYSKY_MODEL_PROVIDER=duplex
+export MYSKY_DUPLEX_PROFILE=aura_silent
+export MYSKY_DUPLEX_WS_URL="ws://your-realtime-backend:8000/v1/realtime?duplex=1"
+export MYSKY_DUPLEX_MODEL="syding9/MySky-9B-v2"
+mysky gateway --host 127.0.0.1 --port 8000
 ```
 
 </details>

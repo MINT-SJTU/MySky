@@ -24,7 +24,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from .. import __version__
 from ..config import AppSettings
-from ..duplex import RealtimeDuplexPlanner
+from ..duplex import RealtimeDuplexPlanner, VllmDuplexPlanner
 from ..protocol import (
     PROTOCOL_VERSION,
     SPECULATIVE_PARTIAL_ALLOWED_KINDS,
@@ -142,6 +142,8 @@ def _build_default_planner(settings: AppSettings) -> VisionPlanner:
     if settings.model.provider == "mock":
         return ScriptedPlanner()
     if settings.model.provider == "duplex":
+        if settings.duplex.profile == "vllm_native":
+            return VllmDuplexPlanner(settings.duplex)
         return RealtimeDuplexPlanner(settings.duplex)
     return OpenAICompatPlanner(settings.model)
 

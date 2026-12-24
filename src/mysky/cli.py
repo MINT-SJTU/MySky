@@ -128,10 +128,19 @@ def build_parser() -> argparse.ArgumentParser:
     gw.add_argument("--model-base-url", default=None)
     gw.add_argument("--model", default=None)
     gw.add_argument(
+        "--duplex-base-url",
+        default=None,
+        help="Standard OpenAI-compatible vLLM base URL for vllm_native profile (e.g. http://127.0.0.1:8000/v1)",
+    )
+    gw.add_argument(
         "--duplex-url", default=None, help="External Realtime full-duplex WebSocket URL"
     )
     gw.add_argument("--duplex-model", default=None, help="External full-duplex model name")
-    gw.add_argument("--duplex-profile", choices=["aura_silent", "minicpm_tdm"], default=None)
+    gw.add_argument(
+        "--duplex-profile",
+        choices=["vllm_native", "aura_silent", "minicpm_tdm"],
+        default=None,
+    )
     gw.add_argument(
         "--duplex-persistent-session",
         action=argparse.BooleanOptionalAction,
@@ -179,7 +188,11 @@ def build_parser() -> argparse.ArgumentParser:
     bench = sub.add_parser(
         "duplex-bench", help="Run a synthetic offline full-duplex benchmark", allow_abbrev=False
     )
-    bench.add_argument("--profile", choices=["aura_silent", "minicpm_tdm"], default="aura_silent")
+    bench.add_argument(
+        "--profile",
+        choices=["vllm_native", "aura_silent", "minicpm_tdm"],
+        default="vllm_native",
+    )
     bench.add_argument(
         "--action-format",
         "--duplex-action-format",
@@ -379,12 +392,17 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         print(json.dumps(report, ensure_ascii=False, indent=2))
+        transport_ok = (
+            report.get("http_requests") == 3
+            if args.profile == "vllm_native"
+            else report.get("ws_connections") == 1
+        )
         ok = (
             report["silent_gate_noop"]
             and report["confirm_clicks"] == 1
             and report["step1_action"] == "click"
             and report["step2_action"] == "done"
-            and report["ws_connections"] == 1
+            and transport_ok
         )
         return 0 if ok else 1
 
@@ -412,11 +430,22 @@ def main(argv: list[str] | None = None) -> int:
             base_url=args.model_base_url or settings.model.base_url,
             model=args.model or settings.model.model,
         )
+        effective_profile = args.duplex_profile or settings.duplex.profile
+        effective_base_url = settings.duplex.base_url
+        if args.duplex_base_url:
+            effective_base_url = args.duplex_base_url
+        elif (
+            args.duplex_url
+            and effective_profile == "vllm_native"
+            and args.duplex_url.strip().lower().startswith(("http://", "https://"))
+        ):
+            effective_base_url = args.duplex_url
         dpx = replace(
             settings.duplex,
             ws_url=args.duplex_url or settings.duplex.ws_url,
+            base_url=effective_base_url,
             model=args.duplex_model or settings.duplex.model,
-            profile=args.duplex_profile or settings.duplex.profile,
+            profile=effective_profile,
             persistent_session=(
                 args.duplex_persistent_session
                 if args.duplex_persistent_session is not None
@@ -434,7 +463,11 @@ def main(argv: list[str] | None = None) -> int:
                 else settings.duplex.video_stream_fps
             ),
         )
-        app = create_gateway_app(replace(settings, gateway=gw, model=mdl, duplex=dpx))
+        try:
+            app = create_gateway_app(replace(settings, gateway=gw, model=mdl, duplex=dpx))
+        except ValueError as exc:
+            print(f"Configuration error: {exc}", file=sys.stderr)
+            return 2
         uvicorn.run(app, host=gw.host, port=gw.port)
         return 0
 

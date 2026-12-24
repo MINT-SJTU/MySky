@@ -14,24 +14,37 @@ SILENT_TOKENS: frozenset[str] = frozenset(
     }
 )
 
-_RESPOND_BOUNDARY_TAGS: tuple[str, ...] = ("<|respond|>", "</|respond|>")
+_LEADING_CONTROL_TAGS: tuple[str, ...] = (
+    "<|respond|>",
+    "</|respond|>",
+    "<|im_start|>",
+    "<|im_end|>",
+    "<|endoftext|>",
+)
+_TRAILING_CONTROL_TAGS: tuple[str, ...] = (
+    "<|respond|>",
+    "</|respond|>",
+    "<|im_end|>",
+    "<|endoftext|>",
+)
 _DUPLEX_DURATION_TAG_PATTERN = r"<\s*\d{1,6}(?:\.\d{1,3})?\s*seconds?\s*>"
 _LEADING_DUPLEX_DURATION_RE = re.compile(rf"\A{_DUPLEX_DURATION_TAG_PATTERN}", re.IGNORECASE)
 _TRAILING_DUPLEX_DURATION_RE = re.compile(rf"{_DUPLEX_DURATION_TAG_PATTERN}\Z", re.IGNORECASE)
 
 
 def strip_duplex_control_tags(text: str) -> str:
-    """Strip outer full-duplex response boundary and timestamp tags without altering body."""
+    """Strip outer full-duplex response boundary, EOS, and timestamp tags without altering body."""
     cleaned = (text or "").strip()
     changed = True
     while changed and cleaned:
         changed = False
         low = cleaned.lower()
-        for tag in _RESPOND_BOUNDARY_TAGS:
+        for tag in _LEADING_CONTROL_TAGS:
             if low.startswith(tag):
                 cleaned = cleaned[len(tag) :].strip()
                 low = cleaned.lower()
                 changed = True
+        for tag in _TRAILING_CONTROL_TAGS:
             if low.endswith(tag):
                 cleaned = cleaned[: -len(tag)].strip()
                 low = cleaned.lower()
