@@ -107,7 +107,7 @@ def same_gateway_origin(url_a: str, url_b: str) -> bool:
 
 
 def validate_update_repo(raw_repo: str) -> str:
-    """Validate an `owner/repo` GitHub repository slug for auto-update checks."""
+    """Validate an `owner/repo` GitHub repository slug for update checks."""
     cleaned = (raw_repo or "").strip()
     if not cleaned or not _UPDATE_REPO_RE.fullmatch(cleaned) or ".." in cleaned:
         raise ValueError(f"Invalid update repository {raw_repo!r}; expected 'owner/repo'")
@@ -493,7 +493,7 @@ class DuplexSettings:
 
 @dataclass(frozen=True)
 class UpdateSettings:
-    """Environment-driven settings for MySky version checks and safe automatic updates."""
+    """Environment-driven settings for periodic notify-only update checks and manual updates."""
 
     enabled: bool = True
     interval_hours: int = 24

@@ -535,7 +535,7 @@ class UiSettingsPatch(BaseModel):
 
 
 class UpdateCheckRequest(BaseModel):
-    """Optional payload for `POST /api/update/check`."""
+    """Optional payload for `POST /api/update/check` (notify-only; never auto-applies)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -2944,8 +2944,8 @@ def _register_api_routes(app: FastAPI, ctx: _UiAppContext) -> None:
     async def api_update_check(
         req: Annotated[UpdateCheckRequest | None, Body()] = None,
     ) -> dict[str, Any]:
-        auto_apply = bool(req.auto_apply) if req is not None else False
-        snap = await ctx.hub.updater.check_for_updates(auto_apply=auto_apply)
+        _ = req  # Check endpoint is strictly notify-only; installation requires POST /api/update/apply.
+        snap = await ctx.hub.updater.check_for_updates(auto_apply=False)
         return snap.to_dict()
 
     @app.post("/api/update/apply")

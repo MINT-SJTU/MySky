@@ -2,8 +2,6 @@ name: MySky Release
 run-name: "MySky Release · ${{ github.event_name }}"
 
 on:
-  schedule:
-    - cron: "0 2 * * *"
   workflow_dispatch:
     inputs:
       force:
@@ -100,10 +98,26 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
 
       - name: Verify repository hygiene and full git history
         if: steps.meta.outputs.should_release == 'true'
         run: python scripts/check_hygiene.py --all
+
+      - name: Install package and dev tools
+        if: steps.meta.outputs.should_release == 'true'
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run Python quality and core updater/UI test gates
+        if: steps.meta.outputs.should_release == 'true'
+        run: |
+          ruff check src tests scripts
+          ruff format --check src tests scripts
+          mypy src
+          pytest -q tests/test_updater.py tests/test_ui_server.py
 
       - name: Set up Node 24
         if: steps.meta.outputs.should_release == 'true'
@@ -120,10 +134,15 @@ jobs:
           ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
         run: npm ci --ignore-scripts
 
-      - name: Build desktop web bundle
+      - name: Verify desktop syntax, typecheck, tests & web bundle
         if: steps.meta.outputs.should_release == 'true'
         working-directory: desktop
-        run: npm run build:web
+        run: |
+          node --check electron/main.cjs
+          node --check electron/preload.cjs
+          npm run typecheck
+          npm test
+          npm run build:web
 
       - name: Package desktop dist archive and release manifest
         if: steps.meta.outputs.should_release == 'true'
@@ -175,7 +194,7 @@ jobs:
           retention-days: 1
 
   publish:
-    name: Publish Daily Release
+    name: Publish Manual Release
     needs: build
     if: needs.build.outputs.should_release == 'true' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
