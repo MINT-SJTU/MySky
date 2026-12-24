@@ -453,32 +453,6 @@ class SkydiveProgram:
             return "<|silent|>"
         return "\n".join(cmd.to_line() for cmd in self.commands)
 
-    def has_confirm(self) -> bool:
-        return any(c.verb is SkydiveVerb.CONFIRM for c in self.commands)
-
-    def primary_move_target(self) -> NormCoord | None:
-        """Return the last absolute pointer position resolved from `move` commands."""
-        cur: NormCoord | None = None
-        for cmd in self.commands:
-            if cmd.verb is SkydiveVerb.MOVE and cmd.x is not None and cmd.y is not None:
-                if not cmd.relative:
-                    cur = NormCoord(cmd.x, cmd.y)
-                elif cur is not None:
-                    cur = NormCoord(cur.x + cmd.x, cur.y + cmd.y)
-        return cur
-
-    def click_summary(self) -> tuple[MouseButton, int] | None:
-        clicks = [c for c in self.commands if c.verb is SkydiveVerb.CLICK]
-        if not clicks:
-            return None
-        return clicks[0].button, len(clicks)
-
-    def scroll_deltas(self) -> tuple[int, int] | None:
-        scrolls = [c for c in self.commands if c.verb is SkydiveVerb.SCROLL]
-        if not scrolls:
-            return None
-        return sum(c.dx for c in scrolls), sum(c.dy for c in scrolls)
-
     def hotkey_combo(self) -> tuple[str, ...] | None:
         """Extract canonical hotkey tuple from pure `hold* + press + release` or single `press`."""
         non_confirm = [c for c in self.commands if c.verb is not SkydiveVerb.CONFIRM]
@@ -1465,8 +1439,6 @@ SKYDIVE_AX_TREE_HEADER = (
     "Foreground UI accessibility tree (normalized [0,1000] centers; "
     "prefer matching centers for `move X,Y` and cross-check the screenshot):"
 )
-
-sanitize_duplex_ax_tree = sanitize_ax_tree_for_prompt
 
 
 def build_skydive_user_prompt(

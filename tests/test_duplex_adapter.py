@@ -3704,3 +3704,32 @@ async def test_issue23_persistent_duplex_no_duplicate_video_frames_and_goal_anch
             assert "Goal:" not in delta_empty_goal
         finally:
             await planner.close()
+
+
+def test_format_user_turn_emits_live_steering_directive_once() -> None:
+    """JSON-mode `_format_user_turn` must not duplicate the live-steering action directive."""
+    from mysky.protocol import FrameRecord
+
+    planner = RealtimeDuplexPlanner(DuplexSettings(action_format="json"))
+    frame = FrameRecord(
+        frame_seq=1,
+        captured_ms=1000,
+        width=1280,
+        height=720,
+        jpeg_bytes=b"img",
+        digest="d-steer",
+        window_title="Browser",
+    )
+    ctx = TurnContext(
+        session_id="s-steer-once",
+        revision=1,
+        step=2,
+        goal="Open News",
+        frame=frame,
+        steering_text="Click the top headline instead",
+    )
+    rendered = planner._format_user_turn(ctx, "Open News")
+    marker = "Action required: follow the [Live user steering] instruction immediately."
+    assert rendered.count(marker) == 1
+    delta = planner._format_delta_turn(ctx, "Open News", last_goal="Open News", has_speech=False)
+    assert delta.count(marker) == 1

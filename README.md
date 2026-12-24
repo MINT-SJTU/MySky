@@ -53,14 +53,14 @@
 
 ## News
 
-- **`[2026-12]`** Shipped **Act-While-Speaking** speculative execution: MySky acts on streaming on-device SenseVoice partials **before you finish speaking** (**+3.92 s** head start on mid-task barge-in, **+1.91 s** from idle, **0 duplicate clicks**).
+- **`[2026-12]`** Shipped **Act-While-Speaking** speculative execution: MySky acts on streaming on-device ASR partials **before you finish speaking** (**+3.92 s** head start on mid-task barge-in, **+1.91 s** from idle, **0 duplicate clicks**).
 - **`[2026-12]`** Released merged full weights for **[`MySky-9B-v2`](https://huggingface.co/syding9/MySky-9B-v2)** (upgraded Chinese GUI grounding, zero-`<think>` low-latency execution, and stronger multi-step autonomy) alongside **[`MySky-9B-v1`](https://huggingface.co/syding9/MySky-9B-v1)** in the [Hugging Face MySky Collection](https://huggingface.co/collections/syding9/mysky-6b2a9ead38ca2fa26bff670f).
-- **`[2026-12]`** Open-sourced the MySky Electron desktop client, persistent WebSocket gateway (`mysky.v1`), on-device SenseVoice ASR, and local `SafetyGuard` under MIT.
+- **`[2026-12]`** Open-sourced the MySky Electron desktop client, persistent WebSocket gateway (`mysky.v1`), on-device local ASR (`FireRedASR2-CTC`), and local `SafetyGuard` under MIT.
 - **`[Upcoming]`** Technical Report (arXiv) is coming soon.
 
 ## Demos
 
-Real-device **1× Apple Silicon macOS** recordings showing the floating HUD capsule, centered live voice subtitle, emerald cursor, and native `skydive_17` atomic action trace side by side (on-device SenseVoice ASR, 0 cloud audio upload). Demos **01–02** feature live phase-timeline callouts highlighting **Act-While-Speaking** — clicking **before** the user finishes speaking:
+Real-device **1× Apple Silicon macOS** recordings showing the floating HUD capsule, centered live voice subtitle, emerald cursor, and native `skydive_17` atomic action trace side by side (on-device local ASR, 0 cloud audio upload). Demos **01–02** feature live phase-timeline callouts highlighting **Act-While-Speaking** — clicking **before** the user finishes speaking:
 
 <table>
   <tr>
@@ -99,7 +99,7 @@ Real-device **1× Apple Silicon macOS** recordings showing the floating HUD caps
       </a>
       <br>
       <strong>04 · Mid-Scroll Voice Interruption (1× Unedited)</strong><br>
-      <sub>Searches Bilibili for <em>"具身智能"</em>, scrolls the feed, and pivots mid-scroll via on-device SenseVoice with instant <code>response.cancel</code> (<strong>9 steps · p50 315.8 ms</strong>).</sub><br>
+      <sub>Searches Bilibili for <em>"具身智能"</em>, scrolls the feed, and pivots mid-scroll via on-device voice with instant <code>response.cancel</code> (<strong>9 steps · p50 315.8 ms</strong>).</sub><br>
       <sub><a href="https://mint-sjtu.github.io/MySky/#demo-interrupt">▶ Watch on Project Page</a> &nbsp;·&nbsp; <a href="https://mint-sjtu.github.io/MySky/assets/demo-voice-interrupt.mp4">Direct 1× MP4</a></sub>
     </td>
   </tr>
@@ -182,7 +182,7 @@ Most open desktop agents wrap stateless cloud APIs with polling loops and extern
   </picture>
 </p>
 
-- **01 · Local Input**: Changed-frame vision capture (`Quartz` / `X11`) paired with default on-device SenseVoice INT8 (`voice_channel=local`) and 5-layer anti-noise gating (`src/mysky/audio/pipeline.py`).
+- **01 · Local Input**: Changed-frame vision capture (`Quartz` / `X11`) paired with default on-device FireRedASR2-CTC INT8 (`voice_channel=local`) and 5-layer anti-noise gating (`src/mysky/audio/pipeline.py`).
 - **02 · Local 9B Model**: Persistent WebSocket (`src/mysky/duplex/realtime_adapter.py`) to self-hosted `vLLM-Omni` with warm KV cache, native `<|silent|>` / `<|respond|>`, and `response.cancel` preemption.
 - **03 · Guarded Action**: Deterministic local `SafetyGuard` (`src/mysky/safety.py`) verifies every `skydive_17` action before OS execution.
 
