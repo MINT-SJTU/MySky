@@ -278,7 +278,6 @@ class AudioSettings:
     asr_model: str = "whisper-1"
     asr_suppress_prompts: tuple[str, ...] = ()
     local_asr_model_dir: str = ""
-    local_asr_language: str = "auto"
     local_asr_threads: int = 0
     act_while_speaking: bool = True
     denoise_mode: DenoiseMode = field(default="balanced", kw_only=True)
@@ -316,11 +315,6 @@ class AudioSettings:
                 if part.strip()
             ),
             local_asr_model_dir=_env_str("MYSKY_LOCAL_ASR_MODEL_DIR", ""),
-            local_asr_language=_env_choice(
-                "MYSKY_LOCAL_ASR_LANGUAGE",
-                ("auto", "zh", "en", "ja", "ko", "yue"),
-                "auto",
-            ),
             local_asr_threads=max(0, min(8, _env_int("MYSKY_LOCAL_ASR_THREADS", 0))),
             act_while_speaking=_env_bool("MYSKY_ACT_WHILE_SPEAKING", True),
             denoise_mode=cast(

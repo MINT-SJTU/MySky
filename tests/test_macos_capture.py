@@ -426,7 +426,7 @@ def test_macos_frontmost_info_via_lsappinfo_parsing(
         return SimpleNamespace(returncode=1, stdout="")
 
     monkeypatch.setattr(desktop_mod.subprocess, "run", _fake_legacy_run)
-    assert desktop_mod._macos_frontmost_via_lsappinfo() == (659, "Finder")
+    assert desktop_mod._macos_frontmost_info_via_lsappinfo() == (659, "Finder", "")
 
 
 def test_macos_26_foreground_inprocess_uses_lsappinfo_without_appkit_and_checks_race(

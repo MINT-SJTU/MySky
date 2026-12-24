@@ -5,10 +5,8 @@ from .asr import (
     FireRedLocalASRBackend,
     HttpASRBackend,
     MockASRBackend,
-    SenseVoiceLocalASRBackend,
     probe_local_asr_status,
     resolve_local_firered_files,
-    resolve_local_sensevoice_files,
     strip_sensevoice_tags,
 )
 from .enhancer import (
@@ -72,7 +70,6 @@ __all__ = [
     "HttpASRBackend",
     "MockASRBackend",
     "NeuralVadKind",
-    "SenseVoiceLocalASRBackend",
     "SileroOnnxVad",
     "SpectralDenoiser",
     "VadBackendKind",
@@ -90,7 +87,6 @@ __all__ = [
     "resolve_firered_vad_model",
     "resolve_gtcrn_denoiser_model",
     "resolve_local_firered_files",
-    "resolve_local_sensevoice_files",
     "resolve_neural_vad_model",
     "resolve_silero_vad_model",
     "setup_local_voice_models",

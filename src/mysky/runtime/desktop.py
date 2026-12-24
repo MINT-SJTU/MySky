@@ -366,12 +366,6 @@ def _macos_frontmost_info_via_lsappinfo() -> tuple[int, str, str] | None:
         return None
 
 
-def _macos_frontmost_via_lsappinfo() -> tuple[int, str] | None:
-    """Query live LaunchServices frontmost `(pid, app_name)` without relying on NSRunLoop."""
-    info = _macos_frontmost_info_via_lsappinfo()
-    return (info[0], info[1]) if info is not None else None
-
-
 def _is_macos_finder_app(app_name: str, bundle_id: str = "") -> bool:
     if bundle_id:
         return bundle_id.strip().lower() == "com.apple.finder"

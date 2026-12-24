@@ -1,4 +1,4 @@
-"""Pluggable ASR backend interfaces (HTTP OpenAI-compatible, local FireRedASR2-CTC / SenseVoice ONNX, Mock)."""
+"""Pluggable ASR backend interfaces (HTTP OpenAI-compatible, local FireRedASR2-CTC ONNX, Mock)."""
 
 from __future__ import annotations
 
@@ -21,17 +21,12 @@ import numpy as np
 
 _SENSEVOICE_TAG_RE = re.compile(r"<\|[^|>]+\|>")
 _CTC_SPECIAL_TOKEN_RE = re.compile(r"<[a-z][a-z0-9_]*>", re.IGNORECASE)
-_NON_SPEECH_EVENTS: frozenset[str] = frozenset(
-    {"bgm", "applause", "laughter", "crying", "sneeze", "cough"}
-)
-_MIN_SENSEVOICE_MODEL_BYTES = 1_000_000
 _MIN_FIRERED_MODEL_BYTES = 1_000_000
-_MIN_SENSEVOICE_TOKEN_LINES = 1000
+_MIN_TOKEN_LINES = 1000
 _FIRERED_ONNX_MODEL_TYPE = "fire-red-asr-2-ctc"
 _MISSING_SHERPA_ONNX_MSG = (
     "未安装 sherpa-onnx（运行 pip install 'mysky[local-asr]'，或在设置里切回远端网关识别）"
 )
-_INCOMPLETE_SENSEVOICE_MODEL_MSG = "本机 SenseVoice 模型或词表文件不完整（请重新下载完整模型到 ~/.cache/mysky/models/ 或检查 MYSKY_LOCAL_ASR_MODEL_DIR）"
 _MISSING_FIRERED_MODEL_MSG = "未找到本机 FireRedASR2 模型文件（请运行 mysky setup-voice 一键下载，或设置 MYSKY_LOCAL_ASR_MODEL_DIR）"
 _INCOMPLETE_FIRERED_MODEL_MSG = "本机 FireRedASR2 模型或词表文件不完整（请运行 mysky setup-voice --force 重新下载，或检查 MYSKY_LOCAL_ASR_MODEL_DIR）"
 _INCOMPATIBLE_FIRERED_MODEL_MSG = "检测到不兼容的旧版本机语音模型，MySky 已升级为 FireRedASR2-CTC（请运行 mysky setup-voice 重新下载，并清空或更新 MYSKY_LOCAL_ASR_MODEL_DIR；文字输入不受影响）"
@@ -285,29 +280,6 @@ _CTC_BLANK_TOKENS: frozenset[str] = frozenset({"<blk>", "<eps>", "<blank>"})
 _SENSEVOICE_TOKEN_MARKERS: tuple[str, ...] = ("<|zh|>", "<|en|>", "<|NEUTRAL|>", "<|Speech|>")
 
 
-def _tokens_look_like_sensevoice(tokens_path: pathlib.Path) -> bool:
-    """Detect legacy SenseVoice token tables (`<|zh|>`, `<|en|>`, `<|NEUTRAL|>`, `<|Speech|>`)."""
-    try:
-        with tokens_path.open("rb") as fh:
-            for idx, raw_line in enumerate(fh):
-                line = raw_line.decode("utf-8", errors="ignore")
-                if any(m in line for m in _SENSEVOICE_TOKEN_MARKERS):
-                    return True
-                if idx >= 63:
-                    break
-            # SenseVoice special markers live near the end of its ~25k-line tokens.txt.
-            fh.seek(0, os.SEEK_END)
-            size = fh.tell()
-            if size > 0:
-                fh.seek(max(0, size - 16384), os.SEEK_SET)
-                tail = fh.read().decode("utf-8", errors="ignore")
-                if any(m in tail for m in _SENSEVOICE_TOKEN_MARKERS):
-                    return True
-    except OSError:
-        return False
-    return False
-
-
 def pcm16_to_wav_bytes(pcm16: bytes, sample_rate: int = 16000) -> bytes:
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
@@ -394,37 +366,6 @@ def resolve_local_firered_files(model_dir: str = "") -> tuple[pathlib.Path, path
     return None
 
 
-def resolve_local_sensevoice_files(model_dir: str = "") -> tuple[pathlib.Path, pathlib.Path] | None:
-    """Locate SenseVoice ONNX (`model.int8.onnx` or `model.onnx`) and `tokens.txt` on disk."""
-    roots: list[pathlib.Path] = []
-    if model_dir.strip():
-        roots.append(pathlib.Path(model_dir.strip()).expanduser())
-    else:
-        roots.append(_default_model_cache_root())
-
-    for root in roots:
-        direct = _model_files_in_dir(root)
-        if direct is not None:
-            return direct
-        try:
-            if not root.is_dir():
-                continue
-            entries = list(root.iterdir())
-        except OSError:
-            continue
-        children: list[pathlib.Path] = []
-        for entry in entries:
-            with contextlib.suppress(OSError):
-                if entry.is_dir():
-                    children.append(entry)
-        children.sort(key=lambda p: (0 if "sense" in p.name.lower() else 1, p.name))
-        for child in children:
-            found = _model_files_in_dir(child)
-            if found is not None:
-                return found
-    return None
-
-
 def _inspect_tokens_table(tokens_path: pathlib.Path) -> tuple[bool, bool, bool, int]:
     """Single-pass UTF-8 token table check returning `(valid_ids, has_ctc_blank, has_sensevoice_markers, count)`."""
     ids: set[int] = set()
@@ -463,26 +404,9 @@ def _inspect_tokens_table(tokens_path: pathlib.Path) -> tuple[bool, bool, bool, 
     except (OSError, UnicodeDecodeError, ValueError):
         return False, False, False, 0
     valid_ids = (
-        count >= _MIN_SENSEVOICE_TOKEN_LINES
-        and len(ids) == count
-        and min_id == 0
-        and max_id == count - 1
+        count >= _MIN_TOKEN_LINES and len(ids) == count and min_id == 0 and max_id == count - 1
     )
     return valid_ids, has_ctc_blank, has_sensevoice_markers, count
-
-
-def _validate_sensevoice_tokens_file(tokens_path: pathlib.Path) -> bool:
-    """Verify UTF-8 `tokens.txt` contains contiguous 0..N-1 token IDs without gaps."""
-    return _inspect_tokens_table(tokens_path)[0]
-
-
-def _has_complete_sensevoice_files(model_path: pathlib.Path, tokens_path: pathlib.Path) -> bool:
-    try:
-        if model_path.stat().st_size < _MIN_SENSEVOICE_MODEL_BYTES:
-            return False
-    except OSError:
-        return False
-    return _validate_sensevoice_tokens_file(tokens_path)
 
 
 def _inspect_firered_files(model_path: pathlib.Path, tokens_path: pathlib.Path) -> tuple[bool, str]:
@@ -753,93 +677,6 @@ class _LocalOnnxASRBackendBase(ASRBackend):
             for fut in list(self._pending_futures):
                 fut.cancel()
         self._executor.shutdown(wait=False, cancel_futures=True)
-
-
-class SenseVoiceLocalASRBackend(_LocalOnnxASRBackendBase):
-    """On-device SenseVoiceSmall INT8 ONNX recognizer powered by optional `sherpa-onnx`."""
-
-    def __init__(
-        self,
-        *,
-        model_dir: str = "",
-        language: str = "auto",
-        num_threads: int = 0,
-        use_itn: bool = True,
-        allowed_languages: frozenset[str] | None = None,
-        recognizer_factory: Callable[..., Any] | None = None,
-    ) -> None:
-        super().__init__(
-            model_dir=model_dir,
-            num_threads=num_threads,
-            recognizer_factory=recognizer_factory,
-        )
-        self.language = (language or "auto").strip().lower() or "auto"
-        self.use_itn = bool(use_itn)
-        self.allowed_languages = allowed_languages
-
-    def _ensure_loaded_sync(self) -> Any:
-        if self._closed:
-            raise RuntimeError("Local ASR backend is closed")
-        if self._recognizer is not None:
-            return self._recognizer
-        with self._load_lock:
-            if self._closed:
-                raise RuntimeError("Local ASR backend is closed")
-            if self._recognizer is not None:
-                return self._recognizer
-            files = resolve_local_sensevoice_files(self.model_dir)
-            if files is None:
-                raise RuntimeError(
-                    "未找到本机 SenseVoice 模型文件（请放到 ~/.cache/mysky/models/ 或设置 MYSKY_LOCAL_ASR_MODEL_DIR）"
-                )
-            model_path, tokens_path = files
-            resolved_factory: Callable[..., Any]
-            if self._recognizer_factory is not None:
-                resolved_factory = self._recognizer_factory
-            else:
-                if not _validate_sensevoice_tokens_file(tokens_path):
-                    raise RuntimeError(_INCOMPLETE_SENSEVOICE_MODEL_MSG)
-                try:
-                    import sherpa_onnx
-                except ImportError as exc:
-                    raise RuntimeError(_MISSING_SHERPA_ONNX_MSG) from exc
-                resolved_factory = sherpa_onnx.OfflineRecognizer.from_sense_voice
-            lang_arg = "" if self.language == "auto" else self.language
-            try:
-                rec = resolved_factory(
-                    model=str(model_path),
-                    tokens=str(tokens_path),
-                    num_threads=self.num_threads,
-                    language=lang_arg,
-                    use_itn=self.use_itn,
-                )
-                if self._recognizer_factory is None:
-                    probe_stream = rec.create_stream()
-                    probe_stream.accept_waveform(16000, np.zeros(1600, dtype=np.float32))
-                    rec.decode_stream(probe_stream)
-            except Exception as exc:
-                msg = f"本机 SenseVoice 模型加载失败（{type(exc).__name__}）"
-                raise RuntimeError(msg) from exc
-            if self._closed:
-                raise RuntimeError("Local ASR backend is closed")
-            self._recognizer = rec
-            return self._recognizer
-
-    def _format_decode_result(self, res: Any) -> str:
-        raw_text = str(getattr(res, "text", "") or "")
-        raw_text_lower = raw_text.lower()
-        raw_lang = strip_sensevoice_tags(str(getattr(res, "lang", "") or "")).lower()
-        raw_lang_tag = str(getattr(res, "lang", "") or "").strip().lower()
-        raw_event = str(getattr(res, "event", "") or "").strip().lower()
-        if "nospeech" in raw_lang_tag or "<|nospeech|>" in raw_text_lower:
-            return ""
-        if any(ev in raw_event or f"<|{ev}|>" in raw_text_lower for ev in _NON_SPEECH_EVENTS):
-            return ""
-        if self.allowed_languages is not None:
-            detected = raw_lang or raw_lang_tag.strip("<|> ")
-            if detected and detected not in self.allowed_languages:
-                return ""
-        return strip_sensevoice_tags(raw_text)
 
 
 class FireRedLocalASRBackend(_LocalOnnxASRBackendBase):

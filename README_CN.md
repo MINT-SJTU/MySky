@@ -53,14 +53,14 @@
 
 ## 最新动态
 
-- **`[2026-12]`** 重磅上线 **「边说边动」（Act-While-Speaking）** 抢先执行：依托本机 SenseVoice 实时流式字幕，MySky 在你**话还没说完前**即可抢先点击执行（中途打断提前 **+3.92 s**，空闲态起手提前 **+1.91 s**，话毕 **0 重复点击**无缝衔接）。
+- **`[2026-12]`** 重磅上线 **「边说边动」（Act-While-Speaking）** 抢先执行：依托本机语音实时流式字幕，MySky 在你**话还没说完前**即可抢先点击执行（中途打断提前 **+3.92 s**，空闲态起手提前 **+1.91 s**，话毕 **0 重复点击**无缝衔接）。
 - **`[2026-12]`** 在 [Hugging Face MySky 项目合集](https://huggingface.co/collections/syding9/mysky-6b2a9ead38ca2fa26bff670f) 正式公开 **[`MySky-9B-v2`](https://huggingface.co/syding9/MySky-9B-v2)**（中文界面理解、零冗余思考低延迟与多步自主执行全面升级）及 **[`MySky-9B-v1`](https://huggingface.co/syding9/MySky-9B-v1)** 已合并完整权重。
-- **`[2026-12]`** 以 MIT 协议开源 MySky Electron 桌面客户端、持久化 WebSocket 网关（`mysky.v1`）、本机 SenseVoice 语音识别与本地 `SafetyGuard` 安全层。
+- **`[2026-12]`** 以 MIT 协议开源 MySky Electron 桌面客户端、持久化 WebSocket 网关（`mysky.v1`）、本机 `FireRedASR2-CTC` 语音识别与本地 `SafetyGuard` 安全层。
 - **`[即将发布]`** 技术报告（arXiv）正在推进，敬请期待。
 
 ## 真机演示
 
-以下为 **Apple Silicon macOS 1× 原速真机实录**，同屏展示悬浮胶囊、居中实时语音字幕、翡翠绿跟随光标与原生 `skydive_17` 原子动作日志窗（100% 本机 SenseVoice 语音识别，音频零上传公网）。其中 **01–02** 带有实时阶段时间轴与标注，直观呈现 **「边说边动」**——**话还没说完，MySky 已经先出手点击了**：
+以下为 **Apple Silicon macOS 1× 原速真机实录**，同屏展示悬浮胶囊、居中实时语音字幕、翡翠绿跟随光标与原生 `skydive_17` 原子动作日志窗（100% 本机离线语音识别，音频零上传公网）。其中 **01–02** 带有实时阶段时间轴与标注，直观呈现 **「边说边动」**——**话还没说完，MySky 已经先出手点击了**：
 
 <table>
   <tr>
@@ -99,7 +99,7 @@
       </a>
       <br>
       <strong>04 · B 站滚页实时打断改向（1× 原速实录）</strong><br>
-      <sub>搜索「具身智能」向下滚页中途，本机 SenseVoice 毫秒级 <code>response.cancel</code> 急刹并直接点开首条视频（<strong>9 步 · p50 315.8 ms</strong>）。</sub><br>
+      <sub>搜索「具身智能」向下滚页中途，本机语音毫秒级 <code>response.cancel</code> 急刹并直接点开首条视频（<strong>9 步 · p50 315.8 ms</strong>）。</sub><br>
       <sub><a href="https://mint-sjtu.github.io/MySky/#demo-interrupt">▶ 前往项目主页播放</a> &nbsp;·&nbsp; <a href="https://mint-sjtu.github.io/MySky/assets/demo-voice-interrupt.mp4">直链 1× MP4</a></sub>
     </td>
   </tr>
@@ -182,7 +182,7 @@
   </picture>
 </p>
 
-- **01 · 本地输入**：仅推变化帧的纯视觉抓屏（`Quartz` / `X11`）+ 默认本机 SenseVoice INT8 语音识别（`voice_channel=local`）与 5 层抗噪门控（`src/mysky/audio/pipeline.py`）。
+- **01 · 本地输入**：仅推变化帧的纯视觉抓屏（`Quartz` / `X11`）+ 默认本机 FireRedASR2-CTC INT8 语音识别（`voice_channel=local`）与 5 层抗噪门控（`src/mysky/audio/pipeline.py`）。
 - **02 · 本地 9B 模型**：单条持久化 WebSocket（`src/mysky/duplex/realtime_adapter.py`）直连本地 `vLLM-Omni`，保持热 KV 缓存、原生 `<|silent|>` / `<|respond|>` 门控与在途 `response.cancel` 抢占。
 - **03 · 安全执行**：确定性本地 `SafetyGuard`（`src/mysky/safety.py`）在真正触发系统键鼠前完成受保护窗口屏蔽、防死循环与高危确认。
 

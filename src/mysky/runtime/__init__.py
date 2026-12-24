@@ -9,7 +9,6 @@ from .macos_ax import (
     macos_ax_is_trusted,
     normalize_ax_rect,
     parse_macos_window_identity,
-    parse_macos_window_pid,
 )
 from .virtual import VirtualButton, VirtualDesktopRuntime
 
@@ -26,6 +25,5 @@ __all__ = [
     "macos_ax_is_trusted",
     "normalize_ax_rect",
     "parse_macos_window_identity",
-    "parse_macos_window_pid",
     "register_macos_main_loop",
 ]
