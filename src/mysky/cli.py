@@ -266,7 +266,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     upd = sub.add_parser(
         "update",
-        help="Check for or safely apply MySky updates from GitHub Releases or main",
+        help="Check for or manually apply MySky updates from GitHub Releases or main",
         allow_abbrev=False,
     )
     upd.add_argument(
@@ -278,7 +278,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--channel",
         choices=["release", "main"],
         default=None,
-        help="Update channel override (default: MYSKY_AUTO_UPDATE_CHANNEL or release)",
+        help="Update channel override: release (official GitHub Releases only) or main (default: MYSKY_AUTO_UPDATE_CHANNEL or release)",
     )
     return parser
 

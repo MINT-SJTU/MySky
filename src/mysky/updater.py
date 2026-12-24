@@ -1,6 +1,11 @@
-"""Build metadata resolution, GitHub release/main update checking, and safe fast-forward updater.
+"""Build metadata resolution, GitHub release/main update checking, and manual fast-forward updater.
 
 Design & safety invariants:
+- Background checks are strictly notify-only: the periodic scheduler queries GitHub Releases or
+  `main` and updates status snapshots to `update_available`, never mutating the local checkout or
+  rebuilding `desktop/dist` without explicit user action (`POST /api/update/apply` or `mysky update`).
+- The `release` channel tracks official manually published GitHub Releases only and never falls back
+  to untracked `main` commits when no Release exists yet (HTTP 404).
 - Version metadata resolves deterministically from live git history (`0.1.<rev-count>`, 8-char SHA,
   UTC commit timestamp), with `build_info.json` / `.mysky_build_info.json` and `mysky.__version__`
   fallback for non-git packaged environments.
@@ -199,14 +204,14 @@ _PROCESS_REPO_LOCKS_GUARD = threading.Lock()
 _PROCESS_REPO_LOCKS: dict[pathlib.Path, _ProcessRepoRWLock] = {}
 
 _MSG_BUSY = "当前有任务正在运行，请停止后再更新。"
-_MSG_DIRTY = "检测到本地有未提交改动，已跳过自动更新，请先提交或手动同步"
-_MSG_LOCAL_COLLISION = "远端更新包含与本地私有文件同名的路径，已中止自动更新以保护本地文件。"
-_MSG_NOT_GIT = "当前运行目录不是 Git 仓库，无法自动更新，请从 GitHub Release 手动下载最新版。"
-_MSG_DETACHED_HEAD = "当前处于游离提交（detached HEAD），已跳过自动更新，请先切回 main 分支。"
+_MSG_DIRTY = "检测到本地有未提交改动，已跳过更新，请先提交或手动同步"
+_MSG_LOCAL_COLLISION = "远端更新包含与本地私有文件同名的路径，已中止更新以保护本地文件。"
+_MSG_NOT_GIT = "当前运行目录不是 Git 仓库，无法应用更新，请从 GitHub Release 手动下载最新版。"
+_MSG_DETACHED_HEAD = "当前处于游离提交（detached HEAD），已跳过更新，请先切回 main 分支。"
 _MSG_FETCH_FAILED = "拉取远端更新失败，请检查网络连接或仓库访问权限。"
 _MSG_TARGET_MISMATCH = "远端分支或标签指向的提交与检查结果不一致，已中止更新，请核对仓库来源。"
-_MSG_ORIGIN_MISMATCH = "本地 origin 仓库与更新配置仓库不一致，已中止自动更新。"
-_MSG_FF_FAILED = "无法自动快进合并（本地分支与远端已分叉），请手动同步。"
+_MSG_ORIGIN_MISMATCH = "本地 origin 仓库与更新配置仓库不一致，已中止更新。"
+_MSG_FF_FAILED = "无法快进合并（本地分支与远端已分叉），请手动同步。"
 _MSG_BUILD_FAILED_ABORTED = "桌面前端在隔离目录构建失败，已中止更新并保留更新前版本。"
 _MSG_ROLLBACK_FAILED = (
     "更新切换失败且自动回滚未完成，已保留现场与备份，请手动检查 git status 与 desktop 目录。"
@@ -221,6 +226,7 @@ _MSG_DESKTOP_DEPS_MISSING = (
 )
 _MSG_UPDATE_IN_PROGRESS = "另一更新进程或桌面任务正在执行，请稍后再试。"
 _MSG_UP_TO_DATE = "当前已是最新版本"
+_MSG_NO_RELEASE = "暂无正式发版，当前版本无需更新。"
 
 
 def _chmod_best_effort(path: pathlib.Path, mode: int) -> None:
@@ -738,17 +744,6 @@ class _CheckedTarget:
     channel_gen: int
     target_ref: str
     expected_commit: str | None
-    from_release_404_fallback: bool = False
-
-
-@dataclass(frozen=True)
-class _AutoApplyContext:
-    repo: str
-    channel: UpdateChannel
-    policy_gen: int
-    channel_gen: int
-    target_ref: str
-    expected_commit: str | None
 
 
 @dataclass(frozen=True)
@@ -799,7 +794,7 @@ _ERROR_OUTCOME_SPECS: dict[str, tuple[bool, bool, str, str]] = {
 
 
 class UpdateManager:
-    """Manages update checks, safe git fast-forward updates, persistence, and scheduling."""
+    """Manages periodic notify-only update checks, manual git fast-forward updates, and state."""
 
     def __init__(
         self,
@@ -836,10 +831,8 @@ class UpdateManager:
         )
         self._state_lock = threading.Lock()
         self._op_lock = asyncio.Lock()
-        self._policy_gen = 0
         self._channel_gen = 0
         self._checked_target: _CheckedTarget | None = None
-        self._deferred_gen: int | None = None
         self._applying = False
         self._last_state_stat: tuple[int, int, int] | None = None
         self._cached_apply_lock_path: pathlib.Path | None = None
@@ -850,7 +843,6 @@ class UpdateManager:
             tuple[str, UpdateChannel, int], asyncio.Task[UpdateStatusSnapshot]
         ] = {}
         self._bg_task: asyncio.Task[None] | None = None
-        self._deferred_apply_task: asyncio.Task[None] | None = None
         self._schedule_wake: asyncio.Event | None = None
         self._closed = False
 
@@ -1265,7 +1257,7 @@ class UpdateManager:
         restart_required = bool(raw.get("restart_required", False))
         update_available = bool(raw.get("update_available", False))
         dirty = bool(raw.get("dirty_working_tree", False))
-        busy_deferred = bool(raw.get("busy_deferred", False))
+        busy_deferred = False
         message = str(raw.get("message") or "")[:500] if isinstance(raw.get("message"), str) else ""
         error = str(raw.get("error") or "")[:200] if isinstance(raw.get("error"), str) else ""
 
@@ -1301,7 +1293,6 @@ class UpdateManager:
         with self._state_lock:
             self._last_state_stat = stat_key
             self._checked_target = None
-            self._deferred_gen = None
             self._snapshot = replace(
                 self._snapshot,
                 state=state,
@@ -1342,13 +1333,6 @@ class UpdateManager:
             new_enabled = bool(enabled)
             new_interval = int(interval_hours)
             channel_changed = channel != self._channel
-            policy_changed = (
-                new_enabled != self._enabled
-                or new_interval != self._interval_hours
-                or channel_changed
-            )
-            if policy_changed:
-                self._policy_gen += 1
             if channel_changed:
                 self._channel_gen += 1
             self._enabled = new_enabled
@@ -1357,9 +1341,6 @@ class UpdateManager:
 
             if channel_changed:
                 self._checked_target = None
-                self._deferred_gen = None
-            if not self._enabled or self._interval_hours <= 0:
-                self._deferred_gen = None
 
             cur = self._snapshot
             next_check = self._compute_next_check_at(parse_iso_utc(cur.last_checked_at))
@@ -1386,7 +1367,7 @@ class UpdateManager:
                     error="",
                 )
                 should_persist = True
-            elif (not self._enabled or self._interval_hours <= 0) and updated.busy_deferred:
+            elif updated.busy_deferred:
                 updated = replace(updated, busy_deferred=False)
                 should_persist = True
             self._snapshot = updated
@@ -1496,12 +1477,7 @@ class UpdateManager:
             return not self._is_commit_ancestor_of_head(latest_commit_full)
         return True
 
-    async def _fetch_main_commit_info(
-        self,
-        *,
-        repo: str,
-        fallback_from_release: bool,
-    ) -> dict[str, Any]:
+    async def _fetch_main_commit_info(self, *, repo: str) -> dict[str, Any]:
         status_code, payload = await self._http_get_json(f"/repos/{repo}/commits/main")
         if status_code != 200 or not isinstance(payload, dict):
             raise _UpdateHttpError(status_code)
@@ -1530,18 +1506,11 @@ class UpdateManager:
             latest_commit_full=full_sha,
             latest_released_at=released_at,
         )
-        if fallback_from_release:
-            msg = (
-                f"尚无正式 Release，当前跟踪 main 最新提交（{short_sha}），发现可用更新"
-                if update_available
-                else f"尚无正式 Release，当前跟踪 main 最新提交（{short_sha}），已是最新"
-            )
-        else:
-            msg = (
-                f"发现 main 分支新提交（{short_sha}）"
-                if update_available
-                else "当前已是 main 分支最新提交"
-            )
+        msg = (
+            f"发现 main 分支新提交（{short_sha}）"
+            if update_available
+            else "当前已是 main 分支最新提交"
+        )
         return {
             "latest_version": None,
             "latest_tag": None,
@@ -1553,18 +1522,28 @@ class UpdateManager:
             "message": msg,
             "target_ref": "refs/heads/main",
             "expected_commit": full_sha,
-            "from_release_404_fallback": fallback_from_release,
         }
 
     async def _fetch_remote_release_info(
         self, *, repo: str, channel: UpdateChannel
     ) -> dict[str, Any]:
         if channel == "main":
-            return await self._fetch_main_commit_info(repo=repo, fallback_from_release=False)
+            return await self._fetch_main_commit_info(repo=repo)
 
         status_code, payload = await self._http_get_json(f"/repos/{repo}/releases/latest")
         if status_code == 404:
-            return await self._fetch_main_commit_info(repo=repo, fallback_from_release=True)
+            return {
+                "latest_version": None,
+                "latest_tag": None,
+                "latest_commit": None,
+                "latest_released_at": None,
+                "release_notes": "",
+                "release_url": None,
+                "update_available": False,
+                "message": _MSG_NO_RELEASE,
+                "target_ref": None,
+                "expected_commit": None,
+            }
         if status_code != 200 or not isinstance(payload, dict):
             raise _UpdateHttpError(status_code)
 
@@ -1642,7 +1621,6 @@ class UpdateManager:
             "message": msg,
             "target_ref": f"refs/tags/{raw_tag}",
             "expected_commit": expected_commit,
-            "from_release_404_fallback": False,
         }
 
     @staticmethod
@@ -1677,13 +1655,17 @@ class UpdateManager:
             if self._channel != channel or self._repo != repo:
                 return self._snapshot
             cur = self._snapshot
-            self._checked_target = _CheckedTarget(
-                repo=repo,
-                channel=channel,
-                channel_gen=self._channel_gen,
-                target_ref=str(remote["target_ref"]),
-                expected_commit=cast(str | None, remote.get("expected_commit")),
-                from_release_404_fallback=bool(remote.get("from_release_404_fallback", False)),
+            raw_target_ref = remote.get("target_ref")
+            self._checked_target = (
+                _CheckedTarget(
+                    repo=repo,
+                    channel=channel,
+                    channel_gen=self._channel_gen,
+                    target_ref=raw_target_ref,
+                    expected_commit=cast(str | None, remote.get("expected_commit")),
+                )
+                if isinstance(raw_target_ref, str) and raw_target_ref
+                else None
             )
             updated = replace(
                 cur,
@@ -1712,11 +1694,14 @@ class UpdateManager:
         self._persist_snapshot_best_effort(updated)
         return updated
 
+    def _check_key_matches(self, repo: str, channel: UpdateChannel, start_gen: int) -> bool:
+        return self._channel == channel and self._repo == repo and self._channel_gen == start_gen
+
     async def _run_check_locked(self, key: tuple[str, UpdateChannel, int]) -> UpdateStatusSnapshot:
         repo, channel, start_gen = key
         async with self._op_lock:
             with self._state_lock:
-                if self._channel != channel or self._repo != repo:
+                if not self._check_key_matches(repo, channel, start_gen):
                     return self._snapshot
                 cur = self._snapshot
             if cur.restart_required:
@@ -1732,7 +1717,7 @@ class UpdateManager:
 
             can_apply, dirty = await asyncio.to_thread(self._inspect_local_repo)
             with self._state_lock:
-                if self._channel != channel or self._repo != repo:
+                if not self._check_key_matches(repo, channel, start_gen):
                     return self._snapshot
                 checking_snap = replace(
                     self._snapshot,
@@ -1750,7 +1735,10 @@ class UpdateManager:
                 remote = await self._fetch_remote_release_info(repo=repo, channel=channel)
             except asyncio.CancelledError:
                 with self._state_lock:
-                    if self._channel == channel and self._snapshot.state == "checking":
+                    if (
+                        self._check_key_matches(repo, channel, start_gen)
+                        and self._snapshot.state == "checking"
+                    ):
                         self._snapshot = replace(
                             cur,
                             channel=self._channel,
@@ -1764,7 +1752,7 @@ class UpdateManager:
                 err_code, err_msg = self._classify_check_error(exc)
                 now = self._now_fn()
                 with self._state_lock:
-                    if self._channel != channel or self._repo != repo:
+                    if not self._check_key_matches(repo, channel, start_gen):
                         return self._snapshot
                     err_snap = replace(
                         self._snapshot,
@@ -1785,9 +1773,8 @@ class UpdateManager:
 
             # Discard obsolete cross-channel results without clobbering the active channel state.
             with self._state_lock:
-                if self._channel != channel or self._repo != repo:
+                if not self._check_key_matches(repo, channel, start_gen):
                     return self._snapshot
-                _ = start_gen  # generation re-validated in auto-apply path
             return self._record_checked_result(
                 repo=repo,
                 channel=channel,
@@ -1796,144 +1783,21 @@ class UpdateManager:
                 dirty=dirty,
             )
 
-    def _is_auto_ctx_still_valid(self, ctx: _AutoApplyContext) -> bool:
-        with self._state_lock:
-            return (
-                not self._closed
-                and self._enabled
-                and self._interval_hours > 0
-                and self._repo == ctx.repo
-                and self._channel == ctx.channel
-                and self._policy_gen == ctx.policy_gen
-                and self._channel_gen == ctx.channel_gen
-            )
-
     async def check_for_updates(self, *, auto_apply: bool = False) -> UpdateStatusSnapshot:
-        """Query GitHub Releases / main commit; optionally auto-apply when idle and clean."""
+        """Query GitHub Releases / main commit to refresh update status (notify-only)."""
+        _ = auto_apply  # Updates are strictly user-initiated; checks never auto-apply.
         with self._state_lock:
-            start_policy_gen = self._policy_gen
             key = (self._repo, self._channel, self._channel_gen)
         existing = self._in_flight_checks.get(key)
         if existing is not None and not existing.done():
-            snap = await asyncio.shield(existing)
-        else:
-            task = asyncio.create_task(self._run_check_locked(key))
-            self._in_flight_checks[key] = task
-            try:
-                snap = await asyncio.shield(task)
-            finally:
-                if self._in_flight_checks.get(key) is task:
-                    self._in_flight_checks.pop(key, None)
-
-        if auto_apply and snap.update_available and not snap.restart_required:
-            return await self._auto_apply_if_eligible(
-                expected_policy_gen=start_policy_gen,
-                expected_channel=key[1],
-            )
-        return snap
-
-    async def _auto_apply_if_eligible(
-        self,
-        *,
-        expected_policy_gen: int | None = None,
-        expected_channel: UpdateChannel | None = None,
-    ) -> UpdateStatusSnapshot:
-        async with self._op_lock:
-            with self._state_lock:
-                cur = self._snapshot
-                if cur.restart_required or not cur.update_available:
-                    return cur
-                if not self._enabled or self._interval_hours <= 0:
-                    return cur
-                if expected_policy_gen is not None and self._policy_gen != expected_policy_gen:
-                    return cur
-                if expected_channel is not None and self._channel != expected_channel:
-                    return cur
-                if cur.channel != self._channel:
-                    return cur
-                checked = self._checked_target
-                if (
-                    checked is None
-                    or checked.repo != self._repo
-                    or checked.channel != self._channel
-                    or checked.channel_gen != self._channel_gen
-                ):
-                    return cur
-                auto_ctx = _AutoApplyContext(
-                    repo=self._repo,
-                    channel=self._channel,
-                    policy_gen=self._policy_gen,
-                    channel_gen=self._channel_gen,
-                    target_ref=checked.target_ref,
-                    expected_commit=checked.expected_commit,
-                )
-
-            if self._is_busy_cb():
-                with self._state_lock:
-                    if not (
-                        self._enabled
-                        and self._interval_hours > 0
-                        and self._policy_gen == auto_ctx.policy_gen
-                        and self._channel_gen == auto_ctx.channel_gen
-                    ):
-                        return self._snapshot
-                    self._deferred_gen = auto_ctx.policy_gen
-                    deferred_snap = replace(
-                        self._snapshot,
-                        state="update_available",
-                        busy_deferred=True,
-                        message="发现可用更新，当前有任务正在运行，将在任务结束后自动更新。",
-                        error="",
-                    )
-                    self._snapshot = deferred_snap
-                self._persist_snapshot_best_effort(deferred_snap)
-                return deferred_snap
-
-            is_git, dirty, branch = await asyncio.to_thread(self._inspect_local_repo_detailed)
-            if not self._is_auto_ctx_still_valid(auto_ctx):
-                return self.snapshot()
-            if not is_git:
-                return self._set_snapshot(
-                    replace(
-                        self.snapshot(),
-                        state="update_available",
-                        can_auto_apply=False,
-                        dirty_working_tree=False,
-                        busy_deferred=False,
-                        message=_MSG_NOT_GIT,
-                    ),
-                    persist=True,
-                )
-            if branch != "main":
-                msg = (
-                    _MSG_DETACHED_HEAD
-                    if branch is None
-                    else f"当前位于分支 {branch}（非 main），已跳过自动更新，请切回 main 分支后再更新。"
-                )
-                return self._set_snapshot(
-                    replace(
-                        self.snapshot(),
-                        state="update_available",
-                        can_auto_apply=False,
-                        dirty_working_tree=dirty,
-                        busy_deferred=False,
-                        message=msg,
-                    ),
-                    persist=True,
-                )
-            if dirty:
-                return self._set_snapshot(
-                    replace(
-                        self.snapshot(),
-                        state="update_available",
-                        can_auto_apply=True,
-                        dirty_working_tree=True,
-                        busy_deferred=False,
-                        message=_MSG_DIRTY,
-                    ),
-                    persist=True,
-                )
-            return await self._apply_update_locked(target_ref=None, auto_ctx=auto_ctx)
+            return await asyncio.shield(existing)
+        task = asyncio.create_task(self._run_check_locked(key))
+        self._in_flight_checks[key] = task
+        try:
+            return await asyncio.shield(task)
+        finally:
+            if self._in_flight_checks.get(key) is task:
+                self._in_flight_checks.pop(key, None)
 
     def _resolve_npm_command(self, env: dict[str, str]) -> tuple[str, dict[str, str]]:
         """Resolve `npm` reliably even under minimal macOS GUI/launchd PATH environments."""
@@ -2121,7 +1985,7 @@ class UpdateManager:
                 return _GitApplyOutcome(
                     kind="unsupported_branch",
                     detail_code="non_main_branch",
-                    detail_message=f"当前位于分支 {branch}（非 main），已跳过自动更新，请切回 main 分支后再更新。",
+                    detail_message=f"当前位于分支 {branch}（非 main），已跳过更新，请切回 main 分支后再更新。",
                 )
             if dirty:
                 return _GitApplyOutcome(kind="dirty", detail_code="dirty_working_tree")
@@ -2290,7 +2154,7 @@ class UpdateManager:
                     return _GitApplyOutcome(
                         kind="unsupported_branch",
                         detail_code="non_main_branch",
-                        detail_message=f"当前位于分支 {re_branch}（非 main），已跳过自动更新，请切回 main 分支后再更新。",
+                        detail_message=f"当前位于分支 {re_branch}（非 main），已跳过更新，请切回 main 分支后再更新。",
                     )
                 if re_dirty:
                     return _GitApplyOutcome(kind="dirty", detail_code="dirty_working_tree")
@@ -2365,16 +2229,26 @@ class UpdateManager:
         self,
         *,
         target_ref: str | None = None,
-        auto_ctx: _AutoApplyContext | None = None,
     ) -> UpdateStatusSnapshot:
         cur = self.snapshot()
         if cur.restart_required:
             return cur
-        if auto_ctx is not None and not self._is_auto_ctx_still_valid(auto_ctx):
-            return cur
+        with self._state_lock:
+            start_repo = self._repo
+            start_channel = self._channel
+            start_channel_gen = self._channel_gen
+
+        def _apply_still_valid() -> bool:
+            with self._state_lock:
+                return (
+                    not self._closed
+                    and self._repo == start_repo
+                    and self._channel == start_channel
+                    and self._channel_gen == start_channel_gen
+                )
 
         is_git, dirty, branch = await asyncio.to_thread(self._inspect_local_repo_detailed)
-        if auto_ctx is not None and not self._is_auto_ctx_still_valid(auto_ctx):
+        if not _apply_still_valid():
             return self.snapshot()
         if not is_git:
             return self._set_snapshot(
@@ -2410,7 +2284,7 @@ class UpdateManager:
                     can_auto_apply=False,
                     dirty_working_tree=dirty,
                     busy_deferred=False,
-                    message=f"当前位于分支 {branch}（非 main），已跳过自动更新，请切回 main 分支后再更新。",
+                    message=f"当前位于分支 {branch}（非 main），已跳过更新，请切回 main 分支后再更新。",
                     error="non_main_branch",
                 ),
                 persist=True,
@@ -2444,9 +2318,6 @@ class UpdateManager:
                     persist=True,
                 )
             fetch_ref = cleaned
-        elif auto_ctx is not None:
-            fetch_ref = auto_ctx.target_ref
-            expected_commit = auto_ctx.expected_commit
         else:
             with self._state_lock:
                 channel = self._channel
@@ -2472,12 +2343,10 @@ class UpdateManager:
                     )
                     if (snap_commit.lower() if snap_commit else None) != expected_short:
                         has_valid_checked = False
-                    if channel == "release":
-                        if checked.from_release_404_fallback:
-                            if snap_tag is not None:
-                                has_valid_checked = False
-                        elif not snap_tag or checked.target_ref != f"refs/tags/{snap_tag}":
-                            has_valid_checked = False
+                    if channel == "release" and (
+                        not snap_tag or checked.target_ref != f"refs/tags/{snap_tag}"
+                    ):
+                        has_valid_checked = False
                     if not has_valid_checked:
                         self._checked_target = None
 
@@ -2536,13 +2405,13 @@ class UpdateManager:
                     fetch_ref = "refs/heads/main"
                     expected_commit = displayed_commit
 
-        if auto_ctx is not None and not self._is_auto_ctx_still_valid(auto_ctx):
+        if not _apply_still_valid():
             return self.snapshot()
 
         if self._is_busy_cb():
             cur = self.snapshot()
-            if cur.update_available and not cur.busy_deferred:
-                cur = self._set_snapshot(replace(cur, busy_deferred=True), persist=True)
+            if cur.busy_deferred:
+                cur = self._set_snapshot(replace(cur, busy_deferred=False), persist=True)
             raise UpdateBusyError(cur)
 
         with self._state_lock:
@@ -2559,15 +2428,12 @@ class UpdateManager:
             )
             self._snapshot = updating_snap
 
-        still_valid_cb = (
-            (lambda: self._is_auto_ctx_still_valid(auto_ctx)) if auto_ctx is not None else None
-        )
         try:
             outcome = await asyncio.to_thread(
                 self._execute_git_apply_sync,
                 fetch_ref,
                 expected_commit=expected_commit,
-                still_valid=still_valid_cb,
+                still_valid=_apply_still_valid,
             )
         except asyncio.CancelledError:
             with self._state_lock:
@@ -2640,11 +2506,7 @@ class UpdateManager:
                             auto_update_enabled=self._enabled,
                             auto_update_interval_hours=self._interval_hours,
                             next_check_at=next_check,
-                            busy_deferred=(
-                                cur.busy_deferred
-                                if (self._enabled and self._interval_hours > 0)
-                                else False
-                            ),
+                            busy_deferred=False,
                         )
                     self._snapshot = restored
                     should_persist_cancelled = True
@@ -2667,17 +2529,17 @@ class UpdateManager:
             )
 
         if outcome.kind == "busy_task":
-            deferred = self._set_snapshot(
+            busy_snap = self._set_snapshot(
                 replace(
                     cur,
                     state="update_available" if cur.update_available else "idle",
-                    busy_deferred=bool(cur.update_available),
+                    busy_deferred=False,
                     message=_MSG_BUSY,
                     error="",
                 ),
                 persist=True,
             )
-            raise UpdateBusyError(deferred)
+            raise UpdateBusyError(busy_snap)
 
         base_snap = self.snapshot()
         if outcome.kind == "target_mismatch":
@@ -2767,20 +2629,20 @@ class UpdateManager:
         """Apply an update via git fast-forward; raises `UpdateBusyError` if a task is active."""
         if self._is_busy_cb():
             cur = self.snapshot()
-            if cur.update_available and not cur.busy_deferred:
-                cur = self._set_snapshot(replace(cur, busy_deferred=True), persist=True)
+            if cur.busy_deferred:
+                cur = self._set_snapshot(replace(cur, busy_deferred=False), persist=True)
             raise UpdateBusyError(cur)
 
         async with self._op_lock:
             if self._is_busy_cb():
                 cur = self.snapshot()
-                if cur.update_available and not cur.busy_deferred:
-                    cur = self._set_snapshot(replace(cur, busy_deferred=True), persist=True)
+                if cur.busy_deferred:
+                    cur = self._set_snapshot(replace(cur, busy_deferred=False), persist=True)
                 raise UpdateBusyError(cur)
-            return await self._apply_update_locked(target_ref=target_ref, auto_ctx=None)
+            return await self._apply_update_locked(target_ref=target_ref)
 
     def start_background(self) -> None:
-        """Start the periodic update scheduler on the running event loop (idempotent)."""
+        """Start the periodic notify-only update check scheduler on the event loop (idempotent)."""
         if self._closed or (self._bg_task is not None and not self._bg_task.done()):
             return
         try:
@@ -2791,53 +2653,8 @@ class UpdateManager:
         self._bg_task = loop.create_task(self._background_loop())
 
     def notify_hub_idle(self) -> None:
-        """Trigger a deferred auto-update once an active desktop task returns to idle."""
-        if self._closed:
-            return
-        with self._state_lock:
-            snap = self._snapshot
-            enabled = self._enabled
-            interval_hours = self._interval_hours
-            channel = self._channel
-            cur_gen = self._policy_gen
-            deferred_gen = self._deferred_gen
-        if (
-            not snap.busy_deferred
-            or not snap.update_available
-            or snap.restart_required
-            or not enabled
-            or interval_hours <= 0
-            or snap.channel != channel
-            or (deferred_gen is not None and deferred_gen != cur_gen)
-            or self._is_busy_cb()
-        ):
-            return
-        if self._deferred_apply_task is not None and not self._deferred_apply_task.done():
-            return
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return
-
-        async def _run_deferred() -> None:
-            try:
-                await self._auto_apply_if_eligible(
-                    expected_policy_gen=cur_gen,
-                    expected_channel=channel,
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.debug("Deferred auto-update skipped: %s", type(exc).__name__)
-
-        task = loop.create_task(_run_deferred())
-        self._deferred_apply_task = task
-
-        def _clear(done_task: asyncio.Task[None]) -> None:
-            if self._deferred_apply_task is done_task:
-                self._deferred_apply_task = None
-
-        task.add_done_callback(_clear)
+        """No-op hook retained for hub lifecycle compatibility; updates apply only on user action."""
+        return
 
     async def _background_loop(self) -> None:
         wake = self._schedule_wake
@@ -2885,27 +2702,23 @@ class UpdateManager:
             if self._closed or not self._enabled or self._interval_hours <= 0:
                 continue
             try:
-                await self.check_for_updates(auto_apply=True)
+                await self.check_for_updates(auto_apply=False)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logger.debug("Background update check failed: %s", type(exc).__name__)
 
     async def stop_background(self) -> None:
-        """Gracefully cancel and await background update tasks."""
+        """Gracefully cancel and await the background update check task."""
         self._closed = True
         if self._schedule_wake is not None:
             self._schedule_wake.set()
-        tasks = [
-            t for t in (self._bg_task, self._deferred_apply_task) if t is not None and not t.done()
-        ]
+        task = self._bg_task
         self._bg_task = None
-        self._deferred_apply_task = None
-        for task in tasks:
+        if task is not None and not task.done():
             task.cancel()
-        if tasks:
             with contextlib.suppress(BaseException):
-                await asyncio.gather(*tasks, return_exceptions=True)
+                await task
 
 
 __all__ = [

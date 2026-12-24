@@ -326,7 +326,7 @@ def test_version_comparison_and_config_validation(monkeypatch: pytest.MonkeyPatc
         UpdateSettings.from_env()
 
 
-async def test_check_release_fallback_main_redirects_and_persistence(
+async def test_check_release_no_404_main_fallback_redirects_and_persistence(
     tmp_path: pathlib.Path,
 ) -> None:
     repo = tmp_path / "repo"
@@ -385,42 +385,62 @@ async def test_check_release_fallback_main_redirects_and_persistence(
         assert mgr_reloaded.snapshot().latest_version == "0.1.5"
         assert mgr_reloaded.snapshot().update_available is True
 
-    # 2. Release channel gracefully falls back to `/commits/main` when `/releases/latest` returns 404.
+    # 2. Release channel returns `up_to_date` (no fallback to `/commits/main`) when `/releases/latest` is 404.
     newer_sha = "deadbeef1234567890abcdef1234567890abcdef"
-    fallback_routes = {
+    no_release_routes = {
         "/repos/MINT-SJTU/MySky/commits/main": (
             200,
             {
                 "sha": newer_sha,
                 "html_url": f"https://github.com/MINT-SJTU/MySky/commit/{newer_sha}",
                 "commit": {
-                    "message": "feat: add auto updater",
+                    "message": "feat: unreleased main commit",
                     "committer": {"date": "2026-12-23T15:00:00Z"},
                 },
             },
             {},
         ),
     }
-    with _FakeGitHubServer(fallback_routes) as srv:
+    with _FakeGitHubServer(no_release_routes) as srv:
         mgr = UpdateManager(
             UpdateSettings(api_base_url=srv.base_url, channel="release"),
-            state_dir=tmp_path / "state_fallback",
+            state_dir=tmp_path / "state_no_release",
             repo_root=repo,
         )
         snap = await mgr.check_for_updates(auto_apply=False)
-        assert snap.state == "update_available"
-        assert snap.update_available is True
-        assert snap.latest_tag is None
+        assert snap.state == "up_to_date"
+        assert snap.update_available is False
         assert snap.latest_version is None
-        assert snap.latest_commit == "deadbeef"
-        assert snap.latest_released_at == "2026-12-23T15:00:00Z"
-        assert "main" in snap.message
-        assert [p for p, _ in srv.requests] == [
-            "/repos/MINT-SJTU/MySky/releases/latest",
-            "/repos/MINT-SJTU/MySky/commits/main",
-        ]
+        assert snap.latest_tag is None
+        assert snap.latest_commit is None
+        assert snap.latest_released_at is None
+        assert snap.release_notes == ""
+        assert snap.release_url is None
+        assert snap.message == "暂无正式发版，当前版本无需更新。"
+        assert [p for p, _ in srv.requests] == ["/repos/MINT-SJTU/MySky/releases/latest"]
 
-    # 3. `main` channel skips `/releases/latest` and recognizes already-up-to-date SHA.
+        # Manual apply on `release` channel with 404 also stays cleanly `up_to_date` without touching git.
+        applied_none = await mgr.apply_update()
+        assert applied_none.state == "up_to_date"
+        assert applied_none.update_available is False
+        assert applied_none.message == "暂无正式发版，当前版本无需更新。"
+        assert _git(repo, "rev-parse", "HEAD") == sha1
+        assert all(p == "/repos/MINT-SJTU/MySky/releases/latest" for p, _ in srv.requests)
+
+    # 3. `main` channel skips `/releases/latest`, tracks newer commits, and recognizes up-to-date SHA.
+    with _FakeGitHubServer(no_release_routes) as srv:
+        mgr_main_new = UpdateManager(
+            UpdateSettings(api_base_url=srv.base_url, channel="main"),
+            state_dir=tmp_path / "state_main_new",
+            repo_root=repo,
+        )
+        snap_main_new = await mgr_main_new.check_for_updates(auto_apply=False)
+        assert snap_main_new.state == "update_available"
+        assert snap_main_new.update_available is True
+        assert snap_main_new.latest_commit == "deadbeef"
+        assert snap_main_new.latest_released_at == "2026-12-23T15:00:00Z"
+        assert [p for p, _ in srv.requests] == ["/repos/MINT-SJTU/MySky/commits/main"]
+
     same_sha_routes = {
         "/repos/MINT-SJTU/MySky/commits/main": (
             200,
@@ -599,7 +619,7 @@ async def test_dirty_working_tree_and_diverged_branch_and_non_git_protection(
     assert dirty_res.dirty_working_tree is True
     assert dirty_res.restart_required is False
     assert dirty_res.error == "dirty_working_tree"
-    assert dirty_res.message == "检测到本地有未提交改动，已跳过自动更新，请先提交或手动同步"
+    assert dirty_res.message == "检测到本地有未提交改动，已跳过更新，请先提交或手动同步"
     assert _git(local, "rev-parse", "HEAD") == first_sha
     assert (local / "README.md").read_text(encoding="utf-8") == "# Local uncommitted edit\n"
 
@@ -703,8 +723,10 @@ async def test_desktop_change_triggers_npm_rebuild_and_rolls_back_on_failure(
     assert [c["args"] for c in ok_calls] == [["run", "build:web"]]
 
 
-async def test_single_flight_concurrency_and_busy_deferral(tmp_path: pathlib.Path) -> None:
-    _bare, pusher, local, _first_sha = _setup_origin_and_clone(tmp_path)
+async def test_single_flight_concurrency_notify_only_and_busy_guard(
+    tmp_path: pathlib.Path,
+) -> None:
+    _bare, pusher, local, first_sha = _setup_origin_and_clone(tmp_path)
     (pusher / "README.md").write_text("# v2\n", encoding="utf-8")
     _git(pusher, "add", "README.md")
     _git(
@@ -734,7 +756,7 @@ async def test_single_flight_concurrency_and_busy_deferral(tmp_path: pathlib.Pat
             {},
         ),
     }
-    busy_flag = [True]
+    busy_flag = [False]
     with _FakeGitHubServer(routes) as srv:
         srv.delay_s = 0.08
         mgr = UpdateManager(
@@ -743,31 +765,40 @@ async def test_single_flight_concurrency_and_busy_deferral(tmp_path: pathlib.Pat
             repo_root=local,
             is_busy=lambda: busy_flag[0],
         )
-        # Two simultaneous checks coalesce into a single outbound HTTP request.
+        # Two simultaneous checks coalesce into one request and NEVER auto-apply (even when idle).
         s1, s2 = await asyncio.gather(
             mgr.check_for_updates(auto_apply=True),
-            mgr.check_for_updates(auto_apply=True),
+            mgr.check_for_updates(auto_apply=False),
         )
         assert len(srv.requests) == 1
         assert s1.state == "update_available"
         assert s2.state == "update_available"
-        assert s1.busy_deferred is True
-        assert s2.busy_deferred is True
+        assert s1.update_available is True
+        assert s1.busy_deferred is False
+        assert s2.busy_deferred is False
+        assert _git(local, "rev-parse", "HEAD") == first_sha
 
-        # Explicit apply while busy raises UpdateBusyError.
-        with pytest.raises(UpdateBusyError):
+        # Explicit apply while busy raises UpdateBusyError without deferring a silent install.
+        busy_flag[0] = True
+        with pytest.raises(UpdateBusyError) as busy_exc:
             await mgr.apply_update()
+        assert busy_exc.value.snapshot.busy_deferred is False
+        assert _git(local, "rev-parse", "HEAD") == first_sha
 
-        # Once idle, notify_hub_idle() automatically applies the deferred update.
+        # Once idle, notify_hub_idle() is a safe no-op and NEVER silently applies updates.
         busy_flag[0] = False
         mgr.notify_hub_idle()
-        for _ in range(50):
-            if mgr.snapshot().restart_required:
-                break
-            await asyncio.sleep(0.05)
-        assert mgr.snapshot().state == "restart_required"
-        assert mgr.snapshot().restart_required is True
+        await asyncio.sleep(0.15)
+        assert mgr.snapshot().state == "update_available"
+        assert mgr.snapshot().restart_required is False
         assert mgr.snapshot().busy_deferred is False
+        assert _git(local, "rev-parse", "HEAD") == first_sha
+
+        # Only an explicit user-triggered apply_update() while idle advances HEAD.
+        applied = await mgr.apply_update()
+        assert applied.state == "restart_required"
+        assert applied.restart_required is True
+        assert applied.busy_deferred is False
         assert _git(local, "rev-parse", "HEAD") == sha2
 
 
@@ -919,7 +950,8 @@ def test_ui_server_update_routes_auth_settings_health_and_409_busy(
             ).json()
             assert s2["auto_update_channel"] == "release"
 
-            # 4. `POST /api/update/check` forbids extra body fields and supports empty body.
+            # 4. `POST /api/update/check` forbids extra body fields, supports empty body,
+            #    and remains strictly notify-only even if `auto_apply=True` is passed.
             bad_check = client.post(
                 "/api/update/check",
                 headers=headers,
@@ -927,23 +959,33 @@ def test_ui_server_update_routes_auth_settings_health_and_409_busy(
             )
             assert bad_check.status_code == 422
 
-            chk = client.post("/api/update/check", headers=headers)
+            chk = client.post("/api/update/check", headers=headers, json={"auto_apply": True})
             assert chk.status_code == 200
             chk_data = chk.json()
             assert chk_data["state"] == "update_available"
             assert chk_data["latest_tag"] == "v0.1.2"
+            assert chk_data["restart_required"] is False
+            assert _git(local, "rev-parse", "HEAD") == first_sha
 
-            # 5. `POST /api/update/apply` returns HTTP 409 when hub reports active task.
+            # 5. `POST /api/update/apply` returns HTTP 409 when hub reports active task,
+            #    and becoming idle NEVER triggers an automatic install.
             busy_box[0] = True
             busy_resp = client.post("/api/update/apply", headers=headers)
             assert busy_resp.status_code == 409
             busy_body = busy_resp.json()
             assert busy_body["detail"] == "当前有任务正在运行，请停止后再更新。"
             assert set(busy_body["status"].keys()) == EXPECTED_SNAPSHOT_KEYS
-            assert busy_body["status"]["busy_deferred"] is True
+            assert busy_body["status"]["busy_deferred"] is False
+            assert _git(local, "rev-parse", "HEAD") == first_sha
 
-            # 6. Once idle, `POST /api/update/apply` fast-forwards and marks `restart_required`.
+            # 6. Transitioning to idle leaves HEAD unchanged until user explicitly applies.
             busy_box[0] = False
+            upd_mgr.notify_hub_idle()
+            time.sleep(0.1)
+            assert _git(local, "rev-parse", "HEAD") == first_sha
+            st_idle = client.get("/api/update/status", headers=headers).json()
+            assert st_idle["state"] == "update_available"
+
             ok_apply = client.post("/api/update/apply", headers=headers)
             assert ok_apply.status_code == 200
             apply_data = ok_apply.json()
@@ -953,20 +995,35 @@ def test_ui_server_update_routes_auth_settings_health_and_409_busy(
             assert _git(local, "rev-parse", "HEAD") == sha2
 
 
-def test_background_scheduler_runs_when_enabled_and_cancels_cleanly(
+def test_background_scheduler_notify_only_and_cancels_cleanly(
     tmp_path: pathlib.Path,
 ) -> None:
-    repo = tmp_path / "bg_repo"
-    sha1 = _init_git_repo(repo, commit_date="2026-12-23T10:00:00Z")
+    _bare, pusher, local, first_sha = _setup_origin_and_clone(tmp_path)
+    (pusher / "README.md").write_text("# Release v0.1.2\n", encoding="utf-8")
+    _git(pusher, "add", "README.md")
+    _git(
+        pusher,
+        "commit",
+        "-m",
+        "release v0.1.2",
+        env={
+            "GIT_AUTHOR_DATE": "2026-12-23T18:00:00Z",
+            "GIT_COMMITTER_DATE": "2026-12-23T18:00:00Z",
+        },
+    )
+    sha2 = _git(pusher, "rev-parse", "HEAD")
+    _git(pusher, "tag", "v0.1.2")
+    _git(pusher, "push", "origin", "main", "refs/tags/v0.1.2")
+
     routes = {
         "/repos/MINT-SJTU/MySky/releases/latest": (
             200,
             {
-                "tag_name": "v0.1.1",
-                "published_at": "2026-12-23T10:00:00Z",
-                "body": "Up to date",
-                "html_url": "https://github.com/MINT-SJTU/MySky/releases/tag/v0.1.1",
-                "target_commitish": sha1,
+                "tag_name": "v0.1.2",
+                "published_at": "2026-12-23T18:00:00Z",
+                "body": "New official release",
+                "html_url": "https://github.com/MINT-SJTU/MySky/releases/tag/v0.1.2",
+                "target_commitish": sha2,
             },
             {},
         ),
@@ -981,7 +1038,7 @@ def test_background_scheduler_runs_when_enabled_and_cancels_cleanly(
             api_base_url=srv.base_url,
             startup_delay_s=0.05,
         )
-        upd_mgr = UpdateManager(upd_cfg, state_dir=state_dir, repo_root=repo)
+        upd_mgr = UpdateManager(upd_cfg, state_dir=state_dir, repo_root=local)
         app = create_ui_app(
             replace(AppSettings(), update=upd_cfg),
             virtual_runtime=True,
@@ -999,10 +1056,20 @@ def test_background_scheduler_runs_when_enabled_and_cancels_cleanly(
                 if st.get("last_checked_at") is not None:
                     break
                 time.sleep(0.05)
-            assert st["state"] == "up_to_date"
+            # Background loop only notifies (`update_available`) and NEVER auto-installs.
+            assert st["state"] == "update_available"
+            assert st["update_available"] is True
+            assert st["latest_tag"] == "v0.1.2"
+            assert st["restart_required"] is False
+            assert st["busy_deferred"] is False
             assert st["last_checked_at"] is not None
             assert st["next_check_at"] is not None
             assert len(srv.requests) >= 1
+            upd_mgr.notify_hub_idle()
+            time.sleep(0.15)
+            assert _git(local, "rev-parse", "HEAD") == first_sha
+            st_after = client.get("/api/update/status", headers=headers).json()
+            assert st_after["restart_required"] is False
 
         # Verify background task stopped cleanly on shutdown.
         assert upd_mgr._bg_task is None
@@ -1049,14 +1116,31 @@ def test_cli_version_and_update_subcommand(
         assert payload["update_available"] is True
         assert payload["state"] == "update_available"
 
+        # `mysky update --check --channel release` with 404 returns `up_to_date` without fallback.
+        rc_rel = cli_main(["update", "--check", "--channel", "release"])
+        assert rc_rel == 0
+        payload_rel = json.loads(capsys.readouterr().out)
+        assert payload_rel["channel"] == "release"
+        assert payload_rel["state"] == "up_to_date"
+        assert payload_rel["update_available"] is False
+        assert payload_rel["message"] == "暂无正式发版，当前版本无需更新。"
+        assert [p for p, _ in srv.requests] == [
+            "/repos/MINT-SJTU/MySky/commits/main",
+            "/repos/MINT-SJTU/MySky/releases/latest",
+        ]
+
 
 def test_release_workflow_definition() -> None:
     repo_root = pathlib.Path(__file__).resolve().parents[1]
     wf_path = repo_root / ".github" / "workflows" / "release.yml"
     assert wf_path.is_file()
     text = wf_path.read_text(encoding="utf-8")
-    assert 'cron: "0 2 * * *"' in text
+    # Releases must be strictly manual-only (never scheduled or daily).
+    assert "schedule:" not in text
+    assert "cron:" not in text
+    assert "Publish Daily Release" not in text
     assert "workflow_dispatch:" in text
+    assert "Publish Manual Release" in text
     assert "force:" in text
     assert "prerelease:" in text
     assert "contents: read" in text
@@ -1069,7 +1153,15 @@ def test_release_workflow_definition() -> None:
     assert "Manifest repository mismatch" in text
     assert "fetch-depth: 0" in text
     assert "python scripts/check_hygiene.py --all" in text
+    assert "ruff check src tests scripts" in text
+    assert "ruff format --check src tests scripts" in text
+    assert "mypy src" in text
+    assert "pytest -q tests/test_updater.py tests/test_ui_server.py" in text
     assert "npm ci --ignore-scripts" in text
+    assert "node --check electron/main.cjs" in text
+    assert "node --check electron/preload.cjs" in text
+    assert "npm run typecheck" in text
+    assert "npm test" in text
     assert "npm run build:web" in text
     assert "release-manifest.json" in text
     assert "desktop-dist.tar.gz" in text
@@ -1493,7 +1585,7 @@ def test_settings_race_target_verification_branch_guard_and_shallow_clone(
                 startup_delay_s=0.01,
                 api_base_url=f"http://127.0.0.1:{srv.server_port}",
             )
-            busy_box = [case == "manual_after_busy"]
+            busy_box = [case == "busy_notify_only"]
             mgr = UpdateManager(
                 cfg,
                 state_dir=d / "state",
@@ -1551,25 +1643,23 @@ def test_settings_race_target_verification_branch_guard_and_shallow_clone(
                         if st["state"] not in ("checking", "updating"):
                             break
                         time.sleep(0.01)
-                    if case == "manual_after_busy":
-                        assert client.get("/api/update/status").json()["busy_deferred"] is True
-                        rev2 = client.get("/api/settings").json()["revision"]
-                        assert (
-                            client.put(
-                                "/api/settings",
-                                json={"expected_revision": rev2, "auto_update_interval_hours": 0},
-                            ).status_code
-                            == 200
-                        )
+                    if case == "busy_notify_only":
+                        st_busy = client.get("/api/update/status").json()
+                        assert st_busy["state"] == "update_available"
+                        assert st_busy["busy_deferred"] is False
                         busy_box[0] = False
                         client.portal.call(mgr.notify_hub_idle)
-                        time.sleep(0.2)
+                        time.sleep(0.15)
+                    elif case == "switch":
+                        st_sw = client.get("/api/update/status").json()
+                        assert st_sw["channel"] == "release"
+                        assert st_sw["latest_commit"] is None
                     assert _git(local, "rev-parse", "HEAD") == base_sha
         finally:
             srv.shutdown()
             srv.server_close()
 
-    for case in ("off", "manual", "switch", "manual_after_busy", "unchecked", "tag_mismatch"):
+    for case in ("off", "manual", "switch", "busy_notify_only", "unchecked", "tag_mismatch"):
         _run_race_case(case)
 
     # 2. Detached HEAD, non-main branch, and mismatched GitHub origin are rejected safely.
@@ -2019,21 +2109,17 @@ def test_rev4_external_check_invalidates_stale_target_and_cancelled_stale_syncs_
         cfg_c = UpdateSettings(api_base_url=srv_c.base_url, channel="release", interval_hours=24)
         mgr_c = UpdateManager(cfg_c, state_dir=d_cs / "state", repo_root=local_c)
         asyncio.run(mgr_c.check_for_updates(auto_apply=False))
-        auto_ctx = updater_mod._AutoApplyContext(
-            repo=cfg_c.repo,
-            channel="release",
-            policy_gen=mgr_c._policy_gen,
-            channel_gen=mgr_c._channel_gen,
-            target_ref="refs/tags/v0.1.3",
-            expected_commit=sha_rel,
-        )
 
-        def _fake_exec(*_args: Any, **_kwargs: Any) -> updater_mod._GitApplyOutcome:
+        def _fake_exec(*_args: Any, **kwargs: Any) -> updater_mod._GitApplyOutcome:
+            still_valid = kwargs.get("still_valid")
+            assert callable(still_valid)
+            assert still_valid() is True
             mgr_c.configure(enabled=False, interval_hours=0, channel="main")
+            assert still_valid() is False
             return updater_mod._GitApplyOutcome(kind="cancelled_stale")
 
         with patch.object(mgr_c, "_execute_git_apply_sync", side_effect=_fake_exec):
-            out = asyncio.run(mgr_c._apply_update_locked(auto_ctx=auto_ctx))
+            out = asyncio.run(mgr_c.apply_update())
         assert out.channel == "main"
         assert out.auto_update_enabled is False
         assert out.auto_update_interval_hours == 0

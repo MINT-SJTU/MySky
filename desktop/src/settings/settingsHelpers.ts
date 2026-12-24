@@ -394,7 +394,7 @@ export function describeUpdateState(status: UpdateStatusSnapshot | null | undefi
       summary:
         status.message ||
         (status.busy_deferred
-          ? "发现新版本，当前有任务正在执行，将在空闲后自动更新"
+          ? "发现新版本，当前有任务正在执行，请等待任务结束后再点击立即更新"
           : "发现新版本，可点击立即更新"),
     };
   }

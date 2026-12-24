@@ -6815,15 +6815,15 @@ test("issue #6: auto-update helpers, draft round-trip, sparse patch, rebase, tim
       .badgeText,
     "发现新版本",
   );
-  assert.match(
-    describeUpdateState({
-      ...baseSnapshot,
-      state: "update_available",
-      update_available: true,
-      busy_deferred: true,
-    }).summary,
-    /任务正在执行/,
-  );
+  const busyDesc = describeUpdateState({
+    ...baseSnapshot,
+    state: "update_available",
+    update_available: true,
+    busy_deferred: true,
+  });
+  assert.match(busyDesc.summary, /任务正在执行/);
+  assert.match(busyDesc.summary, /点击立即更新/);
+  assert.equal(busyDesc.summary.includes("自动更新"), false);
   assert.equal(describeUpdateState({ ...baseSnapshot, state: "updating" }).badgeText, "更新中");
   assert.equal(
     describeUpdateState({ ...baseSnapshot, state: "restart_required", restart_required: true })
@@ -7287,12 +7287,19 @@ test("issue #6: preload.cjs, SettingsApp.tsx, and HudApp.tsx auto-update wiring 
     "utf8",
   );
   const safetyPos = settingsTsx.indexOf("<h2>安全与保护</h2>");
-  const updatePos = settingsTsx.indexOf("<h2>版本与自动更新</h2>");
+  const updatePos = settingsTsx.indexOf("<h2>版本与更新</h2>");
   const devPos = settingsTsx.indexOf("<span>开发者与连接配置</span>");
   assert.ok(safetyPos > 0 && updatePos > safetyPos && devPos > updatePos);
-  assert.ok(settingsTsx.includes('title="自动检查并更新"'));
-  assert.ok(settingsTsx.includes('aria-label="检查与更新周期"'));
+  assert.ok(settingsTsx.includes('title="自动检查新版本"'));
+  assert.ok(settingsTsx.includes("不会未经确认自动安装更新"));
+  assert.ok(settingsTsx.includes('aria-label="检查周期"'));
   assert.ok(settingsTsx.includes('aria-label="更新通道"'));
+  assert.ok(settingsTsx.includes("正式发版由维护者手动发布；主干通道可跟踪最新提交"));
+  assert.ok(settingsTsx.includes("更新检查配置有未保存的更改"));
+  assert.ok(!settingsTsx.includes("版本与自动更新"));
+  assert.ok(!settingsTsx.includes("自动检查并更新"));
+  assert.ok(!settingsTsx.includes("空闲时自动同步新版本"));
+  assert.ok(!settingsTsx.includes("检查与更新周期"));
   assert.ok(settingsTsx.includes("/api/update/status"));
   assert.ok(settingsTsx.includes("/api/update/check"));
   assert.ok(settingsTsx.includes("/api/update/apply"));

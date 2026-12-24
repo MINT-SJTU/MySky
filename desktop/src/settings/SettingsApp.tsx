@@ -656,7 +656,7 @@ function SettingsEditor({
   const checkUpdates = async () => {
     if (busyRef.current || updateBusyRef.current) return;
     if (hasUnsavedUpdateConfig()) {
-      setUpdateFeedback({ ok: false, text: "自动更新设置尚未保存，请先保存后再检查更新。" });
+      setUpdateFeedback({ ok: false, text: "更新检查设置尚未保存，请先保存后再检查更新。" });
       return;
     }
     clearUpdatePollTimer();
@@ -725,7 +725,7 @@ function SettingsEditor({
   const applyUpdate = async () => {
     if (busyRef.current || updateBusyRef.current) return;
     if (hasUnsavedUpdateConfig()) {
-      setUpdateFeedback({ ok: false, text: "自动更新设置尚未保存，请先保存后再立即更新。" });
+      setUpdateFeedback({ ok: false, text: "更新检查设置尚未保存，请先保存后再立即更新。" });
       return;
     }
     clearUpdatePollTimer();
@@ -757,7 +757,7 @@ function SettingsEditor({
       if (res.status === 409) {
         setUpdateFeedback({
           ok: false,
-          text: data?.detail || "当前有任务正在执行，已延后更新，请等待任务结束后重试。",
+          text: data?.detail || "当前有任务正在运行，请停止后再更新。",
         });
         return;
       }
@@ -816,13 +816,13 @@ function SettingsEditor({
       if (!ok) {
         setUpdateFeedback({
           ok: false,
-          text: "当前可能有任务正在执行或自动重启未完成，请先停止任务再手动重启 MySky。",
+          text: "当前可能有任务正在执行或重启未完成，请先停止任务再手动重启 MySky。",
         });
         updateBusyRef.current = null;
         setUpdateBusy(null);
       }
     } catch {
-      setUpdateFeedback({ ok: false, text: "自动重启失败，请手动重启 MySky。" });
+      setUpdateFeedback({ ok: false, text: "重启失败，请手动重启 MySky。" });
       updateBusyRef.current = null;
       setUpdateBusy(null);
     }
@@ -1132,9 +1132,9 @@ function SettingsEditor({
             </div>
           </section>
 
-          {/* 4. Version & Auto-Update */}
+          {/* 4. Version & Updates */}
           <section className="pref-group">
-            <h2>版本与自动更新</h2>
+            <h2>版本与更新</h2>
             <div className="pref-list">
               <div className="pref-row">
                 <span className="pref-copy">
@@ -1158,66 +1158,67 @@ function SettingsEditor({
               </div>
 
               <SwitchRow
-                title="自动检查并更新"
-                desc="按设定周期在空闲时自动同步新版本，不打断运行中任务，也不覆盖本地未提交改动"
+                title="自动检查新版本"
+                desc="按设定周期在后台检查新版本并提示，不会未经确认自动安装更新"
                 checked={draft.auto_update_enabled}
                 onChange={(auto_update_enabled) => update({ auto_update_enabled })}
               />
 
               {draft.auto_update_enabled && (
-                <>
-                  <div className="pref-row conditional">
-                    <span className="pref-copy">
-                      <span className="pref-title">检查与更新周期</span>
-                      <span className="pref-desc">控制后台定时检查更新的频率，设为仅手动时不自动拉取</span>
+                <div className="pref-row conditional">
+                  <span className="pref-copy">
+                    <span className="pref-title">检查周期</span>
+                    <span className="pref-desc">
+                      控制后台定时检查新版本的频率，设为仅手动时不自动检查
                     </span>
-                    <select
-                      className="pref-select"
-                      aria-label="检查与更新周期"
-                      value={String(draft.auto_update_interval_hours)}
-                      onChange={(e) =>
-                        update({
-                          auto_update_interval_hours: normalizeUpdateIntervalHours(
-                            Number(e.target.value),
-                          ),
-                        })
-                      }
-                    >
-                      <option value="24">每天（默认）</option>
-                      <option value="12">每 12 小时</option>
-                      <option value="6">每 6 小时</option>
-                      <option value="0">仅手动检查</option>
-                    </select>
-                  </div>
-                  <div className="pref-row conditional">
-                    <span className="pref-copy">
-                      <span className="pref-title">更新通道</span>
-                      <span className="pref-desc">正式发版更稳定，主干通道可第一时间同步最新提交</span>
-                    </span>
-                    <select
-                      className="pref-select"
-                      aria-label="更新通道"
-                      value={draft.auto_update_channel}
-                      onChange={(e) =>
-                        update({
-                          auto_update_channel: normalizeUpdateChannel(
-                            e.target.value as UpdateChannel,
-                          ),
-                        })
-                      }
-                    >
-                      <option value="release">正式发版（默认）</option>
-                      <option value="main">主干最新提交</option>
-                    </select>
-                  </div>
-                </>
+                  </span>
+                  <select
+                    className="pref-select"
+                    aria-label="检查周期"
+                    value={String(draft.auto_update_interval_hours)}
+                    onChange={(e) =>
+                      update({
+                        auto_update_interval_hours: normalizeUpdateIntervalHours(
+                          Number(e.target.value),
+                        ),
+                      })
+                    }
+                  >
+                    <option value="24">每天（默认）</option>
+                    <option value="12">每 12 小时</option>
+                    <option value="6">每 6 小时</option>
+                    <option value="0">仅手动检查</option>
+                  </select>
+                </div>
               )}
+
+              <div className="pref-row">
+                <span className="pref-copy">
+                  <span className="pref-title">更新通道</span>
+                  <span className="pref-desc">正式发版由维护者手动发布；主干通道可跟踪最新提交</span>
+                </span>
+                <select
+                  className="pref-select"
+                  aria-label="更新通道"
+                  value={draft.auto_update_channel}
+                  onChange={(e) =>
+                    update({
+                      auto_update_channel: normalizeUpdateChannel(
+                        e.target.value as UpdateChannel,
+                      ),
+                    })
+                  }
+                >
+                  <option value="release">正式发版（默认）</option>
+                  <option value="main">主干最新提交</option>
+                </select>
+              </div>
 
               {updateConfigDirty && (
                 <div className="pref-row pref-alert conditional" role="status">
                   <span className="pref-alert-dot" aria-hidden="true" />
                   <span className="pref-alert-text">
-                    自动更新配置有未保存的更改（当前生效通道：{activeSavedChannelLabel}），请先点击底部「保存」后再检查或更新。
+                    更新检查配置有未保存的更改（当前生效通道：{activeSavedChannelLabel}），请先点击底部「保存」后再检查或更新。
                   </span>
                 </div>
               )}
@@ -1246,7 +1247,7 @@ function SettingsEditor({
                 <div className="pref-row pref-alert conditional" role="alert">
                   <span className="pref-alert-dot" aria-hidden="true" />
                   <span className="pref-alert-text">
-                    检测到本地存在未提交改动，已阻止自动更新以免覆盖你的修改；请先提交或清理工作区后再更新。
+                    检测到本地存在未提交改动，已阻止应用更新以免覆盖你的修改；请先提交或清理工作区后再更新。
                   </span>
                 </div>
               )}
@@ -1255,7 +1256,7 @@ function SettingsEditor({
                 <div className="pref-row pref-alert conditional" role="status">
                   <span className="pref-alert-dot" aria-hidden="true" />
                   <span className="pref-alert-text">
-                    当前有任务正在执行，更新已延后；任务结束后可自动或在下方手动完成更新。
+                    当前有任务正在执行，请等待任务结束后再点击下方「立即更新」。
                   </span>
                 </div>
               )}
@@ -1264,7 +1265,7 @@ function SettingsEditor({
                 <div className="pref-row pref-alert conditional" role="status">
                   <span className="pref-alert-dot" aria-hidden="true" />
                   <span className="pref-alert-text">
-                    {updateStatus?.message || "当前安装方式不支持自动更新，请查看更新日志手动升级。"}
+                    {updateStatus?.message || "当前安装方式不支持一键更新，请查看更新日志手动升级。"}
                   </span>
                 </div>
               )}
@@ -1290,7 +1291,7 @@ function SettingsEditor({
                   </span>
                   {showNextCheckTime && (
                     <span>
-                      下次自动检查：
+                      下次后台检查：
                       {updateStatus?.next_check_at
                         ? formatUpdateTimestamp(updateStatus.next_check_at)
                         : "未知"}
