@@ -240,6 +240,58 @@ test("humanizeNoticeText converts technical protocol phrases and preserves coord
     humanizeNoticeText("blocked: macOS Quartz Unicode input unavailable (CGEvent)"),
     "当前环境不支持 macOS 原生文字输入，已暂停本次操作。",
   );
+  // Issue #11: macOS independent green-cursor pause explanations (all concise <= 40 chars).
+  const indepPauseCases = [
+    [
+      "blocked: macOS independent activation unavailable (Accessibility permission not granted)",
+      "缺少辅助功能权限，已暂停（未移动系统鼠标）。",
+    ],
+    [
+      "blocked: macOS independent activation unavailable (Accessibility API unavailable)",
+      "辅助功能接口不可用，已暂停（未移动系统鼠标）。",
+    ],
+    [
+      "blocked: macOS independent activation unavailable (target control is disabled)",
+      "目标控件当前不可用（已禁用），已暂停。",
+    ],
+    [
+      "blocked: macOS independent activation unavailable (no clickable accessibility control at target)",
+      "目标处无可独立点击的控件，已暂停（未移动系统鼠标）。",
+    ],
+    [
+      "blocked: macOS independent activation unavailable (no accessibility element at target)",
+      "目标处无可独立点击的控件，已暂停（未移动系统鼠标）。",
+    ],
+    [
+      "blocked: macOS independent activation unavailable (target outside verified foreground window)",
+      "目标不在当前前台窗口内，已暂停（未移动系统鼠标）。",
+    ],
+    [
+      "blocked: macOS independent activation refused on secure text field",
+      "目标是密码输入框，已拒绝独立点击并暂停。",
+    ],
+    [
+      "blocked: macOS independent activation unavailable (AXPress failed, AXError=-25200)",
+      "目标控件不支持独立激活（AXPress 失败），已暂停。",
+    ],
+    [
+      "blocked: macOS independent activation unavailable (double_click requires moving the macOS pointer)",
+      "双击暂不支持独立绿光标激活，已暂停（未移动系统鼠标）。",
+    ],
+    [
+      "blocked: macOS independent activation unavailable (right_click requires moving the macOS pointer)",
+      "右键暂不支持独立绿光标激活，已暂停（未移动系统鼠标）。",
+    ],
+    [
+      "blocked: macOS independent activation unavailable (drag requires moving the macOS pointer)",
+      "拖拽暂不支持独立绿光标激活，已暂停（未移动系统鼠标）。",
+    ],
+  ];
+  for (const [raw, expected] of indepPauseCases) {
+    const out = humanizeNoticeText(raw, { ok: false, kind: "error" });
+    assert.equal(out, expected);
+    assert.ok(out.length <= 40, `Expected <= 40 chars for HUD toast, got ${out.length}: ${out}`);
+  }
   // Error notices with raw "done"/"completed" must never be humanized into success copy.
   assert.equal(humanizeNoticeText("done"), "已完成");
   assert.equal(humanizeNoticeText("completed"), "已完成");

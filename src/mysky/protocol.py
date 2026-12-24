@@ -48,6 +48,7 @@ WIRE_REJECTION_CODES: frozenset[str] = frozenset(
         "blocked:guide_mode",
         "blocked:loop_guard",
         "blocked:invalid_hotkey",
+        "blocked:independent_activation_unavailable",
         "blocked:safety_policy",
         "confirmation_required",
         "user_denied",

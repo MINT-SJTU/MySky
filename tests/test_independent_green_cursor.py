@@ -1,0 +1,2853 @@
+"""Tests for Issue #11: macOS independent green-cursor clicking via Accessibility AXPress."""
+
+from __future__ import annotations
+
+import asyncio
+import ctypes
+import socket
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+import uvicorn
+
+from mysky.client.controller import MySkyController, _DispatchOutcome, _RunToken
+from mysky.config import AppSettings, GatewaySettings, SafetySettings
+from mysky.gateway import create_gateway_app
+from mysky.gateway import server as gateway_server_mod
+from mysky.protocol import (
+    WIRE_REJECTION_CODES,
+    ActionKind,
+    DesktopAction,
+    NormCoord,
+)
+from mysky.providers.mock import ScriptedPlanner
+from mysky.runtime import (
+    AttrResult,
+    AXActivationResult,
+    ElementAttrResult,
+    LocalDesktopRuntime,
+    VirtualDesktopRuntime,
+    WindowInfo,
+    doctor_checks,
+    warm_macos_ax_for_pid,
+)
+from mysky.runtime import desktop as desktop_mod
+from mysky.runtime import macos_ax as ax_mod
+from mysky.runtime.base import DispatchAborted
+from mysky.runtime.macos_ax import (
+    _CHROME_AX_INIT_BUDGET_S,
+    _CHROME_AX_INIT_POLL_S,
+    _K_AX_ERROR_ACTION_UNSUPPORTED,
+    _K_AX_ERROR_ATTR_UNSUPPORTED,
+    _K_AX_ERROR_CANNOT_COMPLETE,
+    _K_AX_ERROR_FAILURE,
+    _K_AX_ERROR_NO_VALUE,
+    _K_AX_ERROR_NOT_IMPLEMENTED,
+    _K_AX_ERROR_SUCCESS,
+    _K_AX_VALUE_CGRECT,
+    _MAX_WINDOW_WALK_DEPTH,
+    _CGRect,
+    _clear_enhanced_ui_cache,
+    _MacOSCTypesAXProvider,
+    activate_ax_at_point_from_provider,
+    warm_ax_for_pid_from_provider,
+)
+from mysky.safety import SafetyGuard
+
+
+@dataclass
+class _ActionNode:
+    role: str
+    subrole: str = ""
+    subrole_error: bool = False
+    title: str = ""
+    title_error: bool = False
+    title_missing: bool = False
+    description: str = ""
+    description_error: bool = False
+    enabled: bool | None = True
+    window_id: int | None = None
+    frame: tuple[float, float, float, float] | None = None
+    actions: tuple[str, ...] = ()
+    parent: _ActionNode | None = None
+    parent_error: int | None = None
+    window: _ActionNode | None = None
+    press_error: int = _K_AX_ERROR_SUCCESS
+    pressed_count: int = 0
+
+
+class _FakeAXActionProvider:
+    """In-memory `AXActionProvider` tracking retain/release counts, reads, and `AXPress` calls."""
+
+    def __init__(
+        self,
+        *,
+        hit_resolver: Callable[[float, float], tuple[int, _ActionNode | None]],
+        app_title: str = "Google Chrome",
+        app_desc: str = "",
+        focused_win: _ActionNode | None = None,
+        trusted: bool = True,
+        supports_wid: bool = True,
+        supports_point: bool = True,
+        enhanced_ui_initial: bool | None = False,
+        manual_ax_initial: bool | None = None,
+        accept_enhanced_ui: bool = True,
+        accept_manual_ax: bool = False,
+        enhanced_ui_set_error: int = _K_AX_ERROR_SUCCESS,
+        manual_ax_set_error: int = _K_AX_ERROR_SUCCESS,
+        manual_ax_write_only: bool = False,
+        on_set_enhanced: Callable[[str, bool], None] | None = None,
+    ) -> None:
+        self._hit_resolver = hit_resolver
+        self._app_node = _ActionNode(role="AXApplication", title=app_title, description=app_desc)
+        self._focused_win = focused_win
+        self._trusted = trusted
+        self._supports_wid = supports_wid
+        self._supports_point = supports_point
+        self._bool_attrs: dict[str, bool | None] = {
+            "AXEnhancedUserInterface": enhanced_ui_initial,
+            "AXManualAccessibility": manual_ax_initial,
+        }
+        self._accept_enhanced_ui = accept_enhanced_ui
+        self._accept_manual_ax = accept_manual_ax
+        self._enhanced_ui_set_error = enhanced_ui_set_error
+        self._manual_ax_set_error = manual_ax_set_error
+        self._manual_ax_write_only = manual_ax_write_only
+        self._on_set_enhanced = on_set_enhanced
+        self.live_handles: dict[int, int] = {}
+        self.attr_reads: list[tuple[int, str]] = []
+        self.hit_calls: list[tuple[float, float]] = []
+        self.press_calls: list[_ActionNode] = []
+        self.set_attr_calls: list[tuple[str, bool]] = []
+
+    def _retain(self, node: _ActionNode) -> _ActionNode:
+        self.live_handles[id(node)] = self.live_handles.get(id(node), 0) + 1
+        return node
+
+    def is_trusted(self) -> bool:
+        return self._trusted
+
+    def supports_window_id(self) -> bool:
+        return self._supports_wid
+
+    def supports_point_activation(self) -> bool:
+        return self._supports_point
+
+    def window_id(self, node: _ActionNode) -> int | None:
+        return node.window_id
+
+    def app_element(self, pid: int, *, ipc_timeout_s: float) -> Any | None:
+        _ = (pid, ipc_timeout_s)
+        return self._retain(self._app_node)
+
+    def focused_element(self, app_node: Any) -> Any | None:
+        _ = app_node
+        return None
+
+    def focused_window(self, app_node: Any) -> Any | None:
+        _ = app_node
+        return self._retain(self._focused_win) if self._focused_win is not None else None
+
+    def main_window(self, app_node: Any) -> Any | None:
+        _ = app_node
+        return None
+
+    def windows(self, app_node: Any, *, limit: int = 16) -> list[Any]:
+        _ = (app_node, limit)
+        return []
+
+    def role(self, node: _ActionNode) -> str:
+        self.attr_reads.append((id(node), "AXRole"))
+        return node.role
+
+    def subrole_status(self, node: _ActionNode) -> AttrResult:
+        self.attr_reads.append((id(node), "AXSubrole"))
+        if node.subrole_error:
+            return AttrResult(value="", ok=False, missing=False, error_code=_K_AX_ERROR_FAILURE)
+        if not node.subrole:
+            return AttrResult(value="", ok=False, missing=True)
+        return AttrResult(value=node.subrole, ok=True, missing=False)
+
+    def title_status(self, node: _ActionNode) -> AttrResult:
+        self.attr_reads.append((id(node), "AXTitle"))
+        if node.title_error:
+            return AttrResult(value="", ok=False, missing=False, error_code=_K_AX_ERROR_FAILURE)
+        if node.title_missing:
+            return AttrResult(value="", ok=False, missing=True)
+        return AttrResult(value=node.title, ok=True, missing=False)
+
+    def description_status(self, node: _ActionNode) -> AttrResult:
+        self.attr_reads.append((id(node), "AXDescription"))
+        if node.description_error:
+            return AttrResult(value="", ok=False, missing=False, error_code=_K_AX_ERROR_FAILURE)
+        if not node.description:
+            return AttrResult(value="", ok=False, missing=True)
+        return AttrResult(value=node.description, ok=True, missing=False)
+
+    def placeholder_status(self, node: _ActionNode) -> AttrResult:
+        self.attr_reads.append((id(node), "AXPlaceholderValue"))
+        return AttrResult(value="", ok=False, missing=True)
+
+    def static_value_text(self, node: _ActionNode) -> str:
+        self.attr_reads.append((id(node), "AXValue"))
+        return ""
+
+    def checked_state(self, node: _ActionNode) -> bool | None:
+        _ = node
+        return None
+
+    def is_enabled(self, node: _ActionNode) -> bool | None:
+        return node.enabled
+
+    def is_focused(self, node: _ActionNode) -> bool:
+        _ = node
+        return False
+
+    def is_selected(self, node: _ActionNode) -> bool:
+        _ = node
+        return False
+
+    def frame(self, node: _ActionNode) -> tuple[float, float, float, float] | None:
+        return node.frame
+
+    def children(self, node: Any, *, prefer_visible: bool = False, limit: int = 48) -> list[Any]:
+        _ = (node, prefer_visible, limit)
+        return []
+
+    def element_at_position(self, app_node: Any, x: float, y: float) -> tuple[int, Any | None]:
+        _ = app_node
+        self.hit_calls.append((x, y))
+        err, node = self._hit_resolver(x, y)
+        if err != _K_AX_ERROR_SUCCESS or node is None:
+            return (err, None)
+        return (_K_AX_ERROR_SUCCESS, self._retain(node))
+
+    def parent_status(self, node: _ActionNode) -> ElementAttrResult:
+        if node.parent_error is not None:
+            return ElementAttrResult(
+                value=None, ok=False, missing=False, error_code=node.parent_error
+            )
+        if node.parent is None:
+            return ElementAttrResult(value=None, ok=False, missing=True)
+        return ElementAttrResult(value=self._retain(node.parent), ok=True, missing=False)
+
+    def parent(self, node: _ActionNode) -> Any | None:
+        res = self.parent_status(node)
+        return res.value if res.ok else None
+
+    def window_of(self, node: _ActionNode) -> Any | None:
+        return self._retain(node.window) if node.window is not None else None
+
+    def action_names(self, node: _ActionNode) -> tuple[str, ...]:
+        self.attr_reads.append((id(node), "AXActionNames"))
+        return node.actions
+
+    def perform_action(self, node: _ActionNode, action_name: str) -> int:
+        if action_name == "AXPress":
+            self.press_calls.append(node)
+            if node.press_error == _K_AX_ERROR_SUCCESS:
+                node.pressed_count += 1
+            return node.press_error
+        return _K_AX_ERROR_ACTION_UNSUPPORTED
+
+    def bool_attr(self, node: Any, attr_name: str) -> bool | None:
+        if attr_name == "AXEnabled" and isinstance(node, _ActionNode):
+            return node.enabled
+        return self._bool_attrs.get(attr_name)
+
+    def set_bool_attr(self, node: Any, attr_name: str, value: bool) -> int:
+        _ = node
+        self.set_attr_calls.append((attr_name, value))
+        if attr_name == "AXEnhancedUserInterface" and self._accept_enhanced_ui:
+            self._bool_attrs[attr_name] = value
+            if self._on_set_enhanced is not None:
+                self._on_set_enhanced(attr_name, value)
+            return self._enhanced_ui_set_error
+        if attr_name == "AXManualAccessibility" and self._accept_manual_ax:
+            if not self._manual_ax_write_only:
+                self._bool_attrs[attr_name] = value
+            if self._on_set_enhanced is not None:
+                self._on_set_enhanced(attr_name, value)
+            return self._manual_ax_set_error
+        return _K_AX_ERROR_ATTR_UNSUPPORTED
+
+    def is_same(self, a: Any, b: Any) -> bool:
+        return a is b
+
+    def release(self, node: Any) -> None:
+        key = id(node)
+        assert self.live_handles.get(key, 0) > 0, f"Over-released handle {node!r}"
+        self.live_handles[key] -= 1
+        if self.live_handles[key] == 0:
+            del self.live_handles[key]
+
+
+def _make_chrome_window(wid: int = 7001, title: str = "Docs - Google Chrome") -> _ActionNode:
+    return _ActionNode(
+        role="AXWindow",
+        title=title,
+        window_id=wid,
+        frame=(0.0, 25.0, 1440.0, 875.0),
+    )
+
+
+def test_ax_point_activation_ancestor_resolution_and_container_guards() -> None:
+    """Resolve `<summary>`/`<button>`/`<div onclick>` ancestors once while blocking giant wrappers."""
+    _clear_enhanced_ui_cache()
+    guard = SafetyGuard(SafetySettings())
+
+    # 1. Hitting AXStaticText inside `<summary>` (`AXDisclosureTriangle`) activates triangle ONCE.
+    win = _make_chrome_window()
+    web = _ActionNode(
+        role="AXWebArea",
+        window=win,
+        parent=win,
+        window_id=7001,
+        frame=(0.0, 100.0, 1440.0, 800.0),
+        actions=("AXPress",),
+    )
+    summary = _ActionNode(
+        role="AXDisclosureTriangle",
+        window=win,
+        parent=web,
+        window_id=7001,
+        frame=(900.0, 400.0, 320.0, 44.0),
+        actions=("AXPress", "AXShowMenu"),
+    )
+    # Even when the leaf AXStaticText also inherits AXPress in Chromium, prefer AXDisclosureTriangle.
+    label_text = _ActionNode(
+        role="AXStaticText",
+        window=win,
+        parent=summary,
+        window_id=7001,
+        frame=(920.0, 410.0, 220.0, 24.0),
+        actions=("AXPress",),
+    )
+    prov = _FakeAXActionProvider(hit_resolver=lambda _x, _y: (_K_AX_ERROR_SUCCESS, label_text))
+    res = activate_ax_at_point_from_provider(
+        prov,
+        pid=301,
+        x_pt=1010.0,
+        y_pt=420.0,
+        screen_bounds=(0, 0, 1440, 900),
+        expected_window_id=7001,
+        expected_window_title="Docs",
+        is_protected_title=guard.is_protected_window,
+    )
+    assert res.ok is True
+    assert res.role == "AXDisclosureTriangle"
+    assert summary.pressed_count == 1
+    assert label_text.pressed_count == 0
+    assert prov.press_calls == [summary]
+    assert prov.live_handles == {}
+
+    # 2. Custom `<div onclick>` accordion header (small AXGroup, no ARIA role) succeeds ONCE.
+    accordion_hdr = _ActionNode(
+        role="AXGroup",
+        window=win,
+        parent=web,
+        window_id=7001,
+        frame=(880.0, 400.0, 440.0, 48.0),
+        actions=("AXPress",),
+    )
+    hdr_span = _ActionNode(
+        role="AXStaticText",
+        window=win,
+        parent=accordion_hdr,
+        window_id=7001,
+        frame=(900.0, 412.0, 180.0, 22.0),
+        actions=(),
+    )
+    prov_div = _FakeAXActionProvider(hit_resolver=lambda _x, _y: (_K_AX_ERROR_SUCCESS, hdr_span))
+    res_div = activate_ax_at_point_from_provider(
+        prov_div,
+        pid=302,
+        x_pt=960.0,
+        y_pt=420.0,
+        screen_bounds=(0, 0, 1440, 900),
+        expected_window_id=7001,
+        expected_window_title="Docs",
+        is_protected_title=guard.is_protected_window,
+    )
+    assert res_div.ok is True
+    assert res_div.role == "AXGroup"
+    assert accordion_hdr.pressed_count == 1
+    assert prov_div.live_handles == {}
+
+    # 3. Giant `<div id="app" onclick>` covering >35% of window & AXWebArea MUST be rejected!
+    giant_app = _ActionNode(
+        role="AXGroup",
+        window=win,
+        parent=web,
+        window_id=7001,
+        frame=(20.0, 110.0, 1380.0, 760.0),
+        actions=("AXPress",),
+    )
+    plain_p = _ActionNode(
+        role="AXStaticText",
+        window=win,
+        parent=giant_app,
+        window_id=7001,
+        frame=(900.0, 400.0, 200.0, 24.0),
+        actions=(),
+    )
+    prov_giant = _FakeAXActionProvider(
+        hit_resolver=lambda _x, _y: (_K_AX_ERROR_SUCCESS, plain_p),
+        enhanced_ui_initial=True,
+    )
+    res_giant = activate_ax_at_point_from_provider(
+        prov_giant,
+        pid=303,
+        x_pt=960.0,
+        y_pt=410.0,
+        screen_bounds=(0, 0, 1440, 900),
+        expected_window_id=7001,
+        expected_window_title="Docs",
+        is_protected_title=guard.is_protected_window,
+    )
+    assert res_giant.ok is False
+    assert res_giant.reason_code == "no_pressable_target"
+    assert giant_app.pressed_count == 0
+    assert web.pressed_count == 0
+    assert prov_giant.press_calls == []
+    assert prov_giant.live_handles == {}
+
+    # 4. Ancestor depth limit (`max_ancestors=8`): a button 10 levels up is NOT blindly pressed.
+    deep_btn = _ActionNode(
+        role="AXButton",
+        window=win,
+        parent=web,
+        window_id=7001,
+        frame=(900.0, 400.0, 200.0, 40.0),
+        actions=("AXPress",),
+    )
+    cur = deep_btn
+    for _ in range(10):
+        cur = _ActionNode(
+            role="AXGroup",
+            window=win,
+            parent=cur,
+            window_id=7001,
+            frame=(900.0, 400.0, 200.0, 40.0),
+        )
+    prov_deep = _FakeAXActionProvider(
+        hit_resolver=lambda _x, _y: (_K_AX_ERROR_SUCCESS, cur),
+        enhanced_ui_initial=True,
+    )
+    res_deep = activate_ax_at_point_from_provider(
+        prov_deep,
+        pid=304,
+        x_pt=960.0,
+        y_pt=420.0,
+        screen_bounds=(0, 0, 1440, 900),
+        expected_window_id=7001,
+        expected_window_title="Docs",
+        max_ancestors=8,
+        is_protected_title=guard.is_protected_window,
+    )
+    assert res_deep.ok is False
+    assert res_deep.reason_code == "no_pressable_target"
+    assert deep_btn.pressed_count == 0
+    assert prov_deep.live_handles == {}
+
+    # 5. Candidate frame that does NOT contain target point B (beyond 4pt slack) is rejected.
+    far_btn = _ActionNode(
+        role="AXButton",
+        window=win,
+        parent=web,
+        window_id=7001,
+        frame=(200.0, 200.0, 100.0, 36.0),
+        actions=("AXPress",),
+    )
+    prov_far = _FakeAXActionProvider(
+        hit_resolver=lambda _x, _y: (_K_AX_ERROR_SUCCESS, far_btn),
+        enhanced_ui_initial=True,
+    )
+    res_far = activate_ax_at_point_from_provider(
+        prov_far,
+        pid=305,
+        x_pt=960.0,
+        y_pt=420.0,
+        screen_bounds=(0, 0, 1440, 900),
+        expected_window_id=7001,
+        expected_window_title="Docs",
+        is_protected_title=guard.is_protected_window,
+    )
+    assert res_far.ok is False
+    assert res_far.reason_code == "no_pressable_target"
+    assert far_btn.pressed_count == 0
+    assert prov_far.live_handles == {}
+
+
+def test_ax_point_activation_chrome_enhanced_ui_retry_and_cancel() -> None:
+    """First Chrome hit enables AXEnhancedUserInterface and retries cleanly within budget."""
+    _clear_enhanced_ui_cache()
+    win = _make_chrome_window()
+    web = _ActionNode(
+        role="AXWebArea",
+        window=win,
+        parent=win,
+        window_id=7001,
+        frame=(0.0, 100.0, 1440.0, 800.0),
+    )
+    summary = _ActionNode(
+        role="AXDisclosureTriangle",
+        window=win,
+        parent=web,
+        window_id=7001,
+        frame=(900.0, 400.0, 280.0, 42.0),
+        actions=("AXPress",),
+    )
+    now = [0.0]
+    sleeps: list[float] = []
+    enabled_at_step = [0]
+    hits_seen = [0]
+
+    def _clock() -> float:
+        return now[0]
+
+    def _sleep(dt: float) -> None:
+        sleeps.append(dt)
+        now[0] += dt
+
+    def _hit(_x: float, _y: float) -> tuple[int, _ActionNode | None]:
+        hits_seen[0] += 1
+        # First hit (before AXEnhancedUserInterface) and second hit still see AXWebArea;
+        # third hit sees the newly populated Chrome DOM disclosure triangle.
+        if enabled_at_step[0] > 0 and hits_seen[0] >= 3:
+            return (_K_AX_ERROR_SUCCESS, summary)
+        return (_K_AX_ERROR_SUCCESS, web)
+
+    prov = _FakeAXActionProvider(
+        hit_resolver=_hit,
+        enhanced_ui_initial=False,
+        accept_enhanced_ui=True,
+        on_set_enhanced=lambda _a, _v: enabled_at_step.__setitem__(0, hits_seen[0]),
+    )
+    res = activate_ax_at_point_from_provider(
+        prov,
+        pid=410,
+        x_pt=960.0,
+        y_pt=420.0,
+        screen_bounds=(0, 0, 1440, 900),
+        expected_window_id=7001,
+        expected_window_title="Docs",
+        ax_init_budget_s=0.20,
+        ax_init_poll_s=0.025,
+        clock=_clock,
+        sleep=_sleep,
+    )
+    assert res.ok is True
+    assert summary.pressed_count == 1
+    assert ("AXEnhancedUserInterface", True) in prov.set_attr_calls
+    assert len(sleeps) == 2 and sum(sleeps) <= 0.20
+    assert prov.live_handles == {}
+
+    # Subsequent empty-area click on the already-enabled Chrome PID fails fast with ZERO sleep.
+    sleeps.clear()
+    prov_empty = _FakeAXActionProvider(
+        hit_resolver=lambda _x, _y: (_K_AX_ERROR_SUCCESS, web),
+        enhanced_ui_initial=True,
+    )
+    res_empty = activate_ax_at_point_from_provider(
+        prov_empty,
+        pid=410,
+        x_pt=120.0,
+        y_pt=420.0,
+        screen_bounds=(0, 0, 1440, 900),
+        expected_window_id=7001,
+        expected_window_title="Docs",
+        clock=_clock,
+        sleep=_sleep,
+    )
+    assert res_empty.ok is False
+    assert res_empty.reason_code == "no_pressable_target"
+    assert sleeps == []
+    assert prov_empty.set_attr_calls == []
+    assert prov_empty.live_handles == {}
+
+    # Cancellation during retry loop aborts immediately with ZERO AXPress.
+    _clear_enhanced_ui_cache()
+    cancelled = [False]
+
+    def _cancel_on_sleep(dt: float) -> None:
+        now[0] += dt
+        cancelled[0] = True
+
+    prov_cancel = _FakeAXActionProvider(
+        hit_resolver=lambda _x, _y: (_K_AX_ERROR_SUCCESS, web),
+        enhanced_ui_initial=False,
+        accept_enhanced_ui=True,
+    )
+    res_can = activate_ax_at_point_from_provider(
+        prov_cancel,
+        pid=411,
+        x_pt=960.0,
+        y_pt=420.0,
+        screen_bounds=(0, 0, 1440, 900),
+        expected_window_id=7001,
+        expected_window_title="Docs",
+        is_cancelled=lambda: cancelled[0],
+        clock=_clock,
+        sleep=_cancel_on_sleep,
+    )
+    assert res_can.ok is False
+    assert res_can.reason_code == "cancelled"
+    assert prov_cancel.press_calls == []
+    assert prov_cancel.live_handles == {}
+
+
+def test_ax_point_activation_security_redlines_and_failure_reasons() -> None:
+    """Enforce trust, secure-field, protected-window/sheet, window-binding, disabled, and AXError."""
+    _clear_enhanced_ui_cache()
+    guard = SafetyGuard(SafetySettings())
+    win = _make_chrome_window()
+    web = _ActionNode(
+        role="AXWebArea",
+        window=win,
+        parent=win,
+        window_id=7001,
+        frame=(0.0, 100.0, 1440.0, 800.0),
+    )
+
+    # 1. Missing Accessibility permission (`AXIsProcessTrusted() == False`).
+    btn = _ActionNode(
+        role="AXButton",
+        window=win,
+        parent=web,
+        window_id=7001,
+        frame=(900.0, 400.0, 140.0, 36.0),
+        actions=("AXPress",),
+    )
+    prov_untrusted = _FakeAXActionProvider(
+        hit_resolver=lambda _x, _y: (_K_AX_ERROR_SUCCESS, btn),
+        trusted=False,
+    )
+    res_untrusted = activate_ax_at_point_from_provider(
+        prov_untrusted,
+        pid=501,
+        x_pt=960.0,
+        y_pt=418.0,
+        screen_bounds=(0, 0, 1440, 900),
+        expected_window_id=7001,
+        expected_window_title="Docs",
+    )
+    assert res_untrusted.ok is False
+    assert res_untrusted.reason_code == "ax_not_trusted"
+    assert "Accessibility permission" in res_untrusted.detail
+    assert btn.pressed_count == 0
+    assert prov_untrusted.live_handles == {}
+
+    # 2. Secure text fields (role, subrole, or failed subrole on AXTextField) refused with zero reads.
+    secure_cases = [
+        _ActionNode(
+            role="AXSecureTextField",
+            window=win,
+            parent=web,
+            window_id=7001,
+            frame=(900.0, 400.0, 200.0, 36.0),
+            actions=("AXPress",),
+        ),
+        _ActionNode(
+            role="AXTextField",
+            subrole="AXSecureTextField",
+            window=win,
+            parent=web,
+            window_id=7001,
+            frame=(900.0, 400.0, 200.0, 36.0),
+            actions=("AXPress",),
+        ),
+        _ActionNode(
+            role="AXTextField",
+            subrole_error=True,
+            window=win,
+            parent=web,
+            window_id=7001,
+            frame=(900.0, 400.0, 200.0, 36.0),
+            actions=("AXPress",),
+        ),
+    ]
+    for idx, sec in enumerate(secure_cases):
+        prov_sec = _FakeAXActionProvider(
+            hit_resolver=lambda _x, _y, n=sec: (_K_AX_ERROR_SUCCESS, n)
+        )
+        res_sec = activate_ax_at_point_from_provider(
+            prov_sec,
+            pid=510 + idx,
+            x_pt=960.0,
+            y_pt=418.0,
+            screen_bounds=(0, 0, 1440, 900),
+            expected_window_id=7001,
+            expected_window_title="Docs",
+            is_protected_title=guard.is_protected_window,
+        )
+        assert res_sec.ok is False and res_sec.reason_code == "secure_field"
+        assert sec.pressed_count == 0
+        sec_reads = {attr for nid, attr in prov_sec.attr_reads if nid == id(sec)}
+        assert sec_reads.isdisjoint({"AXValue", "AXTitle", "AXDescription", "AXPlaceholderValue"})
+        assert prov_sec.live_handles == {}
+
+    # 3. Protected enclosing AXSheet ("Save password?") blocks even a depth-0 AXButton!
+    save_sheet = _ActionNode(
+        role="AXSheet",
+        title="Save password?",
+        window=win,
+        parent=win,
+        window_id=7001,
+        frame=(880.0, 300.0, 320.0, 180.0),
+    )
+    sheet_btn = _ActionNode(
+        role="AXButton",
+        window=win,
+        parent=save_sheet,
+        window_id=7001,
+        frame=(920.0, 400.0, 100.0, 32.0),
+        actions=("AXPress",),
+    )
+    prov_sheet = _FakeAXActionProvider(hit_resolver=lambda _x, _y: (_K_AX_ERROR_SUCCESS, sheet_btn))
+    res_sheet = activate_ax_at_point_from_provider(
+        prov_sheet,
+        pid=520,
+        x_pt=960.0,
+        y_pt=416.0,
+        screen_bounds=(0, 0, 1440, 900),
+        expected_window_id=7001,
+        expected_window_title="Docs",
+        is_protected_title=guard.is_protected_window,
+    )
+    assert res_sheet.ok is False
+    assert res_sheet.reason_code == "protected_window"
+    assert sheet_btn.pressed_count == 0
+    assert prov_sheet.live_handles == {}
+
+    # 4. Wrong CGWindowID (background window #7002) rejected cleanly.
+    other_win = _make_chrome_window(wid=7002, title="Other - Google Chrome")
+    other_btn = _ActionNode(
+        role="AXButton",
+        window=other_win,
+        parent=other_win,
+        window_id=7002,
+        frame=(900.0, 400.0, 140.0, 36.0),
+        actions=("AXPress",),
+    )
+    prov_wrong_win = _FakeAXActionProvider(
+        hit_resolver=lambda _x, _y: (_K_AX_ERROR_SUCCESS, other_btn)
+    )
+    res_wrong = activate_ax_at_point_from_provider(
+        prov_wrong_win,
+        pid=521,
+        x_pt=960.0,
+        y_pt=418.0,
+        screen_bounds=(0, 0, 1440, 900),
+        expected_window_id=7001,
+        expected_window_title="Docs",
+    )
+    assert res_wrong.ok is False
+    assert res_wrong.reason_code == "window_unverified"
+    assert other_btn.pressed_count == 0
+    assert prov_wrong_win.live_handles == {}
+
+    # 5. Disabled button is paused with `target_disabled` and NEVER clicks a clickable parent!
+    clickable_parent = _ActionNode(
+        role="AXGroup",
+        window=win,
+        parent=web,
+        window_id=7001,
+        frame=(880.0, 390.0, 220.0, 56.0),
+        actions=("AXPress",),
+    )
+    disabled_btn = _ActionNode(
+        role="AXButton",
+        enabled=False,
+        window=win,
+        parent=clickable_parent,
+        window_id=7001,
+        frame=(900.0, 400.0, 140.0, 36.0),
+        actions=("AXPress",),
+    )
+    disabled_text = _ActionNode(
+        role="AXStaticText",
+        window=win,
+        parent=disabled_btn,
+        window_id=7001,
+        frame=(910.0, 408.0, 100.0, 20.0),
+    )
+    prov_dis = _FakeAXActionProvider(
+        hit_resolver=lambda _x, _y: (_K_AX_ERROR_SUCCESS, disabled_text)
+    )
+    res_dis = activate_ax_at_point_from_provider(
+        prov_dis,
+        pid=522,
+        x_pt=960.0,
+        y_pt=418.0,
+        screen_bounds=(0, 0, 1440, 900),
+        expected_window_id=7001,
+        expected_window_title="Docs",
+    )
+    assert res_dis.ok is False
+    assert res_dis.reason_code == "target_disabled"
+    assert disabled_btn.pressed_count == 0
+    assert clickable_parent.pressed_count == 0
+    assert prov_dis.live_handles == {}
+
+    # 6. Non-zero AXError from AXPress returns `ax_press_failed` without retry.
+    failing_btn = _ActionNode(
+        role="AXButton",
+        window=win,
+        parent=web,
+        window_id=7001,
+        frame=(900.0, 400.0, 140.0, 36.0),
+        actions=("AXPress",),
+        press_error=_K_AX_ERROR_FAILURE,
+    )
+    prov_fail = _FakeAXActionProvider(
+        hit_resolver=lambda _x, _y: (_K_AX_ERROR_SUCCESS, failing_btn)
+    )
+    res_fail = activate_ax_at_point_from_provider(
+        prov_fail,
+        pid=523,
+        x_pt=960.0,
+        y_pt=418.0,
+        screen_bounds=(0, 0, 1440, 900),
+        expected_window_id=7001,
+        expected_window_title="Docs",
+    )
+    assert res_fail.ok is False
+    assert res_fail.reason_code == "ax_press_failed"
+    assert res_fail.ax_error == _K_AX_ERROR_FAILURE
+    assert len(prov_fail.press_calls) == 1
+    assert prov_fail.live_handles == {}
+
+
+def test_ctypes_ax_provider_float_abi_and_zero_cf_leaks() -> None:
+    """Verify exact c_float ABI for CopyElementAtPosition and zero CF leaks across all paths."""
+    _clear_enhanced_ui_cache()
+    guard = SafetyGuard(SafetySettings())
+
+    class _Fn:
+        def __init__(self, impl: Callable[..., Any]) -> None:
+            self.impl = impl
+            self.argtypes: list[Any] = []
+            self.restype: Any = None
+
+        def __call__(self, *args: Any) -> Any:
+            return self.impl(*args)
+
+    type_ids = {"str": 1, "arr": 2, "bool": 3, "num": 4, "elem": 5, "val": 6}
+    next_ptr = [100]
+    objects: dict[int, tuple[str, Any]] = {}
+    refcounts: dict[int, int] = {}
+
+    def alloc(kind: str, val: Any) -> int:
+        ptr = next_ptr[0]
+        next_ptr[0] += 1
+        objects[ptr] = (kind, val)
+        refcounts[ptr] = 1
+        return ptr
+
+    def cf_retain(ptr: int) -> int:
+        assert refcounts.get(ptr, 0) > 0
+        refcounts[ptr] += 1
+        return ptr
+
+    def cf_release(ptr: int) -> None:
+        assert refcounts.get(ptr, 0) > 0, f"Over-release of {ptr} ({objects.get(ptr)})"
+        refcounts[ptr] -= 1
+
+    bool_true = alloc("bool", True)
+    bool_false = alloc("bool", False)
+    app_elem = alloc("elem", "app")
+    win_elem = alloc("elem", "win")
+    web_elem = alloc("elem", "web")
+    summary_elem = alloc("elem", "summary")
+    text_elem = alloc("elem", "text")
+    sec_elem = alloc("elem", "secure")
+    initial_live = dict(refcounts)
+
+    attrs: dict[tuple[int, str], tuple[str, Any]] = {
+        (app_elem, "AXRole"): ("str", "AXApplication"),
+        (app_elem, "AXTitle"): ("str", "Google Chrome"),
+        (app_elem, "AXDescription"): ("err", _K_AX_ERROR_NO_VALUE),
+        (app_elem, "AXEnhancedUserInterface"): ("bool", False),
+        (win_elem, "AXRole"): ("str", "AXWindow"),
+        (win_elem, "AXTitle"): ("str", "Guide - Google Chrome"),
+        (win_elem, "AXDescription"): ("err", _K_AX_ERROR_NO_VALUE),
+        (win_elem, "AXFrame"): ("rect", (0.0, 25.0, 1440.0, 875.0)),
+        (web_elem, "AXRole"): ("str", "AXWebArea"),
+        (web_elem, "AXParent"): ("elem_ref", win_elem),
+        (web_elem, "AXWindow"): ("elem_ref", win_elem),
+        (web_elem, "AXFrame"): ("rect", (0.0, 100.0, 1440.0, 800.0)),
+        (summary_elem, "AXRole"): ("str", "AXDisclosureTriangle"),
+        (summary_elem, "AXParent"): ("elem_ref", web_elem),
+        (summary_elem, "AXWindow"): ("elem_ref", win_elem),
+        (summary_elem, "AXEnabled"): ("bool", True),
+        (summary_elem, "AXFrame"): ("rect", (900.0, 400.0, 300.0, 44.0)),
+        (text_elem, "AXRole"): ("str", "AXStaticText"),
+        (text_elem, "AXParent"): ("elem_ref", summary_elem),
+        (text_elem, "AXWindow"): ("elem_ref", win_elem),
+        (text_elem, "AXFrame"): ("rect", (920.0, 410.0, 200.0, 22.0)),
+        (sec_elem, "AXRole"): ("str", "AXSecureTextField"),
+        (sec_elem, "AXParent"): ("elem_ref", web_elem),
+        (sec_elem, "AXWindow"): ("elem_ref", win_elem),
+        (sec_elem, "AXFrame"): ("rect", (900.0, 400.0, 200.0, 32.0)),
+    }
+    actions_map: dict[int, list[str]] = {
+        summary_elem: ["AXPress", "AXShowMenu"],
+        text_elem: [],
+        web_elem: [],
+    }
+    win_ids = {
+        win_elem: 7001,
+        web_elem: 7001,
+        summary_elem: 7001,
+        text_elem: 7001,
+        sec_elem: 7001,
+    }
+    hit_target = [web_elem]
+    pressed: list[tuple[int, str]] = []
+    press_rc = [_K_AX_ERROR_SUCCESS]
+    hit_coords: list[tuple[float, float]] = []
+
+    def cf_str_create(_alloc: Any, raw: bytes, _enc: int) -> int:
+        return alloc("str", raw.decode("utf-8"))
+
+    def cf_str_get_cstring(ptr: int, buf: Any, max_len: int, _enc: int) -> int:
+        encoded = objects[ptr][1].encode("utf-8") + b"\x00"
+        if len(encoded) > max_len:
+            return 0
+        ctypes.memmove(buf, encoded, len(encoded))
+        return 1
+
+    def ax_copy_attr(elem: int, attr_ptr: int, out_ref: Any) -> int:
+        attr_name = objects[attr_ptr][1]
+        entry = attrs.get((elem, attr_name))
+        if entry is None:
+            return _K_AX_ERROR_NO_VALUE
+        kind, val = entry
+        if kind == "err":
+            return int(val)
+        if kind == "elem_ref":
+            out_ref._obj.value = cf_retain(val)
+            return _K_AX_ERROR_SUCCESS
+        if kind == "rect":
+            out_ref._obj.value = alloc("val", ("rect", val))
+            return _K_AX_ERROR_SUCCESS
+        out_ref._obj.value = alloc(kind, val)
+        return _K_AX_ERROR_SUCCESS
+
+    def ax_set_attr(elem: int, attr_ptr: int, val_ptr: int) -> int:
+        attr_name = objects[attr_ptr][1]
+        if elem == app_elem and attr_name == "AXEnhancedUserInterface" and val_ptr == bool_true:
+            # Mirror real Chrome 159: flips AXEnhancedUserInterface to True while returning -25208.
+            attrs[(app_elem, "AXEnhancedUserInterface")] = ("bool", True)
+            hit_target[0] = text_elem
+            return _K_AX_ERROR_NOT_IMPLEMENTED
+        return _K_AX_ERROR_ATTR_UNSUPPORTED
+
+    def ax_elem_at_pos(_app: int, x: ctypes.c_float, y: ctypes.c_float, out_ref: Any) -> int:
+        assert isinstance(x, ctypes.c_float) and isinstance(y, ctypes.c_float)
+        hit_coords.append((float(x.value), float(y.value)))
+        out_ref._obj.value = cf_retain(hit_target[0])
+        return _K_AX_ERROR_SUCCESS
+
+    def ax_copy_actions(elem: int, out_ref: Any) -> int:
+        names = actions_map.get(elem, [])
+        str_ptrs = [alloc("str", name) for name in names]
+        arr_ptr = alloc("arr", str_ptrs)
+        out_ref._obj.value = arr_ptr
+        return _K_AX_ERROR_SUCCESS
+
+    def cf_release_with_arr(ptr: int) -> None:
+        cf_release(ptr)
+        if refcounts[ptr] == 0 and objects[ptr][0] == "arr":
+            for child_ptr in objects[ptr][1]:
+                cf_release(child_ptr)
+
+    def ax_perform_action(elem: int, act_ptr: int) -> int:
+        pressed.append((elem, objects[act_ptr][1]))
+        return press_rc[0]
+
+    def ax_val_get(ptr: int, vtype: int, out_ptr: Any) -> int:
+        vkind, data = objects[ptr][1]
+        if vtype == _K_AX_VALUE_CGRECT and vkind == "rect":
+            target = out_ptr._obj
+            assert isinstance(target, _CGRect)
+            target.origin.x, target.origin.y, target.size.width, target.size.height = data
+            return 1
+        return 0
+
+    def ax_get_window(elem: int, out_wid: Any) -> int:
+        wid = win_ids.get(elem)
+        if wid is None:
+            return _K_AX_ERROR_FAILURE
+        out_wid._obj.value = wid
+        return _K_AX_ERROR_SUCCESS
+
+    cf_lib = SimpleNamespace(
+        CFRetain=_Fn(cf_retain),
+        CFRelease=_Fn(cf_release_with_arr),
+        CFGetTypeID=_Fn(lambda ptr: type_ids[objects[ptr][0]]),
+        CFEqual=_Fn(lambda a, b: 1 if a == b else 0),
+        CFStringGetTypeID=_Fn(lambda: type_ids["str"]),
+        CFArrayGetTypeID=_Fn(lambda: type_ids["arr"]),
+        CFBooleanGetTypeID=_Fn(lambda: type_ids["bool"]),
+        CFNumberGetTypeID=_Fn(lambda: type_ids["num"]),
+        CFStringCreateWithCString=_Fn(cf_str_create),
+        CFStringGetLength=_Fn(lambda ptr: len(objects[ptr][1])),
+        CFStringGetMaximumSizeForEncoding=_Fn(lambda n, _enc: n * 4),
+        CFStringGetCString=_Fn(cf_str_get_cstring),
+        CFArrayGetCount=_Fn(lambda ptr: len(objects[ptr][1])),
+        CFArrayGetValueAtIndex=_Fn(lambda ptr, idx: objects[ptr][1][idx]),
+        CFBooleanGetValue=_Fn(lambda ptr: 1 if objects[ptr][1] else 0),
+        CFNumberGetValue=_Fn(lambda _p, _t, _o: 0),
+        kCFBooleanTrue=bool_true,
+        kCFBooleanFalse=bool_false,
+    )
+    as_lib = SimpleNamespace(
+        AXIsProcessTrusted=_Fn(lambda: 1),
+        AXUIElementGetTypeID=_Fn(lambda: type_ids["elem"]),
+        AXValueGetTypeID=_Fn(lambda: type_ids["val"]),
+        AXUIElementCreateApplication=_Fn(lambda _pid: cf_retain(app_elem)),
+        AXUIElementSetMessagingTimeout=_Fn(lambda _p, _s: _K_AX_ERROR_SUCCESS),
+        AXUIElementCopyAttributeValue=_Fn(ax_copy_attr),
+        AXUIElementSetAttributeValue=_Fn(ax_set_attr),
+        AXUIElementCopyElementAtPosition=_Fn(ax_elem_at_pos),
+        AXUIElementCopyActionNames=_Fn(ax_copy_actions),
+        AXUIElementPerformAction=_Fn(ax_perform_action),
+        AXValueGetType=_Fn(lambda _p: _K_AX_VALUE_CGRECT),
+        AXValueGetValue=_Fn(ax_val_get),
+        _AXUIElementGetWindow=_Fn(ax_get_window),
+    )
+
+    provider = _MacOSCTypesAXProvider(cf_lib=cf_lib, as_lib=as_lib)
+    assert provider.supports_point_activation() is True
+    assert as_lib.AXUIElementCopyElementAtPosition.argtypes == [
+        ctypes.c_void_p,
+        ctypes.c_float,
+        ctypes.c_float,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+
+    t_now = [0.0]
+
+    def _step_sleep(dt: float) -> None:
+        t_now[0] += dt
+
+    # 1. Chrome lazy AXEnhancedUserInterface enable + retry + AXPress ONCE.
+    res_ok = activate_ax_at_point_from_provider(
+        provider,
+        pid=601,
+        x_pt=980.0,
+        y_pt=420.0,
+        screen_bounds=(0, 0, 1440, 900),
+        expected_window_id=7001,
+        expected_window_title="Guide",
+        is_protected_title=guard.is_protected_window,
+        clock=lambda: t_now[0],
+        sleep=_step_sleep,
+    )
+    assert res_ok.ok is True
+    assert pressed == [(summary_elem, "AXPress")]
+    assert hit_coords[-1] == (980.0, 420.0)
+
+    # 2. `before_press` raising DispatchAborted("cancelled", ...) still releases 100% of handles!
+    def _abort_cancel() -> None:
+        raise DispatchAborted("cancelled", "cancelled")
+
+    with pytest.raises(DispatchAborted, match="cancelled"):
+        activate_ax_at_point_from_provider(
+            provider,
+            pid=601,
+            x_pt=980.0,
+            y_pt=420.0,
+            screen_bounds=(0, 0, 1440, 900),
+            expected_window_id=7001,
+            expected_window_title="Guide",
+            is_protected_title=guard.is_protected_window,
+            before_press=_abort_cancel,
+        )
+    assert len(pressed) == 1
+
+    # 3. Secure field refusal & AXPress error paths also release 100% of handles.
+    hit_target[0] = sec_elem
+    res_sec = activate_ax_at_point_from_provider(
+        provider,
+        pid=601,
+        x_pt=980.0,
+        y_pt=420.0,
+        screen_bounds=(0, 0, 1440, 900),
+        expected_window_id=7001,
+        expected_window_title="Guide",
+        is_protected_title=guard.is_protected_window,
+    )
+    assert res_sec.reason_code == "secure_field"
+
+    hit_target[0] = text_elem
+    press_rc[0] = _K_AX_ERROR_FAILURE
+    res_err = activate_ax_at_point_from_provider(
+        provider,
+        pid=601,
+        x_pt=980.0,
+        y_pt=420.0,
+        screen_bounds=(0, 0, 1440, 900),
+        expected_window_id=7001,
+        expected_window_title="Guide",
+        is_protected_title=guard.is_protected_window,
+    )
+    assert res_err.reason_code == "ax_press_failed"
+
+    cached_ptrs = set(provider._attr_cache.values())
+    for ptr, rc in refcounts.items():
+        if ptr in cached_ptrs:
+            assert rc == 1
+        elif ptr in initial_live:
+            assert rc == initial_live[ptr], f"CF leak on seeded {ptr} ({objects[ptr]}): {rc}"
+        else:
+            assert rc == 0, f"CF leak on transient {ptr} ({objects[ptr]}): {rc}"
+
+
+async def _start_test_gateway(app: Any) -> tuple[uvicorn.Server, asyncio.Task[None], int]:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = int(sock.getsockname()[1])
+    uv_cfg = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    srv = uvicorn.Server(uv_cfg)
+    task = asyncio.create_task(srv.serve())
+    deadline = asyncio.get_running_loop().time() + 5.0
+    while not srv.started:
+        if task.done():
+            exc = None if task.cancelled() else task.exception()
+            raise RuntimeError(f"test gateway failed to start: {exc!r}") from exc
+        if asyncio.get_running_loop().time() >= deadline:
+            srv.should_exit = True
+            task.cancel()
+            raise RuntimeError("timed out starting test gateway")
+        await asyncio.sleep(0.02)
+    return srv, task, port
+
+
+@pytest.mark.asyncio
+async def test_e2e_macos_green_cursor_moves_and_clicks_without_moving_system_pointer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #11 acceptance simulation: pointer stays at A while green cursor clicks B once."""
+    from PIL import Image
+
+    system_pointer = (80, 400)  # Point A: user parked over left margin
+    quartz_calls: list[str] = []
+    ax_calls: list[dict[str, Any]] = []
+    wait_for_ptr_calls: list[Any] = []
+    section_expanded_count = [0]
+
+    class _ForbidQuartzMove:
+        @staticmethod
+        def CGEventPost(*args: Any) -> None:
+            quartz_calls.append(f"CGEventPost:{args}")
+            raise AssertionError("Independent green cursor MUST NOT call CGEventPost")
+
+        @staticmethod
+        def CGWarpMouseCursorPosition(*args: Any) -> int:
+            quartz_calls.append(f"CGWarpMouseCursorPosition:{args}")
+            raise AssertionError("Independent green cursor MUST NOT call CGWarpMouseCursorPosition")
+
+        @staticmethod
+        def CGAssociateMouseAndMouseCursorPosition(*args: Any) -> int:
+            quartz_calls.append(f"CGAssociateMouseAndMouseCursorPosition:{args}")
+            raise AssertionError("Independent green cursor MUST NOT call CGAssociateMouse")
+
+    class _FakeMacChromeRuntime(LocalDesktopRuntime):
+        def __init__(self) -> None:
+            super().__init__()
+            self.system = "darwin"
+            self._frame_idx = 0
+
+        def screen_bounds(self) -> tuple[int, int, int, int]:
+            return (0, 0, 1440, 900)
+
+        def capture_image(self) -> Image.Image:
+            self._frame_idx += 1
+            # Vary pixel after expansion so ScreenMonitor observes the expanded page cleanly.
+            color = (20, 40, 80) if section_expanded_count[0] == 0 else (20, 120, 80)
+            return Image.new("RGB", (128, 80), color)
+
+        def foreground_window(self) -> WindowInfo:
+            return WindowInfo(
+                title="Release Notes - Google Chrome",
+                app_name="Google Chrome",
+                owner_name="Google Chrome",
+                window_id="cgwin:300:7001",
+                readable=True,
+                bounds=(0, 25, 1440, 875),
+                bundle_id="com.google.Chrome",
+            )
+
+        def pointer_position(self) -> tuple[int, int] | None:
+            return system_pointer
+
+    def _fake_activate(**kwargs: Any) -> AXActivationResult:
+        ax_calls.append(dict(kwargs))
+        # Verify system pointer is STILL at A before calling before_press and during activation.
+        assert rt.pointer_position() == system_pointer
+        before_press = kwargs.get("before_press")
+        if callable(before_press):
+            before_press()
+        section_expanded_count[0] += 1
+        return AXActivationResult(
+            ok=True, reason_code="ok", detail="ok", role="AXDisclosureTriangle"
+        )
+
+    monkeypatch.setattr(desktop_mod, "activate_macos_ax_at_point", _fake_activate)
+
+    rt = _FakeMacChromeRuntime()
+    cfg = AppSettings(
+        safety=SafetySettings(mode="autonomous", takeover_mouse_threshold_px=40),
+        gateway=GatewaySettings(max_fps=15),
+    )
+    target_b = NormCoord(780, 467)
+    actions = [
+        DesktopAction(kind=ActionKind.MOVE, target=target_b),
+        DesktopAction(kind=ActionKind.CLICK, target=target_b),
+        DesktopAction(kind=ActionKind.DONE, reason="expanded section"),
+    ]
+    srv, task, port = await _start_test_gateway(
+        create_gateway_app(cfg, planner=ScriptedPlanner(actions))
+    )
+    try:
+        ctrl = MySkyController(rt, cfg)
+        orig_wait = ctrl._wait_for_dispatched_pointer_sync
+
+        def _spy_wait(*args: Any, **kwargs: Any) -> tuple[int, int] | None:
+            wait_for_ptr_calls.append((args, kwargs))
+            return orig_wait(*args, **kwargs)
+
+        ctrl._wait_for_dispatched_pointer_sync = _spy_wait  # type: ignore[method-assign]
+        with patch.dict(sys.modules, {"Quartz": _ForbidQuartzMove}):
+            summary = await asyncio.wait_for(
+                ctrl.run_goal(
+                    "Expand the collapsed section on the right",
+                    gateway_url=f"ws://127.0.0.1:{port}/ws/session",
+                ),
+                timeout=8.0,
+            )
+    finally:
+        srv.should_exit = True
+        await task
+
+    assert summary.completed is True, summary
+    assert section_expanded_count[0] == 1
+    assert len(ax_calls) == 1
+    expected_bx, expected_by = target_b.to_device_px(1440, 900)
+    assert ax_calls[0]["pid"] == 300
+    assert ax_calls[0]["expected_window_id"] == 7001
+    assert ax_calls[0]["x_pt"] == float(expected_bx)
+    assert ax_calls[0]["y_pt"] == float(expected_by)
+    assert rt.green_cursor_position() == (expected_bx, expected_by)
+    assert rt.green_cursor_norm() == target_b
+    assert rt.pointer_position() == system_pointer
+    assert quartz_calls == []
+    assert wait_for_ptr_calls == []
+
+
+@pytest.mark.asyncio
+async def test_independent_click_cancel_window_switch_and_takeover_detection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancel, foreground switch, and physical pointer drift from A all stop AXPress safely."""
+
+    async def _run_scenario(mode: str) -> tuple[_DispatchOutcome, str, int]:
+        ptr = [(80, 400)]
+        fg = [
+            WindowInfo(
+                title="Page - Google Chrome",
+                app_name="Google Chrome",
+                owner_name="Google Chrome",
+                window_id="cgwin:300:7001",
+                readable=True,
+                bounds=(0, 25, 1440, 875),
+                bundle_id="com.google.Chrome",
+            )
+        ]
+        pressed = [0]
+        ctrl_box: list[MySkyController] = []
+
+        class _Rt(LocalDesktopRuntime):
+            def __init__(self) -> None:
+                super().__init__()
+                self.system = "darwin"
+
+            def screen_bounds(self) -> tuple[int, int, int, int]:
+                return (1920, 80, 1440, 900)
+
+            def foreground_window(self) -> WindowInfo:
+                return fg[0]
+
+            def pointer_position(self) -> tuple[int, int] | None:
+                return ptr[0]
+
+        def _fake_activate(**kwargs: Any) -> AXActivationResult:
+            # Verify multi-monitor non-zero display origin is included in logical point coords.
+            assert kwargs["x_pt"] == float(1920 + NormCoord(750, 500).to_device_px(1440, 900)[0])
+            assert kwargs["y_pt"] == float(80 + NormCoord(750, 500).to_device_px(1440, 900)[1])
+            if mode == "cancel_before_press":
+                ctrl_box[0].cancel()
+            elif mode == "switch_to_protected_before_press":
+                fg[0] = WindowInfo(
+                    title="1Password",
+                    app_name="1Password",
+                    owner_name="1Password",
+                    window_id="cgwin:999:9001",
+                    readable=True,
+                    bundle_id="com.1password.1password",
+                )
+            elif mode == "human_move_before_press":
+                ptr[0] = (180, 400)  # 100px away from baseline A (80, 400)
+
+            before_press = kwargs.get("before_press")
+            if callable(before_press):
+                before_press()
+
+            pressed[0] += 1
+            if mode == "human_move_during_press":
+                ptr[0] = (180, 400)
+            return AXActivationResult(ok=True, reason_code="ok", detail="ok", role="AXButton")
+
+        monkeypatch.setattr(desktop_mod, "activate_macos_ax_at_point", _fake_activate)
+        rt = _Rt()
+        cfg = AppSettings(safety=SafetySettings(mode="autonomous", takeover_mouse_threshold_px=40))
+        ctrl = MySkyController(rt, cfg)
+        ctrl_box.append(ctrl)
+        tok = _RunToken(1, asyncio.get_running_loop(), guard=ctrl.guard)
+        ctrl._active_token = tok
+        ctrl.guard.record_dispatched_pointer((80, 400))
+
+        act = DesktopAction(kind=ActionKind.CLICK, target=NormCoord(750, 500))
+        outcome, _rec, detail = await asyncio.to_thread(
+            ctrl._safe_dispatch_sync,
+            act,
+            f"act-{mode}",
+            "Page - Google Chrome",
+            tok,
+            expected_window=fg[0],
+        )
+        return outcome, detail, pressed[0]
+
+    out_can, _det_can, p_can = await _run_scenario("cancel_before_press")
+    assert out_can is _DispatchOutcome.CANCELLED and p_can == 0
+
+    out_prot, det_prot, p_prot = await _run_scenario("switch_to_protected_before_press")
+    assert out_prot is _DispatchOutcome.BLOCKED and "protected" in det_prot.lower() and p_prot == 0
+
+    out_pre_mv, det_pre_mv, p_pre_mv = await _run_scenario("human_move_before_press")
+    assert (
+        out_pre_mv is _DispatchOutcome.BLOCKED
+        and "takeover" in det_pre_mv.lower()
+        and p_pre_mv == 0
+    )
+
+    out_post_mv, det_post_mv, p_post_mv = await _run_scenario("human_move_during_press")
+    assert (
+        out_post_mv is _DispatchOutcome.DISPATCHED
+        and "takeover" in det_post_mv.lower()
+        and p_post_mv == 1
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "ax_result", "expected_sub"),
+    [
+        (
+            DesktopAction(kind=ActionKind.CLICK, target=NormCoord(780, 460)),
+            AXActivationResult(
+                ok=False,
+                reason_code="ax_not_trusted",
+                detail=(
+                    "blocked: macOS independent activation unavailable "
+                    "(Accessibility permission not granted)"
+                ),
+            ),
+            "accessibility permission",
+        ),
+        (
+            DesktopAction(kind=ActionKind.CLICK, target=NormCoord(780, 460)),
+            AXActivationResult(
+                ok=False,
+                reason_code="no_pressable_target",
+                detail=(
+                    "blocked: macOS independent activation unavailable "
+                    "(no clickable accessibility control at target)"
+                ),
+            ),
+            "no clickable accessibility control",
+        ),
+        (
+            DesktopAction(kind=ActionKind.CLICK, target=NormCoord(780, 460)),
+            AXActivationResult(
+                ok=False,
+                reason_code="target_disabled",
+                detail=(
+                    "blocked: macOS independent activation unavailable (target control is disabled)"
+                ),
+            ),
+            "disabled",
+        ),
+        (
+            DesktopAction(kind=ActionKind.CLICK, target=NormCoord(780, 460)),
+            AXActivationResult(
+                ok=False,
+                reason_code="ax_press_failed",
+                detail=(
+                    "blocked: macOS independent activation unavailable "
+                    "(AXPress failed, AXError=-25200)"
+                ),
+                ax_error=-25200,
+            ),
+            "axpress failed",
+        ),
+        (
+            DesktopAction(kind=ActionKind.DOUBLE_CLICK, target=NormCoord(780, 460)),
+            None,
+            "double_click requires moving the macos pointer",
+        ),
+        (
+            DesktopAction(kind=ActionKind.RIGHT_CLICK, target=NormCoord(780, 460)),
+            None,
+            "right_click requires moving the macos pointer",
+        ),
+        (
+            DesktopAction(
+                kind=ActionKind.DRAG,
+                target=NormCoord(700, 400),
+                end_target=NormCoord(850, 500),
+            ),
+            None,
+            "drag requires moving the macos pointer",
+        ),
+    ],
+)
+async def test_unavailable_independent_activation_pauses_and_never_moves_system_pointer(
+    monkeypatch: pytest.MonkeyPatch,
+    action: DesktopAction,
+    ax_result: AXActivationResult | None,
+    expected_sub: str,
+) -> None:
+    """When independent activation is unavailable, pause with clear reason and ZERO Quartz moves."""
+    from PIL import Image
+
+    quartz_touched: list[str] = []
+
+    class _ForbidQuartz:
+        @staticmethod
+        def CGEventPost(*_a: Any) -> None:
+            quartz_touched.append("CGEventPost")
+
+        @staticmethod
+        def CGWarpMouseCursorPosition(*_a: Any) -> int:
+            quartz_touched.append("CGWarpMouseCursorPosition")
+            return 0
+
+        @staticmethod
+        def CGAssociateMouseAndMouseCursorPosition(*_a: Any) -> int:
+            quartz_touched.append("CGAssociateMouseAndMouseCursorPosition")
+            return 0
+
+    class _Rt(LocalDesktopRuntime):
+        def __init__(self) -> None:
+            super().__init__()
+            self.system = "darwin"
+
+        def screen_bounds(self) -> tuple[int, int, int, int]:
+            return (0, 0, 1440, 900)
+
+        def capture_image(self) -> Image.Image:
+            return Image.new("RGB", (64, 48), (15, 25, 45))
+
+        def foreground_window(self) -> WindowInfo:
+            return WindowInfo(
+                title="Canvas App - Google Chrome",
+                app_name="Google Chrome",
+                owner_name="Google Chrome",
+                window_id="cgwin:300:7001",
+                readable=True,
+                bounds=(0, 25, 1440, 875),
+                bundle_id="com.google.Chrome",
+            )
+
+        def pointer_position(self) -> tuple[int, int] | None:
+            return (80, 400)
+
+    if ax_result is not None:
+        monkeypatch.setattr(desktop_mod, "activate_macos_ax_at_point", lambda **_kw: ax_result)
+
+    rt = _Rt()
+    cfg = AppSettings(
+        safety=SafetySettings(mode="autonomous", takeover_mouse_threshold_px=40),
+        gateway=GatewaySettings(max_fps=15),
+    )
+    srv, task, port = await _start_test_gateway(
+        create_gateway_app(
+            cfg, planner=ScriptedPlanner([action, DesktopAction(kind=ActionKind.DONE)])
+        )
+    )
+    try:
+        ctrl = MySkyController(rt, cfg)
+        with patch.dict(sys.modules, {"Quartz": _ForbidQuartz}):
+            summary = await asyncio.wait_for(
+                ctrl.run_goal("pause-check", gateway_url=f"ws://127.0.0.1:{port}/ws/session"),
+                timeout=8.0,
+            )
+    finally:
+        srv.should_exit = True
+        await task
+
+    assert summary.completed is False
+    assert expected_sub in summary.reason.lower()
+    assert quartz_touched == []
+    assert rt.pointer_position() == (80, 400)
+    wire_code = MySkyController._wire_rejection_code(summary.reason, blocked=True, denied=False)
+    assert wire_code == "blocked:independent_activation_unavailable"
+    assert wire_code in WIRE_REJECTION_CODES
+    assert (
+        gateway_server_mod._sanitize_receipt_detail(wire_code, ok=False, blocked=True) == wire_code
+    )
+
+
+def test_independent_cursor_platform_boundaries_and_doctor_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Linux, VirtualDesktopRuntime, and explicit env override preserve expected contracts."""
+    rt_linux = LocalDesktopRuntime()
+    rt_linux.system = "linux"
+    click_act = DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500))
+    scroll_act = DesktopAction(kind=ActionKind.SCROLL, target=NormCoord(500, 500), delta_y=-3)
+    assert rt_linux.uses_independent_cursor() is False
+    assert rt_linux.uses_independent_cursor(click_act) is False
+    with patch.object(rt_linux, "screen_bounds", return_value=(0, 0, 1000, 1000)):
+        assert rt_linux.expected_pointer_after(click_act) == (500, 500)
+
+    v_rt = VirtualDesktopRuntime()
+    assert v_rt.uses_independent_cursor() is False
+    assert v_rt.uses_independent_cursor(click_act) is False
+
+    rt_mac = LocalDesktopRuntime()
+    rt_mac.system = "darwin"
+    assert rt_mac.uses_independent_cursor(click_act) is True
+    assert rt_mac.uses_independent_cursor(scroll_act) is False
+    assert rt_mac.expected_pointer_after(click_act) is None
+    with patch.object(rt_mac, "screen_bounds", return_value=(0, 0, 1000, 1000)):
+        assert rt_mac.expected_pointer_after(scroll_act) == (500, 500)
+
+    monkeypatch.setenv("MYSKY_MACOS_INDEPENDENT_CURSOR", "0")
+    assert rt_mac.uses_independent_cursor(click_act) is False
+    monkeypatch.delenv("MYSKY_MACOS_INDEPENDENT_CURSOR", raising=False)
+    assert rt_mac.uses_independent_cursor(click_act) is True
+
+    monkeypatch.setattr(desktop_mod.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(desktop_mod, "macos_ax_is_trusted", lambda: False)
+    report = doctor_checks()
+    assert any(
+        "AXIsProcessTrusted" in w and "independent green-cursor clicking" in w
+        for w in report["warnings"]
+    )
+    assert ax_mod._ENHANCED_UI_PIDS is not None
+    assert callable(warm_macos_ax_for_pid)
+
+
+def test_chrome159_not_implemented_post_read_and_4_5s_hydration_window() -> None:
+    """Chrome returning -25208 while flipping AXEnhancedUserInterface=True hydrates within 4.5s."""
+    _clear_enhanced_ui_cache()
+    assert _CHROME_AX_INIT_BUDGET_S == 4.5
+    assert _CHROME_AX_INIT_POLL_S == 0.05
+
+    win = _make_chrome_window()
+    scroll_area = _ActionNode(
+        role="AXScrollArea",
+        window=win,
+        parent=win,
+        window_id=7001,
+        frame=(0.0, 100.0, 1440.0, 800.0),
+    )
+    summary = _ActionNode(
+        role="AXDisclosureTriangle",
+        window=win,
+        parent=scroll_area,
+        window_id=7001,
+        frame=(900.0, 400.0, 280.0, 42.0),
+        actions=("AXPress",),
+    )
+
+    now = [0.0]
+    sleeps: list[float] = []
+    enabled_at: list[float | None] = [None]
+
+    def _clock() -> float:
+        return now[0]
+
+    def _sleep(dt: float) -> None:
+        sleeps.append(dt)
+        now[0] += dt
+
+    def _hit(_x: float, _y: float) -> tuple[int, _ActionNode | None]:
+        # Real Apple Silicon Chrome 159 cold hydration takes ~2.2-3.9s before leaving AXScrollArea.
+        if enabled_at[0] is not None and (now[0] - enabled_at[0]) >= 3.2:
+            return (_K_AX_ERROR_SUCCESS, summary)
+        return (_K_AX_ERROR_SUCCESS, scroll_area)
+
+    prov = _FakeAXActionProvider(
+        hit_resolver=_hit,
+        enhanced_ui_initial=False,
+        accept_enhanced_ui=True,
+        enhanced_ui_set_error=_K_AX_ERROR_NOT_IMPLEMENTED,
+        accept_manual_ax=False,
+        on_set_enhanced=lambda _a, _v: enabled_at.__setitem__(0, now[0]),
+    )
+    res = activate_ax_at_point_from_provider(
+        prov,
+        pid=1590,
+        x_pt=960.0,
+        y_pt=420.0,
+        screen_bounds=(0, 0, 1440, 900),
+        expected_window_id=7001,
+        expected_window_title="Docs",
+        clock=_clock,
+        sleep=_sleep,
+    )
+    assert res.ok is True
+    assert summary.pressed_count == 1
+    assert ("AXEnhancedUserInterface", True) in prov.set_attr_calls
+    assert 3.2 <= sum(sleeps) <= 3.3
+    assert 1590 in ax_mod._ENHANCED_UI_HYDRATED_PIDS
+    assert prov.live_handles == {}
+
+    # Subsequent blank-area click on the hydrated PID fast-fails with ZERO sleep and ZERO set_attr.
+    sleeps.clear()
+    prov_blank = _FakeAXActionProvider(
+        hit_resolver=lambda _x, _y: (_K_AX_ERROR_SUCCESS, scroll_area),
+        enhanced_ui_initial=True,
+    )
+    res_blank = activate_ax_at_point_from_provider(
+        prov_blank,
+        pid=1590,
+        x_pt=120.0,
+        y_pt=420.0,
+        screen_bounds=(0, 0, 1440, 900),
+        expected_window_id=7001,
+        expected_window_title="Docs",
+        clock=_clock,
+        sleep=_sleep,
+    )
+    assert res_blank.ok is False
+    assert res_blank.reason_code == "no_pressable_target"
+    assert sleeps == []
+    assert prov_blank.set_attr_calls == []
+    assert prov_blank.live_handles == {}
+
+    # Mid-hydration human takeover / window switch via `before_press` aborts on the 1st poll step
+    # without marking the PID hydrated and with zero handle leaks.
+    _clear_enhanced_ui_cache()
+    sleeps.clear()
+    now[0] = 0.0
+    prov_abort = _FakeAXActionProvider(
+        hit_resolver=lambda _x, _y: (_K_AX_ERROR_SUCCESS, scroll_area),
+        enhanced_ui_initial=False,
+        accept_enhanced_ui=True,
+        enhanced_ui_set_error=_K_AX_ERROR_NOT_IMPLEMENTED,
+    )
+
+    def _takeover_mid_wait() -> None:
+        raise DispatchAborted("blocked", "Human pointer takeover detected; yielding control")
+
+    with pytest.raises(DispatchAborted, match="takeover"):
+        activate_ax_at_point_from_provider(
+            prov_abort,
+            pid=1591,
+            x_pt=960.0,
+            y_pt=420.0,
+            screen_bounds=(0, 0, 1440, 900),
+            expected_window_id=7001,
+            expected_window_title="Docs",
+            before_press=_takeover_mid_wait,
+            clock=_clock,
+            sleep=_sleep,
+        )
+    assert len(sleeps) == 1
+    assert 1591 not in ax_mod._ENHANCED_UI_HYDRATED_PIDS
+    assert prov_abort.press_calls == []
+    assert prov_abort.live_handles == {}
+
+
+def test_two_layer_warmup_shared_deadline_protected_skip_and_manual_ax_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Warm-up shares the 4.5s deadline, skips protected apps, and never loops on manual-AX apps."""
+    from PIL import Image
+
+    _clear_enhanced_ui_cache()
+    win = _make_chrome_window()
+    scroll_area = _ActionNode(
+        role="AXScrollArea",
+        window=win,
+        parent=win,
+        window_id=7001,
+        frame=(0.0, 100.0, 1440.0, 800.0),
+    )
+    summary = _ActionNode(
+        role="AXDisclosureTriangle",
+        window=win,
+        parent=scroll_area,
+        window_id=7001,
+        frame=(900.0, 400.0, 280.0, 42.0),
+        actions=("AXPress",),
+    )
+
+    now = [0.0]
+    sleeps: list[float] = []
+
+    def _clock() -> float:
+        return now[0]
+
+    def _sleep(dt: float) -> None:
+        sleeps.append(dt)
+        now[0] += dt
+
+    # 1. Pre-warm at t=0.0 (Chrome returns -25208 but flips AXEnhancedUserInterface=True).
+    def _hit_warm(_x: float, _y: float) -> tuple[int, _ActionNode | None]:
+        return (_K_AX_ERROR_SUCCESS, summary if now[0] >= 3.2 else scroll_area)
+
+    prov = _FakeAXActionProvider(
+        hit_resolver=_hit_warm,
+        enhanced_ui_initial=False,
+        accept_enhanced_ui=True,
+        enhanced_ui_set_error=_K_AX_ERROR_NOT_IMPLEMENTED,
+    )
+    assert warm_ax_for_pid_from_provider(prov, 1601, clock=_clock) is True
+    assert prov.set_attr_calls == [
+        ("AXEnhancedUserInterface", True),
+        ("AXManualAccessibility", True),
+    ]
+    assert prov.live_handles == {}
+    # Second warm-up on the same PID is an instant cached no-op (zero extra IPC).
+    prov.set_attr_calls.clear()
+    assert warm_ax_for_pid_from_provider(prov, 1601, clock=_clock) is False
+    assert prov.set_attr_calls == []
+
+    # Click arrives at t=2.0s (during model inference/move); shares t=0.0 + 4.5s deadline and
+    # only waits the remaining ~1.2s until hydration completes at t=3.2s.
+    now[0] = 2.0
+    res = activate_ax_at_point_from_provider(
+        prov,
+        pid=1601,
+        x_pt=960.0,
+        y_pt=420.0,
+        screen_bounds=(0, 0, 1440, 900),
+        expected_window_id=7001,
+        expected_window_title="Docs",
+        clock=_clock,
+        sleep=_sleep,
+    )
+    assert res.ok is True
+    assert summary.pressed_count == 1
+    assert prov.set_attr_calls == []
+    assert 1.15 <= sum(sleeps) <= 1.30
+    assert 1601 in ax_mod._ENHANCED_UI_HYDRATED_PIDS
+    assert prov.live_handles == {}
+
+    # 2. Pre-warmed PID whose 4.5s window already elapsed fast-fails on blank click with 0 sleep.
+    now[0] = 10.0
+    sleeps.clear()
+    prov_late = _FakeAXActionProvider(
+        hit_resolver=lambda _x, _y: (_K_AX_ERROR_SUCCESS, scroll_area),
+        enhanced_ui_initial=False,
+        accept_enhanced_ui=True,
+        enhanced_ui_set_error=_K_AX_ERROR_NOT_IMPLEMENTED,
+    )
+    assert warm_ax_for_pid_from_provider(prov_late, 1602, clock=_clock) is True
+    now[0] = 15.0  # > 10.0 + 4.5s
+    res_late = activate_ax_at_point_from_provider(
+        prov_late,
+        pid=1602,
+        x_pt=120.0,
+        y_pt=420.0,
+        screen_bounds=(0, 0, 1440, 900),
+        expected_window_id=7001,
+        expected_window_title="Docs",
+        clock=_clock,
+        sleep=_sleep,
+    )
+    assert res_late.ok is False
+    assert res_late.reason_code == "no_pressable_target"
+    assert sleeps == []
+    assert 1602 in ax_mod._ENHANCED_UI_HYDRATED_PIDS
+
+    # 3. Neon P2-2: Electron app supporting ONLY write-only AXManualAccessibility while
+    # AXEnhancedUserInterface stays False must NOT re-trigger 4.5s wait on subsequent blank clicks.
+    now[0] = 20.0
+    sleeps.clear()
+    prov_electron = _FakeAXActionProvider(
+        hit_resolver=lambda _x, _y: (_K_AX_ERROR_SUCCESS, scroll_area),
+        enhanced_ui_initial=False,
+        manual_ax_initial=None,
+        accept_enhanced_ui=False,
+        accept_manual_ax=True,
+        manual_ax_write_only=True,
+    )
+    res_el1 = activate_ax_at_point_from_provider(
+        prov_electron,
+        pid=1603,
+        x_pt=120.0,
+        y_pt=420.0,
+        screen_bounds=(0, 0, 1440, 900),
+        expected_window_id=7001,
+        expected_window_title="Docs",
+        clock=_clock,
+        sleep=_sleep,
+    )
+    assert res_el1.ok is False
+    assert res_el1.reason_code == "no_pressable_target"
+    assert 4.45 <= sum(sleeps) <= 4.55
+    assert 1603 in ax_mod._ENHANCED_UI_HYDRATED_PIDS
+
+    sleeps.clear()
+    prov_electron.set_attr_calls.clear()
+    res_el2 = activate_ax_at_point_from_provider(
+        prov_electron,
+        pid=1603,
+        x_pt=120.0,
+        y_pt=420.0,
+        screen_bounds=(0, 0, 1440, 900),
+        expected_window_id=7001,
+        expected_window_title="Docs",
+        clock=_clock,
+        sleep=_sleep,
+    )
+    assert res_el2.ok is False
+    assert res_el2.reason_code == "no_pressable_target"
+    assert sleeps == []
+    assert prov_electron.set_attr_calls == []
+    assert prov_electron.live_handles == {}
+
+    # 4. LocalDesktopRuntime Layer-1 hooks warm non-protected apps on foreground_window,
+    # capture_image, and MOVE, while skipping protected apps and swallowing errors.
+    warmed_pids: list[int] = []
+    monkeypatch.setattr(
+        desktop_mod, "warm_macos_ax_for_pid", lambda pid: (warmed_pids.append(pid), True)[1]
+    )
+
+    chrome_win = WindowInfo(
+        title="Docs - Google Chrome",
+        app_name="Google Chrome",
+        owner_name="Google Chrome",
+        window_id="cgwin:2101:7001",
+        readable=True,
+        bundle_id="com.google.Chrome",
+    )
+    onepass_win = WindowInfo(
+        title="1Password",
+        app_name="1Password",
+        owner_name="1Password",
+        window_id="cgwin:2102:7002",
+        readable=True,
+        bundle_id="com.1password.1password",
+    )
+    settings_win = WindowInfo(
+        title="System Settings",
+        app_name="System Settings",
+        owner_name="System Settings",
+        window_id="cgwin:2103:7003",
+        readable=True,
+        bundle_id="com.apple.systempreferences",
+    )
+
+    rt = LocalDesktopRuntime()
+    rt.system = "darwin"
+    monkeypatch.setattr(rt, "_macos_foreground_inprocess", lambda: chrome_win)
+    assert rt.foreground_window() == chrome_win
+    assert warmed_pids == [2101]
+
+    # Protected windows must NEVER be warmed.
+    warmed_pids.clear()
+    monkeypatch.setattr(rt, "_macos_foreground_inprocess", lambda: onepass_win)
+    rt.foreground_window()
+    monkeypatch.setattr(rt, "_macos_foreground_inprocess", lambda: settings_win)
+    rt.foreground_window()
+    assert warmed_pids == []
+
+    # capture_image and MOVE also trigger warm-up for custom foreground_window overrides.
+    class _SubRt(LocalDesktopRuntime):
+        def __init__(self) -> None:
+            super().__init__()
+            self.system = "darwin"
+
+        def screen_bounds(self) -> tuple[int, int, int, int]:
+            return (0, 0, 1440, 900)
+
+        def foreground_window(self) -> WindowInfo:
+            return chrome_win
+
+        def _grab_mss(self) -> Image.Image:
+            return Image.new("RGB", (16, 16), (0, 0, 0))
+
+    sub_rt = _SubRt()
+    monkeypatch.setenv("MYSKY_MACOS_CAPTURE_BACKEND", "mss")
+    sub_rt.capture_image()
+    assert warmed_pids == [2101]
+    warmed_pids.clear()
+    rec_move = sub_rt.dispatch(
+        DesktopAction(kind=ActionKind.MOVE, target=NormCoord(500, 500)), "m-warm"
+    )
+    assert rec_move.ok is True
+    assert warmed_pids == [2101]
+
+    # Warm-up failures are swallowed cleanly without blocking MOVE or foreground_window.
+    def _boom(_pid: int) -> bool:
+        raise RuntimeError("transient AX error")
+
+    monkeypatch.setattr(desktop_mod, "warm_macos_ax_for_pid", _boom)
+    rec_move2 = sub_rt.dispatch(
+        DesktopAction(kind=ActionKind.MOVE, target=NormCoord(520, 500)), "m-warm2"
+    )
+    assert rec_move2.ok is True
+
+
+def test_neon_p1_1_semantic_control_inside_secure_text_field_blocked_unconditionally() -> None:
+    """Semantic AXButton inside AXSecureTextField is blocked as `secure_field` even without title guard."""
+    _clear_enhanced_ui_cache()
+    guard = SafetyGuard(SafetySettings())
+    win = _make_chrome_window()
+    web = _ActionNode(
+        role="AXWebArea",
+        window=win,
+        parent=win,
+        window_id=7001,
+        frame=(0.0, 100.0, 1440.0, 800.0),
+    )
+
+    # Case 1: "Show password" eye button directly inside AXSecureTextField.
+    sec_field = _ActionNode(
+        role="AXSecureTextField",
+        window=win,
+        parent=web,
+        window_id=7001,
+        frame=(860.0, 396.0, 260.0, 44.0),
+    )
+    eye_btn = _ActionNode(
+        role="AXButton",
+        window=win,
+        parent=sec_field,
+        window_id=7001,
+        frame=(1080.0, 404.0, 28.0, 28.0),
+        actions=("AXPress",),
+    )
+
+    # Case 2: Nested via intermediate AXGroup inside AXTextField(subrole="AXSecureTextField").
+    sec_subrole_field = _ActionNode(
+        role="AXTextField",
+        subrole="AXSecureTextField",
+        window=win,
+        parent=web,
+        window_id=7001,
+        frame=(860.0, 396.0, 260.0, 44.0),
+    )
+    inner_group = _ActionNode(
+        role="AXGroup",
+        window=win,
+        parent=sec_subrole_field,
+        window_id=7001,
+        frame=(1070.0, 400.0, 44.0, 36.0),
+    )
+    nested_eye = _ActionNode(
+        role="AXButton",
+        window=win,
+        parent=inner_group,
+        window_id=7001,
+        frame=(1080.0, 404.0, 28.0, 28.0),
+        actions=("AXPress",),
+    )
+
+    # Case 3: AXButton inside AXTextField whose AXSubrole IPC query fails (fail-closed -> secure_field).
+    err_text_field = _ActionNode(
+        role="AXTextField",
+        subrole_error=True,
+        window=win,
+        parent=web,
+        window_id=7001,
+        frame=(860.0, 396.0, 260.0, 44.0),
+    )
+    autofill_btn = _ActionNode(
+        role="AXButton",
+        window=win,
+        parent=err_text_field,
+        window_id=7001,
+        frame=(1080.0, 404.0, 28.0, 28.0),
+        actions=("AXPress",),
+    )
+
+    cases = [
+        (eye_btn, sec_field, None),
+        (eye_btn, sec_field, guard.is_protected_window),
+        (nested_eye, sec_subrole_field, None),
+        (autofill_btn, err_text_field, None),
+    ]
+    for idx, (btn_node, sec_ancestor, prot_cb) in enumerate(cases):
+        prov = _FakeAXActionProvider(
+            hit_resolver=lambda _x, _y, n=btn_node: (_K_AX_ERROR_SUCCESS, n)
+        )
+        res = activate_ax_at_point_from_provider(
+            prov,
+            pid=1700 + idx,
+            x_pt=1092.0,
+            y_pt=418.0,
+            screen_bounds=(0, 0, 1440, 900),
+            expected_window_id=7001,
+            expected_window_title="Docs",
+            is_protected_title=prot_cb,
+        )
+        assert res.ok is False
+        assert res.reason_code == "secure_field"
+        assert btn_node.pressed_count == 0
+        assert prov.press_calls == []
+        sec_reads = {attr for nid, attr in prov.attr_reads if nid == id(sec_ancestor)}
+        assert sec_reads.isdisjoint({"AXValue", "AXTitle", "AXDescription", "AXPlaceholderValue"})
+        assert prov.live_handles == {}
+
+
+def test_neon_p1_2_empty_role_and_failed_subrole_fail_closed_while_missing_subrole_passes() -> None:
+    """Empty AXRole or non-missing AXSubrole IPC error fails closed; normal missing subrole passes."""
+    _clear_enhanced_ui_cache()
+    win = _make_chrome_window()
+    web = _ActionNode(
+        role="AXWebArea",
+        window=win,
+        parent=win,
+        window_id=7001,
+        frame=(0.0, 100.0, 1440.0, 800.0),
+    )
+
+    # 1. Hit node with empty AXRole fails closed.
+    empty_role_hit = _ActionNode(
+        role="",
+        window=win,
+        parent=web,
+        window_id=7001,
+        frame=(900.0, 400.0, 140.0, 36.0),
+        actions=("AXPress",),
+    )
+    # 2. Hit node with non-missing AXSubrole IPC failure fails closed.
+    subrole_err_hit = _ActionNode(
+        role="AXButton",
+        subrole_error=True,
+        window=win,
+        parent=web,
+        window_id=7001,
+        frame=(900.0, 400.0, 140.0, 36.0),
+        actions=("AXPress",),
+    )
+    # 3. Enclosing ancestor with empty AXRole fails closed even with is_protected_title=None.
+    empty_role_anc = _ActionNode(
+        role="",
+        window=win,
+        parent=web,
+        window_id=7001,
+        frame=(880.0, 390.0, 220.0, 60.0),
+    )
+    btn_in_empty_anc = _ActionNode(
+        role="AXButton",
+        window=win,
+        parent=empty_role_anc,
+        window_id=7001,
+        frame=(900.0, 400.0, 140.0, 36.0),
+        actions=("AXPress",),
+    )
+    # 4. Enclosing ancestor with non-missing AXSubrole IPC error fails closed even without title guard.
+    subrole_err_anc = _ActionNode(
+        role="AXGroup",
+        subrole_error=True,
+        window=win,
+        parent=web,
+        window_id=7001,
+        frame=(880.0, 390.0, 220.0, 60.0),
+    )
+    btn_in_err_anc = _ActionNode(
+        role="AXButton",
+        window=win,
+        parent=subrole_err_anc,
+        window_id=7001,
+        frame=(900.0, 400.0, 140.0, 36.0),
+        actions=("AXPress",),
+    )
+
+    fail_nodes = [empty_role_hit, subrole_err_hit, btn_in_empty_anc, btn_in_err_anc]
+    for idx, node in enumerate(fail_nodes):
+        prov = _FakeAXActionProvider(hit_resolver=lambda _x, _y, n=node: (_K_AX_ERROR_SUCCESS, n))
+        res = activate_ax_at_point_from_provider(
+            prov,
+            pid=1800 + idx,
+            x_pt=960.0,
+            y_pt=418.0,
+            screen_bounds=(0, 0, 1440, 900),
+            expected_window_id=7001,
+            expected_window_title="Docs",
+            is_protected_title=None,
+        )
+        assert res.ok is False
+        assert res.reason_code == "protected_window"
+        assert node.pressed_count == 0
+        assert prov.press_calls == []
+        assert prov.live_handles == {}
+
+    # 5. Control: normal AXButton & AXGroup with missing AXSubrole (missing=True, failed=False) PASS.
+    normal_group = _ActionNode(
+        role="AXGroup",
+        subrole="",
+        window=win,
+        parent=web,
+        window_id=7001,
+        frame=(880.0, 390.0, 220.0, 60.0),
+    )
+    normal_btn = _ActionNode(
+        role="AXButton",
+        subrole="",
+        window=win,
+        parent=normal_group,
+        window_id=7001,
+        frame=(900.0, 400.0, 140.0, 36.0),
+        actions=("AXPress",),
+    )
+    prov_ok = _FakeAXActionProvider(hit_resolver=lambda _x, _y: (_K_AX_ERROR_SUCCESS, normal_btn))
+    res_ok = activate_ax_at_point_from_provider(
+        prov_ok,
+        pid=1810,
+        x_pt=960.0,
+        y_pt=418.0,
+        screen_bounds=(0, 0, 1440, 900),
+        expected_window_id=7001,
+        expected_window_title="Docs",
+        is_protected_title=None,
+    )
+    assert res_ok.ok is True
+    assert normal_btn.pressed_count == 1
+    assert prov_ok.live_handles == {}
+
+
+def test_neon_p2_1_disabled_generic_ancestor_blocks_clickable_child_text() -> None:
+    """Clickable generic AXStaticText inside a disabled clickable AXGroup returns target_disabled."""
+    _clear_enhanced_ui_cache()
+    win = _make_chrome_window()
+    web = _ActionNode(
+        role="AXWebArea",
+        window=win,
+        parent=win,
+        window_id=7001,
+        frame=(0.0, 100.0, 1440.0, 800.0),
+    )
+    disabled_group = _ActionNode(
+        role="AXGroup",
+        enabled=False,
+        window=win,
+        parent=web,
+        window_id=7001,
+        frame=(880.0, 395.0, 240.0, 44.0),
+        actions=("AXPress",),
+    )
+    child_text = _ActionNode(
+        role="AXStaticText",
+        enabled=True,
+        window=win,
+        parent=disabled_group,
+        window_id=7001,
+        frame=(900.0, 406.0, 180.0, 22.0),
+        actions=("AXPress",),
+    )
+    prov = _FakeAXActionProvider(hit_resolver=lambda _x, _y: (_K_AX_ERROR_SUCCESS, child_text))
+    res = activate_ax_at_point_from_provider(
+        prov,
+        pid=1901,
+        x_pt=960.0,
+        y_pt=418.0,
+        screen_bounds=(0, 0, 1440, 900),
+        expected_window_id=7001,
+        expected_window_title="Docs",
+    )
+    assert res.ok is False
+    assert res.reason_code == "target_disabled"
+    assert child_text.pressed_count == 0
+    assert disabled_group.pressed_count == 0
+    assert prov.press_calls == []
+    assert prov.live_handles == {}
+
+
+def test_astra_p1_1_parent_ipc_error_wrong_cftype_missing_root_cycle_and_depth_truncation() -> None:
+    """Fail closed when AXParent errors, returns wrong CFType, loops, truncates, or lacks root."""
+    _clear_enhanced_ui_cache()
+    guard = SafetyGuard(SafetySettings())
+    win = _make_chrome_window()
+    web = _ActionNode(
+        role="AXWebArea",
+        window=win,
+        parent=win,
+        window_id=7001,
+        frame=(0.0, 100.0, 1440.0, 800.0),
+    )
+
+    # 1. Child AXButton under password field or protected sheet whose AXParent returns -25204.
+    btn_parent_err = _ActionNode(
+        role="AXButton",
+        window=win,
+        parent=None,
+        parent_error=_K_AX_ERROR_CANNOT_COMPLETE,
+        window_id=7001,
+        frame=(900.0, 400.0, 140.0, 36.0),
+        actions=("AXPress",),
+    )
+    # 2. Orphan AXButton (AXParent missing before reaching AXWindow / AXApplication).
+    btn_orphan = _ActionNode(
+        role="AXButton",
+        window=win,
+        parent=None,
+        window_id=7001,
+        frame=(900.0, 400.0, 140.0, 36.0),
+        actions=("AXPress",),
+    )
+    # 3. Intermediate AXGroup with missing AXParent (detached subtree).
+    detached_group = _ActionNode(
+        role="AXGroup",
+        window=win,
+        parent=None,
+        window_id=7001,
+        frame=(880.0, 390.0, 220.0, 60.0),
+    )
+    btn_detached = _ActionNode(
+        role="AXButton",
+        window=win,
+        parent=detached_group,
+        window_id=7001,
+        frame=(900.0, 400.0, 140.0, 36.0),
+        actions=("AXPress",),
+    )
+    # 4. Self-loop and 2-node parent cycle.
+    btn_self_loop = _ActionNode(
+        role="AXButton",
+        window=win,
+        window_id=7001,
+        frame=(900.0, 400.0, 140.0, 36.0),
+        actions=("AXPress",),
+    )
+    btn_self_loop.parent = btn_self_loop
+
+    cyc_a = _ActionNode(
+        role="AXGroup",
+        window=win,
+        window_id=7001,
+        frame=(880.0, 390.0, 220.0, 60.0),
+    )
+    cyc_b = _ActionNode(
+        role="AXGroup",
+        window=win,
+        parent=cyc_a,
+        window_id=7001,
+        frame=(880.0, 390.0, 220.0, 60.0),
+    )
+    cyc_a.parent = cyc_b
+    btn_two_cycle = _ActionNode(
+        role="AXButton",
+        window=win,
+        parent=cyc_a,
+        window_id=7001,
+        frame=(900.0, 400.0, 140.0, 36.0),
+        actions=("AXPress",),
+    )
+
+    # 5. Depth > _MAX_WINDOW_WALK_DEPTH (65 nested AXGroups below AXWindow) fails closed.
+    deep_parent: _ActionNode = web
+    for _ in range(_MAX_WINDOW_WALK_DEPTH + 1):
+        deep_parent = _ActionNode(
+            role="AXGroup",
+            window=win,
+            parent=deep_parent,
+            window_id=7001,
+            frame=(880.0, 390.0, 220.0, 60.0),
+        )
+    btn_too_deep = _ActionNode(
+        role="AXButton",
+        window=win,
+        parent=deep_parent,
+        window_id=7001,
+        frame=(900.0, 400.0, 140.0, 36.0),
+        actions=("AXPress",),
+    )
+
+    # 6. AXParent -25204 during _resolve_target_once upward walk also fails closed (no fallback).
+    broken_group = _ActionNode(
+        role="AXGroup",
+        window=win,
+        parent_error=_K_AX_ERROR_CANNOT_COMPLETE,
+        window_id=7001,
+        frame=(880.0, 390.0, 220.0, 60.0),
+    )
+    text_in_broken = _ActionNode(
+        role="AXStaticText",
+        window=win,
+        parent=broken_group,
+        window_id=7001,
+        frame=(900.0, 406.0, 160.0, 22.0),
+        actions=("AXPress",),
+    )
+
+    fail_nodes = [
+        btn_parent_err,
+        btn_orphan,
+        btn_detached,
+        btn_self_loop,
+        btn_two_cycle,
+        btn_too_deep,
+        text_in_broken,
+    ]
+    for idx, node in enumerate(fail_nodes):
+        prov = _FakeAXActionProvider(hit_resolver=lambda _x, _y, n=node: (_K_AX_ERROR_SUCCESS, n))
+        res = activate_ax_at_point_from_provider(
+            prov,
+            pid=2000 + idx,
+            x_pt=960.0,
+            y_pt=418.0,
+            screen_bounds=(0, 0, 1440, 900),
+            expected_window_id=7001,
+            expected_window_title="Docs",
+            is_protected_title=guard.is_protected_window,
+        )
+        assert res.ok is False
+        assert res.reason_code == "protected_window"
+        assert node.pressed_count == 0
+        assert prov.press_calls == []
+        assert prov.live_handles == {}
+
+    # 7. External minimal provider stub without `parent_status()` still fails closed via fallback.
+    class _MinimalNoStatusProvider(_FakeAXActionProvider):
+        parent_status = None  # type: ignore[assignment]
+
+        def parent(self, node: _ActionNode) -> Any | None:
+            if node.parent_error is not None or node.parent is None:
+                return None
+            return self._retain(node.parent)
+
+    prov_min = _MinimalNoStatusProvider(
+        hit_resolver=lambda _x, _y: (_K_AX_ERROR_SUCCESS, btn_orphan)
+    )
+    res_min = activate_ax_at_point_from_provider(
+        prov_min,
+        pid=2010,
+        x_pt=960.0,
+        y_pt=418.0,
+        screen_bounds=(0, 0, 1440, 900),
+        expected_window_id=7001,
+        expected_window_title="Docs",
+        is_protected_title=guard.is_protected_window,
+    )
+    assert res_min.ok is False
+    assert res_min.reason_code == "protected_window"
+    assert prov_min.press_calls == []
+    assert prov_min.live_handles == {}
+
+    # 8. Real ctypes `_MacOSCTypesAXProvider`: AXParent = -25204, wrong CFType (CFString), and
+    # CFNull all fail closed with ZERO AXPress and ZERO CF reference leaks!
+    class _Fn:
+        def __init__(self, impl: Callable[..., Any]) -> None:
+            self.impl = impl
+            self.argtypes: list[Any] = []
+            self.restype: Any = None
+
+        def __call__(self, *args: Any) -> Any:
+            return self.impl(*args)
+
+    type_ids = {"str": 1, "arr": 2, "bool": 3, "num": 4, "elem": 5, "val": 6, "null": 7}
+    next_ptr = [500]
+    objects: dict[int, tuple[str, Any]] = {}
+    refcounts: dict[int, int] = {}
+
+    def alloc(kind: str, val: Any) -> int:
+        ptr = next_ptr[0]
+        next_ptr[0] += 1
+        objects[ptr] = (kind, val)
+        refcounts[ptr] = 1
+        return ptr
+
+    def cf_retain(ptr: int) -> int:
+        assert refcounts.get(ptr, 0) > 0
+        refcounts[ptr] += 1
+        return ptr
+
+    def cf_release(ptr: int) -> None:
+        assert refcounts.get(ptr, 0) > 0, f"Over-release of {ptr} ({objects.get(ptr)})"
+        refcounts[ptr] -= 1
+        if refcounts[ptr] == 0 and objects[ptr][0] == "arr":
+            for child_ptr in objects[ptr][1]:
+                cf_release(child_ptr)
+
+    bool_true = alloc("bool", True)
+    bool_false = alloc("bool", False)
+    app_elem = alloc("elem", "app")
+    win_elem = alloc("elem", "win")
+    btn_elem = alloc("elem", "btn")
+    initial_live = dict(refcounts)
+
+    parent_mode = ["cannot_complete"]
+    pressed_ctypes: list[int] = []
+    attrs: dict[tuple[int, str], tuple[str, Any]] = {
+        (app_elem, "AXRole"): ("str", "AXApplication"),
+        (app_elem, "AXTitle"): ("str", "Google Chrome"),
+        (app_elem, "AXDescription"): ("err", _K_AX_ERROR_NO_VALUE),
+        (win_elem, "AXRole"): ("str", "AXWindow"),
+        (win_elem, "AXTitle"): ("str", "Docs - Google Chrome"),
+        (win_elem, "AXDescription"): ("err", _K_AX_ERROR_NO_VALUE),
+        (win_elem, "AXFrame"): ("rect", (0.0, 25.0, 1440.0, 875.0)),
+        (btn_elem, "AXRole"): ("str", "AXButton"),
+        (btn_elem, "AXWindow"): ("elem_ref", win_elem),
+        (btn_elem, "AXEnabled"): ("bool", True),
+        (btn_elem, "AXFrame"): ("rect", (900.0, 400.0, 140.0, 36.0)),
+    }
+
+    def cf_str_create(_alloc: Any, raw: bytes, _enc: int) -> int:
+        return alloc("str", raw.decode("utf-8"))
+
+    def cf_str_get_cstring(ptr: int, buf: Any, max_len: int, _enc: int) -> int:
+        encoded = objects[ptr][1].encode("utf-8") + b"\x00"
+        if len(encoded) > max_len:
+            return 0
+        ctypes.memmove(buf, encoded, len(encoded))
+        return 1
+
+    def ax_copy_attr(elem: int, attr_ptr: int, out_ref: Any) -> int:
+        attr_name = objects[attr_ptr][1]
+        if elem == btn_elem and attr_name == "AXParent":
+            mode = parent_mode[0]
+            if mode == "cannot_complete":
+                return _K_AX_ERROR_CANNOT_COMPLETE
+            if mode == "wrong_cftype":
+                out_ref._obj.value = alloc("str", "not-an-ax-element")
+                return _K_AX_ERROR_SUCCESS
+            if mode == "cfnull":
+                out_ref._obj.value = alloc("null", None)
+                return _K_AX_ERROR_SUCCESS
+        entry = attrs.get((elem, attr_name))
+        if entry is None:
+            return _K_AX_ERROR_NO_VALUE
+        kind, val = entry
+        if kind == "err":
+            return int(val)
+        if kind == "elem_ref":
+            out_ref._obj.value = cf_retain(val)
+            return _K_AX_ERROR_SUCCESS
+        if kind == "rect":
+            out_ref._obj.value = alloc("val", ("rect", val))
+            return _K_AX_ERROR_SUCCESS
+        out_ref._obj.value = alloc(kind, val)
+        return _K_AX_ERROR_SUCCESS
+
+    def ax_elem_at_pos(_app: int, _x: ctypes.c_float, _y: ctypes.c_float, out_ref: Any) -> int:
+        out_ref._obj.value = cf_retain(btn_elem)
+        return _K_AX_ERROR_SUCCESS
+
+    def ax_copy_actions(elem: int, out_ref: Any) -> int:
+        names = ["AXPress"] if elem == btn_elem else []
+        out_ref._obj.value = alloc("arr", [alloc("str", n) for n in names])
+        return _K_AX_ERROR_SUCCESS
+
+    def ax_val_get(ptr: int, vtype: int, out_ptr: Any) -> int:
+        vkind, data = objects[ptr][1]
+        if vtype == _K_AX_VALUE_CGRECT and vkind == "rect":
+            target = out_ptr._obj
+            target.origin.x, target.origin.y, target.size.width, target.size.height = data
+            return 1
+        return 0
+
+    def ax_get_window(_elem: int, out_wid: Any) -> int:
+        out_wid._obj.value = 7001
+        return _K_AX_ERROR_SUCCESS
+
+    cf_lib = SimpleNamespace(
+        CFRetain=_Fn(cf_retain),
+        CFRelease=_Fn(cf_release),
+        CFGetTypeID=_Fn(lambda ptr: type_ids[objects[ptr][0]]),
+        CFEqual=_Fn(lambda a, b: 1 if a == b else 0),
+        CFStringGetTypeID=_Fn(lambda: type_ids["str"]),
+        CFArrayGetTypeID=_Fn(lambda: type_ids["arr"]),
+        CFBooleanGetTypeID=_Fn(lambda: type_ids["bool"]),
+        CFNumberGetTypeID=_Fn(lambda: type_ids["num"]),
+        CFNullGetTypeID=_Fn(lambda: type_ids["null"]),
+        CFStringCreateWithCString=_Fn(cf_str_create),
+        CFStringGetLength=_Fn(lambda ptr: len(objects[ptr][1])),
+        CFStringGetMaximumSizeForEncoding=_Fn(lambda n, _enc: n * 4),
+        CFStringGetCString=_Fn(cf_str_get_cstring),
+        CFArrayGetCount=_Fn(lambda ptr: len(objects[ptr][1])),
+        CFArrayGetValueAtIndex=_Fn(lambda ptr, idx: objects[ptr][1][idx]),
+        CFBooleanGetValue=_Fn(lambda ptr: 1 if objects[ptr][1] else 0),
+        CFNumberGetValue=_Fn(lambda _p, _t, _o: 0),
+        kCFBooleanTrue=bool_true,
+        kCFBooleanFalse=bool_false,
+    )
+    as_lib = SimpleNamespace(
+        AXIsProcessTrusted=_Fn(lambda: 1),
+        AXUIElementGetTypeID=_Fn(lambda: type_ids["elem"]),
+        AXValueGetTypeID=_Fn(lambda: type_ids["val"]),
+        AXUIElementCreateApplication=_Fn(lambda _pid: cf_retain(app_elem)),
+        AXUIElementSetMessagingTimeout=_Fn(lambda _p, _s: _K_AX_ERROR_SUCCESS),
+        AXUIElementCopyAttributeValue=_Fn(ax_copy_attr),
+        AXUIElementCopyElementAtPosition=_Fn(ax_elem_at_pos),
+        AXUIElementCopyActionNames=_Fn(ax_copy_actions),
+        AXUIElementPerformAction=_Fn(lambda elem, _act: (pressed_ctypes.append(elem), 0)[1]),
+        AXValueGetType=_Fn(lambda _p: _K_AX_VALUE_CGRECT),
+        AXValueGetValue=_Fn(ax_val_get),
+        _AXUIElementGetWindow=_Fn(ax_get_window),
+    )
+    c_prov = _MacOSCTypesAXProvider(cf_lib=cf_lib, as_lib=as_lib)
+    for mode in ("cannot_complete", "wrong_cftype", "cfnull"):
+        parent_mode[0] = mode
+        p_res = c_prov.parent_status(btn_elem)
+        if mode == "cfnull":
+            assert p_res.missing is True and p_res.failed is False
+        else:
+            assert p_res.failed is True and p_res.value is None
+        res_ct = activate_ax_at_point_from_provider(
+            c_prov,
+            pid=2020,
+            x_pt=960.0,
+            y_pt=418.0,
+            screen_bounds=(0, 0, 1440, 900),
+            expected_window_id=7001,
+            expected_window_title="Docs",
+            is_protected_title=guard.is_protected_window,
+        )
+        assert res_ct.ok is False
+        assert res_ct.reason_code == "protected_window"
+    assert pressed_ctypes == []
+    cached_ptrs = set(c_prov._attr_cache.values())
+    for ptr, rc in refcounts.items():
+        if ptr in cached_ptrs:
+            assert rc == 1
+        elif ptr in initial_live:
+            assert rc == initial_live[ptr], f"CF leak on seeded {ptr} ({objects[ptr]}): {rc}"
+        else:
+            assert rc == 0, f"CF leak on transient {ptr} ({objects[ptr]}): {rc}"
+
+
+def test_astra_p1_2_disabled_ancestor_blocks_all_three_child_combinations() -> None:
+    """Disabled ancestor AXGroup (with or without AXPress) blocks nested AXStaticText & AXButton."""
+    _clear_enhanced_ui_cache()
+    win = _make_chrome_window()
+    web = _ActionNode(
+        role="AXWebArea",
+        window=win,
+        parent=win,
+        window_id=7001,
+        frame=(0.0, 100.0, 1440.0, 800.0),
+    )
+
+    # 1. Disabled AXGroup WITHOUT AXPress + clickable child AXStaticText.
+    dis_group_no_press = _ActionNode(
+        role="AXGroup",
+        enabled=False,
+        window=win,
+        parent=web,
+        window_id=7001,
+        frame=(880.0, 395.0, 240.0, 44.0),
+        actions=(),
+    )
+    text_in_dis_no_press = _ActionNode(
+        role="AXStaticText",
+        enabled=True,
+        window=win,
+        parent=dis_group_no_press,
+        window_id=7001,
+        frame=(900.0, 406.0, 180.0, 22.0),
+        actions=("AXPress",),
+    )
+
+    # 2. Disabled AXGroup WITH AXPress + semantic child AXButton (enabled=True).
+    dis_group_with_press = _ActionNode(
+        role="AXGroup",
+        enabled=False,
+        window=win,
+        parent=web,
+        window_id=7001,
+        frame=(880.0, 395.0, 240.0, 44.0),
+        actions=("AXPress",),
+    )
+    btn_in_dis_with_press = _ActionNode(
+        role="AXButton",
+        enabled=True,
+        window=win,
+        parent=dis_group_with_press,
+        window_id=7001,
+        frame=(900.0, 400.0, 140.0, 36.0),
+        actions=("AXPress",),
+    )
+
+    # 3. Disabled AXGroup WITHOUT AXPress + semantic child AXButton (enabled=True).
+    btn_in_dis_no_press = _ActionNode(
+        role="AXButton",
+        enabled=True,
+        window=win,
+        parent=dis_group_no_press,
+        window_id=7001,
+        frame=(900.0, 400.0, 140.0, 36.0),
+        actions=("AXPress",),
+    )
+
+    dis_children = [text_in_dis_no_press, btn_in_dis_with_press, btn_in_dis_no_press]
+    for idx, child in enumerate(dis_children):
+        prov = _FakeAXActionProvider(hit_resolver=lambda _x, _y, n=child: (_K_AX_ERROR_SUCCESS, n))
+        res = activate_ax_at_point_from_provider(
+            prov,
+            pid=2100 + idx,
+            x_pt=960.0,
+            y_pt=418.0,
+            screen_bounds=(0, 0, 1440, 900),
+            expected_window_id=7001,
+            expected_window_title="Docs",
+        )
+        assert res.ok is False
+        assert res.reason_code == "target_disabled"
+        assert child.pressed_count == 0
+        assert prov.press_calls == []
+        assert prov.live_handles == {}
+
+    # 4. Priority check: disabled AXSecureTextField still reports `secure_field`, not `target_disabled`.
+    dis_sec = _ActionNode(
+        role="AXSecureTextField",
+        enabled=False,
+        window=win,
+        parent=web,
+        window_id=7001,
+        frame=(860.0, 396.0, 260.0, 44.0),
+    )
+    btn_in_dis_sec = _ActionNode(
+        role="AXButton",
+        enabled=True,
+        window=win,
+        parent=dis_sec,
+        window_id=7001,
+        frame=(1080.0, 404.0, 28.0, 28.0),
+        actions=("AXPress",),
+    )
+    prov_sec = _FakeAXActionProvider(
+        hit_resolver=lambda _x, _y: (_K_AX_ERROR_SUCCESS, btn_in_dis_sec)
+    )
+    res_sec = activate_ax_at_point_from_provider(
+        prov_sec,
+        pid=2110,
+        x_pt=1092.0,
+        y_pt=418.0,
+        screen_bounds=(0, 0, 1440, 900),
+        expected_window_id=7001,
+        expected_window_title="Docs",
+    )
+    assert res_sec.ok is False
+    assert res_sec.reason_code == "secure_field"
+    assert prov_sec.press_calls == []
+    assert prov_sec.live_handles == {}
+
+    # 5. Control: container with missing AXEnabled (None) still passes with 1x AXPress.
+    none_enabled_group = _ActionNode(
+        role="AXGroup",
+        enabled=None,
+        window=win,
+        parent=web,
+        window_id=7001,
+        frame=(880.0, 395.0, 240.0, 44.0),
+    )
+    ok_btn = _ActionNode(
+        role="AXButton",
+        enabled=True,
+        window=win,
+        parent=none_enabled_group,
+        window_id=7001,
+        frame=(900.0, 400.0, 140.0, 36.0),
+        actions=("AXPress",),
+    )
+    prov_ok = _FakeAXActionProvider(hit_resolver=lambda _x, _y: (_K_AX_ERROR_SUCCESS, ok_btn))
+    res_ok = activate_ax_at_point_from_provider(
+        prov_ok,
+        pid=2111,
+        x_pt=960.0,
+        y_pt=418.0,
+        screen_bounds=(0, 0, 1440, 900),
+        expected_window_id=7001,
+        expected_window_title="Docs",
+    )
+    assert res_ok.ok is True
+    assert ok_btn.pressed_count == 1
+    assert prov_ok.live_handles == {}
+
+
+@pytest.mark.asyncio
+async def test_astra_neon_p2_1_custom_protection_blocks_warmup_across_env_and_controller(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Custom protected titles & bundle IDs (env + SafetySettings/Controller) do 0 AX warm writes."""
+    from PIL import Image
+
+    warmed_pids: list[int] = []
+    ax_press_calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        desktop_mod, "warm_macos_ax_for_pid", lambda pid: (warmed_pids.append(pid), True)[1]
+    )
+    monkeypatch.setattr(
+        desktop_mod,
+        "activate_macos_ax_at_point",
+        lambda **kw: (ax_press_calls.append(kw), AXActivationResult(ok=True))[1],
+    )
+
+    custom_title_win = WindowInfo(
+        title="Acme Secret Vault - Dashboard",
+        app_name="Google Chrome",
+        owner_name="Google Chrome",
+        window_id="cgwin:2201:8001",
+        readable=True,
+        bounds=(0, 25, 1440, 875),
+        bundle_id="com.google.Chrome",
+    )
+    custom_bid_win = WindowInfo(
+        title="Overview",
+        app_name="CorpTool",
+        owner_name="CorpTool",
+        window_id="cgwin:2202:8002",
+        readable=True,
+        bounds=(0, 25, 1440, 875),
+        bundle_id="com.acme.internalvault",
+    )
+    normal_win = WindowInfo(
+        title="Public Docs - Google Chrome",
+        app_name="Google Chrome",
+        owner_name="Google Chrome",
+        window_id="cgwin:2203:8003",
+        readable=True,
+        bounds=(0, 25, 1440, 875),
+        bundle_id="com.google.Chrome",
+    )
+
+    # 1. Standalone LocalDesktopRuntime dynamically reflects MYSKY_PROTECTED_TITLES / BUNDLE_IDS.
+    monkeypatch.setenv("MYSKY_PROTECTED_TITLES", "acme secret vault")
+    monkeypatch.setenv("MYSKY_PROTECTED_BUNDLE_IDS", "com.acme.internalvault")
+    monkeypatch.setenv("MYSKY_MACOS_CAPTURE_BACKEND", "mss")
+
+    active_win = [custom_title_win]
+
+    class _StandaloneRt(LocalDesktopRuntime):
+        def __init__(self) -> None:
+            super().__init__()
+            self.system = "darwin"
+
+        def screen_bounds(self) -> tuple[int, int, int, int]:
+            return (0, 0, 1440, 900)
+
+        def _grab_mss(self) -> Image.Image:
+            return Image.new("RGB", (64, 48), (15, 25, 45))
+
+        def pointer_position(self) -> tuple[int, int] | None:
+            return (80, 400)
+
+    rt_env = _StandaloneRt()
+    monkeypatch.setattr(rt_env, "_macos_foreground_inprocess", lambda: active_win[0])
+
+    for win_obj in (custom_title_win, custom_bid_win):
+        active_win[0] = win_obj
+        rt_env.foreground_window()
+        rt_env.capture_image()
+        rec_m = rt_env.dispatch(
+            DesktopAction(kind=ActionKind.MOVE, target=NormCoord(600, 400)), "m-env"
+        )
+        assert rec_m.ok is True
+    assert warmed_pids == []
+
+    # Normal window IS warmed as expected.
+    active_win[0] = normal_win
+    rt_env.foreground_window()
+    assert warmed_pids == [2203]
+
+    # 2. Custom SafetySettings injected by MySkyController blocks warm-up on frame 0 + run_goal().
+    monkeypatch.delenv("MYSKY_PROTECTED_TITLES", raising=False)
+    monkeypatch.delenv("MYSKY_PROTECTED_BUNDLE_IDS", raising=False)
+    warmed_pids.clear()
+    ax_press_calls.clear()
+
+    payroll_win = WindowInfo(
+        title="Corp Payroll Portal",
+        app_name="Google Chrome",
+        owner_name="Google Chrome",
+        window_id="cgwin:2204:8004",
+        readable=True,
+        bounds=(0, 25, 1440, 875),
+        bundle_id="com.google.Chrome",
+    )
+    active_ctrl_win = [payroll_win]
+    rt_ctrl = _StandaloneRt()
+    monkeypatch.setattr(rt_ctrl, "_macos_foreground_inprocess", lambda: active_ctrl_win[0])
+
+    cfg = AppSettings(
+        safety=SafetySettings(
+            mode="autonomous",
+            protected_titles=("corp payroll",),
+            protected_bundle_ids=("com.acme.internalvault",),
+            takeover_mouse_threshold_px=40,
+        ),
+        gateway=GatewaySettings(max_fps=15),
+    )
+    srv, task, port = await _start_test_gateway(
+        create_gateway_app(
+            cfg,
+            planner=ScriptedPlanner(
+                [
+                    DesktopAction(kind=ActionKind.MOVE, target=NormCoord(700, 420)),
+                    DesktopAction(kind=ActionKind.CLICK, target=NormCoord(700, 420)),
+                ]
+            ),
+        )
+    )
+    try:
+        ctrl = MySkyController(rt_ctrl, cfg)
+        # Direct calls on custom-protected title and bundle_id perform 0 warm writes.
+        rt_ctrl.foreground_window()
+        rt_ctrl.capture_image()
+        active_ctrl_win[0] = custom_bid_win
+        rt_ctrl.foreground_window()
+        rt_ctrl.capture_image()
+        assert warmed_pids == []
+
+        # Full run_goal() on custom-protected window performs 0 AX warm writes and 0 AXPress.
+        active_ctrl_win[0] = payroll_win
+        summary = await asyncio.wait_for(
+            ctrl.run_goal(
+                "custom-protected-check", gateway_url=f"ws://127.0.0.1:{port}/ws/session"
+            ),
+            timeout=8.0,
+        )
+        assert summary.completed is False
+        assert warmed_pids == []
+        assert ax_press_calls == []
+
+        # Dynamic hot-update via controller.set_window_protection() also blocks warm-up live.
+        hot_win = WindowInfo(
+            title="Live Treasury Console",
+            app_name="Google Chrome",
+            owner_name="Google Chrome",
+            window_id="cgwin:2205:8005",
+            readable=True,
+            bounds=(0, 25, 1440, 875),
+            bundle_id="com.google.Chrome",
+        )
+        ctrl.set_window_protection(
+            protect_sensitive_windows=True,
+            protect_system_settings=True,
+            protected_titles=("live treasury",),
+        )
+        active_ctrl_win[0] = hot_win
+        rt_ctrl.foreground_window()
+        rt_ctrl.capture_image()
+        assert warmed_pids == []
+    finally:
+        srv.should_exit = True
+        await task
