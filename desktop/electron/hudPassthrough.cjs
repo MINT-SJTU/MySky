@@ -15,15 +15,16 @@ const DEFAULT_FALLBACK_H = 50;
 const MAX_INTERACTIVE_RECTS = 32;
 
 function normalizeZoomFactor(zoomFactor) {
-  const num = Number(zoomFactor);
-  if (!Number.isFinite(num) || num <= 0) return 1;
-  return num;
+  if (typeof zoomFactor !== "number" || !Number.isFinite(zoomFactor) || zoomFactor <= 0) {
+    return 1;
+  }
+  return zoomFactor;
 }
 
 /**
  * Validate and optionally zoom-scale renderer-reported CSS bounding rects into
- * BrowserWindow DIP coordinates. Malformed, NaN, infinite, or non-positive-area
- * rectangles are safely dropped.
+ * BrowserWindow DIP coordinates. Non-numeric, malformed, NaN, infinite, or
+ * non-positive-area rectangles are safely dropped without invoking object coercion.
  */
 function sanitizeInteractiveRects(rawRects, zoomFactor = 1) {
   if (!Array.isArray(rawRects)) return [];
@@ -33,11 +34,12 @@ function sanitizeInteractiveRects(rawRects, zoomFactor = 1) {
   for (let i = 0; i < limit; i += 1) {
     const r = rawRects[i];
     if (!r || typeof r !== "object") continue;
-    const left = Number(r.left);
-    const top = Number(r.top);
-    const right = Number(r.right);
-    const bottom = Number(r.bottom);
+    const { left, top, right, bottom } = r;
     if (
+      typeof left !== "number" ||
+      typeof top !== "number" ||
+      typeof right !== "number" ||
+      typeof bottom !== "number" ||
       !Number.isFinite(left) ||
       !Number.isFinite(top) ||
       !Number.isFinite(right) ||
@@ -64,15 +66,26 @@ function sanitizeInteractiveRects(rawRects, zoomFactor = 1) {
  */
 function buildFallbackHudRect(bounds, contentW = DEFAULT_FALLBACK_W, contentH = DEFAULT_FALLBACK_H) {
   if (!bounds || typeof bounds !== "object") return null;
-  const bw = Number(bounds.width);
-  const bh = Number(bounds.height);
-  if (!Number.isFinite(bw) || !Number.isFinite(bh) || bw <= 0 || bh <= 0) {
+  const bw = bounds.width;
+  const bh = bounds.height;
+  if (
+    typeof bw !== "number" ||
+    typeof bh !== "number" ||
+    !Number.isFinite(bw) ||
+    !Number.isFinite(bh) ||
+    bw <= 0 ||
+    bh <= 0
+  ) {
     return null;
   }
-  const rawW = Number(contentW);
-  const rawH = Number(contentH);
-  const w = Number.isFinite(rawW) && rawW > 0 ? Math.min(bw, rawW) : Math.min(bw, DEFAULT_FALLBACK_W);
-  const h = Number.isFinite(rawH) && rawH > 0 ? Math.min(bh, rawH) : Math.min(bh, DEFAULT_FALLBACK_H);
+  const w =
+    typeof contentW === "number" && Number.isFinite(contentW) && contentW > 0
+      ? Math.min(bw, contentW)
+      : Math.min(bw, DEFAULT_FALLBACK_W);
+  const h =
+    typeof contentH === "number" && Number.isFinite(contentH) && contentH > 0
+      ? Math.min(bh, contentH)
+      : Math.min(bh, DEFAULT_FALLBACK_H);
   return {
     left: Math.max(0, bw - w),
     top: Math.max(0, bh - h),
@@ -89,13 +102,19 @@ function cursorToHudLocalPoint(cursor, bounds) {
   if (!cursor || typeof cursor !== "object" || !bounds || typeof bounds !== "object") {
     return null;
   }
-  const cx = Number(cursor.x);
-  const cy = Number(cursor.y);
-  const bx = Number(bounds.x);
-  const by = Number(bounds.y);
-  const bw = Number(bounds.width);
-  const bh = Number(bounds.height);
+  const cx = cursor.x;
+  const cy = cursor.y;
+  const bx = bounds.x;
+  const by = bounds.y;
+  const bw = bounds.width;
+  const bh = bounds.height;
   if (
+    typeof cx !== "number" ||
+    typeof cy !== "number" ||
+    typeof bx !== "number" ||
+    typeof by !== "number" ||
+    typeof bw !== "number" ||
+    typeof bh !== "number" ||
     !Number.isFinite(cx) ||
     !Number.isFinite(cy) ||
     !Number.isFinite(bx) ||
@@ -118,14 +137,24 @@ function cursorToHudLocalPoint(cursor, bounds) {
  * with a small entry halo (`padPx`) so rapid pointer motion engages before click.
  */
 function isPointInInteractiveRects(localX, localY, rects, padPx = HUD_POINTER_HIT_PAD_PX) {
-  if (!Number.isFinite(localX) || !Number.isFinite(localY) || !Array.isArray(rects)) {
+  if (
+    typeof localX !== "number" ||
+    typeof localY !== "number" ||
+    !Number.isFinite(localX) ||
+    !Number.isFinite(localY) ||
+    !Array.isArray(rects)
+  ) {
     return false;
   }
-  const pad = Number.isFinite(padPx) ? Math.max(0, Number(padPx)) : 0;
+  const pad = typeof padPx === "number" && Number.isFinite(padPx) ? Math.max(0, padPx) : 0;
   for (let i = 0; i < rects.length; i += 1) {
     const r = rects[i];
     if (!r || typeof r !== "object") continue;
     if (
+      typeof r.left !== "number" ||
+      typeof r.top !== "number" ||
+      typeof r.right !== "number" ||
+      typeof r.bottom !== "number" ||
       !Number.isFinite(r.left) ||
       !Number.isFinite(r.top) ||
       !Number.isFinite(r.right) ||

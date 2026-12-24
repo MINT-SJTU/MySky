@@ -190,7 +190,7 @@
 
 ## 快速开始
 
-环境要求：**Python 3.10+** 与 **Node.js 20+**（**macOS Apple Silicon** 已端到端实机验证；**Linux X11** 已支持并通过 CI 验证，实机输入需安装 `xdotool`；Windows 支持正在独立 Draft PR 推进中，虚拟沙盒可跨平台运行）。
+环境要求：**Python 3.10+** 与 **Node.js 22.12+**（推荐 24，匹配 Electron 45 与 CI；**macOS Apple Silicon** 已端到端实机验证；**Linux X11** 已支持并通过虚拟沙盒与模拟 X11 CI 测试，实机桌面输入需安装 `xdotool`；Windows 支持正在独立 Draft PR 推进中，虚拟沙盒可跨平台运行）。
 
 ### 1. 安装依赖
 

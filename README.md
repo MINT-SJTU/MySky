@@ -190,7 +190,7 @@ Deep dive: [Architecture Overview](docs/ARCHITECTURE.md) · [Full-Duplex Wire Pr
 
 ## Quick Start
 
-Requires **Python 3.10+** and **Node.js 20+** (**macOS Apple Silicon** verified end-to-end; **Linux X11** supported and CI-verified with `xdotool`; Windows support is tracked separately in a draft PR, while the virtual sandbox runs everywhere).
+Requires **Python 3.10+** and **Node.js 22.12+** (24 recommended, matching Electron 45 & CI; **macOS Apple Silicon** verified end-to-end; **Linux X11** supported via virtual sandbox & mocked X11 CI tests — install `xdotool` for live X11 desktop input; Windows support is tracked separately in a draft PR, while the virtual sandbox runs everywhere).
 
 ### 1. Install
 

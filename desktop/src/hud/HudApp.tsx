@@ -787,6 +787,8 @@ export function HudApp() {
     const desktop = window.myskyDesktop;
     if (!desktop) return;
     if (desktop.setHudInteractiveRects) {
+      hudPointerActiveRef.current = false;
+      desktop.setHudPointerActive?.(false);
       reportInteractiveRects(true);
       const onPointerRelease = () => {
         setHudPointerActive(false);
@@ -1215,6 +1217,7 @@ export function HudApp() {
 
   const openMenu = (e?: React.MouseEvent) => {
     e?.preventDefault();
+    e?.stopPropagation();
     // Native menu dismissal can restore click-through in main.cjs while pointer is outside;
     // release any primary pointer lock and let main process authoritatively re-sync state.
     dragRef.current.active = false;

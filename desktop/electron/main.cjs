@@ -77,6 +77,7 @@ const shell = {
   hudInteractiveRects: null,
   hudPointerActive: false,
   hudMenuOpen: false,
+  hudMenuSeq: 0,
   hudHoverTimer: null,
   hudContentW: CAPSULE_W,
   hudContentH: CAPSULE_H,
@@ -801,6 +802,7 @@ function createHudWindow() {
   shell.hudInteractiveRects = null;
   shell.hudPointerActive = false;
   shell.hudMenuOpen = false;
+  shell.hudMenuSeq += 1;
   shell.hudContentW = CAPSULE_W;
   shell.hudContentH = CAPSULE_H;
 
@@ -848,6 +850,24 @@ function createHudWindow() {
   });
   lockWindowNavigation(win);
 
+  const resetHudRendererState = () => {
+    if (shell.hud !== win) return;
+    shell.hudPointerActive = false;
+    shell.hudMenuOpen = false;
+    shell.hudMenuSeq += 1;
+    shell.hudInteractiveRects = null;
+    if (shell.hudFixedCanvas) {
+      syncHudMousePassthrough();
+    }
+  };
+  if (win.webContents && typeof win.webContents.on === "function") {
+    win.webContents.on("render-process-gone", resetHudRendererState);
+    win.webContents.on("did-start-navigation", (_event, _url, isInPlace, isMainFrame) => {
+      if (isMainFrame === false || isInPlace === true) return;
+      resetHudRendererState();
+    });
+  }
+
   win.once("ready-to-show", () => {
     if (!win.isDestroyed()) {
       applyFloatingSpacePinning(win, {
@@ -889,6 +909,7 @@ function createHudWindow() {
     }
   });
   win.on("closed", () => {
+    if (shell.hud !== win) return;
     stopHudHoverPoller();
     shell.hud = null;
     shell.hudFixedCanvas = false;
@@ -896,6 +917,7 @@ function createHudWindow() {
     shell.hudInteractiveRects = null;
     shell.hudPointerActive = false;
     shell.hudMenuOpen = false;
+    shell.hudMenuSeq += 1;
     applyTraceClickThrough(false);
     syncCaptureExclusions();
   });
@@ -1575,13 +1597,21 @@ function registerIpcEndpoints() {
       return;
     }
     if (!Array.isArray(rawRects)) return;
-    shell.hudInteractiveRects = sanitizeInteractiveRects(rawRects, 1);
+    if (rawRects.length === 0) {
+      shell.hudInteractiveRects = [];
+      syncHudMousePassthrough();
+      return;
+    }
+    const sanitized = sanitizeInteractiveRects(rawRects, 1);
+    if (sanitized.length === 0) return;
+    shell.hudInteractiveRects = sanitized;
     syncHudMousePassthrough();
   });
 
   ipcMain.on("hud:set-pointer-active", (event, active) => {
     if (!isAuthorizedIpc(event, shell.hud)) return;
-    shell.hudPointerActive = Boolean(active);
+    if (typeof active !== "boolean") return;
+    shell.hudPointerActive = active;
     syncHudMousePassthrough();
   });
 
@@ -1734,6 +1764,9 @@ function registerIpcEndpoints() {
         },
       },
     );
+    const hudWin = shell.hud;
+    const menuSeq = ++shell.hudMenuSeq;
+    const isCurrentMenu = () => shell.hud === hudWin && shell.hudMenuSeq === menuSeq;
     const wrappedItems = items.map((item) => {
       if (!item || typeof item !== "object" || typeof item.click !== "function") {
         return item;
@@ -1742,8 +1775,10 @@ function registerIpcEndpoints() {
       return {
         ...item,
         click: (...args) => {
-          shell.hudMenuOpen = false;
-          syncHudMousePassthrough();
+          if (isCurrentMenu()) {
+            shell.hudMenuOpen = false;
+            syncHudMousePassthrough();
+          }
           return origClick(...args);
         },
       };
@@ -1751,22 +1786,23 @@ function registerIpcEndpoints() {
     shell.hudMenuOpen = true;
     shell.hudPointerActive = false;
     syncHudMousePassthrough();
-    const menu = Menu.buildFromTemplate(wrappedItems);
     try {
+      const menu = Menu.buildFromTemplate(wrappedItems);
       menu.popup({
-        window: shell.hud,
+        window: hudWin,
         callback: () => {
+          if (!isCurrentMenu()) return;
           shell.hudMenuOpen = false;
           shell.hudPointerActive = false;
-          if (!shell.hudFixedCanvas || !shell.hud || shell.hud.isDestroyed()) return;
+          if (!shell.hudFixedCanvas || !hudWin || hudWin.isDestroyed()) return;
           let payload = { inside: false, clientX: -1, clientY: -1 };
           if (
             typeof screen.getCursorScreenPoint === "function" &&
-            typeof shell.hud.getBounds === "function"
+            typeof hudWin.getBounds === "function"
           ) {
             try {
               const pt = screen.getCursorScreenPoint();
-              const b = shell.hud.getBounds();
+              const b = hudWin.getBounds();
               const local = cursorToHudLocalPoint(pt, b);
               if (local) {
                 payload = {
@@ -1780,12 +1816,14 @@ function registerIpcEndpoints() {
             }
           }
           syncHudMousePassthrough();
-          shell.hud.webContents?.send("hud:sync-mouse-passthrough", payload);
+          hudWin.webContents?.send("hud:sync-mouse-passthrough", payload);
         },
       });
     } catch (err) {
-      shell.hudMenuOpen = false;
-      syncHudMousePassthrough();
+      if (isCurrentMenu()) {
+        shell.hudMenuOpen = false;
+        syncHudMousePassthrough();
+      }
       throw err;
     }
   });
