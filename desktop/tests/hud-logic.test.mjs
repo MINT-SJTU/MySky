@@ -5813,7 +5813,7 @@ test("issue #1: non-macOS shell starts zero HUD hover timers and preload/HudApp 
     "utf8",
   );
   assert.ok(preloadSrc.includes('setHudInteractiveRects: (rects) => ipcRenderer.send("hud:set-interactive-rects", rects)'));
-  assert.ok(preloadSrc.includes('setHudPointerActive: (active) => ipcRenderer.send("hud:set-pointer-active", Boolean(active))'));
+  assert.ok(preloadSrc.includes('if (typeof active === "boolean") ipcRenderer.send("hud:set-pointer-active", active)'));
 
   const hudTsx = fs.readFileSync(
     path.resolve(import.meta.dirname, "../src/hud/HudApp.tsx"),
@@ -5822,4 +5822,72 @@ test("issue #1: non-macOS shell starts zero HUD hover timers and preload/HudApp 
   assert.ok(hudTsx.includes("if (!desktop?.setHudIgnoreMouse || desktop.setHudInteractiveRects) return;"));
   assert.ok(hudTsx.includes("desktop.setHudInteractiveRects(normalized)"));
   assert.ok(hudTsx.includes("desktop.setHudPointerActive(next)"));
+  assert.ok(hudTsx.includes("desktop.setHudPointerActive?.(false)"));
+  assert.ok(hudTsx.includes("e?.stopPropagation()"));
+});
+
+test("issue #1 hardening: renderer crash/reload, menu sequence/throw safety, and strict primitive IPC validation", async () => {
+  // 1) Strict primitive validation rejects null/string/object coercion without throwing TypeError.
+  const hostileObj = { toString: 0 };
+  assert.deepEqual(
+    sanitizeInteractiveRects([
+      { left: null, top: null, right: "392", bottom: "300" },
+      { left: hostileObj, top: 0, right: 100, bottom: 100 },
+      { left: 300, top: 250, right: 390, bottom: 298 },
+    ]),
+    [{ left: 300, top: 250, right: 390, bottom: 298 }],
+  );
+  assert.equal(cursorToHudLocalPoint({ x: hostileObj, y: 10 }, { x: 0, y: 0, width: 392, height: 300 }), null);
+  assert.equal(normalizeZoomFactor("2"), 1);
+
+  const { handlers, hudWin, trace, setCursorPoint, tickIntervals, getMenuCallback, makeIpcEvent } =
+    await bootMainShell({
+      displays: [{ workArea: { x: 0, y: 25, width: 1470, height: 855 } }],
+      initialCursor: { x: 20, y: 40 },
+    });
+  const ev = makeIpcEvent(hudWin);
+  handlers["hud:set-interactive-rects"](ev, [{ left: 300, top: 250, right: 388, bottom: 296 }]);
+
+  // 2) String "false" does not coerce to boolean true, and all-malformed non-empty batch keeps last valid rects.
+  trace.length = 0;
+  handlers["hud:set-pointer-active"](ev, "false");
+  handlers["hud:set-interactive-rects"](ev, [
+    { left: null, top: null, right: "392", bottom: "300" },
+    { left: hostileObj, top: 0, right: 10, bottom: 10 },
+  ]);
+  setCursorPoint({ x: hudWin.bounds.x + 20, y: hudWin.bounds.y + 20 });
+  tickIntervals();
+  assert.deepEqual(trace, []); // transparent blank remains click-through
+  setCursorPoint({ x: hudWin.bounds.x + 340, y: hudWin.bounds.y + 275 });
+  tickIntervals();
+  assert.deepEqual(trace, [["hud.setIgnoreMouseEvents", false, false]]); // valid capsule rect preserved
+
+  // 3) Renderer crash (`render-process-gone`) and main-frame reload (`did-start-navigation`) clear stuck drag lock.
+  handlers["hud:set-pointer-active"](ev, true);
+  setCursorPoint({ x: hudWin.bounds.x + 20, y: hudWin.bounds.y + 20 });
+  tickIntervals();
+  trace.length = 0;
+  hudWin._wcEvents["render-process-gone"]?.();
+  assert.deepEqual(trace, [["hud.setIgnoreMouseEvents", true, true]]);
+
+  handlers["hud:set-pointer-active"](ev, true);
+  trace.length = 0;
+  // Subframe or in-place navigation must NOT clear active drag lock; main-frame reload MUST clear it.
+  hudWin._wcEvents["did-start-navigation"]?.({}, "http://127.0.0.1:8000/hud.html#hash", true, true);
+  hudWin._wcEvents["did-start-navigation"]?.({}, "http://127.0.0.1:8000/sub", false, false);
+  assert.deepEqual(trace, []);
+  hudWin._wcEvents["did-start-navigation"]?.({}, "http://127.0.0.1:8000/hud.html", false, true);
+  assert.deepEqual(trace, [["hud.setIgnoreMouseEvents", true, true]]);
+
+  // 4) Stale menu callback from an earlier `hud:show-menu` cannot clear a newer menu's open guard.
+  handlers["hud:show-menu"](ev, { recording: false, active: false });
+  const firstMenuCb = getMenuCallback();
+  handlers["hud:show-menu"](ev, { recording: false, active: false });
+  const secondMenuCb = getMenuCallback();
+  trace.length = 0;
+  firstMenuCb?.(); // stale callback ignored
+  tickIntervals();
+  assert.deepEqual(trace, []); // still non-passthrough while second menu is open
+  secondMenuCb?.(); // current callback restores click-through
+  assert.deepEqual(trace, [["hud.setIgnoreMouseEvents", true, true]]);
 });
