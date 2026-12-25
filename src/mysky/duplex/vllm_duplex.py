@@ -3,7 +3,8 @@
 Targets any unmodified OpenAI-compatible `vllm serve` endpoint (`/v1/chat/completions`)
 using standard `image_url` payloads, `chat_template_kwargs={"enable_thinking": false}`,
 `stop_token_ids=[silent_token_id, im_end_token_id]`, selective `logit_bias` for active vs
-passive turns, batch image/AX eviction for high KV prefix cache hit rates, and immediate
+passive turns, configurable KV prefix-cache history (default batch image/AX eviction
+`K=6, evict=3`, or `Compact1f` text-only history with `max_image_rounds=1`), and immediate
 HTTP stream abort (`aclose()`) for barge-in cancellation.
 """
 
@@ -806,11 +807,12 @@ class VllmDuplexPlanner(VisionPlanner):
             turn.user_text = turn.user_text_no_ax
         if sess.last_ax_turn_idx is not None and sess.last_ax_turn_idx in evict_indices:
             sess.last_ax_turn_idx = None
+        keep_committed_image = self._max_image_rounds > 1
         sess.turns.append(
             _VllmHistoryTurn(
-                user_text=user_text,
+                user_text=user_text if keep_committed_image else user_text_no_ax,
                 user_text_no_ax=user_text_no_ax,
-                image_b64=image_b64,
+                image_b64=image_b64 if keep_committed_image else None,
                 assistant_content=f"<|respond|>{cleaned_text}",
             )
         )
@@ -820,9 +822,9 @@ class VllmDuplexPlanner(VisionPlanner):
         sess.last_window_title = window_title
         if ax_allowed:
             sess.last_ax_key = ax_key
-            if user_text != user_text_no_ax:
+            if keep_committed_image and user_text != user_text_no_ax:
                 sess.last_ax_turn_idx = new_turn_idx
-            elif not ax_key:
+            elif not keep_committed_image or not ax_key:
                 sess.last_ax_turn_idx = None
         elif window_title != prev_title:
             sess.last_ax_key = ""

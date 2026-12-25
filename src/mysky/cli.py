@@ -154,6 +154,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Maximum turns per persistent duplex session before rebase (default: env or 20)",
     )
     gw.add_argument(
+        "--duplex-max-image-rounds",
+        type=int,
+        default=None,
+        help=(
+            "Maximum image-bearing turns in vllm_mysky history, 1..16; set 1 for Compact1f "
+            "text-only history + 1 fresh frame/turn (default: env or 6)"
+        ),
+    )
+    gw.add_argument(
+        "--duplex-evict-image-rounds",
+        type=int,
+        default=None,
+        help="Image turns batch-evicted on overflow in vllm_mysky (default: env or 3)",
+    )
+    gw.add_argument(
         "--duplex-action-format",
         choices=["skydive_17", "json"],
         default=None,
@@ -410,6 +425,33 @@ def main(argv: list[str] | None = None) -> int:
         if args.duplex_max_session_turns is not None and args.duplex_max_session_turns < 1:
             print("Configuration error: --duplex-max-session-turns must be >= 1", file=sys.stderr)
             return 2
+        if args.duplex_max_image_rounds is not None and not (
+            1 <= args.duplex_max_image_rounds <= 16
+        ):
+            print(
+                "Configuration error: --duplex-max-image-rounds must be within 1..16",
+                file=sys.stderr,
+            )
+            return 2
+        effective_max_image_rounds = (
+            args.duplex_max_image_rounds
+            if args.duplex_max_image_rounds is not None
+            else settings.duplex.max_image_rounds
+        )
+        if args.duplex_evict_image_rounds is not None and not (
+            1 <= args.duplex_evict_image_rounds <= effective_max_image_rounds
+        ):
+            print(
+                "Configuration error: --duplex-evict-image-rounds must be within "
+                f"1..{effective_max_image_rounds}",
+                file=sys.stderr,
+            )
+            return 2
+        effective_evict_image_rounds = (
+            args.duplex_evict_image_rounds
+            if args.duplex_evict_image_rounds is not None
+            else min(effective_max_image_rounds, settings.duplex.evict_image_rounds)
+        )
         if args.duplex_video_stream_fps is not None and (
             not math.isfinite(args.duplex_video_stream_fps)
             or not (0.0 <= args.duplex_video_stream_fps <= 4.0)
@@ -461,6 +503,8 @@ def main(argv: list[str] | None = None) -> int:
                 if args.duplex_max_session_turns is not None
                 else settings.duplex.max_session_turns
             ),
+            max_image_rounds=effective_max_image_rounds,
+            evict_image_rounds=effective_evict_image_rounds,
             action_format=args.duplex_action_format or settings.duplex.action_format,
             video_stream_fps=(
                 args.duplex_video_stream_fps

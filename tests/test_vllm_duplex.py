@@ -1265,3 +1265,120 @@ async def test_vllm_mysky_portable_dual_cancel_queued_waiters_and_close_guards()
         assert len(sess.turns) == 0, hook
         await planner.close()
         await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_vllm_mysky_compact1f_text_only_history_ax_liveness_and_cli_flags(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify max_image_rounds=1 (Compact1f): 1 image/turn, text-only committed history, AX liveness, CLI."""
+    captured_bodies: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_bodies.append(body)
+        if "logit_bias" not in body:
+            return httpx.Response(
+                200,
+                content=_single_chunk_sse("<|silent|>", stop_reason=248070),
+                headers={"content-type": "text/event-stream"},
+            )
+        return httpx.Response(
+            200,
+            content=_single_chunk_sse("<|respond|>move 320,240\nclick<|im_end|>"),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    def _count_images(messages: list[dict[str, Any]]) -> int:
+        count = 0
+        for msg in messages:
+            content = msg.get("content")
+            if isinstance(content, list):
+                count += sum(1 for part in content if part.get("type") == "image_url")
+        return count
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    planner = VllmDuplexPlanner(
+        DuplexSettings(
+            profile="vllm_mysky",
+            max_image_rounds=1,
+            evict_image_rounds=1,
+            max_session_turns=20,
+        ),
+        client=client,
+    )
+
+    try:
+        for step in range(1, 6):
+            frame = _mk_frame(
+                step,
+                window_title="Browser",
+                ax_tree="[1] AXButton 'COMPACT1F_AX_MARK' center=(320,240)",
+            )
+            res = await planner.plan(TurnContext("s-c1f", 1, step, "Click button", frame))
+            assert res.action.kind is ActionKind.CLICK
+            msgs = captured_bodies[-1]["messages"]
+            # Exactly 1 image (the active turn) and exactly 1 copy of the AX tree every turn
+            assert _count_images(msgs) == 1
+            assert json.dumps(msgs).count("COMPACT1F_AX_MARK") == 1
+            # Prior user messages are strictly text-only strings with historical AX stripped
+            for prev_idx in range(step - 1):
+                prev_content = msgs[1 + prev_idx * 2]["content"]
+                assert isinstance(prev_content, str)
+                assert "COMPACT1F_AX_MARK" not in prev_content
+            # Committed turns immediately release base64 screenshots from RAM
+            sess = planner._sessions["s-c1f"]
+            assert len(sess.turns) == step
+            assert all(t.image_b64 is None for t in sess.turns)
+
+            # Interleaved passive <|silent|> frame stays at 1 image and never mutates history
+            passive = await planner.plan(
+                TurnContext(
+                    "s-c1f",
+                    1,
+                    step,
+                    "Click button",
+                    _mk_frame(100 + step, window_title="Browser"),
+                    passive_frame=True,
+                )
+            )
+            assert passive.action.kind is ActionKind.NOOP
+            assert _count_images(captured_bodies[-1]["messages"]) == 1
+            assert len(sess.turns) == step
+    finally:
+        await planner.close()
+        await client.aclose()
+
+    # CLI flags: --duplex-max-image-rounds 1 auto-clamps evict_image_rounds to 1; invalid exits 2
+    captured_app: list[Any] = []
+    monkeypatch.setattr("mysky.cli.uvicorn.run", lambda app, **kw: captured_app.append(app))
+    rc = main(
+        [
+            "gateway",
+            "--duplex-profile",
+            "vllm_mysky",
+            "--duplex-max-image-rounds",
+            "1",
+        ]
+    )
+    assert rc == 0
+    assert len(captured_app) == 1
+    planner_cfg = captured_app[0].state.mysky.settings.duplex
+    assert planner_cfg.max_image_rounds == 1
+    assert planner_cfg.evict_image_rounds == 1
+
+    assert main(["gateway", "--duplex-max-image-rounds", "0"]) == 2
+    assert main(["gateway", "--duplex-max-image-rounds", "17"]) == 2
+    assert main(["gateway", "--duplex-evict-image-rounds", "0"]) == 2
+    assert (
+        main(
+            [
+                "gateway",
+                "--duplex-max-image-rounds",
+                "2",
+                "--duplex-evict-image-rounds",
+                "3",
+            ]
+        )
+        == 2
+    )
