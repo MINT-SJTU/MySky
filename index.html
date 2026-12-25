@@ -7,7 +7,7 @@
   <meta name="description" content="MySky adapts an open-source 9B vision backbone into a locally deployable full-duplex desktop agent with persistent WebSocket streaming, native silent/respond gating, compact atomic actions, and local SafetyGuard.">
   <meta name="theme-color" content="#fafbfc">
   <link rel="icon" href="mark.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="styles.css?v=20261224a">
+  <link rel="stylesheet" href="styles.css?v=20261225a">
 </head>
 <body>
   <!-- =========================================================
@@ -23,6 +23,7 @@
       </a>
 
       <nav class="nav-links" aria-label="Primary">
+        <a href="#news" data-i18n="nav.news">News</a>
         <a href="#demo" data-i18n="nav.demo">Demo</a>
         <a href="#model" data-i18n="nav.model">Model</a>
         <a href="#architecture" data-i18n="nav.arch">Architecture</a>
@@ -136,7 +137,7 @@
           <div class="metric-cell">
             <div class="metric-val">9<span>B</span></div>
             <div class="metric-label" data-i18n="metrics.m1Label">Adapted local full-duplex VLM</div>
-            <div class="metric-sub" data-i18n="metrics.m1Sub">Self-hosted via vLLM-Omni</div>
+            <div class="metric-sub" data-i18n="metrics.m1Sub">Standard vllm serve · Single GPU</div>
           </div>
           <div class="metric-cell">
             <div class="metric-val">~350<span>ms</span></div>
@@ -159,6 +160,59 @@
           <strong data-i18n="metrics.thesisLead">Adapted 9B backbone, not an API wrapper.</strong>
           <span data-i18n="metrics.thesisBody">88% of top 25 open desktop repos wrap cloud APIs — MySky runs native full-duplex locally.</span>
         </p>
+      </div>
+    </section>
+
+    <!-- =========================================================
+         MODULE 3B: EDITORIAL NEWS & MILESTONES
+         ========================================================= -->
+    <section class="news-section" id="news" aria-labelledby="news-heading">
+      <div class="container">
+        <div class="news-head">
+          <div class="news-head-left">
+            <div class="kicker" data-i18n="news.kicker">NEWS</div>
+            <h2 id="news-heading" class="news-title" data-i18n="news.title">Latest updates</h2>
+          </div>
+          <a href="#setup" class="news-jump" data-i18n="news.jump">Deploy with standard vLLM →</a>
+        </div>
+
+        <ul class="news-list">
+          <li class="news-item featured">
+            <span class="news-date is-new" data-i18n="news.d1">2026-12</span>
+            <p class="news-body">
+              <strong class="news-lead" data-i18n="news.t1">Native Standard vLLM Full-Duplex:</strong>
+              <span class="news-text" data-i18n="news.b1">Shipped `profile=vllm_mysky` — run `MySky-9B-v2` full-duplex directly on standard `vllm serve` on a single GPU (KV prefix caching, batch eviction, instant stream cancellation), no longer requiring `vLLM-Omni`, AURA, or custom server patches (upstream `vllm-project/vllm` Recipe PR in progress).</span>
+            </p>
+          </li>
+          <li class="news-item">
+            <span class="news-date" data-i18n="news.d2">2026-12</span>
+            <p class="news-body">
+              <strong class="news-lead" data-i18n="news.t2">Act-While-Speaking:</strong>
+              <span class="news-text" data-i18n="news.b2">MySky acts on streaming on-device ASR partials before you finish speaking (`+3.92 s` head start on mid-task barge-in, `+1.91 s` from idle, 0 duplicate clicks).</span>
+            </p>
+          </li>
+          <li class="news-item">
+            <span class="news-date" data-i18n="news.d3">2026-12</span>
+            <p class="news-body">
+              <strong class="news-lead" data-i18n="news.t3">MySky-9B-v2 &amp; v1 Weights:</strong>
+              <span class="news-text" data-i18n="news.b3">Released merged full weights for `MySky-9B-v2` (upgraded Chinese GUI grounding, zero-`&lt;think&gt;` low latency, stronger multi-step autonomy) and `MySky-9B-v1` on Hugging Face.</span>
+            </p>
+          </li>
+          <li class="news-item">
+            <span class="news-date" data-i18n="news.d4">2026-12</span>
+            <p class="news-body">
+              <strong class="news-lead" data-i18n="news.t4">MIT Open-Source Client &amp; Runtime:</strong>
+              <span class="news-text" data-i18n="news.b4">Open-sourced the MySky Electron desktop client, persistent WebSocket gateway (`mysky.v1`), on-device `FireRedASR2-CTC` ASR, and local `SafetyGuard`.</span>
+            </p>
+          </li>
+          <li class="news-item">
+            <span class="news-date is-soon" data-i18n="news.d5">Upcoming</span>
+            <p class="news-body">
+              <strong class="news-lead" data-i18n="news.t5">Technical Report (arXiv):</strong>
+              <span class="news-text" data-i18n="news.b5">Technical report covering 9B model adaptation, native full-duplex gating, and real-device benchmarks is coming soon.</span>
+            </p>
+          </li>
+        </ul>
       </div>
     </section>
 
@@ -226,7 +280,7 @@
             </div>
             <div class="dc-body">
               <h3 class="dc-title" data-i18n="demo.c2Title">Interrupt Mid-Scroll, Pivot on the Spot</h3>
-              <p class="dc-desc" data-i18n="demo.c2Desc">On-device SenseVoice sends response.cancel mid-scroll, drops stale frames, and clicks straight into the top video.</p>
+              <p class="dc-desc" data-i18n="demo.c2Desc">On-device local ASR sends response.cancel mid-scroll, drops stale frames, and clicks straight into the top video.</p>
               <dl class="dc-meta">
                 <div class="dc-row">
                   <dt class="dc-k" data-i18n="demo.kGoal">Goal</dt>
@@ -427,9 +481,9 @@
               <div class="stage-num">01</div>
               <h4 data-i18n="model.s1Title">Preserve the 9B Vision Backbone</h4>
               <p data-i18n="model.s1Desc">
-                We do not rewrite the vision encoder or pre-train from scratch. Keeping the 9B base backbone intact preserves OCR, small-button grounding, and multi-app layout comprehension while staying compact enough for local `vLLM-Omni` serving.
+                We do not rewrite the vision encoder or pre-train from scratch. Keeping the 9B base backbone intact preserves OCR, small-button grounding, and multi-app layout comprehension while running locally on standard `vllm serve`.
               </p>
-              <div class="stage-pill" data-i18n="model.s1Pill">Zero backbone destruction · Local 9B footprint</div>
+              <div class="stage-pill" data-i18n="model.s1Pill">Intact backbone · Standard vLLM</div>
             </div>
 
             <div class="stage-card">
@@ -580,7 +634,7 @@ stop</code></pre>
             <div class="arch-col arch-col-core">
               <div class="arch-col-head">
                 <span data-i18n="arch.col2">02 · 9B MODEL</span>
-                <span class="col-tag core" data-i18n="arch.col2Tag">WebSocket</span>
+                <span class="col-tag core" data-i18n="arch.col2Tag">vLLM</span>
               </div>
 
               <button type="button" class="arch-node" data-node="core9b">
@@ -705,7 +759,7 @@ stop</code></pre>
                   <th scope="row" data-i18n="compare.r1Dim">Streaming &amp; Deployment</th>
                   <td data-i18n="compare.r1Cloud">Stateless HTTP polling; resends context every step with rate limits and bills</td>
                   <td data-i18n="compare.r1Scratch">Heavy custom backbone; difficult to self-host locally</td>
-                  <td class="col-mysky" data-i18n="compare.r1Mysky">Compact 9B model deployable locally over persistent bidirectional WebSocket</td>
+                  <td class="col-mysky" data-i18n="compare.r1Mysky">Local 9B on standard vllm serve + persistent WebSocket</td>
                 </tr>
                 <tr>
                   <th scope="row" data-i18n="compare.r2Dim">Base Vision Capability</th>
@@ -723,7 +777,7 @@ stop</code></pre>
                   <th scope="row" data-i18n="compare.r4Dim">Interruption &amp; Anti-Loop</th>
                   <td data-i18n="compare.r4Cloud">External VAD/polling tricks misfire on noise; frequent repeat-click loops</td>
                   <td data-i18n="compare.r4Scratch">Audio overlap and weak GUI execution recovery</td>
-                  <td class="col-mysky" data-i18n="compare.r4Mysky">Local SenseVoice + 5-layer audio gate + response.cancel revision fence + 4 local loop guards</td>
+                  <td class="col-mysky" data-i18n="compare.r4Mysky">Local FireRedASR2-CTC + 5-layer audio gate + instant stream cancel + 4 local loop guards</td>
                 </tr>
                 <tr>
                   <th scope="row" data-i18n="compare.r5Dim">Privacy &amp; Local Safety</th>
@@ -830,7 +884,7 @@ stop</code></pre>
           <ul class="qs-reqs">
             <li>
               <span class="req-dot"></span>
-              <span data-i18n="setup.req1">Python 3.10+ &amp; Node.js 20+ (macOS primary; Linux X11 &amp; headless sandbox)</span>
+              <span data-i18n="setup.req1">Python 3.10+ &amp; Node.js 22.12+ (macOS primary; Linux X11 &amp; headless sandbox)</span>
             </li>
             <li>
               <span class="req-dot"></span>
@@ -854,8 +908,8 @@ stop</code></pre>
           <div class="terminal-card">
             <div class="term-header">
               <div class="term-tabs" role="tablist" aria-label="Quick start modes">
-                <button type="button" class="term-tab active" role="tab" aria-selected="true" data-qs-mode="sandbox" data-i18n="setup.tabSandbox">Sandbox Demo</button>
-                <button type="button" class="term-tab" role="tab" aria-selected="false" data-qs-mode="duplex" data-i18n="setup.tabDuplex">Local 9B Duplex</button>
+                <button type="button" class="term-tab active" role="tab" aria-selected="true" data-qs-mode="duplex" data-i18n="setup.tabDuplex">Local 9B (vLLM)</button>
+                <button type="button" class="term-tab" role="tab" aria-selected="false" data-qs-mode="sandbox" data-i18n="setup.tabSandbox">Sandbox Demo</button>
                 <button type="button" class="term-tab" role="tab" aria-selected="false" data-qs-mode="openai" data-i18n="setup.tabOpenai">OpenAI-Compat VLM</button>
               </div>
 
@@ -874,7 +928,7 @@ stop</code></pre>
             <pre class="term-pre" id="qs-code-block"><code id="qs-code"></code></pre>
 
             <div class="term-footer">
-              <span class="term-hint" id="qs-hint" data-i18n="setup.hintSandbox">Zero external API keys required. Runs end-to-end on a deterministic virtual desktop.</span>
+              <span class="term-hint" id="qs-hint" data-i18n="setup.hintDuplex">Default profile=vllm_mysky runs full-duplex natively on standard vllm serve (single GPU; omit --quantization fp8_per_tensor for standard BF16).</span>
             </div>
           </div>
         </div>
@@ -904,6 +958,6 @@ stop</code></pre>
     </div>
   </footer>
 
-  <script src="app.js?v=20261224a"></script>
+  <script src="app.js?v=20261225a"></script>
 </body>
 </html>

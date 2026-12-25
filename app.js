@@ -12,6 +12,7 @@
   const I18N = {
     en: {
       pageTitle: 'MySky | Adapted 9B Local Full-Duplex Desktop AI Agent',
+      'nav.news': 'News',
       'nav.demo': 'Demo',
       'nav.model': 'Model',
       'nav.arch': 'Architecture',
@@ -35,7 +36,7 @@
       'video.badge1x': '+3.92s EARLY',
 
       'metrics.m1Label': 'Local Full-Duplex VLM',
-      'metrics.m1Sub': 'Self-hosted via vLLM-Omni',
+      'metrics.m1Sub': 'Standard vllm serve · Single GPU',
       'metrics.m2Label': 'Single-Step Latency',
       'metrics.m2Sub': '8 Apple Silicon rounds',
       'metrics.m3Label': 'Quality-Gated Trajectories',
@@ -44,6 +45,25 @@
       'metrics.m4Sub': 'Frames stay on your host',
       'metrics.thesisLead': 'Adapted 9B backbone, not an API wrapper.',
       'metrics.thesisBody': '88% of top 25 open desktop repos wrap cloud APIs — MySky runs native full-duplex locally.',
+
+      'news.kicker': 'NEWS',
+      'news.title': 'Latest updates',
+      'news.jump': 'Deploy with standard vLLM →',
+      'news.d1': '2026-12',
+      'news.t1': 'Native Standard vLLM Full-Duplex:',
+      'news.b1': 'Shipped `profile=vllm_mysky` — run `MySky-9B-v2` full-duplex directly on standard `vllm serve` on a single GPU (KV prefix caching, batch eviction, instant stream cancellation), no longer requiring `vLLM-Omni`, AURA, or custom server patches (upstream `vllm-project/vllm` Recipe PR in progress).',
+      'news.d2': '2026-12',
+      'news.t2': 'Act-While-Speaking:',
+      'news.b2': 'MySky acts on streaming on-device ASR partials before you finish speaking (`+3.92 s` head start on mid-task barge-in, `+1.91 s` from idle, 0 duplicate clicks).',
+      'news.d3': '2026-12',
+      'news.t3': 'MySky-9B-v2 & v1 Weights:',
+      'news.b3': 'Released merged full weights for `MySky-9B-v2` (upgraded Chinese GUI grounding, zero-`<think>` low latency, stronger multi-step autonomy) and `MySky-9B-v1` on Hugging Face.',
+      'news.d4': '2026-12',
+      'news.t4': 'MIT Open-Source Client & Runtime:',
+      'news.b4': 'Open-sourced the MySky Electron desktop client, persistent WebSocket gateway (`mysky.v1`), on-device `FireRedASR2-CTC` ASR, and local `SafetyGuard`.',
+      'news.d5': 'Upcoming',
+      'news.t5': 'Technical Report (arXiv):',
+      'news.b5': 'Technical report covering 9B model adaptation, native full-duplex gating, and real-device benchmarks is coming soon.',
 
       'demo.kicker': 'REAL-DEVICE DEMOS',
       'demo.title': 'Unedited 1x desktop recordings.',
@@ -67,7 +87,7 @@
       'demo.c2Tag': 'VOICE BARGE-IN',
       'demo.c2Stat': '1x · 9 steps · 316 ms',
       'demo.c2Title': 'Interrupt Mid-Scroll, Pivot on the Spot',
-      'demo.c2Desc': 'On-device SenseVoice sends response.cancel mid-scroll, drops stale frames, and clicks straight into the top video.',
+      'demo.c2Desc': 'On-device local ASR sends response.cancel mid-scroll, drops stale frames, and clicks straight into the top video.',
       'demo.c2Goal': 'Search "Embodied AI" on Bilibili and keep scrolling the feed',
       'demo.c2Steer': '"Hold on, stop scrolling — click and open the first video."',
       'demo.c3Tag': 'FULL TOPIC PIVOT',
@@ -118,8 +138,8 @@
       'model.c3P3': '~350 ms/step · 0 B cloud upload',
       'model.pipeTitle': 'How we adapt the 9B base model',
       'model.s1Title': 'Preserve 9B Vision',
-      'model.s1Desc': 'Keep the base backbone intact for sharp OCR and dense UI grounding while staying compact for local serving.',
-      'model.s1Pill': 'Intact backbone · Local 9B',
+      'model.s1Desc': 'Keep the base backbone intact for sharp OCR and dense UI grounding while running locally on standard `vllm serve`.',
+      'model.s1Pill': 'Intact backbone · Standard vLLM',
       'model.s2Title': 'Post-Train Full-Duplex',
       'model.s2Desc': '`28K+` quality-gated trajectories teach native `<|silent|>` vs `<|respond|>` over persistent KV cache.',
       'model.s2Pill': '28K+ trajectories · Persistent KV',
@@ -141,7 +161,7 @@
       'arch.col1': '01 · INPUT',
       'arch.col1Tag': 'Local',
       'arch.col2': '02 · 9B MODEL',
-      'arch.col2Tag': 'WebSocket',
+      'arch.col2Tag': 'vLLM',
       'arch.col3': '03 · ACTION',
       'arch.col3Tag': 'Guarded',
       'arch.n1Title': 'Live Screen',
@@ -172,7 +192,7 @@
       'compare.r1Dim': 'Streaming',
       'compare.r1Cloud': 'Stateless HTTP polling',
       'compare.r1Scratch': 'Heavy custom stack',
-      'compare.r1Mysky': 'Local 9B + persistent WebSocket',
+      'compare.r1Mysky': 'Local 9B on standard vllm serve + WebSocket',
       'compare.r2Dim': 'Vision Backbone',
       'compare.r2Cloud': 'Turn-locked cloud VLM',
       'compare.r2Scratch': 'GUI grounding degrades',
@@ -210,17 +230,17 @@
       'setup.kicker': 'QUICK START · MIT OPEN SOURCE',
       'setup.title': 'Run locally in minutes.',
       'setup.sub': 'Try the zero-dependency sandbox first, then connect your local 9B server.',
-      'setup.req1': 'Python 3.10+ & Node.js 20+ (macOS / Linux)',
+      'setup.req1': 'Python 3.10+ & Node.js 22.12+ (macOS / Linux)',
       'setup.req2': 'Safe virtual sandbox enabled by default (`MYSKY_VIRTUAL=1`)',
       'setup.req3': 'Grant Screen Recording, Accessibility, and Mic permissions on macOS',
       'setup.sourceLink': 'Browse source code on GitHub',
       'setup.tabSandbox': 'Sandbox Demo',
-      'setup.tabDuplex': 'Local 9B Duplex',
+      'setup.tabDuplex': 'Local 9B (vLLM)',
       'setup.tabOpenai': 'OpenAI-Compat VLM',
       'setup.copy': 'Copy',
       'setup.copied': 'Copied',
       'setup.hintSandbox': 'Zero external API keys required. Runs end-to-end on a deterministic virtual desktop.',
-      'setup.hintDuplex': 'Default provider=duplex connects to your local vLLM-Omni Realtime WebSocket server.',
+      'setup.hintDuplex': 'Default profile=vllm_mysky runs full-duplex natively on standard vllm serve (single GPU; omit --quantization fp8_per_tensor for standard BF16).',
       'setup.hintOpenai': 'Works with any OpenAI-compatible vision API endpoint strictly via MYSKY_* env vars.',
 
       'footer.license': 'MIT License · Open-Source Local Full-Duplex Desktop Agent',
@@ -229,6 +249,7 @@
 
     zh: {
       pageTitle: 'MySky | 基于 9B 视觉基模改造的本地真全双工开源桌面 AI',
+      'nav.news': '最新动态',
       'nav.demo': '演示',
       'nav.model': '模型改造',
       'nav.arch': '系统架构',
@@ -252,7 +273,7 @@
       'video.badge1x': '提前 3.92s',
 
       'metrics.m1Label': '本地全双工视觉模型',
-      'metrics.m1Sub': '支持 vLLM-Omni 本地运行',
+      'metrics.m1Sub': '标准 vllm serve · 单卡即跑',
       'metrics.m2Label': '单步实测延迟',
       'metrics.m2Sub': '真机 8 轮实测',
       'metrics.m3Label': '质检交互轨迹',
@@ -261,6 +282,25 @@
       'metrics.m4Sub': '截图始终不出本机',
       'metrics.thesisLead': '原生改造 9B 基模，告别 API 套壳。',
       'metrics.thesisBody': 'Top 25 开源桌面项目中 88% 仍依赖云端 API，MySky 本地直出真全双工。',
+
+      'news.kicker': '最新动态',
+      'news.title': '项目进展',
+      'news.jump': '查看标准 vLLM 启动方式 →',
+      'news.d1': '2026-12',
+      'news.t1': '原生标准 vLLM 全双工上线：',
+      'news.b1': '上线默认模式 `profile=vllm_mysky`，直接基于标准 `vllm serve` 单卡运行 `MySky-9B-v2` 全双工（支持 KV 前缀缓存、图像批量淘汰与毫秒级流式中断），不再依赖 `vLLM-Omni` / AURA 或服务端补丁（官方 `vllm-project/vllm` Recipe PR 同步推进中）。',
+      'news.d2': '2026-12',
+      'news.t2': '「边说边动」抢先执行：',
+      'news.b2': '依托本机实时流式语音字幕，MySky 在话音未落前即可抢先落点（中途打断提前 `+3.92 s`，空闲起手提前 `+1.91 s`，话毕 0 重复点击）。',
+      'news.d3': '2026-12',
+      'news.t3': 'MySky-9B-v2 / v1 权重开源：',
+      'news.b3': '在 Hugging Face 正式公开 `MySky-9B-v2`（中文界面理解、零冗余思考低延迟与多步自主执行全面升级）及 `MySky-9B-v1` 已合并完整权重。',
+      'news.d4': '2026-12',
+      'news.t4': '桌面端与运行时 MIT 开源：',
+      'news.b4': '以 MIT 协议开源 MySky Electron 桌面客户端、持久化 WebSocket 网关（`mysky.v1`）、本机 `FireRedASR2-CTC` 语音识别与本地 `SafetyGuard` 安全层。',
+      'news.d5': '即将发布',
+      'news.t5': '技术报告（arXiv）：',
+      'news.b5': '涵盖 9B 模型改造、原生全双工门控与真机基准的技术报告正在推进，敬请期待。',
 
       'demo.kicker': '真机实录演示',
       'demo.title': '1x 原速真机演示矩阵。',
@@ -284,7 +324,7 @@
       'demo.c2Tag': '滚页实时打断',
       'demo.c2Stat': '1x · 9 步 · 316 ms',
       'demo.c2Title': 'B 站滚页中途开口，瞬间刹停改点',
-      'demo.c2Desc': '本机 SenseVoice 开口即发 response.cancel 急刹，丢弃过时点击并直接打开首条目标视频播放。',
+      'demo.c2Desc': '本机离线语音开口即发 response.cancel 急刹，丢弃过时点击并直接打开首条目标视频播放。',
       'demo.c2Goal': '在 B 站搜索「具身智能」并持续向下滚动浏览结果',
       'demo.c2Steer': '「停一下，别往下滚了，点击打开第一个视频。」',
       'demo.c3Tag': '检索彻底换词换排序',
@@ -335,8 +375,8 @@
       'model.c3P3': '单步 ~350 ms · 画面零上传',
       'model.pipeTitle': '9B 视觉基模三步改造',
       'model.s1Title': '保留 9B 视觉底座',
-      'model.s1Desc': '不改原有视觉主干，保留复杂界面与文字定位能力，9B 体量直接本地运行。',
-      'model.s1Pill': '底座完整 · 本地 9B',
+      'model.s1Desc': '不改原有视觉主干，保留复杂界面与文字定位能力，9B 体量直接通过标准 `vllm serve` 单卡本地运行。',
+      'model.s1Pill': '底座完整 · 标准 vLLM 单卡',
       'model.s2Title': '后训练原生全双工',
       'model.s2Desc': '`28K+` 质检轨迹后训练，自主决定 `<|silent|>` 观望或 `<|respond|>` 动手。',
       'model.s2Pill': '28K+ 轨迹 · 持久 KV',
@@ -358,7 +398,7 @@
       'arch.col1': '01 · 看屏听音',
       'arch.col1Tag': '本机',
       'arch.col2': '02 · 9B 模型',
-      'arch.col2Tag': '长连接',
+      'arch.col2Tag': 'vLLM',
       'arch.col3': '03 · 安全执行',
       'arch.col3Tag': '本机',
       'arch.n1Title': '实时看屏',
@@ -389,7 +429,7 @@
       'compare.r1Dim': '流式传输',
       'compare.r1Cloud': '无状态 HTTP 轮询',
       'compare.r1Scratch': '定制体量重，难本地跑',
-      'compare.r1Mysky': '本地 9B + 持久化 WebSocket',
+      'compare.r1Mysky': '单卡标准 vllm serve + 持久化 WebSocket',
       'compare.r2Dim': '视觉底座',
       'compare.r2Cloud': '回合锁死，无法真打断',
       'compare.r2Scratch': '复杂界面理解易退化',
@@ -427,17 +467,17 @@
       'setup.kicker': '快速上手 · MIT 开源',
       'setup.title': '几分钟本地跑起来。',
       'setup.sub': '先在零依赖虚拟沙盒里试跑，再接入本地 9B 服务。',
-      'setup.req1': 'Python 3.10+ 与 Node.js 20+（macOS / Linux）',
+      'setup.req1': 'Python 3.10+ 与 Node.js 22.12+（macOS / Linux）',
       'setup.req2': '默认开启 `MYSKY_VIRTUAL=1` 安全虚拟沙盒',
       'setup.req3': 'macOS 真机运行需授权录屏、辅助功能与麦克风',
       'setup.sourceLink': '前往 GitHub 查看完整源码',
       'setup.tabSandbox': '沙盒体验',
-      'setup.tabDuplex': '本地 9B 全双工',
+      'setup.tabDuplex': '本地 9B（vLLM）',
       'setup.tabOpenai': 'OpenAI 兼容接口',
       'setup.copy': '复制命令',
       'setup.copied': '已复制',
       'setup.hintSandbox': '无需任何外部 API 密钥，在确定性虚拟桌面上跑通完整端到端流程。',
-      'setup.hintDuplex': '默认 provider=duplex，直连你本地部署的 vLLM-Omni Realtime WebSocket 服务。',
+      'setup.hintDuplex': '默认 profile=vllm_mysky 原生对接标准 vllm serve 单卡全双工（标准 BF16 去掉 --quantization fp8_per_tensor 即可）。',
       'setup.hintOpenai': '也支持对接任意兼容 OpenAI 接口的视觉模型，所有配置均通过 MYSKY_* 环境变量注入。',
 
       'footer.license': 'MIT 开源协议 · 可本地部署的 9B 全双工桌面操作 AI',
@@ -456,13 +496,13 @@
     },
     voice: {
       path: 'src/mysky/audio/pipeline.py',
-      en: 'On-device SenseVoice + 5-layer noise gate.',
-      zh: '本机离线 SenseVoice + 5 层抗噪门控。'
+      en: 'On-device FireRedASR2-CTC + Silero VAD + 5-layer noise gate.',
+      zh: '本机离线 FireRedASR2-CTC + Silero VAD + 5 层抗噪门控。'
     },
     core9b: {
-      path: 'src/mysky/duplex/realtime_adapter.py',
-      en: 'Persistent WebSocket to local vLLM-Omni with warm KV cache.',
-      zh: '持久化 WebSocket 直连本地 vLLM-Omni，复用前缀缓存。'
+      path: 'src/mysky/duplex/vllm_duplex.py',
+      en: 'Native standard vllm serve HTTP/SSE full-duplex planner (vllm_mysky) with KV prefix caching & instant cancellation.',
+      zh: '直连标准 vllm serve 的原生全双工规划器（vllm_mysky），支持 KV 前缀缓存与毫秒级中断。'
     },
     dsl: {
       path: 'src/mysky/skydive_dsl.py',
@@ -485,63 +525,77 @@
      3. QUICK START CODE SNIPPETS (Exact README.md & docs/FULL_DUPLEX.md)
      ------------------------------------------------------------------------ */
   const QS_SNIPPETS = {
+    duplex: {
+      en: [
+        { type: 'comment', text: '# 1. Serve MySky-9B-v2 with standard vLLM (single GPU; omit --quantization for BF16)' },
+        { type: 'cmd', text: 'vllm serve syding9/MySky-9B-v2 \\' },
+        { type: 'cmd', text: '  --dtype bfloat16 --quantization fp8_per_tensor \\' },
+        { type: 'cmd', text: '  --enable-prefix-caching --max-model-len 12288 \\' },
+        { type: 'cmd', text: '  --max-num-seqs 2 --max-num-batched-tokens 4096 \\' },
+        { type: 'cmd', text: '  --limit-mm-per-prompt \'{"image": 6, "video": 0}\' \\' },
+        { type: 'cmd', text: '  --trust-remote-code --served-model-name syding9/MySky-9B-v2 --port 8001' },
+        { type: 'blank', text: '' },
+        { type: 'comment', text: '# 2. Start MySky gateway (default provider=duplex, profile=vllm_mysky)' },
+        { type: 'env', text: 'export MYSKY_MODEL_PROVIDER=duplex' },
+        { type: 'env', text: 'export MYSKY_DUPLEX_PROFILE=vllm_mysky' },
+        { type: 'env', text: 'export MYSKY_DUPLEX_BASE_URL="http://127.0.0.1:8001/v1"' },
+        { type: 'env', text: 'export MYSKY_DUPLEX_MODEL="syding9/MySky-9B-v2"' },
+        { type: 'cmd', text: 'mysky gateway --host 127.0.0.1 --port 8000' },
+        { type: 'blank', text: '' },
+        { type: 'comment', text: '# 3. Setup on-device voice & launch desktop client' },
+        { type: 'cmd', text: 'mysky setup-voice && mysky doctor' },
+        { type: 'cmd', text: 'cd desktop && npm install && MYSKY_VIRTUAL=1 npm start' }
+      ],
+      zh: [
+        { type: 'comment', text: '# 1. 使用标准 vLLM 单卡启动 MySky-9B-v2（标准 BF16 去掉 --quantization 即可）' },
+        { type: 'cmd', text: 'vllm serve syding9/MySky-9B-v2 \\' },
+        { type: 'cmd', text: '  --dtype bfloat16 --quantization fp8_per_tensor \\' },
+        { type: 'cmd', text: '  --enable-prefix-caching --max-model-len 12288 \\' },
+        { type: 'cmd', text: '  --max-num-seqs 2 --max-num-batched-tokens 4096 \\' },
+        { type: 'cmd', text: '  --limit-mm-per-prompt \'{"image": 6, "video": 0}\' \\' },
+        { type: 'cmd', text: '  --trust-remote-code --served-model-name syding9/MySky-9B-v2 --port 8001' },
+        { type: 'blank', text: '' },
+        { type: 'comment', text: '# 2. 启动 MySky 本地网关（默认 provider=duplex，profile=vllm_mysky）' },
+        { type: 'env', text: 'export MYSKY_MODEL_PROVIDER=duplex' },
+        { type: 'env', text: 'export MYSKY_DUPLEX_PROFILE=vllm_mysky' },
+        { type: 'env', text: 'export MYSKY_DUPLEX_BASE_URL="http://127.0.0.1:8001/v1"' },
+        { type: 'env', text: 'export MYSKY_DUPLEX_MODEL="syding9/MySky-9B-v2"' },
+        { type: 'cmd', text: 'mysky gateway --host 127.0.0.1 --port 8000' },
+        { type: 'blank', text: '' },
+        { type: 'comment', text: '# 3. 下载本机语音模型、自检权限并启动桌面端（操控真机时去掉 MYSKY_VIRTUAL=1）' },
+        { type: 'cmd', text: 'mysky setup-voice && mysky doctor' },
+        { type: 'cmd', text: 'cd desktop && npm install && MYSKY_VIRTUAL=1 npm start' }
+      ],
+      hintKey: 'setup.hintDuplex'
+    },
     sandbox: {
       en: [
-        { type: 'comment', text: '# 1. Clone and install (Python 3.10+ & Node.js 20+)' },
+        { type: 'comment', text: '# 1. Clone and install (Python 3.10+ & Node.js 22.12+)' },
         { type: 'cmd', text: 'git clone https://github.com/MINT-SJTU/MySky.git' },
-        { type: 'cmd', text: 'cd MySky && pip install -e ".[dev]" && cp .env.example .env' },
+        { type: 'cmd', text: 'cd MySky && pip install -e ".[desktop,local-asr,dev]" && cp .env.example .env' },
         { type: 'blank', text: '' },
         { type: 'comment', text: '# 2. Zero-dependency virtual desktop demo & duplex bench' },
         { type: 'cmd', text: 'mysky demo' },
-        { type: 'cmd', text: 'mysky duplex-bench --profile aura_silent --action-format skydive_17' },
+        { type: 'cmd', text: 'mysky duplex-bench --profile vllm_mysky --action-format skydive_17' },
         { type: 'blank', text: '' },
         { type: 'comment', text: '# 3. Launch gateway + Electron client in safe virtual sandbox' },
         { type: 'cmd', text: 'mysky gateway --host 127.0.0.1 --port 8000 --provider mock' },
         { type: 'cmd', text: 'cd desktop && npm install && MYSKY_VIRTUAL=1 npm start' }
       ],
       zh: [
-        { type: 'comment', text: '# 1. 拉取仓库并安装依赖（需 Python 3.10+ 与 Node.js 20+）' },
+        { type: 'comment', text: '# 1. 拉取仓库并安装依赖（需 Python 3.10+ 与 Node.js 22.12+）' },
         { type: 'cmd', text: 'git clone https://github.com/MINT-SJTU/MySky.git' },
-        { type: 'cmd', text: 'cd MySky && pip install -e ".[dev]" && cp .env.example .env' },
+        { type: 'cmd', text: 'cd MySky && pip install -e ".[desktop,local-asr,dev]" && cp .env.example .env' },
         { type: 'blank', text: '' },
         { type: 'comment', text: '# 2. 运行离线虚拟桌面演示与全双工基准自检（不碰真机鼠标）' },
         { type: 'cmd', text: 'mysky demo' },
-        { type: 'cmd', text: 'mysky duplex-bench --profile aura_silent --action-format skydive_17' },
+        { type: 'cmd', text: 'mysky duplex-bench --profile vllm_mysky --action-format skydive_17' },
         { type: 'blank', text: '' },
         { type: 'comment', text: '# 3. 启动本地网关与虚拟沙盒桌面客户端' },
         { type: 'cmd', text: 'mysky gateway --host 127.0.0.1 --port 8000 --provider mock' },
         { type: 'cmd', text: 'cd desktop && npm install && MYSKY_VIRTUAL=1 npm start' }
       ],
       hintKey: 'setup.hintSandbox'
-    },
-    duplex: {
-      en: [
-        { type: 'comment', text: '# Connect gateway to your local / self-hosted 9B vLLM-Omni server' },
-        { type: 'env', text: 'export MYSKY_MODEL_PROVIDER=duplex' },
-        { type: 'env', text: 'export MYSKY_DUPLEX_WS_URL="ws://your-realtime-backend:8000/v1/realtime?duplex=1"' },
-        { type: 'env', text: 'export MYSKY_DUPLEX_MODEL="syding9/MySky-9B-v2"' },
-        { type: 'blank', text: '' },
-        { type: 'comment', text: '# Start MySky gateway (defaults to provider=duplex)' },
-        { type: 'cmd', text: 'mysky gateway --host 127.0.0.1 --port 8000' },
-        { type: 'blank', text: '' },
-        { type: 'comment', text: '# Check OS permissions, then launch desktop client' },
-        { type: 'cmd', text: 'mysky doctor' },
-        { type: 'cmd', text: 'cd desktop && MYSKY_VIRTUAL=1 npm start' }
-      ],
-      zh: [
-        { type: 'comment', text: '# 对接本地或自建的 9B vLLM-Omni 实时全双工服务（默认 provider=duplex）' },
-        { type: 'env', text: 'export MYSKY_MODEL_PROVIDER=duplex' },
-        { type: 'env', text: 'export MYSKY_DUPLEX_WS_URL="ws://your-realtime-backend:8000/v1/realtime?duplex=1"' },
-        { type: 'env', text: 'export MYSKY_DUPLEX_MODEL="syding9/MySky-9B-v2"' },
-        { type: 'blank', text: '' },
-        { type: 'comment', text: '# 启动 MySky 本地网关' },
-        { type: 'cmd', text: 'mysky gateway --host 127.0.0.1 --port 8000' },
-        { type: 'blank', text: '' },
-        { type: 'comment', text: '# 检查系统权限，并启动桌面客户端（确认操作真机时再去掉 MYSKY_VIRTUAL=1）' },
-        { type: 'cmd', text: 'mysky doctor' },
-        { type: 'cmd', text: 'cd desktop && MYSKY_VIRTUAL=1 npm start' }
-      ],
-      hintKey: 'setup.hintDuplex'
     },
     openai: {
       en: [
@@ -574,7 +628,7 @@
   const prefersReducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   let currentLang = detectInitialLang();
   let activeArchNode = 'screen';
-  let activeQsMode = 'sandbox';
+  let activeQsMode = 'duplex';
 
   function detectInitialLang() {
     try {
@@ -924,7 +978,7 @@
      10. STICKY NAV SCROLLSPY
      ------------------------------------------------------------------------ */
   function initScrollSpy() {
-    const sections = ['demo', 'model', 'architecture', 'controls', 'setup']
+    const sections = ['news', 'demo', 'model', 'architecture', 'controls', 'setup']
       .map(function (id) { return document.getElementById(id); })
       .filter(Boolean);
     const links = Array.prototype.slice.call(document.querySelectorAll('.nav-links a'));
