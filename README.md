@@ -53,7 +53,7 @@
 
 ## News
 
-- **`[2026-12]`** Shipped **Native Stock `vLLM` Full-Duplex (`profile=vllm_native`)**: run `MySky-9B-v2` full-duplex directly on unmodified `vllm serve` (zero `vLLM-Omni`, zero AURA patches, fits on a single 24 GB RTX 3090 / 4090 with `~16.5 GiB` online FP8 or `~21.3 GiB` BF16) with batch prefix-cache eviction and instant HTTP stream cancellation.
+- **`[2026-12]`** Shipped **Native Stock `vLLM` Full-Duplex (`profile=vllm_mysky`)**: run `MySky-9B-v2` full-duplex directly on unmodified `vllm serve` (zero `vLLM-Omni`, zero AURA patches, fits on a single 24 GB RTX 3090 / 4090 with `~16.5 GiB` online FP8 or `~21.3 GiB` BF16) with batch prefix-cache eviction and instant HTTP stream cancellation.
 - **`[2026-12]`** Shipped **Act-While-Speaking** speculative execution: MySky acts on streaming on-device ASR partials **before you finish speaking** (**+3.92 s** head start on mid-task barge-in, **+1.91 s** from idle, **0 duplicate clicks**).
 - **`[2026-12]`** Released merged full weights for **[`MySky-9B-v2`](https://huggingface.co/syding9/MySky-9B-v2)** (upgraded Chinese GUI grounding, zero-`<think>` low-latency execution, and stronger multi-step autonomy) alongside **[`MySky-9B-v1`](https://huggingface.co/syding9/MySky-9B-v1)** in the [Hugging Face MySky Collection](https://huggingface.co/collections/syding9/mysky-6b2a9ead38ca2fa26bff670f).
 - **`[2026-12]`** Open-sourced the MySky Electron desktop client, persistent WebSocket gateway (`mysky.v1`), on-device local ASR (`FireRedASR2-CTC`), and local `SafetyGuard` under MIT.
@@ -184,7 +184,7 @@ Most open desktop agents wrap stateless cloud APIs with polling loops and extern
 </p>
 
 - **01 · Local Input**: Changed-frame vision capture (`Quartz` / `X11`) paired with default on-device FireRedASR2-CTC INT8 (`voice_channel=local`) and 5-layer anti-noise gating (`src/mysky/audio/pipeline.py`).
-- **02 · Local 9B Model**: Native stock `vllm serve` HTTP/SSE full-duplex planner (`src/mysky/duplex/vllm_duplex.py`, default `profile=vllm_native`) with KV prefix caching, batch image/AX eviction, native `<|silent|>` / `<|respond|>` gating, and immediate HTTP stream abort on barge-in (legacy `vLLM-Omni` / AURA WebSocket profiles remain supported in `src/mysky/duplex/realtime_adapter.py`).
+- **02 · Local 9B Model**: Native stock `vllm serve` HTTP/SSE full-duplex planner (`src/mysky/duplex/vllm_duplex.py`, default `profile=vllm_mysky`) with KV prefix caching, batch image/AX eviction, native `<|silent|>` / `<|respond|>` gating, and immediate HTTP stream abort on barge-in (legacy `vLLM-Omni` / AURA WebSocket profiles remain supported in `src/mysky/duplex/realtime_adapter.py`).
 - **03 · Guarded Action**: Deterministic local `SafetyGuard` (`src/mysky/safety.py`) verifies every `skydive_17` action before OS execution. On macOS, the independent emerald cursor activates supported Accessibility (`AXPress`) controls inside the verified foreground window without moving your macOS pointer, failing closed on secure/password fields and protected windows.
 
 Deep dive: [Architecture Overview](docs/ARCHITECTURE.md) · [Full-Duplex Wire Protocol](docs/FULL_DUPLEX.md)
@@ -205,7 +205,7 @@ cp .env.example .env
 
 ### 2. Serve `MySky-9B-v2` on Stock `vLLM` (Single 24 GB RTX 3090 / 4090)
 
-MySky runs full-duplex natively on unmodified stock `vllm serve` (`profile=vllm_native`, zero `vLLM-Omni`, zero backend patches). Pick **Online FP8** (recommended, ~16.5 GiB VRAM, Marlin W8A16 with CUDA graphs) or **Pure BF16** (~21.3 GiB VRAM):
+MySky runs full-duplex natively on unmodified stock `vllm serve` (`profile=vllm_mysky`, zero `vLLM-Omni`, zero backend patches). Pick **Online FP8** (recommended, ~16.5 GiB VRAM, Marlin W8A16 with CUDA graphs) or **Pure BF16** (~21.3 GiB VRAM):
 
 ```bash
 # Option A (Recommended, ~16.5 GiB VRAM on RTX 3090 / 4090 24 GB): Online FP8 Marlin W8A16
@@ -238,9 +238,9 @@ vllm serve syding9/MySky-9B-v2 \
 Then point `mysky gateway` (port `8000`) at your stock `vLLM` server (port `8001`):
 
 ```bash
-# Terminal 1: start local gateway (default provider=duplex, profile=vllm_native)
+# Terminal 1: start local gateway (default provider=duplex, profile=vllm_mysky)
 export MYSKY_MODEL_PROVIDER=duplex
-export MYSKY_DUPLEX_PROFILE=vllm_native
+export MYSKY_DUPLEX_PROFILE=vllm_mysky
 export MYSKY_DUPLEX_BASE_URL="http://127.0.0.1:8001/v1"
 export MYSKY_DUPLEX_MODEL="syding9/MySky-9B-v2"
 mysky gateway --host 127.0.0.1 --port 8000
@@ -257,7 +257,7 @@ cd desktop && npm install && MYSKY_VIRTUAL=1 npm start
 ```bash
 # Offline scripted demo, duplex benchmark, and permission check
 mysky demo
-mysky duplex-bench --profile vllm_native --action-format skydive_17
+mysky duplex-bench --profile vllm_mysky --action-format skydive_17
 mysky doctor
 
 # Launch mock gateway + virtual desktop HUD

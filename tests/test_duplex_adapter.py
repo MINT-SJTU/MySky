@@ -97,7 +97,7 @@ def test_duplex_settings_reject_invalid_profile_and_confirm_main_defaults(
     default_cfg = AppSettings()
     assert default_cfg.model.provider == "duplex"
     assert default_cfg.model.max_parse_retries == 1
-    assert default_cfg.duplex.profile == "vllm_native"
+    assert default_cfg.duplex.profile == "vllm_mysky"
     assert default_cfg.duplex.action_format == "skydive_17"
     assert default_cfg.duplex.max_parse_retries == 0
     assert ModelSettings.from_env().provider == "duplex"

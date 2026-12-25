@@ -1,6 +1,6 @@
 # Full-Duplex Streaming Adapters
 
-`MySky` defaults on `main` (`MYSKY_MODEL_PROVIDER=duplex`) to **`vllm_native`** (`src/mysky/duplex/vllm_duplex.py`), running full-duplex vision-action planning directly on **unmodified stock `vllm serve`** (`/v1/chat/completions` HTTP SSE, `MYSKY_DUPLEX_ACTION_FORMAT=skydive_17`) with zero `vLLM-Omni` or server-side patches. Legacy WebSocket Realtime profiles (`aura_silent` and `minicpm_tdm` in `src/mysky/duplex/realtime_adapter.py`) and non-duplex providers (`openai_compat`, `mock`) remain fully supported.
+`MySky` defaults on `main` (`MYSKY_MODEL_PROVIDER=duplex`) to **`vllm_mysky`** (`src/mysky/duplex/vllm_duplex.py`), running full-duplex vision-action planning directly on **unmodified stock `vllm serve`** (`/v1/chat/completions` HTTP SSE, `MYSKY_DUPLEX_ACTION_FORMAT=skydive_17`) with zero `vLLM-Omni` or server-side patches. Legacy WebSocket Realtime profiles (`aura_silent` and `minicpm_tdm` in `src/mysky/duplex/realtime_adapter.py`) and non-duplex providers (`openai_compat`, `mock`) remain fully supported.
 
 > **Deployment boundary**: `mysky gateway` connects to an external `vllm serve` endpoint configured via `MYSKY_DUPLEX_BASE_URL` (or a legacy Realtime WebSocket server via `MYSKY_DUPLEX_WS_URL`). Stateless `POST /v1/plan` requests, `streaming_partial` calls, and `MYSKY_DUPLEX_PERSISTENT_SESSION=false` run ephemerally without mutating session history.
 
@@ -8,11 +8,11 @@
 
 | Profile | Transport & Streaming Pattern | Cognitive Gate & Preemption |
 | :--- | :--- | :--- |
-| `vllm_native` (default) | Stock `vllm serve` OpenAI HTTP/SSE (`POST /v1/chat/completions`, `stream=true`, `image_url`, `chat_template_kwargs={"enable_thinking": false}`, `stop_token_ids=[248070, 248046]`) with append-only prefix caching and batch image/AX eviction (`K=6`, `evict=3`) | Active/steered turns set `logit_bias={"248070": -100}`; passive/partial frames omit `logit_bias` and stop in 1 token on `<|silent|>` (`248070`, uncommitted so prefix cache stays hot). Instant barge-in aborts the HTTP stream (`aclose()`). |
+| `vllm_mysky` (default) | Stock `vllm serve` OpenAI HTTP/SSE (`POST /v1/chat/completions`, `stream=true`, `image_url`, `chat_template_kwargs={"enable_thinking": false}`, `stop_token_ids=[248070, 248046]`) with append-only prefix caching and batch image/AX eviction (`K=6`, `evict=3`) | Active/steered turns set `logit_bias={"248070": -100}`; passive/partial frames omit `logit_bias` and stop in 1 token on `<|silent|>` (`248070`, uncommitted so prefix cache stays hot). Instant barge-in aborts the HTTP stream (`aclose()`). |
 | `aura_silent` (legacy WS) | Asynchronous Realtime Omni WebSocket (`vLLM-Omni` / AURA) with persistent KV cache, `modalities=["text"]`, `disable_tts=True`, and incremental Turn 2+ updates | Native `response.listen` / `<|silent|>` gating or explicit `aura_force_respond`; in-flight `response.cancel` |
 | `minicpm_tdm` (legacy WS) | Time-division multiplexed (TDM) frame slices over a persistent WebSocket | Native `<|listen|>` / `<|silent|>` mapped to `ActionKind.NOOP` |
 
-## Native Stock `vLLM` Full-Duplex Design (`vllm_native`)
+## Native Stock `vLLM` Full-Duplex Design (`vllm_mysky`)
 
 - **Zero custom backend patches**: Uses standard `image_url` (`data:image/jpeg;base64,...`) with `skip_special_tokens=false`, `include_stop_str_in_output=true`, `chat_template_kwargs={"enable_thinking": false}`, and `stop_token_ids=[silent_token_id, im_end_token_id]`.
 - **Single 24 GB GPU deployment**:
@@ -31,8 +31,8 @@
 
 ```bash
 # Self-contained offline duplex benchmarks
-mysky duplex-bench --profile vllm_native --action-format skydive_17
-mysky duplex-bench --profile vllm_native --action-format json
+mysky duplex-bench --profile vllm_mysky --action-format skydive_17
+mysky duplex-bench --profile vllm_mysky --action-format json
 mysky duplex-bench --profile aura_silent --action-format skydive_17
 mysky duplex-bench --profile minicpm_tdm --action-format skydive_17
 
@@ -51,7 +51,7 @@ vllm serve syding9/MySky-9B-v2 \
 
 # Launch gateway (port 8000) targeting stock vLLM (port 8001)
 export MYSKY_MODEL_PROVIDER=duplex
-export MYSKY_DUPLEX_PROFILE=vllm_native
+export MYSKY_DUPLEX_PROFILE=vllm_mysky
 export MYSKY_DUPLEX_BASE_URL="http://127.0.0.1:8001/v1"
 export MYSKY_DUPLEX_MODEL="syding9/MySky-9B-v2"
 export MYSKY_DUPLEX_ACTION_FORMAT=skydive_17

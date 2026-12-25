@@ -1,4 +1,4 @@
-"""Comprehensive unit and integration tests for native stock-vLLM full-duplex (`vllm_native`)."""
+"""Comprehensive unit and integration tests for native stock-vLLM full-duplex (`vllm_mysky`)."""
 
 from __future__ import annotations
 
@@ -123,7 +123,7 @@ def test_strip_duplex_control_tags_handles_vllm_im_end_endoftext_and_im_start() 
     assert strip_duplex_control_tags("stop<|im_start|>") == "stop<|im_start|>"
 
 
-def test_vllm_native_config_env_cli_and_url_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_vllm_mysky_config_env_cli_and_url_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
     for key in (
         "MYSKY_DUPLEX_PROFILE",
         "MYSKY_DUPLEX_BASE_URL",
@@ -138,7 +138,7 @@ def test_vllm_native_config_env_cli_and_url_fail_closed(monkeypatch: pytest.Monk
         monkeypatch.delenv(key, raising=False)
 
     defaults = DuplexSettings.from_env()
-    assert defaults.profile == "vllm_native"
+    assert defaults.profile == "vllm_mysky"
     assert defaults.model == "syding9/MySky-9B-v2"
     assert defaults.base_url == "http://127.0.0.1:8000/v1"
     assert defaults.max_image_rounds == 6
@@ -186,9 +186,9 @@ def test_vllm_native_config_env_cli_and_url_fail_closed(monkeypatch: pytest.Monk
     monkeypatch.delenv("MYSKY_DUPLEX_SILENT_TOKEN_ID")
 
     # Profile mismatch fail-fast
-    with pytest.raises(ValueError, match="vllm_native"):
-        RealtimeDuplexPlanner(DuplexSettings(profile="vllm_native"))
-    with pytest.raises(ValueError, match="vllm_native"):
+    with pytest.raises(ValueError, match="vllm_mysky"):
+        RealtimeDuplexPlanner(DuplexSettings(profile="vllm_mysky"))
+    with pytest.raises(ValueError, match="vllm_mysky"):
         VllmDuplexPlanner(DuplexSettings(profile="aura_silent"))
 
     # Endpoint resolution & URL fail-closed validation (strictly base_url; never hijacked by ws_url)
@@ -236,16 +236,16 @@ def test_vllm_native_config_env_cli_and_url_fail_closed(monkeypatch: pytest.Monk
         [
             "gateway",
             "--duplex-profile",
-            "vllm_native",
+            "vllm_mysky",
             "--duplex-base-url",
             "http://127.0.0.1:8000/v1",
         ]
     )
-    assert gw_args.duplex_profile == "vllm_native"
+    assert gw_args.duplex_profile == "vllm_mysky"
     assert gw_args.duplex_base_url == "http://127.0.0.1:8000/v1"
 
     bench_defaults = parser.parse_args(["duplex-bench"])
-    assert bench_defaults.profile == "vllm_native"
+    assert bench_defaults.profile == "vllm_mysky"
 
     assert main(["gateway", "--duplex-base-url", "ws://127.0.0.1:8000/v1"]) == 2
     assert (
@@ -253,7 +253,7 @@ def test_vllm_native_config_env_cli_and_url_fail_closed(monkeypatch: pytest.Monk
             [
                 "gateway",
                 "--duplex-profile",
-                "vllm_native",
+                "vllm_mysky",
                 "--duplex-url",
                 "ws://127.0.0.1:8000/v1/realtime?duplex=1",
             ]
@@ -261,14 +261,14 @@ def test_vllm_native_config_env_cli_and_url_fail_closed(monkeypatch: pytest.Monk
         == 2
     )
 
-    # Ergonomic CLI fallback: --duplex-url http(s)://... populates base_url for vllm_native
+    # Ergonomic CLI fallback: --duplex-url http(s)://... populates base_url for vllm_mysky
     captured_app: list[Any] = []
     monkeypatch.setattr("mysky.cli.uvicorn.run", lambda app, **kw: captured_app.append(app))
     rc = main(
         [
             "gateway",
             "--duplex-profile",
-            "vllm_native",
+            "vllm_mysky",
             "--duplex-url",
             "https://vllm.example.com/v1/",
         ]
@@ -288,7 +288,7 @@ def test_vllm_native_config_env_cli_and_url_fail_closed(monkeypatch: pytest.Monk
         [
             "gateway",
             "--duplex-profile",
-            "vllm_native",
+            "vllm_mysky",
             "--duplex-base-url",
             "http://127.0.0.1:8000/v1",
         ]
@@ -302,7 +302,7 @@ def test_vllm_native_config_env_cli_and_url_fail_closed(monkeypatch: pytest.Monk
 
 
 @pytest.mark.asyncio
-async def test_vllm_native_wire_contract_skydive_json_and_silent_gates() -> None:
+async def test_vllm_mysky_wire_contract_skydive_json_and_silent_gates() -> None:
     captured_bodies: list[dict[str, Any]] = []
     captured_headers: list[dict[str, str]] = []
     responses: list[bytes] = [
@@ -325,7 +325,7 @@ async def test_vllm_native_wire_contract_skydive_json_and_silent_gates() -> None
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
     cfg = DuplexSettings(
-        profile="vllm_native",
+        profile="vllm_mysky",
         base_url="http://127.0.0.1:8000/v1",
         model="syding9/MySky-9B-v2",
         api_key="unit-key",
@@ -407,7 +407,7 @@ async def test_vllm_native_wire_contract_skydive_json_and_silent_gates() -> None
     jclient = httpx.AsyncClient(transport=httpx.MockTransport(_json_handler))
     jplanner = VllmDuplexPlanner(
         DuplexSettings(
-            profile="vllm_native",
+            profile="vllm_mysky",
             action_format="json",
             silent_token_id=248070,
             im_end_token_id=248070,
@@ -424,7 +424,7 @@ async def test_vllm_native_wire_contract_skydive_json_and_silent_gates() -> None
 
 
 @pytest.mark.asyncio
-async def test_vllm_native_batch_eviction_ax_stripping_and_passive_non_mutation() -> None:
+async def test_vllm_mysky_batch_eviction_ax_stripping_and_passive_non_mutation() -> None:
     """Verify K=6 / evict=3 batch eviction, AX stripping on evicted turns, and passive immutability."""
     captured_bodies: list[dict[str, Any]] = []
 
@@ -463,7 +463,7 @@ async def test_vllm_native_batch_eviction_ax_stripping_and_passive_non_mutation(
     client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
     planner = VllmDuplexPlanner(
         DuplexSettings(
-            profile="vllm_native",
+            profile="vllm_mysky",
             max_image_rounds=6,
             evict_image_rounds=3,
             max_session_turns=20,
@@ -516,7 +516,7 @@ async def test_vllm_native_batch_eviction_ax_stripping_and_passive_non_mutation(
 
     # Rebase when max_session_turns is reached
     small_planner = VllmDuplexPlanner(
-        DuplexSettings(profile="vllm_native", max_session_turns=2),
+        DuplexSettings(profile="vllm_mysky", max_session_turns=2),
         client=client,
     )
     await small_planner.plan(TurnContext("s-rebase", 1, 1, "Goal", _mk_frame(1)))
@@ -530,7 +530,7 @@ async def test_vllm_native_batch_eviction_ax_stripping_and_passive_non_mutation(
 
 
 @pytest.mark.asyncio
-async def test_vllm_native_cancel_inflight_live_http_stream_and_recovery() -> None:
+async def test_vllm_mysky_cancel_inflight_live_http_stream_and_recovery() -> None:
     """Barge-in cancel_inflight() aborts real HTTP SSE mid-stream, skips commit, and recovers."""
     stream_started = asyncio.Event()
     client_disconnected = asyncio.Event()
@@ -599,7 +599,7 @@ async def test_vllm_native_cancel_inflight_live_http_stream_and_recovery() -> No
     port = server.servers[0].sockets[0].getsockname()[1]
 
     planner = VllmDuplexPlanner(
-        DuplexSettings(profile="vllm_native", base_url=f"http://127.0.0.1:{port}/v1")
+        DuplexSettings(profile="vllm_mysky", base_url=f"http://127.0.0.1:{port}/v1")
     )
     f1 = _mk_frame(1)
     f2 = _mk_frame(2)
@@ -641,14 +641,14 @@ async def test_vllm_native_cancel_inflight_live_http_stream_and_recovery() -> No
         await srv_task
 
 
-def test_vllm_native_sync_hooks_without_loop_lru_cap_and_push_video_dedup() -> None:
+def test_vllm_mysky_sync_hooks_without_loop_lru_cap_and_push_video_dedup() -> None:
     from mysky.duplex.vllm_duplex import _MAX_SESSIONS, _VllmSession
 
-    planner = VllmDuplexPlanner(DuplexSettings(profile="vllm_native"))
+    planner = VllmDuplexPlanner(DuplexSettings(profile="vllm_mysky"))
     assert planner.supports_persistent_stream() is True
     assert (
         VllmDuplexPlanner(
-            DuplexSettings(profile="vllm_native", persistent_session=False)
+            DuplexSettings(profile="vllm_mysky", persistent_session=False)
         ).supports_persistent_stream()
         is False
     )
@@ -683,7 +683,7 @@ def test_vllm_native_sync_hooks_without_loop_lru_cap_and_push_video_dedup() -> N
 
 
 @pytest.mark.asyncio
-async def test_vllm_native_fail_closed_errors_never_mutate_history() -> None:
+async def test_vllm_mysky_fail_closed_errors_never_mutate_history() -> None:
     """HTTP errors, truncated EOF, bad JSON, oversize streams, partial silent stop, and timeouts fail closed."""
     f1 = _mk_frame(1)
     f2 = _mk_frame(2)
@@ -782,7 +782,7 @@ async def test_vllm_native_fail_closed_errors_never_mutate_history() -> None:
             return bad_resp
 
         client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
-        planner = VllmDuplexPlanner(DuplexSettings(profile="vllm_native"), client=client)
+        planner = VllmDuplexPlanner(DuplexSettings(profile="vllm_mysky"), client=client)
         r1 = await planner.plan(TurnContext(f"s-{label}", 1, 1, "Click", f1))
         assert r1.action.kind is ActionKind.CLICK
         assert len(planner._sessions[f"s-{label}"].turns) == 1
@@ -794,7 +794,7 @@ async def test_vllm_native_fail_closed_errors_never_mutate_history() -> None:
         await client.aclose()
 
     # Empty image fails fast without HTTP request
-    empty_planner = VllmDuplexPlanner(DuplexSettings(profile="vllm_native"))
+    empty_planner = VllmDuplexPlanner(DuplexSettings(profile="vllm_mysky"))
     with pytest.raises(PlannerError, match="valid image frame"):
         await empty_planner.plan(TurnContext("s-empty", 1, 1, "Click", _mk_frame(1, payload=b"")))
     await empty_planner.close()
@@ -807,7 +807,7 @@ async def test_vllm_native_fail_closed_errors_never_mutate_history() -> None:
 
     tclient = httpx.AsyncClient(transport=httpx.MockTransport(_slow_handler))
     tplanner = VllmDuplexPlanner(
-        DuplexSettings(profile="vllm_native", turn_timeout_s=0.1), client=tclient
+        DuplexSettings(profile="vllm_mysky", turn_timeout_s=0.1), client=tclient
     )
     with pytest.raises(PlannerError, match="timed out"):
         await tplanner.plan(TurnContext("s-to", 1, 1, "Click", f1))
@@ -817,7 +817,7 @@ async def test_vllm_native_fail_closed_errors_never_mutate_history() -> None:
 
 
 @pytest.mark.asyncio
-async def test_vllm_native_streaming_partial_isolation_and_parse_retry_safety() -> None:
+async def test_vllm_mysky_streaming_partial_isolation_and_parse_retry_safety() -> None:
     captured_bodies: list[dict[str, Any]] = []
     replies: list[str] = [
         "<|respond|>move 500,500\nclick<|im_end|>",  # Turn 1 persistent
@@ -834,7 +834,7 @@ async def test_vllm_native_streaming_partial_isolation_and_parse_retry_safety() 
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
     planner = VllmDuplexPlanner(
-        DuplexSettings(profile="vllm_native", max_parse_retries=1),
+        DuplexSettings(profile="vllm_mysky", max_parse_retries=1),
         client=client,
     )
     f1 = _mk_frame(1)
@@ -873,17 +873,17 @@ async def test_vllm_native_streaming_partial_isolation_and_parse_retry_safety() 
     await client.aclose()
 
 
-def test_vllm_native_cli_duplex_bench_exit_zero() -> None:
-    assert main(["duplex-bench", "--profile", "vllm_native", "--action-format", "skydive_17"]) == 0
-    assert main(["duplex-bench", "--profile", "vllm_native", "--action-format", "json"]) == 0
+def test_vllm_mysky_cli_duplex_bench_exit_zero() -> None:
+    assert main(["duplex-bench", "--profile", "vllm_mysky", "--action-format", "skydive_17"]) == 0
+    assert main(["duplex-bench", "--profile", "vllm_mysky", "--action-format", "json"]) == 0
 
 
 @pytest.mark.asyncio
-async def test_vllm_native_gateway_e2e_and_offline_bench() -> None:
+async def test_vllm_mysky_gateway_e2e_and_offline_bench() -> None:
     # 1) Offline duplex-bench for both skydive_17 and json
     for fmt in ("skydive_17", "json"):
-        report = await run_duplex_bench(profile="vllm_native", action_format=fmt)
-        assert report["profile"] == "vllm_native"
+        report = await run_duplex_bench(profile="vllm_mysky", action_format=fmt)
+        assert report["profile"] == "vllm_mysky"
         assert report["action_format"] == fmt
         assert report["silent_gate_noop"] is True
         assert report["step1_action"] == "click"
@@ -897,7 +897,7 @@ async def test_vllm_native_gateway_e2e_and_offline_bench() -> None:
         health = tc.get("/healthz").json()
         assert health["ok"] is True
         assert health["provider"] == "duplex"
-        assert health["duplex_profile"] == "vllm_native"
+        assert health["duplex_profile"] == "vllm_mysky"
         assert health["duplex_streaming"] is True
         assert health["action_format"] == "skydive_17"
 
@@ -932,7 +932,7 @@ async def test_vllm_native_gateway_e2e_and_offline_bench() -> None:
         gateway=GatewaySettings(host="127.0.0.1", port=0, max_fps=10.0),
         model=ModelSettings(provider="duplex"),
         duplex=DuplexSettings(
-            profile="vllm_native",
+            profile="vllm_mysky",
             base_url=f"http://127.0.0.1:{vport}/v1",
             model="syding9/MySky-9B-v2",
             action_format="skydive_17",
@@ -966,7 +966,7 @@ async def test_vllm_native_gateway_e2e_and_offline_bench() -> None:
 
 
 @pytest.mark.asyncio
-async def test_vllm_native_strict_finish_reason_allowlist_and_byte_utf8_limits() -> None:
+async def test_vllm_mysky_strict_finish_reason_allowlist_and_byte_utf8_limits() -> None:
     """Reject non-'stop' finish_reason, missing finish_reason, oversized lines/bytes, and bad UTF-8."""
     f1 = _mk_frame(1)
     f2 = _mk_frame(2)
@@ -1023,7 +1023,7 @@ async def test_vllm_native_strict_finish_reason_allowlist_and_byte_utf8_limits()
             return httpx.Response(200, content=raw, headers={"content-type": "text/event-stream"})
 
         client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
-        planner = VllmDuplexPlanner(DuplexSettings(profile="vllm_native"), client=client)
+        planner = VllmDuplexPlanner(DuplexSettings(profile="vllm_mysky"), client=client)
         r1 = await planner.plan(TurnContext(f"s-strict-{label}", 1, 1, "Click", f1))
         assert r1.action.kind is ActionKind.CLICK
         assert len(planner._sessions[f"s-strict-{label}"].turns) == 1
@@ -1036,7 +1036,7 @@ async def test_vllm_native_strict_finish_reason_allowlist_and_byte_utf8_limits()
 
 
 @pytest.mark.asyncio
-async def test_vllm_native_zero_secret_body_and_thought_leak(
+async def test_vllm_mysky_zero_secret_body_and_thought_leak(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Never reflect credentials, raw HTTP error bodies, SSE errors, or model <think> text."""
@@ -1046,14 +1046,14 @@ async def test_vllm_native_zero_secret_body_and_thought_leak(
     # 1) Control characters in api_key fail closed without echoing the secret
     for bad_key in (f"{canary}\nX-Injected: 1", f"{canary}\r\n", f"{canary}\x00", f"{canary}\x7f"):
         with pytest.raises(ValueError) as exc_info:
-            DuplexSettings(profile="vllm_native", api_key=bad_key)
+            DuplexSettings(profile="vllm_mysky", api_key=bad_key)
         assert canary not in str(exc_info.value)
 
     monkeypatch.setenv("MYSKY_DUPLEX_API_KEY", f"{canary}\ninvalid")
     with pytest.raises(ValueError) as env_exc:
         DuplexSettings.from_env()
     assert canary not in str(env_exc.value)
-    assert main(["gateway", "--duplex-profile", "vllm_native"]) == 2
+    assert main(["gateway", "--duplex-profile", "vllm_mysky"]) == 2
     monkeypatch.delenv("MYSKY_DUPLEX_API_KEY")
 
     # 2) HTTP 503 body, SSE error payload, transport error, and <think> parse errors never echo
@@ -1093,7 +1093,7 @@ async def test_vllm_native_zero_secret_body_and_thought_leak(
 
         client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
         planner = VllmDuplexPlanner(
-            DuplexSettings(profile="vllm_native", api_key=canary, action_format=fmt),  # type: ignore[arg-type]
+            DuplexSettings(profile="vllm_mysky", api_key=canary, action_format=fmt),  # type: ignore[arg-type]
             client=client,
         )
         with pytest.raises(PlannerError) as err:
@@ -1106,7 +1106,7 @@ async def test_vllm_native_zero_secret_body_and_thought_leak(
 
 
 @pytest.mark.asyncio
-async def test_vllm_native_preserves_stable_ax_tree_across_batch_eviction() -> None:
+async def test_vllm_mysky_preserves_stable_ax_tree_across_batch_eviction() -> None:
     """When foreground window & AX tree remain identical, Turn 7 re-injects AX after evicting Turn 1."""
     for fmt in ("skydive_17", "json"):
         captured_bodies: list[dict[str, Any]] = []
@@ -1127,7 +1127,7 @@ async def test_vllm_native_preserves_stable_ax_tree_across_batch_eviction() -> N
         client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
         planner = VllmDuplexPlanner(
             DuplexSettings(
-                profile="vllm_native",
+                profile="vllm_mysky",
                 action_format=fmt,  # type: ignore[arg-type]
                 max_image_rounds=6,
                 evict_image_rounds=3,
@@ -1150,10 +1150,10 @@ async def test_vllm_native_preserves_stable_ax_tree_across_batch_eviction() -> N
 
 
 @pytest.mark.asyncio
-async def test_vllm_native_portable_dual_cancel_queued_waiters_and_close_guards() -> None:
+async def test_vllm_mysky_portable_dual_cancel_queued_waiters_and_close_guards() -> None:
     """Verify close guard, queued waiter cancellation, dual cancel propagation, and boundary hook."""
     # 1) Planner rejects calls after close() without recreating sessions
-    closed_planner = VllmDuplexPlanner(DuplexSettings(profile="vllm_native"))
+    closed_planner = VllmDuplexPlanner(DuplexSettings(profile="vllm_mysky"))
     await closed_planner.close()
     with pytest.raises(PlannerError, match="closed"):
         await closed_planner.plan(TurnContext("s-closed", 1, 1, "Click", _mk_frame(1)))
@@ -1193,7 +1193,7 @@ async def test_vllm_native_portable_dual_cancel_queued_waiters_and_close_guards(
         srv = await asyncio.start_server(_tcp_handle, "127.0.0.1", 0)
         port = srv.sockets[0].getsockname()[1]
         planner = VllmDuplexPlanner(
-            DuplexSettings(profile="vllm_native", base_url=f"http://127.0.0.1:{port}/v1")
+            DuplexSettings(profile="vllm_mysky", base_url=f"http://127.0.0.1:{port}/v1")
         )
         t1 = asyncio.create_task(planner.plan(TurnContext("sid", 1, 1, "Goal", _mk_frame(1))))
         await asyncio.wait_for(received.wait(), timeout=2.0)
@@ -1246,7 +1246,7 @@ async def test_vllm_native_portable_dual_cancel_queued_waiters_and_close_guards(
             return httpx.Response(200, content=_single_chunk_sse("<|respond|>move 120,130\nclick"))
 
         client = httpx.AsyncClient(transport=httpx.MockTransport(_ok_handler))
-        planner = VllmDuplexPlanner(DuplexSettings(profile="vllm_native"), client=client)
+        planner = VllmDuplexPlanner(DuplexSettings(profile="vllm_mysky"), client=client)
         t = asyncio.create_task(planner.plan(TurnContext("sid", 1, 1, "Goal", _mk_frame(1))))
         await asyncio.sleep(0)
         sess = planner._sessions["sid"]

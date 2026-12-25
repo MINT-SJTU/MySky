@@ -141,9 +141,9 @@ class RealtimeDuplexPlanner(VisionPlanner):
     """
 
     def __init__(self, settings: DuplexSettings) -> None:
-        if settings.profile == "vllm_native":
+        if settings.profile == "vllm_mysky":
             raise ValueError(
-                "RealtimeDuplexPlanner does not support profile='vllm_native'; "
+                "RealtimeDuplexPlanner does not support profile='vllm_mysky'; "
                 "use VllmDuplexPlanner instead"
             )
         self.settings = settings

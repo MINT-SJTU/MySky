@@ -14,7 +14,7 @@ from .protocol import DEFAULT_AX_MAX_DEPTH, MAX_AX_MAX_DEPTH
 
 SafetyMode = Literal["supervised", "guide", "autonomous"]
 ProviderKind = Literal["openai_compat", "mock", "duplex"]
-DuplexProfile = Literal["vllm_native", "aura_silent", "minicpm_tdm"]
+DuplexProfile = Literal["vllm_mysky", "aura_silent", "minicpm_tdm"]
 ActionFormat = Literal["skydive_17", "json"]
 DenoiseMode = Literal["off", "balanced", "neural"]
 VoiceSensitivity = Literal["high", "balanced", "strict"]
@@ -456,14 +456,14 @@ class AxTreeSettings:
 class DuplexSettings:
     """Environment-driven settings for full-duplex vision-action backends.
 
-    Default `vllm_native` targets any stock OpenAI-compatible `vllm serve` endpoint over HTTP SSE
+    Default `vllm_mysky` targets any stock OpenAI-compatible `vllm serve` endpoint over HTTP SSE
     (`/v1/chat/completions`) with zero custom server patches. Legacy WebSocket Realtime profiles
     (`aura_silent`, `minicpm_tdm`) remain supported via `MYSKY_DUPLEX_PROFILE`.
     """
 
     ws_url: str = DEFAULT_DUPLEX_WS_URL
     model: str = DEFAULT_DUPLEX_MODEL
-    profile: DuplexProfile = "vllm_native"
+    profile: DuplexProfile = "vllm_mysky"
     api_key: str = ""
     temperature: float = 0.0
     max_tokens: int = 160
@@ -495,8 +495,8 @@ class DuplexSettings:
             DuplexProfile,
             _env_choice(
                 "MYSKY_DUPLEX_PROFILE",
-                ("vllm_native", "aura_silent", "minicpm_tdm"),
-                "vllm_native",
+                ("vllm_mysky", "aura_silent", "minicpm_tdm"),
+                "vllm_mysky",
             ),
         )
         action_format = cast(
