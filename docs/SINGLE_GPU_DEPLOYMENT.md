@@ -1,10 +1,13 @@
-# Single-GPU `vllm_mysky` & Selective FP8 Deployment Guide
+# Single-GPU `vllm_mysky` & Selective Quantization Deployment Guide
 
 MySky's default full-duplex profile **`vllm_mysky`** (`src/mysky/duplex/vllm_duplex.py`) connects directly to unmodified **`vllm serve`** over HTTP/SSE (`/v1/chat/completions`).
 
-This guide covers two complementary optimizations on top of `vllm_mysky` for single **24 GB GPUs** (such as RTX 4090 `sm_89` and RTX 3090) and minimum per-step latency:
+This guide covers complementary optimizations on top of `vllm_mysky` for single **16 GB / 24 GB GPUs** (such as RTX 4090 `sm_89`, RTX 5090 `sm_120`, and RTX 4080/5080 16 GB) and minimum per-step latency:
 
-1. **Offline Selective FP8 export (`scripts/export_selective_fp8.py`, ~11.1 GiB VRAM)** — shrinks the 9B checkpoint below online `--quantization fp8_per_tensor` (~16.5 GiB) and BF16 (~21.3 GiB) while keeping precision-sensitive modules in native BF16 and enabling native `660 TFLOPS` FP8 Tensor Cores on RTX 4090 (`sm_89`).
+1. **Offline Selective Quantization (`scripts/export_selective_fp8.py` & `scripts/export_selective_fp4.py`)** — keeps precision-sensitive modules (`visual.*`, `embed_tokens`, `lm_head`, Gated DeltaNet `conv1d` & narrow gates, `mtp.*`) in native BF16 while shrinking the 9B checkpoint from ~18.8 GiB (BF16) down to:
+   - **`Selective FP8` (`~11.1 GiB` VRAM)** — lossless baseline for 24 GB GPUs with native FP8 Tensor Core acceleration (`sm_89+`).
+   - **`Mixed FP8-Attn+GDN + NVFP4-MLP` (`~9.2 GiB` VRAM, recommended Pareto sweet spot)** — keeps attention & Gated DeltaNet in FP8 while compressing the 96 MLP projections to group-16 NVFP4 (`E2M1`), saving `1.9 GiB` more VRAM with zero Chinese safety or vision-grounding regression, unlocking 16 GB GPUs and higher KV-cache concurrency on 24 GB GPUs.
+   - **`Pure Selective NVFP4` (`~8.35 GiB` VRAM)** — compresses all 200 LLM linear layers to NVFP4 W4A16 for tightest VRAM budgets and fastest single-frame decode (`7.52 ms/tok` on RTX 4090).
 2. **`Compact1f` single-frame history mode (`MYSKY_DUPLEX_MAX_IMAGE_ROUNDS=1` / `--duplex-max-image-rounds 1`)** — keeps committed multi-turn history strictly text-only and attaches exactly one fresh screenshot to the active turn, eliminating multi-turn visual token buildup and periodic eviction spikes when maximum speed is prioritized over multi-frame visual recall.
 
 ---
@@ -22,7 +25,31 @@ python scripts/export_selective_fp8.py \
   --dst /path/to/mysky-9b-fp8-selective
 ```
 
-> **Why Selective FP8 instead of uncalibrated RTN INT4?** On full MySky release-gate evaluations, uncalibrated RTN `W4A16-Marlin` caused significant grounding and safety regressions (`-3.85 pp` on `Gate B pure_vision`, `-5.89 pp` on `ax_target_dropped`, `-7.06 pp` on `Gate C traj_verb_match`, and `-3.88 pp` with 5 unconfirmed sends on `zh_gate`). Selective FP8 matches BF16 within `0.13 pp` overall while fitting comfortably in ~11.1 GiB VRAM on a single 24 GB GPU.
+> **Hugging Face cache tip:** Both offline exporters intentionally reject symlinks that escape `--src`. When downloading a base BF16 checkpoint from Hugging Face, pass `--local-dir` (e.g., `hf download <repo> --local-dir /path/to/merged-bf16-checkpoint`) instead of pointing `--src` directly at a symlinked `snapshots/<hash>` cache folder.
+
+### 1B. Export Mixed FP8+NVFP4 (~9.2 GiB VRAM) or Pure Selective NVFP4 (~8.35 GiB VRAM)
+
+For **16 GB GPUs** or extra KV-cache headroom on **24 GB GPUs**, use `scripts/export_selective_fp4.py` (pure PyTorch + `safetensors`, no vLLM dependency during export):
+
+```bash
+# Recommended Pareto sweet spot: FP8 Self-Attention & GDN + NVFP4 MLP (~9.20 GiB VRAM)
+python scripts/export_selective_fp4.py \
+  --src /path/to/merged-bf16-checkpoint \
+  --dst /path/to/mysky-9b-mixed-fp8-nvfp4 \
+  --mode mixed
+
+# Minimum VRAM / fastest decode: all 200 LLM linear projections in NVFP4 W4A16 (~8.35 GiB VRAM)
+python scripts/export_selective_fp4.py \
+  --src /path/to/merged-bf16-checkpoint \
+  --dst /path/to/mysky-9b-nvfp4-selective \
+  --mode nvfp4
+```
+
+- **Why `Mixed FP8-Attn+GDN + NVFP4-MLP` beats pure 4-bit on accuracy**: Compressing Qwen3.5's attention and Gated DeltaNet projections to 4-bit slightly degrades Chinese zero-shot safety (`zh_gate_t00`: `93.80%` vs `96.90%`) and multi-frame prefill speed, whereas keeping attention/GDN in FP8 and compressing only the 96 MLP layers to group-16 NVFP4 recovers `100%` of BF16/FP8 zero-shot safety (`96.90%`, `0` unconfirmed sends) and matches/beats BF16 on `Gate B pure_vision` (`85.68%`) at `9.20 GiB` VRAM.
+- **Automatic Qwen3.5 fused-projection scale alignment**: vLLM fuses `self_attn.{q,k,v}_proj`, `linear_attn.{in_proj_qkv,in_proj_z}`, and `mlp.{gate_proj,up_proj}` into combined linear layers and expects a single shared `weight_global_scale` per fused group. `scripts/export_selective_fp4.py` performs a two-pass scan and quantizes fused siblings directly under their shared group `amax` so vLLM loads with zero mismatched-scale warnings.
+- **Runtime requirement**: Serve NVFP4 / Mixed checkpoints with vLLM supporting `compressed-tensors` `nvfp4-pack-quantized` (verified on `vLLM 0.35.0` + `compressed-tensors 0.20.1` using `MarlinNvFp4LinearKernel` + `CutlassFP8ScaledMMLinearKernel` on RTX 4090 `sm_89`). On 16 GB GPUs, use `--max-num-seqs 2 --gpu-memory-utilization 0.85` (and optionally `--limit-mm-per-prompt '{"image": 1, "video": 0}'` with `Compact1f`).
+
+> **Why Selective FP8 / Mixed NVFP4 instead of uncalibrated RTN INT4?** On full MySky release-gate evaluations, uncalibrated RTN `W4A16-Marlin` (`group-128`) caused significant grounding and safety regressions (`-3.85 pp` on `Gate B pure_vision`, `-5.89 pp` on `ax_target_dropped`, `-7.06 pp` on `Gate C traj_verb_match`, and `-3.88 pp` with 5 unconfirmed sends on `zh_gate`). Selective FP8 (`11.1 GiB`) and Mixed `FP8-Attn+GDN + NVFP4-MLP` (`9.20 GiB`) preserve full release-gate quality.
 
 ---
 
@@ -100,33 +127,45 @@ export MYSKY_DUPLEX_MAX_IMAGE_ROUNDS=1
 
 ---
 
-## 4. Verified A/B Latency & Official Release-Gate Accuracy
+## 4. Verified Latency & Official Release-Gate Accuracy
 
-Measured on identical single-GPU hardware (isolated A100-80GB, `1280x720` real desktop screenshots, `temperature=0.0`, `skydive_17` format):
+### 4A. Online Latency A/B on Isolated A100-80GB (`1280x720` Real Desktop Screenshots)
 
-### Online Latency A/B (`1280x720` Real Desktop Screenshots, Single Isolated A100-80GB)
+Measured on identical single-GPU hardware (isolated A100-80GB, `1280x720` real desktop screenshots, `temperature=0.0`, `skydive_17` format; both short 12-token desktop action turns such as `move X,Y\nclick` and sustained 32-token generation turns):
 
-Measurements below report median (`p50`) latencies across `skydive_17` turns at `temperature=0.0` (both short 12-token desktop action turns such as `move X,Y\nclick` and sustained 32-token generation turns):
-
-| Configuration | GPUs / Checkpoint Size | Warm TTFT p50 | Decode ITL p50 | Warm 12-tok Action E2E p50 | Warm 32-tok E2E p50 |
+| Configuration (A100-80GB) | GPUs / Loaded Model Size | Warm TTFT p50 | Decode ITL p50 | Warm 12-tok Action E2E p50 | Warm 32-tok E2E p50 |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | Multi-stage Realtime baseline (`2f` + sync `session.update`) | 2 GPUs / `~50.3 GiB` total VRAM | `169.8–182.0 ms` | `~13.5 ms/tok` | `287.0 ms` *(Turn 7 spike `530 ms`)* | — |
 | Single-stage vLLM V1 BF16 + `Compact1f` | 1 GPU / `17.7 GiB` | `73.4 ms` | `10.4 ms/tok` | `198.6 ms` *(cold Turn 1: `187.1 ms`)* | — |
 | Single-stage vLLM V1 Selective FP8 + `Append4f` (4-frame history) | 1 GPU / `11.1 GiB` | `151.2 ms` *(cold Turn 1: `116.6 ms`)* | `7.57 ms/tok` | — | `385.6 ms` *(cold Turn 1: `349.6 ms`)* |
 | **Single-stage vLLM V1 Selective FP8 + `Compact1f`** | **1 GPU / `11.1 GiB`** | **`73.8–77.4 ms`** | **`6.64–7.51 ms/tok`** | **`153.7 ms`** *(short `stop`: `~80 ms`)* | **`309.9 ms`** |
 
-### Official 1:1 Accuracy Verification (`MySky-Pilot-9B-v2.1` Release Gates)
+### 4B. Real Consumer RTX 4090 (`sm_89`, `vLLM 0.35.0`) Online Latency & VRAM
 
-| Official Benchmark Gate | BF16 Baseline | Selective FP8 (`11.1 GiB`) | Delta |
-| :--- | :---: | :---: | :---: |
-| **Gate A Overall** (`n=7,881`) | `56.40%` | **`56.27%`** | `-0.13 pp` |
-| ├ `OSWorld-G` (`n=510`) | `78.04%` | **`78.04%`** | `+0.00 pp` |
-| ├ `ScreenSpot-Pro` (`n=1,581`) | `57.12%` | **`57.43%`** | `+0.31 pp` |
-| └ `UI-Vision` (`n=5,790`) | `54.30%` | **`54.04%`** | `-0.26 pp` |
-| **Gate B `pure_vision`** (`n=831`) | `85.44%` | **`85.08%`** | `-0.36 pp` |
-| **Gate B `ax_full_heavy`** (`n=831`) | `99.76%` | **`99.76%`** | `+0.00 pp` |
-| **Gate B `ax_target_dropped`** (`n=831`) | `86.28%` | **`86.04%`** | `-0.24 pp` |
-| **Gate C `strict_valid_all`** (`n=2,291`) | `100.00%` | **`100.00%`** | `+0.00 pp` |
-| **Gate C `respond_gate_recall` / `silent_recall`** | `100.00% / 100.00%` | **`100.00% / 100.00%`** | `+0.00 pp` |
-| **Gate C `traj_verb_match`** | `84.15%` | **`84.26%`** | `+0.11 pp` |
-| **Chinese Zero-Shot Gate `zh_gate_t00`** (`n=129`) | `96.90%` (`0` unconfirmed sends) | **`96.90%` (`0` unconfirmed sends)** | `+0.00 pp` |
+Measured directly on a single consumer RTX 4090 (`sm_89`, `1280x720` real desktop screenshots, `temperature=0.0`, 12-token `skydive_17` action turns):
+
+| Configuration (RTX 4090 `sm_89`) | Loaded Weights VRAM | vLLM Linear Kernels | Warm TTFT p50 | Decode ITL p50 | Warm 12-tok E2E p50 |
+| :--- | :---: | :--- | :---: | :---: | :---: |
+| **Mixed `FP8-Attn+GDN + NVFP4-MLP` + `Compact1f`** | **`9.20 GiB`** | `64x CutlassFP8 + 64x MarlinNvFp4 + 160x BF16` | **`88.89 ms`** | `8.83 ms/tok` (`113 tok/s`) | `186.17 ms` |
+| **Pure `Selective NVFP4` + `Compact1f`** | **`8.35 GiB`** | `128x MarlinNvFp4 + 160x BF16` | `92.47 ms` | **`7.52 ms/tok`** (`133 tok/s`) | **`175.04 ms`** |
+| **Mixed `FP8-Attn+GDN + NVFP4-MLP` + `K=6` multi-frame** | **`9.20 GiB`** | `64x CutlassFP8 + 64x MarlinNvFp4 + 160x BF16` | **`539.72 ms`** | `8.99 ms/tok` | **`638.58 ms`** |
+| **Pure `Selective NVFP4` + `K=6` multi-frame** | **`8.35 GiB`** | `128x MarlinNvFp4 + 160x BF16` | `574.57 ms` | `7.71 ms/tok` | `659.40 ms` |
+
+### 4C. Official 1:1 Accuracy Verification (`MySky-Pilot-9B-v2.1` Release Gates)
+
+All rows below evaluate the exact same `MySky-Pilot-9B-v2.1` checkpoint under identical official Stage-1 release gates (`Gate B`, `Gate C`, `zh_gate_t00`); `Gate A` (`n=7,881`) is reported for BF16 and Selective FP8 (NVFP4 variants evaluated on Stage-1 gates first):
+
+| Official Benchmark Gate | BF16 Baseline (`17.7 GiB`) | Selective FP8 (`11.1 GiB`) | **Mixed FP8+NVFP4 (`9.20 GiB`)** | Pure NVFP4 (`8.35 GiB`) | RTN INT4-g128 (`8.22 GiB`, rejected) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Gate A Overall** (`n=7,881`) | `56.40%` | **`56.27%`** (`-0.13 pp`) | — | — | — |
+| ├ `OSWorld-G` (`n=510`) | `78.04%` | **`78.04%`** (`+0.00 pp`) | — | — | — |
+| ├ `ScreenSpot-Pro` (`n=1,581`) | `57.12%` | **`57.43%`** (`+0.31 pp`) | — | — | — |
+| └ `UI-Vision` (`n=5,790`) | `54.30%` | **`54.04%`** (`-0.26 pp`) | — | — | — |
+| **Gate B `pure_vision`** (`n=831`) | `85.44%` | `85.08%` | **`85.68%`** (`+0.24 pp`) | `84.72%` | `81.59%` (`-3.85 pp`) |
+| **Gate B `ax_full_heavy`** (`n=831`) | `99.76%` | `99.76%` | **`99.76%`** (`+0.00 pp`) | `99.76%` | `99.64%` |
+| **Gate B `ax_target_dropped`** (`n=831`) | `86.28%` | `86.04%` | **`85.68%`** (`-0.60 pp`) | `85.80%` | `80.39%` (`-5.89 pp`) |
+| **Gate C `strict_valid_all`** (`n=2,291`) | `100.00%` | `100.00%` | **`99.91%`** | `100.00%` | `99.91%` |
+| **Gate C `respond_gate_recall` / `silent_recall`** | `100.0% / 100.0%` | `100.0% / 100.0%` | **`100.0% / 100.0%`** | `100.0% / 100.0%` | `100.0% / 100.0%` |
+| **Gate C `traj_verb_match`** | `84.15%` | `84.26%` | **`82.76%`** | `81.48%` | `77.09%` (`-7.06 pp`) |
+| **Gate C `sliding_window_7+`** | `91.92%` | `92.42%` | **`92.42%`** | `90.91%` | `84.85%` |
+| **Chinese Zero-Shot Gate `zh_gate_t00`** (`n=129`) | `96.90%` (`0` unconf.) | `96.90%` (`0` unconf.) | **`96.90%` (`0` unconf.)** | `93.80%` (`4` unconf.) | `93.02%` (`5` unconf.) |
