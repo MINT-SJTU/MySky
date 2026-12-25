@@ -3,23 +3,43 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import json
 import os
 import pathlib
 import shutil
+import stat
+import sys
 import tarfile
 import tempfile
-from collections.abc import Callable
-from typing import Any
+import threading
+import time
+from collections.abc import Callable, Iterator
+from typing import Any, Literal
 from urllib.parse import urljoin, urlsplit
 
 import httpx
 
+from ..config import DEFAULT_LOCAL_ASR_MODEL, LOCAL_ASR_MODELS, LocalAsrModel
 from .asr import (
+    _NON_APPLE_SILICON_QWEN3_MSG,
+    QWEN3_ASR_METADATA_FILES,
     _default_model_cache_root,
     _has_complete_firered_files,
+    _has_complete_qwen3_asr_dir,
+    _inspect_qwen3_asr_dir,
+    _is_safe_shard_filename,
     _model_files_in_dir,
+    is_apple_silicon,
+    qwen3_asr_dir_name,
+    qwen3_asr_repo_id,
 )
 from .enhancer import _MIN_DENOISER_MODEL_BYTES, _MIN_VAD_MODEL_BYTES, _valid_model_file
+
+DownloadSource = Literal["huggingface", "modelscope"]
+DEFAULT_HF_BASE_URL = "https://huggingface.co"
+MODELSCOPE_BASE_URL = "https://modelscope.cn"
+QWEN3_ASR_INDEX_FILENAME = "model.safetensors.index.json"
 
 FIRERED_ASR2_DIR_NAME = "sherpa-onnx-fire-red-asr2-ctc-zh_en-int8-2026-02-25"
 FIRERED_ASR2_URL = (
@@ -39,6 +59,111 @@ GTCRN_DENOISER_URL = (
 DownloadFn = Callable[[str, pathlib.Path], None]
 _MAX_ARCHIVE_EXTRACT_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB safety cap against tar bombs
 _MAX_DOWNLOAD_REDIRECTS = 10
+_INSTALL_LOCK_TIMEOUT_S = 2.5
+_INPROC_INSTALL_LOCKS_GUARD = threading.Lock()
+_INPROC_INSTALL_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _remove_path(path: pathlib.Path) -> None:
+    """Remove a file, symlink (without following it), or directory tree cleanly."""
+    try:
+        if path.is_symlink() or not path.is_dir():
+            path.unlink(missing_ok=True)
+        else:
+            shutil.rmtree(path, ignore_errors=True)
+    except OSError:
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
+
+
+def _install_lock_key_and_path(target_dir: pathlib.Path) -> tuple[str, pathlib.Path | None]:
+    try:
+        slot = str(target_dir.parent.resolve() / target_dir.name)
+    except OSError:
+        slot = str(target_dir)
+    digest = hashlib.sha256(slot.encode("utf-8", errors="surrogateescape")).hexdigest()[:24]
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    lock_dir = pathlib.Path(tempfile.gettempdir()) / f"mysky-model-locks-{uid}"
+    try:
+        lock_dir.mkdir(mode=0o700, exist_ok=True)
+        st = lock_dir.lstat()
+        if not stat.S_ISDIR(st.st_mode):
+            return digest, None
+        if hasattr(os, "getuid") and st.st_uid != uid:
+            return digest, None
+    except OSError:
+        return digest, None
+    return digest, lock_dir / f"{digest}.lock"
+
+
+@contextlib.contextmanager
+def _target_install_lock(
+    target_dir: pathlib.Path,
+    *,
+    timeout_s: float = _INSTALL_LOCK_TIMEOUT_S,
+) -> Iterator[None]:
+    """Serialize atomic publish, rollback, and cleanup for the same model target directory."""
+    key, lock_path = _install_lock_key_and_path(target_dir)
+    with _INPROC_INSTALL_LOCKS_GUARD:
+        inproc_lock = _INPROC_INSTALL_LOCKS.setdefault(key, threading.Lock())
+    deadline = time.monotonic() + max(0.1, float(timeout_s))
+    if not inproc_lock.acquire(timeout=max(0.05, deadline - time.monotonic())):
+        raise BlockingIOError(f"Another MySky installer is updating {target_dir.name}")
+    lock_fd: int | None = None
+    file_locked = False
+    try:
+        if lock_path is not None:
+            open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            with contextlib.suppress(OSError):
+                lock_fd = os.open(str(lock_path), open_flags, 0o600)
+        if lock_fd is not None:
+            if sys.platform == "win32":
+                import msvcrt
+
+                while True:
+                    try:
+                        os.lseek(lock_fd, 0, os.SEEK_SET)
+                        msvcrt.locking(lock_fd, msvcrt.LK_NBLCK, 1)
+                        file_locked = True
+                        break
+                    except OSError as exc:
+                        if time.monotonic() >= deadline:
+                            raise BlockingIOError(
+                                f"Another MySky installer is updating {target_dir.name}"
+                            ) from exc
+                        time.sleep(0.01)
+            else:
+                import fcntl
+
+                while True:
+                    try:
+                        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        file_locked = True
+                        break
+                    except BlockingIOError as exc:
+                        if time.monotonic() >= deadline:
+                            raise BlockingIOError(
+                                f"Another MySky installer is updating {target_dir.name}"
+                            ) from exc
+                        time.sleep(0.01)
+        yield
+    finally:
+        if lock_fd is not None:
+            if file_locked:
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    with contextlib.suppress(OSError):
+                        os.lseek(lock_fd, 0, os.SEEK_SET)
+                        msvcrt.locking(lock_fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    with contextlib.suppress(OSError):
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(lock_fd)
+        inproc_lock.release()
 
 
 def _validate_https_download_url(url: str, *, label: str = "model URL") -> str:
@@ -220,47 +345,195 @@ def _install_firered_archive(
         if files is None or not _has_complete_firered_files(*files):
             raise ValueError("Extracted FireRedASR2 model or tokens.txt failed completeness check")
 
-        if target_dir.exists():
-            backup_dir = pathlib.Path(
-                tempfile.mkdtemp(prefix=".firered-backup.", dir=str(models_dir))
-            )
-            shutil.rmtree(backup_dir)
-            os.replace(target_dir, backup_dir)
-        try:
-            if extracted_dir == stage_dir:
-                os.replace(stage_dir, target_dir)
-            else:
-                os.replace(extracted_dir, target_dir)
-        except BaseException:
-            if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
-                with contextlib.suppress(OSError):
-                    os.replace(backup_dir, target_dir)
-            raise
-        if backup_dir is not None and backup_dir.exists():
-            shutil.rmtree(backup_dir, ignore_errors=True)
-        installed = _model_files_in_dir(target_dir)
-        assert installed is not None
-        return {
-            "status": "downloaded",
-            "path": str(target_dir),
-            "model_bytes": installed[0].stat().st_size,
-        }
+        with _target_install_lock(target_dir):
+            existing_now = _model_files_in_dir(target_dir)
+            if (
+                not force
+                and existing_now is not None
+                and _has_complete_firered_files(*existing_now)
+            ):
+                return {
+                    "status": "skipped",
+                    "path": str(target_dir),
+                    "model_bytes": existing_now[0].stat().st_size,
+                }
+            if target_dir.is_symlink() or target_dir.exists():
+                backup_dir = pathlib.Path(
+                    tempfile.mkdtemp(prefix=".firered-backup.", dir=str(models_dir))
+                )
+                shutil.rmtree(backup_dir)
+                os.replace(target_dir, backup_dir)
+            try:
+                if extracted_dir == stage_dir:
+                    os.replace(stage_dir, target_dir)
+                else:
+                    os.replace(extracted_dir, target_dir)
+            except BaseException:
+                if backup_dir is not None and (backup_dir.is_symlink() or backup_dir.exists()):
+                    if not target_dir.is_symlink() and not target_dir.exists():
+                        with contextlib.suppress(OSError):
+                            os.replace(backup_dir, target_dir)
+                    if target_dir.is_symlink() or target_dir.exists():
+                        _remove_path(backup_dir)
+                raise
+            if backup_dir is not None and (backup_dir.is_symlink() or backup_dir.exists()):
+                _remove_path(backup_dir)
+            installed = _model_files_in_dir(target_dir)
+            assert installed is not None
+            return {
+                "status": "downloaded",
+                "path": str(target_dir),
+                "model_bytes": installed[0].stat().st_size,
+            }
     finally:
         with contextlib.suppress(OSError):
             tmp_archive.unlink(missing_ok=True)
-        if stage_dir.exists():
-            shutil.rmtree(stage_dir, ignore_errors=True)
+        if stage_dir.is_symlink() or stage_dir.exists():
+            _remove_path(stage_dir)
+
+
+def qwen3_asr_file_url(
+    model: LocalAsrModel,
+    filename: str,
+    *,
+    source: DownloadSource = "huggingface",
+) -> str:
+    """Build a strict-HTTPS download URL for a Qwen3-ASR MLX artifact file."""
+    repo_id = qwen3_asr_repo_id(model)
+    clean_name = filename.strip()
+    if not clean_name or "/" in clean_name or "\\" in clean_name or ".." in clean_name:
+        raise ValueError(f"Invalid Qwen3-ASR artifact filename: {filename!r}")
+    if source == "modelscope":
+        url = f"{MODELSCOPE_BASE_URL}/models/{repo_id}/resolve/master/{clean_name}"
+    elif source == "huggingface":
+        hf_base = (os.environ.get("HF_ENDPOINT", "").strip() or DEFAULT_HF_BASE_URL).rstrip("/")
+        url = f"{hf_base}/{repo_id}/resolve/main/{clean_name}"
+    else:
+        raise ValueError(f"Unsupported download source: {source!r}")
+    return _validate_https_download_url(url, label="Qwen3-ASR model URL")
+
+
+def _qwen3_weights_bytes(target_dir: pathlib.Path) -> int:
+    total = 0
+    try:
+        entries = list(target_dir.iterdir())
+    except OSError:
+        return 0
+    for shard in entries:
+        if shard.name.startswith(".") or not shard.name.endswith(".safetensors"):
+            continue
+        with contextlib.suppress(OSError):
+            if not shard.is_symlink() and shard.is_file():
+                total += shard.stat().st_size
+    return total
+
+
+def _install_qwen3_asr_model(
+    models_dir: pathlib.Path,
+    *,
+    model: LocalAsrModel,
+    source: DownloadSource,
+    force: bool,
+    download_fn: DownloadFn,
+) -> dict[str, Any]:
+    target_dir = models_dir / qwen3_asr_dir_name(model)
+    if not force and _has_complete_qwen3_asr_dir(target_dir, model=model):
+        return {
+            "status": "skipped",
+            "path": str(target_dir),
+            "model_bytes": _qwen3_weights_bytes(target_dir),
+        }
+
+    models_dir.mkdir(parents=True, exist_ok=True)
+    stage_dir = pathlib.Path(tempfile.mkdtemp(prefix=f".{model}-stage.", dir=str(models_dir)))
+    backup_dir: pathlib.Path | None = None
+    try:
+        for fname in (*QWEN3_ASR_METADATA_FILES, QWEN3_ASR_INDEX_FILENAME):
+            dst = stage_dir / fname
+            download_fn(qwen3_asr_file_url(model, fname, source=source), dst)
+            if not dst.is_file() or dst.stat().st_size <= 0:
+                raise ValueError(f"Downloaded {fname} is empty or missing")
+
+        idx_obj = json.loads((stage_dir / QWEN3_ASR_INDEX_FILENAME).read_text(encoding="utf-8"))
+        weight_map = idx_obj.get("weight_map") if isinstance(idx_obj, dict) else None
+        if not isinstance(weight_map, dict) or not weight_map:
+            raise ValueError("Qwen3-ASR model.safetensors.index.json missing weight_map")
+        shard_names: list[str] = []
+        seen_shards: set[str] = set()
+        for raw_shard in weight_map.values():
+            if not isinstance(raw_shard, str) or not _is_safe_shard_filename(raw_shard):
+                raise ValueError(f"Unsafe Qwen3-ASR shard filename: {raw_shard!r}")
+            if raw_shard not in seen_shards:
+                seen_shards.add(raw_shard)
+                shard_names.append(raw_shard)
+
+        for shard_name in shard_names:
+            shard_dst = stage_dir / shard_name
+            download_fn(qwen3_asr_file_url(model, shard_name, source=source), shard_dst)
+
+        ok_dir, detail = _inspect_qwen3_asr_dir(stage_dir, model=model)
+        if not ok_dir:
+            raise ValueError(f"Downloaded Qwen3-ASR files failed completeness check: {detail}")
+
+        with _target_install_lock(target_dir):
+            if not force and _has_complete_qwen3_asr_dir(target_dir, model=model):
+                return {
+                    "status": "skipped",
+                    "path": str(target_dir),
+                    "model_bytes": _qwen3_weights_bytes(target_dir),
+                }
+            if target_dir.is_symlink() or target_dir.exists():
+                backup_dir = pathlib.Path(
+                    tempfile.mkdtemp(prefix=f".{model}-backup.", dir=str(models_dir))
+                )
+                shutil.rmtree(backup_dir)
+                os.replace(target_dir, backup_dir)
+            try:
+                os.replace(stage_dir, target_dir)
+            except BaseException:
+                if backup_dir is not None and (backup_dir.is_symlink() or backup_dir.exists()):
+                    if not target_dir.is_symlink() and not target_dir.exists():
+                        with contextlib.suppress(OSError):
+                            os.replace(backup_dir, target_dir)
+                    if target_dir.is_symlink() or target_dir.exists():
+                        _remove_path(backup_dir)
+                raise
+            if backup_dir is not None and (backup_dir.is_symlink() or backup_dir.exists()):
+                _remove_path(backup_dir)
+            return {
+                "status": "downloaded",
+                "path": str(target_dir),
+                "model_bytes": _qwen3_weights_bytes(target_dir),
+            }
+    finally:
+        if stage_dir.is_symlink() or stage_dir.exists():
+            _remove_path(stage_dir)
 
 
 def setup_local_voice_models(
     *,
     models_dir: str | pathlib.Path = "",
+    asr_model: LocalAsrModel = DEFAULT_LOCAL_ASR_MODEL,
+    source: DownloadSource = "huggingface",
     skip_vad: bool = False,
     skip_denoiser: bool = False,
     force: bool = False,
     download_fn: DownloadFn | None = None,
 ) -> dict[str, Any]:
-    """Download and verify MySky's default local voice bundle (FireRedASR2-CTC + Silero VAD + GTCRN)."""
+    """Download and verify MySky's selected on-device voice bundle.
+
+    Defaults to `qwen3_asr_06b` (Apple Silicon MLX 8bit) + Silero VAD + GTCRN denoiser.
+    Optional `firered_asr2` (Xiaohongshu CPU ONNX) is NEVER downloaded unless explicitly selected.
+    """
+    if asr_model not in LOCAL_ASR_MODELS:
+        raise ValueError(
+            f"Unsupported asr_model={asr_model!r}; expected one of {', '.join(LOCAL_ASR_MODELS)}"
+        )
+    if source not in ("huggingface", "modelscope"):
+        raise ValueError(f"Unsupported source={source!r}; expected 'huggingface' or 'modelscope'")
+    if asr_model != "firered_asr2" and download_fn is None and not is_apple_silicon():
+        raise RuntimeError(_NON_APPLE_SILICON_QWEN3_MSG)
+
     target_root = (
         pathlib.Path(models_dir).expanduser()
         if str(models_dir).strip()
@@ -270,11 +543,20 @@ def setup_local_voice_models(
     downloader = download_fn if download_fn is not None else _default_download
 
     artifacts: dict[str, Any] = {}
-    artifacts["firered_asr2"] = _install_firered_archive(
-        target_root,
-        force=force,
-        download_fn=downloader,
-    )
+    if asr_model == "firered_asr2":
+        artifacts["firered_asr2"] = _install_firered_archive(
+            target_root,
+            force=force,
+            download_fn=downloader,
+        )
+    else:
+        artifacts[asr_model] = _install_qwen3_asr_model(
+            target_root,
+            model=asr_model,
+            source=source,
+            force=force,
+            download_fn=downloader,
+        )
     if skip_vad:
         artifacts["silero_vad"] = {"status": "disabled"}
     else:
@@ -297,6 +579,7 @@ def setup_local_voice_models(
         )
     return {
         "ok": True,
+        "asr_model": asr_model,
         "models_dir": str(target_root),
         "artifacts": artifacts,
     }

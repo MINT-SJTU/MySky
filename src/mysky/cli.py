@@ -15,9 +15,14 @@ from dataclasses import replace
 import uvicorn
 
 from . import format_version_string
-from .audio import setup_local_voice_models
+from .audio import coerce_local_asr_model, setup_local_voice_models
 from .client import MySkyController
-from .config import AppSettings, same_gateway_origin
+from .config import (
+    DEFAULT_LOCAL_ASR_MODEL,
+    LOCAL_ASR_MODELS,
+    AppSettings,
+    same_gateway_origin,
+)
 from .duplex.bench import run_duplex_bench
 from .gateway import create_gateway_app
 from .protocol import DesktopAction
@@ -257,8 +262,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     setup_voice = sub.add_parser(
         "setup-voice",
-        help="Download default on-device FireRedASR2-CTC + Silero VAD + GTCRN denoiser models",
+        help="Download selected on-device ASR model (default Qwen3-ASR-0.6B MLX; optional FireRedASR2-CTC) + Silero VAD + GTCRN denoiser",
         allow_abbrev=False,
+    )
+    setup_voice.add_argument(
+        "--asr-model",
+        choices=list(LOCAL_ASR_MODELS),
+        default=None,
+        help=(
+            "Local ASR model to download: qwen3_asr_06b (default, Apple Silicon MLX 8bit), "
+            "qwen3_asr_17b (MLX 4bit), or firered_asr2 (Xiaohongshu CPU optional; never downloaded unless selected). "
+            f"Defaults to MYSKY_LOCAL_ASR_MODEL or {DEFAULT_LOCAL_ASR_MODEL}."
+        ),
+    )
+    setup_voice.add_argument(
+        "--source",
+        choices=["huggingface", "modelscope"],
+        default="huggingface",
+        help="Download source for Qwen3-ASR MLX weights (default: huggingface; honors HTTPS HF_ENDPOINT)",
     )
     setup_voice.add_argument(
         "--models-dir",
@@ -346,9 +367,19 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "setup-voice":
+        selected_model = (
+            args.asr_model
+            if args.asr_model is not None
+            else coerce_local_asr_model(
+                os.environ.get("MYSKY_LOCAL_ASR_MODEL", ""),
+                DEFAULT_LOCAL_ASR_MODEL,
+            )
+        )
         try:
             voice_summary = setup_local_voice_models(
                 models_dir=args.models_dir,
+                asr_model=selected_model,
+                source=args.source,
                 skip_vad=bool(args.skip_vad),
                 skip_denoiser=bool(args.skip_denoiser),
                 force=bool(args.force),

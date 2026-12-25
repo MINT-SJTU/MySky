@@ -608,7 +608,9 @@ def test_doctor_checks_reports_macos_capture_backend_and_screencapture_cli(
     monkeypatch.setattr(desktop_mod, "_screencapture_path", lambda: "/usr/sbin/screencapture")
     monkeypatch.setattr(desktop_mod, "macos_ax_is_trusted", lambda: True)
     monkeypatch.setattr(
-        desktop_mod, "probe_local_asr_status", lambda _dir="": (True, "files_present_unverified")
+        desktop_mod,
+        "probe_local_asr_status",
+        lambda _dir="", **_kw: (True, "files_present_unverified"),
     )
     monkeypatch.setattr(desktop_mod.shutil, "which", lambda _name: "/usr/bin/open")
 

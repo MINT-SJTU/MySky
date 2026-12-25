@@ -1,17 +1,21 @@
-import type {
-  AudioCapabilities,
-  SafetyMode,
-  UiSettings,
-  UiSettingsPatch,
-  UpdateChannel,
-  UpdateIntervalHours,
-  UpdateStatusSnapshot,
-  VoiceChannel,
-  VoiceDenoiseMode,
-  VoiceSensitivity,
-  WorkMode,
-} from "../shared/types";
+import {
+  DEFAULT_LOCAL_ASR_MODEL,
+  normalizeLocalAsrModel,
+  type AudioCapabilities,
+  type LocalAsrModel,
+  type SafetyMode,
+  type UiSettings,
+  type UiSettingsPatch,
+  type UpdateChannel,
+  type UpdateIntervalHours,
+  type UpdateStatusSnapshot,
+  type VoiceChannel,
+  type VoiceDenoiseMode,
+  type VoiceSensitivity,
+  type WorkMode,
+} from "../shared/types.ts";
 
+export { DEFAULT_LOCAL_ASR_MODEL, normalizeLocalAsrModel };
 export const DEFAULT_VOICE_HOTKEY_MAC = "RightOption";
 export const DEFAULT_VOICE_HOTKEY_OTHER = "F5";
 
@@ -25,6 +29,7 @@ export function getDefaultVoiceHotkey(platform = ""): string {
 export interface SettingsDraft {
   work_mode: WorkMode;
   voice_channel: VoiceChannel;
+  local_asr_model: LocalAsrModel;
   voice_hotkey_enabled: boolean;
   voice_hotkey: string;
   voice_denoise_mode: VoiceDenoiseMode;
@@ -102,6 +107,7 @@ export function toDraft(s: UiSettings, platform = ""): SettingsDraft {
   return {
     work_mode: s.work_mode,
     voice_channel: normalizeVoiceChannel(s.voice_channel),
+    local_asr_model: normalizeLocalAsrModel(s.local_asr_model),
     voice_hotkey_enabled: s.voice_hotkey_enabled !== false,
     voice_hotkey:
       typeof s.voice_hotkey === "string" ? s.voice_hotkey : getDefaultVoiceHotkey(platform),
@@ -209,6 +215,7 @@ export function buildSparsePatch(
   const patch: UiSettingsPatch = { expected_revision: saved.revision };
   if (dirtyKeys.has("work_mode")) patch.work_mode = draft.work_mode;
   if (dirtyKeys.has("voice_channel")) patch.voice_channel = draft.voice_channel;
+  if (dirtyKeys.has("local_asr_model")) patch.local_asr_model = draft.local_asr_model;
   if (dirtyKeys.has("voice_hotkey_enabled")) {
     patch.voice_hotkey_enabled = draft.voice_hotkey_enabled;
   }
@@ -269,6 +276,16 @@ export function buildSparsePatch(
   return patch;
 }
 
+export function describeLocalAsrModel(model: LocalAsrModel): string {
+  if (model === "qwen3_asr_17b") {
+    return "Apple Silicon MLX 4bit 高精档，强噪与中英混说准确率最高（约 1.5 GB）；未选小红书时不下载 FireRedASR2";
+  }
+  if (model === "firered_asr2") {
+    return "小红书开源 CPU 离线备选（sherpa-onnx INT8，跨平台可用）；仅在选择本项后按需下载（mysky setup-voice --asr-model firered_asr2）";
+  }
+  return "默认 · Apple Silicon MLX 8bit，中英专有名词与口音表现大幅领先（约 1.1 GB 内存）；未选小红书时不下载 FireRedASR2";
+}
+
 export function describeVoiceDenoiseMode(mode: VoiceDenoiseMode): string {
   if (mode === "off") {
     return "关闭浏览器与后端降噪，仅保留 80 Hz 低频滤除，适合安静房间或已开启系统语音突显";
@@ -292,6 +309,7 @@ export function describeVoiceSensitivity(sensitivity: VoiceSensitivity): string 
 export function describeLocalAudioCapabilities(
   caps: AudioCapabilities | null,
   denoiseMode: VoiceDenoiseMode,
+  selectedAsrModel?: LocalAsrModel,
 ): {
   vadLabel: string;
   vadReady: boolean;
@@ -318,9 +336,22 @@ export function describeLocalAudioCapabilities(
       ? caps.gtcrn_denoiser_hint ||
         "未检测到 gtcrn_simple.onnx，当前将自动回退到标准降噪；运行 mysky setup-voice 可一键下载"
       : "";
-  const asrHint = !caps.local_asr_ready
-    ? caps.local_asr_hint || "运行 mysky setup-voice 可一键下载 FireRedASR2-CTC + VAD + GTCRN 本地模型包"
-    : "";
+  const effectiveModel = selectedAsrModel ?? normalizeLocalAsrModel(caps.local_asr_model);
+  const draftModelDiffers =
+    Boolean(selectedAsrModel) &&
+    Boolean(caps.local_asr_model) &&
+    selectedAsrModel !== caps.local_asr_model;
+  const fallbackAsrHint =
+    effectiveModel === "firered_asr2"
+      ? "按需下载小红书备选模型：运行 mysky setup-voice --asr-model firered_asr2"
+      : effectiveModel === "qwen3_asr_17b"
+        ? "运行 mysky setup-voice --asr-model qwen3_asr_17b 可一键下载 Qwen3-ASR-1.7B + VAD + GTCRN"
+        : "运行 mysky setup-voice 可一键下载默认 Qwen3-ASR-0.6B + VAD + GTCRN 本地模型包";
+  const asrHint = draftModelDiffers
+    ? "本地语音模型已更改，点击底部「保存」后将自动检测并切换"
+    : !caps.local_asr_ready
+      ? caps.local_asr_hint || fallbackAsrHint
+      : "";
   return { vadLabel, vadReady, denoiserWarning, asrHint };
 }
 

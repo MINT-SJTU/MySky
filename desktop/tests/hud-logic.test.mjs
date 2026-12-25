@@ -35,7 +35,12 @@ import {
   normalizeVoiceHotkey as tsNormalizeVoiceHotkey,
 } from "../src/shared/voiceHotkey.ts";
 import {
+  DEFAULT_LOCAL_ASR_MODEL as SHARED_DEFAULT_LOCAL_ASR_MODEL,
+  normalizeLocalAsrModel as sharedNormalizeLocalAsrModel,
+} from "../src/shared/types.ts";
+import {
   buildSparsePatch,
+  DEFAULT_LOCAL_ASR_MODEL as SETTINGS_DEFAULT_LOCAL_ASR_MODEL,
   DEFAULT_VOICE_HOTKEY_MAC as SETTINGS_DEFAULT_VOICE_HOTKEY_MAC,
   DEFAULT_VOICE_HOTKEY_OTHER as SETTINGS_DEFAULT_VOICE_HOTKEY_OTHER,
   describeLocalAudioCapabilities,
@@ -45,6 +50,7 @@ import {
   formatUpdateVersion,
   getDefaultVoiceHotkey as settingsGetDefaultVoiceHotkey,
   isSafeExternalHttpsUrl,
+  normalizeLocalAsrModel as settingsNormalizeLocalAsrModel,
   normalizeUpdateChannel,
   normalizeUpdateIntervalHours,
   normalizeVoiceChannel,
@@ -95,6 +101,7 @@ import {
   deriveVoiceActivityPhase,
   formatAudioFinalErrorToast,
   formatNativeAvCapability,
+  formatVoiceSettingsChangeToast,
   HUD_MOTION_TIMINGS,
   isConflictingStopPreviewFinal,
   isPointInHudRegions,
@@ -4242,6 +4249,7 @@ test("issue #32: selectable denoise modes, sensitivity controls, FireRedASR2 sin
     revision: 3,
   };
   const draft0 = toDraft(baseSettings);
+  assert.equal(draft0.local_asr_model, "qwen3_asr_06b");
   assert.equal(draft0.voice_denoise_mode, "balanced");
   assert.equal(draft0.voice_sensitivity, "balanced");
   assert.equal(normalizeVoiceChannel("gateway"), "local");
@@ -4250,19 +4258,22 @@ test("issue #32: selectable denoise modes, sensitivity controls, FireRedASR2 sin
 
   const draftEdited = {
     ...draft0,
+    local_asr_model: "firered_asr2",
     voice_denoise_mode: "neural",
     voice_sensitivity: "high",
   };
-  const dirty = new Set(["voice_denoise_mode", "voice_sensitivity"]);
+  const dirty = new Set(["local_asr_model", "voice_denoise_mode", "voice_sensitivity"]);
   assert.deepEqual(buildSparsePatch(draftEdited, baseSettings, dirty), {
     expected_revision: 3,
+    local_asr_model: "firered_asr2",
     voice_denoise_mode: "neural",
     voice_sensitivity: "high",
   });
 
-  // Remote update to unrelated field preserves local denoise/sensitivity edits on rebase.
+  // Remote update to unrelated field preserves local ASR model & denoise/sensitivity edits on rebase.
   const remoteUpdated = { ...baseSettings, voice_tts: true, revision: 4 };
   const rebased = rebaseDraftOnRemote(draftEdited, draft0, dirty, remoteUpdated);
+  assert.equal(rebased.nextDraft.local_asr_model, "firered_asr2");
   assert.equal(rebased.nextDraft.voice_denoise_mode, "neural");
   assert.equal(rebased.nextDraft.voice_sensitivity, "high");
   assert.equal(rebased.nextDraft.voice_tts, true);
@@ -4346,12 +4357,14 @@ test("issue #32: selectable denoise modes, sensitivity controls, FireRedASR2 sin
     "defer_reopen_switch",
   );
 
-  // 5. SettingsApp.tsx & useHudVoice.ts wiring checks: FireRedASR2 single local model, no language dropdown.
+  // 5. SettingsApp.tsx & useHudVoice.ts wiring checks: Qwen3-ASR default + optional FireRedASR2 fallback.
   const settingsTsx = fs.readFileSync(
     path.resolve(import.meta.dirname, "../src/settings/SettingsApp.tsx"),
     "utf8",
   );
-  assert.ok(settingsTsx.includes("FireRedASR2 离线"), "expected FireRedASR2 local label");
+  assert.ok(settingsTsx.includes('aria-label="本地语音模型"'), "expected local ASR model selector");
+  assert.ok(settingsTsx.includes("Qwen3-ASR-0.6B（默认"), "expected Qwen3-ASR-0.6B default label");
+  assert.ok(settingsTsx.includes("FireRedASR2-CTC（小红书"), "expected optional FireRedASR2 fallback label");
   assert.ok(!settingsTsx.includes("SenseVoice"), "SettingsApp should not reference SenseVoice");
   assert.ok(!settingsTsx.includes("local_asr_language"), "SettingsApp must not expose language selector");
   assert.ok(!settingsTsx.includes("远端网关识别"), "SettingsApp must not expose removed remote gateway voice option");
@@ -4372,8 +4385,9 @@ test("issue #32: selectable denoise modes, sensitivity controls, FireRedASR2 sin
   assert.ok(voiceHookSrc.includes("audioConfigChanged"), "useHudVoice must reconnect on audio config change");
   assert.ok(
     voiceHookSrc.includes("pendingReopenTokenRef") &&
-      voiceHookSrc.includes("expectedVoiceChannel"),
-    "useHudVoice must revoke queued reopen and bind expected voice channel on open",
+      voiceHookSrc.includes("expectedVoiceChannel") &&
+      voiceHookSrc.includes("expectedLocalAsrModel"),
+    "useHudVoice must revoke queued reopen and bind expected voice channel + ASR model on open",
   );
   assert.ok(
     voiceHookSrc.includes("isAmbiguousStopDraft(") &&
@@ -4700,6 +4714,7 @@ test("issue #32: selectable denoise modes, sensitivity controls, FireRedASR2 sin
       },
       {
         expectedVoiceChannel: "local",
+        expectedLocalAsrModel: "qwen3_asr_06b",
       },
     );
     stream.closeImmediate();
@@ -4707,6 +4722,7 @@ test("issue #32: selectable denoise modes, sensitivity controls, FireRedASR2 sin
     const parsedUrl = new URL(openedUrls[0]);
     assert.equal(parsedUrl.pathname, "/ws/hud-audio");
     assert.equal(parsedUrl.searchParams.get("expected_voice_channel"), "local");
+    assert.equal(parsedUrl.searchParams.get("expected_local_asr_model"), "qwen3_asr_06b");
     assert.equal(parsedUrl.searchParams.get("expected_gateway_url"), null);
     assert.equal(parsedUrl.searchParams.get("expected_settings_revision"), null);
     assert.equal(parsedUrl.searchParams.get("expected_endpoint_epoch"), null);
@@ -6553,4 +6569,80 @@ test("voiceHotkey: MySkyHudClient handles hotkey.toggle_voice and UI wiring stay
   assert.ok(hudPillTsx.includes("voiceHotkeyLabel"));
   assert.ok(hudPillTsx.includes("hotkeySuffix"));
   assert.equal(hudPillTsx.includes("⇧⌘M"), false, "HudPill must not hardcode ⇧⌘M");
+});
+
+test("local ASR model normalization single source of truth and HUD model-only switch toast copy", () => {
+  assert.equal(SHARED_DEFAULT_LOCAL_ASR_MODEL, "qwen3_asr_06b");
+  assert.equal(SETTINGS_DEFAULT_LOCAL_ASR_MODEL, SHARED_DEFAULT_LOCAL_ASR_MODEL);
+  assert.equal(settingsNormalizeLocalAsrModel, sharedNormalizeLocalAsrModel);
+  assert.equal(sharedNormalizeLocalAsrModel("qwen3_asr_17b"), "qwen3_asr_17b");
+  assert.equal(sharedNormalizeLocalAsrModel("firered_asr2"), "firered_asr2");
+  assert.equal(sharedNormalizeLocalAsrModel("unknown"), "qwen3_asr_06b");
+  assert.equal(sharedNormalizeLocalAsrModel(undefined), "qwen3_asr_06b");
+
+  // Model-only switch surfaces distinct model-switch copy (not denoise copy).
+  assert.equal(
+    formatVoiceSettingsChangeToast({
+      action: "reconnect_graceful",
+      channelChanged: false,
+      asrModelChanged: true,
+      audioTuningChanged: false,
+    }),
+    "已切换本地语音模型",
+  );
+  assert.equal(
+    formatVoiceSettingsChangeToast({
+      action: "defer_reopen_switch",
+      channelChanged: false,
+      asrModelChanged: true,
+      audioTuningChanged: false,
+    }),
+    "已切换本地语音模型，收尾后自动重连",
+  );
+  // Denoise/sensitivity-only change keeps denoise copy.
+  assert.equal(
+    formatVoiceSettingsChangeToast({
+      action: "reconnect_graceful",
+      channelChanged: false,
+      asrModelChanged: false,
+      audioTuningChanged: true,
+    }),
+    "已更新降噪与收音设置",
+  );
+  assert.equal(
+    formatVoiceSettingsChangeToast({
+      action: "defer_reopen_switch",
+      channelChanged: false,
+      asrModelChanged: false,
+      audioTuningChanged: true,
+    }),
+    "已更新降噪与收音设置，收尾后自动重连",
+  );
+  // Combined model + tuning change and channel switch copy.
+  assert.equal(
+    formatVoiceSettingsChangeToast({
+      action: "reconnect_immediate",
+      channelChanged: false,
+      asrModelChanged: true,
+      audioTuningChanged: true,
+    }),
+    "已更新本地语音模型与收音设置",
+  );
+  assert.equal(
+    formatVoiceSettingsChangeToast({
+      action: "reconnect_graceful",
+      channelChanged: true,
+      asrModelChanged: true,
+      audioTuningChanged: false,
+    }),
+    "已切换为本机极速识别",
+  );
+
+  const useHudVoiceSrc = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../src/hud/useHudVoice.ts"),
+    "utf8",
+  );
+  assert.ok(useHudVoiceSrc.includes("normalizeLocalAsrModel"));
+  assert.ok(useHudVoiceSrc.includes("formatVoiceSettingsChangeToast"));
+  assert.equal(useHudVoiceSrc.includes("const toAsrModel"), false);
 });

@@ -18,8 +18,15 @@ DuplexProfile = Literal["vllm_mysky", "aura_silent", "minicpm_tdm"]
 ActionFormat = Literal["skydive_17", "json"]
 DenoiseMode = Literal["off", "balanced", "neural"]
 VoiceSensitivity = Literal["high", "balanced", "strict"]
+LocalAsrModel = Literal["qwen3_asr_06b", "qwen3_asr_17b", "firered_asr2"]
 UpdateChannel = Literal["release", "main"]
 
+DEFAULT_LOCAL_ASR_MODEL: LocalAsrModel = "qwen3_asr_06b"
+LOCAL_ASR_MODELS: tuple[LocalAsrModel, ...] = (
+    "qwen3_asr_06b",
+    "qwen3_asr_17b",
+    "firered_asr2",
+)
 ALLOWED_AUTO_UPDATE_INTERVAL_HOURS: tuple[int, ...] = (0, 6, 12, 24)
 DEFAULT_UPDATE_REPO = "MINT-SJTU/MySky"
 DEFAULT_UPDATE_API_URL = "https://api.github.com"
@@ -305,6 +312,8 @@ class AudioSettings:
     local_asr_model_dir: str = ""
     local_asr_threads: int = 0
     act_while_speaking: bool = True
+    local_asr_model: LocalAsrModel = field(default=DEFAULT_LOCAL_ASR_MODEL, kw_only=True)
+    local_asr_hotwords: tuple[str, ...] = field(default=(), kw_only=True)
     denoise_mode: DenoiseMode = field(default="balanced", kw_only=True)
     voice_sensitivity: VoiceSensitivity = field(default="balanced", kw_only=True)
     vad_model_path: str = field(default="", kw_only=True)
@@ -339,6 +348,15 @@ class AudioSettings:
             local_asr_model_dir=_env_str("MYSKY_LOCAL_ASR_MODEL_DIR", ""),
             local_asr_threads=max(0, min(8, _env_int("MYSKY_LOCAL_ASR_THREADS", 0))),
             act_while_speaking=_env_bool("MYSKY_ACT_WHILE_SPEAKING", True),
+            local_asr_model=cast(
+                LocalAsrModel,
+                _env_choice("MYSKY_LOCAL_ASR_MODEL", LOCAL_ASR_MODELS, DEFAULT_LOCAL_ASR_MODEL),
+            ),
+            local_asr_hotwords=tuple(
+                part.strip()
+                for part in re.split(r"[,，\r\n]+", _env_str("MYSKY_LOCAL_ASR_HOTWORDS", ""))
+                if part.strip()
+            ),
             denoise_mode=cast(
                 DenoiseMode,
                 _env_choice("MYSKY_AUDIO_DENOISE_MODE", ("off", "balanced", "neural"), "balanced"),

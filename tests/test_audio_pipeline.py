@@ -913,7 +913,7 @@ def test_probe_local_asr_status_rejects_empty_partial_unreadable_and_warmup_erro
     d_empty_model.mkdir()
     (d_empty_model / "model.int8.onnx").write_bytes(b"")
     (d_empty_model / "tokens.txt").write_text(valid_tokens, encoding="utf-8")
-    ok, _ = probe_local_asr_status(str(d_empty_model))
+    ok, _ = probe_local_asr_status(str(d_empty_model), model="firered_asr2")
     assert ok is False
 
     # 2. Truncated 4KB model is rejected as incomplete.
@@ -921,7 +921,7 @@ def test_probe_local_asr_status_rejects_empty_partial_unreadable_and_warmup_erro
     d_partial_model.mkdir()
     (d_partial_model / "model.int8.onnx").write_bytes(b"x" * 4096)
     (d_partial_model / "tokens.txt").write_text(valid_tokens, encoding="utf-8")
-    ok, detail = probe_local_asr_status(str(d_partial_model))
+    ok, detail = probe_local_asr_status(str(d_partial_model), model="firered_asr2")
     assert ok is False
     assert "不完整" in detail
 
@@ -930,7 +930,7 @@ def test_probe_local_asr_status_rejects_empty_partial_unreadable_and_warmup_erro
     d_empty_tokens.mkdir()
     (d_empty_tokens / "model.int8.onnx").write_bytes(b"x" * 1_000_000)
     (d_empty_tokens / "tokens.txt").write_text("", encoding="utf-8")
-    ok, _ = probe_local_asr_status(str(d_empty_tokens))
+    ok, _ = probe_local_asr_status(str(d_empty_tokens), model="firered_asr2")
     assert ok is False
 
     # 4. Partial 100-line tokens.txt is rejected as incomplete.
@@ -940,7 +940,7 @@ def test_probe_local_asr_status_rejects_empty_partial_unreadable_and_warmup_erro
     (d_partial_tokens / "tokens.txt").write_text(
         "\n".join(f"tok{i} {i}" for i in range(100)) + "\n", encoding="utf-8"
     )
-    ok, detail = probe_local_asr_status(str(d_partial_tokens))
+    ok, detail = probe_local_asr_status(str(d_partial_tokens), model="firered_asr2")
     assert ok is False
     assert "不完整" in detail
 
@@ -951,14 +951,17 @@ def test_probe_local_asr_status_rejects_empty_partial_unreadable_and_warmup_erro
     d_ok.mkdir()
     (d_ok / "model.int8.onnx").write_bytes(_make_minimal_onnx_with_model_type("fire-red-asr-2-ctc"))
     (d_ok / "tokens.txt").write_text("\n".join(full_lines) + "\n", encoding="utf-8")
-    assert probe_local_asr_status(str(d_ok)) == (True, "files_present_unverified")
+    assert probe_local_asr_status(str(d_ok), model="firered_asr2") == (
+        True,
+        "files_present_unverified",
+    )
 
     d_gap_tokens = tmp_path / "gap_tokens"
     d_gap_tokens.mkdir()
     (d_gap_tokens / "model.int8.onnx").write_bytes(b"x" * 1_000_000)
     gap_lines = [line for idx, line in enumerate(full_lines) if idx != 500]
     (d_gap_tokens / "tokens.txt").write_text("\n".join(gap_lines) + "\n", encoding="utf-8")
-    ok, detail = probe_local_asr_status(str(d_gap_tokens))
+    ok, detail = probe_local_asr_status(str(d_gap_tokens), model="firered_asr2")
     assert ok is False
     assert "不完整" in detail
 
@@ -1752,8 +1755,11 @@ def test_firered_local_asr_discovery_backend_and_setup_voice_installer(
         else:
             raise AssertionError(f"unexpected url: {url}")
 
-    summary1 = setup_local_voice_models(models_dir=cache_root, download_fn=_fake_download)
+    summary1 = setup_local_voice_models(
+        models_dir=cache_root, asr_model="firered_asr2", download_fn=_fake_download
+    )
     assert summary1["ok"] is True
+    assert summary1["asr_model"] == "firered_asr2"
     assert summary1["artifacts"]["firered_asr2"]["status"] == "downloaded"
     assert summary1["artifacts"]["silero_vad"]["status"] == "downloaded"
     assert summary1["artifacts"]["gtcrn_denoiser"]["status"] == "downloaded"
@@ -1767,8 +1773,8 @@ def test_firered_local_asr_discovery_backend_and_setup_voice_installer(
     monkeypatch.setattr(
         importlib.util, "find_spec", lambda name: object() if name == "sherpa_onnx" else None
     )
-    assert probe_local_asr_status("") == (True, "files_present_unverified")
-    caps = probe_local_audio_capabilities(AudioSettings())
+    assert probe_local_asr_status("", model="firered_asr2") == (True, "files_present_unverified")
+    caps = probe_local_audio_capabilities(AudioSettings(local_asr_model="firered_asr2"))
     assert caps["local_asr_ready"] is True
     assert caps["silero_vad_ready"] is True
     assert caps["gtcrn_denoiser_ready"] is True
@@ -1776,7 +1782,9 @@ def test_firered_local_asr_discovery_backend_and_setup_voice_installer(
 
     # Re-running without --force skips all already-installed valid artifacts.
     dl_calls.clear()
-    summary2 = setup_local_voice_models(models_dir=cache_root, download_fn=_fake_download)
+    summary2 = setup_local_voice_models(
+        models_dir=cache_root, asr_model="firered_asr2", download_fn=_fake_download
+    )
     assert summary2["artifacts"]["firered_asr2"]["status"] == "skipped"
     assert summary2["artifacts"]["silero_vad"]["status"] == "skipped"
     assert summary2["artifacts"]["gtcrn_denoiser"]["status"] == "skipped"
@@ -1795,7 +1803,9 @@ def test_firered_local_asr_discovery_backend_and_setup_voice_installer(
 
     evil_target = tmp_path / "evil_models"
     with pytest.raises(ValueError, match="Unsafe path-traversal"):
-        setup_local_voice_models(models_dir=evil_target, download_fn=_evil_download)
+        setup_local_voice_models(
+            models_dir=evil_target, asr_model="firered_asr2", download_fn=_evil_download
+        )
     assert not (tmp_path / "escaped.txt").exists()
 
     # 4. FireRedLocalASRBackend calls from_fire_red_asr_ctc, cleans CTC tokens, and checks upgrade.
@@ -2135,10 +2145,12 @@ def test_rev3_onnx_model_type_guard_variable_chunk_continuity_and_firered_leadin
     monkeypatch.setattr(
         importlib.util, "find_spec", lambda name: object() if name == "sherpa_onnx" else None
     )
-    ok_sv, detail_sv = probe_local_asr_status(str(sv_dir))
+    ok_sv, detail_sv = probe_local_asr_status(str(sv_dir), model="firered_asr2")
     assert ok_sv is False
     assert "sense_voice_ctc" in detail_sv and "mysky setup-voice" in detail_sv
-    pub_caps = public_local_audio_capabilities(AudioSettings(local_asr_model_dir=str(sv_dir)))
+    pub_caps = public_local_audio_capabilities(
+        AudioSettings(local_asr_model="firered_asr2", local_asr_model_dir=str(sv_dir))
+    )
     assert pub_caps["local_asr_ready"] is False
     assert "不兼容" in pub_caps["local_asr_hint"]
 
@@ -2173,7 +2185,10 @@ def test_rev3_onnx_model_type_guard_variable_chunk_continuity_and_firered_leadin
     fr_onnx.write_bytes(_make_minimal_onnx_with_model_type("fire-red-asr-2-ctc"))
     (fr_dir / "tokens.txt").write_text(valid_tokens, encoding="utf-8")
     assert read_onnx_model_type(fr_onnx) == "fire-red-asr-2-ctc"
-    assert probe_local_asr_status(str(fr_dir)) == (True, "files_present_unverified")
+    assert probe_local_asr_status(str(fr_dir), model="firered_asr2") == (
+        True,
+        "files_present_unverified",
+    )
 
     captured_lens: list[int] = []
 
@@ -2280,10 +2295,12 @@ def test_rev4_partial_onnx_repair_tail_sensevoice_prehop_redirect_and_spectral_s
     monkeypatch.setattr(
         importlib.util, "find_spec", lambda name: object() if name == "sherpa_onnx" else None
     )
-    ok_part, detail_part = probe_local_asr_status(str(partial_dir))
+    ok_part, detail_part = probe_local_asr_status(str(partial_dir), model="firered_asr2")
     assert ok_part is False
     assert "不完整" in detail_part
-    pub_part = public_local_audio_capabilities(AudioSettings(local_asr_model_dir=str(partial_dir)))
+    pub_part = public_local_audio_capabilities(
+        AudioSettings(local_asr_model="firered_asr2", local_asr_model_dir=str(partial_dir))
+    )
     assert pub_part["local_asr_ready"] is False
     assert "不完整" in pub_part["local_asr_hint"]
 
@@ -2298,6 +2315,7 @@ def test_rev4_partial_onnx_repair_tail_sensevoice_prehop_redirect_and_spectral_s
     with pytest.raises(RuntimeError, match="stop_after_request"):
         setup_local_voice_models(
             models_dir=models_root,
+            asr_model="firered_asr2",
             skip_vad=True,
             skip_denoiser=True,
             download_fn=_capture_dl,
@@ -2333,7 +2351,7 @@ def test_rev4_partial_onnx_repair_tail_sensevoice_prehop_redirect_and_spectral_s
     tail_tokens.write_text("\n".join(tail_lines) + "\n", encoding="utf-8")
     assert _inspect_tokens_table(tail_tokens)[2] is True
     (tail_dir / "model.int8.onnx").write_bytes(full_proto[:2_097_152])
-    ok_tail, detail_tail = probe_local_asr_status(str(tail_dir))
+    ok_tail, detail_tail = probe_local_asr_status(str(tail_dir), model="firered_asr2")
     assert ok_tail is False
     assert "sense_voice_ctc" in detail_tail
 
@@ -2413,7 +2431,7 @@ def test_rev4_partial_onnx_repair_tail_sensevoice_prehop_redirect_and_spectral_s
     mixed_dir.mkdir(parents=True)
     (mixed_dir / "model.int8.onnx").write_bytes(full_proto)
     (mixed_dir / "tokens.txt").write_text("\n".join(tail_lines) + "\n", encoding="utf-8")
-    ok_mix, detail_mix = probe_local_asr_status(str(mixed_dir))
+    ok_mix, detail_mix = probe_local_asr_status(str(mixed_dir), model="firered_asr2")
     assert ok_mix is False
     assert "sense_voice_ctc" in detail_mix
 
@@ -2427,6 +2445,7 @@ def test_rev4_partial_onnx_repair_tail_sensevoice_prehop_redirect_and_spectral_s
     with pytest.raises(RuntimeError, match="stop_after_mix_dl"):
         setup_local_voice_models(
             models_dir=tmp_path / "models_mixed",
+            asr_model="firered_asr2",
             skip_vad=True,
             skip_denoiser=True,
             download_fn=_capture_mix_dl,
@@ -2439,7 +2458,7 @@ def test_rev4_partial_onnx_repair_tail_sensevoice_prehop_redirect_and_spectral_s
     (no_blank_dir / "tokens.txt").write_text(
         "\n".join(f"w{i} {i}" for i in range(1050)) + "\n", encoding="utf-8"
     )
-    ok_nb, detail_nb = probe_local_asr_status(str(no_blank_dir))
+    ok_nb, detail_nb = probe_local_asr_status(str(no_blank_dir), model="firered_asr2")
     assert ok_nb is False
     assert "missing_ctc_blank" in detail_nb
 
@@ -2476,7 +2495,7 @@ def test_rev4_partial_onnx_repair_tail_sensevoice_prehop_redirect_and_spectral_s
         "<blank> 0\n" + "\n".join(f"tok{i} {i}" for i in range(1, 2000)) + "\n",
         encoding="utf-8",
     )
-    ok_tr, detail_tr = probe_local_asr_status(str(trunc_dir))
+    ok_tr, detail_tr = probe_local_asr_status(str(trunc_dir), model="firered_asr2")
     assert ok_tr is False
     assert "不完整" in detail_tr
 
@@ -2490,6 +2509,7 @@ def test_rev4_partial_onnx_repair_tail_sensevoice_prehop_redirect_and_spectral_s
     with pytest.raises(RuntimeError, match="stop_after_trunc_dl"):
         setup_local_voice_models(
             models_dir=trunc_root,
+            asr_model="firered_asr2",
             skip_vad=True,
             skip_denoiser=True,
             download_fn=_capture_trunc_dl,
@@ -2501,7 +2521,10 @@ def test_rev4_partial_onnx_repair_tail_sensevoice_prehop_redirect_and_spectral_s
         "<blank> 0\n" + "\n".join(f"tok{i} {i}" for i in range(1, 2500)) + "\n",
         encoding="utf-8",
     )
-    assert probe_local_asr_status(str(trunc_dir)) == (True, "files_present_unverified")
+    assert probe_local_asr_status(str(trunc_dir), model="firered_asr2") == (
+        True,
+        "files_present_unverified",
+    )
 
     # Runtime prewarm/load failure updates /api/health `local_asr_ready` to False until files change.
     import time
@@ -2520,7 +2543,9 @@ def test_rev4_partial_onnx_repair_tail_sensevoice_prehop_redirect_and_spectral_s
     fake_fail_sherpa.OfflineRecognizer = _FailRec  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "sherpa_onnx", fake_fail_sherpa)
     ui_app = create_ui_app(
-        AppSettings(audio=AudioSettings(local_asr_model_dir=str(trunc_dir))),
+        AppSettings(
+            audio=AudioSettings(local_asr_model="firered_asr2", local_asr_model_dir=str(trunc_dir))
+        ),
         virtual_runtime=True,
         state_dir=tmp_path / "ui_health_state",
     )
@@ -2541,3 +2566,694 @@ def test_rev4_partial_onnx_repair_tail_sensevoice_prehop_redirect_and_spectral_s
             encoding="utf-8",
         )
         assert tc.get("/api/health", headers=hdrs).json()["local_asr_ready"] is True
+
+
+def _make_minimal_safetensors(payload_bytes: int = 64) -> bytes:
+    import json
+    import struct
+
+    header = json.dumps(
+        {"w": {"dtype": "F16", "shape": [payload_bytes // 2], "data_offsets": [0, payload_bytes]}}
+    ).encode("utf-8")
+    return struct.pack("<Q", len(header)) + header + (b"\x00" * payload_bytes)
+
+
+def test_qwen3_asr_default_mlx_backend_installer_and_no_firered_download(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import importlib.util
+    import json
+    from types import SimpleNamespace
+
+    import mysky.audio.asr as asr_mod
+    import mysky.audio.enhancer as enh_mod
+    import mysky.audio.models as models_mod
+    from mysky.audio import (
+        DEFAULT_QWEN3_ASR_HOTWORDS,
+        FIRERED_ASR2_DIR_NAME,
+        FIRERED_ASR2_URL,
+        GTCRN_DENOISER_URL,
+        QWEN3_ASR_06B_DIR_NAME,
+        QWEN3_ASR_17B_DIR_NAME,
+        SILERO_VAD_URL,
+        FireRedLocalASRBackend,
+        Qwen3MlxLocalASRBackend,
+        build_local_asr_backend,
+        probe_local_asr_status,
+        probe_local_audio_capabilities,
+        public_local_audio_capabilities,
+        resolve_local_qwen3_asr_dir,
+        setup_local_voice_models,
+    )
+    from mysky.cli import build_parser
+    from mysky.config import DEFAULT_LOCAL_ASR_MODEL, AudioSettings
+
+    assert DEFAULT_LOCAL_ASR_MODEL == "qwen3_asr_06b"
+    assert AudioSettings().local_asr_model == "qwen3_asr_06b"
+
+    cache_root = tmp_path / "xdg" / "mysky" / "models"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+
+    valid_st = _make_minimal_safetensors(128)
+    dl_urls: list[str] = []
+
+    def _fake_qwen3_download(url: str, dest_tmp: pathlib.Path) -> None:
+        dl_urls.append(url)
+        assert url != FIRERED_ASR2_URL, "Default Qwen3-ASR install MUST NEVER download FireRedASR2!"
+        if url == SILERO_VAD_URL:
+            dest_tmp.write_bytes(b"v" * 120_000)
+        elif url == GTCRN_DENOISER_URL:
+            dest_tmp.write_bytes(b"g" * 60_000)
+        elif url.endswith("/config.json"):
+            is_17b = "1.7B" in url
+            dest_tmp.write_text(
+                json.dumps(
+                    {
+                        "model_type": "qwen3_asr",
+                        "quantization": {"bits": 4 if is_17b else 8},
+                        "thinker_config": {
+                            "text_config": {"hidden_size": 2048 if is_17b else 1024},
+                            "audio_config": {"d_model": 1024 if is_17b else 896},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+        elif url.endswith("/model.safetensors.index.json"):
+            dest_tmp.write_text(
+                json.dumps({"weight_map": {"w": "model.safetensors"}}),
+                encoding="utf-8",
+            )
+        elif url.endswith("/model.safetensors"):
+            dest_tmp.write_bytes(valid_st)
+        else:
+            dest_tmp.write_text("{}", encoding="utf-8")
+
+    # 1. Default setup_local_voice_models downloads Qwen3-ASR-0.6B-8bit + VAD + GTCRN and NEVER FireRedASR2.
+    summary = setup_local_voice_models(models_dir=cache_root, download_fn=_fake_qwen3_download)
+    assert summary["ok"] is True
+    assert summary["asr_model"] == "qwen3_asr_06b"
+    assert summary["artifacts"]["qwen3_asr_06b"]["status"] == "downloaded"
+    assert "firered_asr2" not in summary["artifacts"]
+    assert not (cache_root / FIRERED_ASR2_DIR_NAME).exists()
+    assert not any("fire-red" in u.lower() or "firered" in u.lower() for u in dl_urls)
+    assert any("Qwen3-ASR-0.6B-8bit/resolve/main/model.safetensors" in u for u in dl_urls)
+
+    # Re-run skips cleanly with zero downloads.
+    dl_urls.clear()
+    summary2 = setup_local_voice_models(models_dir=cache_root, download_fn=_fake_qwen3_download)
+    assert summary2["artifacts"]["qwen3_asr_06b"]["status"] == "skipped"
+    assert summary2["artifacts"]["silero_vad"]["status"] == "skipped"
+    assert summary2["artifacts"]["gtcrn_denoiser"]["status"] == "skipped"
+    assert dl_urls == []
+
+    # Optional 1.7B modelscope source downloads ONLY 1.7B weights and NEVER FireRedASR2.
+    dl_urls.clear()
+    summary_17b = setup_local_voice_models(
+        models_dir=cache_root,
+        asr_model="qwen3_asr_17b",
+        source="modelscope",
+        skip_vad=True,
+        skip_denoiser=True,
+        download_fn=_fake_qwen3_download,
+    )
+    assert summary_17b["artifacts"]["qwen3_asr_17b"]["status"] == "downloaded"
+    assert any(
+        u
+        == "https://modelscope.cn/models/mlx-community/Qwen3-ASR-1.7B-4bit/resolve/master/model.safetensors"
+        for u in dl_urls
+    )
+    assert not (cache_root / FIRERED_ASR2_DIR_NAME).exists()
+
+    # 2. Variant discovery keeps 0.6B and 1.7B strictly distinct.
+    dir_06 = resolve_local_qwen3_asr_dir("", model="qwen3_asr_06b")
+    dir_17 = resolve_local_qwen3_asr_dir("", model="qwen3_asr_17b")
+    assert dir_06 is not None and dir_06.name == QWEN3_ASR_06B_DIR_NAME
+    assert dir_17 is not None and dir_17.name == QWEN3_ASR_17B_DIR_NAME
+
+    # 3. Non-Apple-Silicon hosts surface clear fallback guidance and fail fast on real setup-voice.
+    monkeypatch.setattr(asr_mod, "is_apple_silicon", lambda: False)
+    monkeypatch.setattr(enh_mod, "is_apple_silicon", lambda: False)
+    monkeypatch.setattr(models_mod, "is_apple_silicon", lambda: False)
+    ok_non_mac, detail_non_mac = probe_local_asr_status("")
+    assert ok_non_mac is False
+    assert "Apple Silicon" in detail_non_mac and "firered_asr2" in detail_non_mac
+    with pytest.raises(RuntimeError, match="Apple Silicon"):
+        setup_local_voice_models(models_dir=cache_root)
+
+    # 4. On Apple Silicon + mlx_audio installed (even WITHOUT sherpa_onnx!), Qwen3-ASR reports ready.
+    monkeypatch.setattr(asr_mod, "is_apple_silicon", lambda: True)
+    monkeypatch.setattr(enh_mod, "is_apple_silicon", lambda: True)
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name: object() if name == "mlx_audio" else None,
+    )
+    assert probe_local_asr_status("") == (True, "files_present_unverified")
+    caps_qwen = probe_local_audio_capabilities(AudioSettings())
+    assert caps_qwen["local_asr_model"] == "qwen3_asr_06b"
+    assert caps_qwen["local_asr_ready"] is True
+    assert caps_qwen["sherpa_onnx_installed"] is False
+    pub_qwen = public_local_audio_capabilities(AudioSettings())
+    assert pub_qwen["local_asr_ready"] is True
+    assert "Qwen3-ASR-0.6B" in pub_qwen["local_asr_hint"]
+
+    # 5. Truncated safetensors shard (1 byte short) is rejected by probe and triggers reinstall.
+    shard_06 = dir_06 / "model.safetensors"
+    shard_06.write_bytes(valid_st[:-1])
+    ok_trunc, detail_trunc = probe_local_asr_status("")
+    assert ok_trunc is False
+    assert "不完整" in detail_trunc
+    dl_urls.clear()
+    reinstalled = setup_local_voice_models(
+        models_dir=cache_root,
+        skip_vad=True,
+        skip_denoiser=True,
+        download_fn=_fake_qwen3_download,
+    )
+    assert reinstalled["artifacts"]["qwen3_asr_06b"]["status"] == "downloaded"
+    assert probe_local_asr_status("") == (True, "files_present_unverified")
+
+    # 6. Qwen3MlxLocalASRBackend pins language="Chinese", merges hotwords, resamples, guards silence,
+    #    redacts loader paths, and builds cleanly via build_local_asr_backend().
+    seen_calls: list[dict[str, object]] = []
+
+    class _FakeQwen3Model:
+        def generate(self, audio: np.ndarray, **kwargs: object) -> object:
+            seen_calls.append({"len": int(audio.size), **kwargs})
+            return SimpleNamespace(text="<|zh|>打开 Google Chrome<unk>")
+
+    async def _run_qwen3() -> None:
+        backend = Qwen3MlxLocalASRBackend(
+            model="qwen3_asr_06b",
+            hotwords=("Cursor", "MySky"),
+            model_loader=lambda path: (assert_path := path) and _FakeQwen3Model(),  # noqa: F841
+        )
+        try:
+            await backend.ensure_ready()
+            # Dead silence is gated BEFORE calling MLX generate().
+            assert await backend.transcribe(bytes(16000)) == ""
+            assert seen_calls == []
+            # 48 kHz input is resampled to 16 kHz (0.25s = 4000 samples).
+            t48 = np.arange(12000, dtype=np.float32) / 48000.0
+            pcm48 = _pcm_from_float(0.15 * np.sin(2.0 * np.pi * 440.0 * t48))
+            txt = await backend.transcribe(pcm48, sample_rate=48000)
+            assert txt == "打开 Google Chrome"
+            assert len(seen_calls) == 1
+            call = seen_calls[0]
+            assert call["len"] == 4000
+            assert call["language"] == "Chinese"
+            assert call["temperature"] == 0.0
+            assert call["max_tokens"] == 256
+            hw = call["hotwords"]
+            assert isinstance(hw, list)
+            assert "Cursor" in hw and DEFAULT_QWEN3_ASR_HOTWORDS[0] in hw
+            assert hw.count("MySky") == 1
+        finally:
+            await backend.close()
+
+        # Loader failure redacts local filesystem paths.
+        broken = Qwen3MlxLocalASRBackend(
+            model="qwen3_asr_06b",
+            model_loader=lambda _p: (_ for _ in ()).throw(
+                OSError("cannot mmap /secret/user/path/model.safetensors")
+            ),
+        )
+        try:
+            with pytest.raises(
+                RuntimeError, match=r"本机 Qwen3-ASR-0\.6B 模型加载失败（OSError）"
+            ) as ei:
+                await broken.ensure_ready()
+            assert "/secret/user/path" not in str(ei.value)
+        finally:
+            await broken.close()
+
+    asyncio.run(_run_qwen3())
+
+    built_default = build_local_asr_backend(AudioSettings())
+    built_firered = build_local_asr_backend(AudioSettings(local_asr_model="firered_asr2"))
+    assert isinstance(built_default, Qwen3MlxLocalASRBackend)
+    assert built_default.model == "qwen3_asr_06b"
+    assert isinstance(built_firered, FireRedLocalASRBackend)
+    asyncio.run(built_default.close())
+    asyncio.run(built_firered.close())
+
+    # 7. CLI `mysky setup-voice` parses --asr-model and --source cleanly.
+    parsed_default = build_parser().parse_args(["setup-voice"])
+    assert parsed_default.asr_model is None
+    assert parsed_default.source == "huggingface"
+    parsed_fr = build_parser().parse_args(
+        ["setup-voice", "--asr-model", "firered_asr2", "--source", "modelscope"]
+    )
+    assert parsed_fr.asr_model == "firered_asr2"
+    assert parsed_fr.source == "modelscope"
+
+
+def test_qwen3_asr_strict_safetensors_symlink_variant_and_atomic_install(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import concurrent.futures
+    import json
+    import os
+    import struct
+    import sys
+    import threading
+    import types
+
+    import mysky.audio.asr as asr_mod
+    import mysky.audio.models as models_mod
+    from mysky.audio import (
+        QWEN3_ASR_06B_DIR_NAME,
+        QWEN3_ASR_17B_DIR_NAME,
+        Qwen3MlxLocalASRBackend,
+        local_asr_model_fingerprint,
+        probe_local_asr_status,
+        resolve_local_qwen3_asr_dir,
+        setup_local_voice_models,
+    )
+
+    def _st_blob(header_obj: dict[str, object] | bytes, payload: bytes) -> bytes:
+        raw_hdr = (
+            header_obj
+            if isinstance(header_obj, bytes)
+            else json.dumps(header_obj, separators=(",", ":")).encode("utf-8")
+        )
+        return struct.pack("<Q", len(raw_hdr)) + raw_hdr + payload
+
+    def _make_qwen3_dir(
+        root: pathlib.Path,
+        *,
+        cfg: dict[str, object],
+        shards: dict[str, bytes],
+        weight_map: dict[str, str] | None = None,
+    ) -> pathlib.Path:
+        root.mkdir(parents=True, exist_ok=True)
+        for fname in asr_mod.QWEN3_ASR_METADATA_FILES:
+            (root / fname).write_text("{}", encoding="utf-8")
+        (root / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        for sname, sbytes in shards.items():
+            (root / sname).write_bytes(sbytes)
+        if weight_map is not None:
+            (root / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": weight_map}), encoding="utf-8"
+            )
+        return root
+
+    # 1. Strict O(1) safetensors header validation: valid dtypes/shapes/empty/scalar pass;
+    #    bad dtype, shape mismatch, hole, overlap, bool dim, duplicate JSON key all fail.
+    valid_multi = _st_blob(
+        {
+            "__metadata__": {"format": "mlx"},
+            "empty": {"dtype": "F16", "shape": [0, 4], "data_offsets": [0, 0]},
+            "scalar": {"dtype": "BOOL", "shape": [], "data_offsets": [0, 1]},
+            "qweight": {"dtype": "U32", "shape": [2], "data_offsets": [1, 9]},
+            "fp4": {"dtype": "F4", "shape": [4], "data_offsets": [9, 11]},
+        },
+        b"\x00" * 11,
+    )
+    st_ok = tmp_path / "valid_multi.safetensors"
+    st_ok.write_bytes(valid_multi)
+    assert asr_mod._inspect_safetensors_keys(st_ok) == {"empty", "scalar", "qweight", "fp4"}
+    assert asr_mod._inspect_safetensors_file(st_ok) is True
+
+    bad_blobs: dict[str, bytes] = {
+        "bad_dtype": _st_blob(
+            {"a": {"dtype": "INVALID", "shape": [1], "data_offsets": [0, 4]}}, b"\x00" * 4
+        ),
+        "shape_mismatch": _st_blob(
+            {"a": {"dtype": "F32", "shape": [2], "data_offsets": [0, 4]}}, b"\x00" * 4
+        ),
+        "bool_dim": _st_blob(
+            {"a": {"dtype": "F32", "shape": [True], "data_offsets": [0, 4]}}, b"\x00" * 4
+        ),
+        "hole": _st_blob(
+            {"a": {"dtype": "F16", "shape": [1], "data_offsets": [2, 4]}}, b"\x00" * 4
+        ),
+        "overlap": _st_blob(
+            {
+                "a": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]},
+                "b": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]},
+            },
+            b"\x00" * 4,
+        ),
+        "dup_json_key": _st_blob(
+            b'{"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},'
+            b'"a":{"dtype":"F32","shape":[1],"data_offsets":[4,8]}}',
+            b"\x00" * 8,
+        ),
+        "bad_fp4_odd": _st_blob(
+            {"a": {"dtype": "F4", "shape": [3], "data_offsets": [0, 2]}}, b"\x00" * 2
+        ),
+    }
+    for name, blob in bad_blobs.items():
+        p = tmp_path / f"{name}.safetensors"
+        p.write_bytes(blob)
+        assert asr_mod._inspect_safetensors_file(p) is False, f"Expected {name} to fail"
+
+    # 2. Per-shard weight_map key ownership & global uniqueness across shards.
+    shard_a = _st_blob({"a": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}}, b"aaaa")
+    shard_b = _st_blob({"b": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}}, b"bbbb")
+    cfg_06 = {
+        "model_type": "qwen3_asr",
+        "quantization": {"bits": 8},
+        "thinker_config": {"text_config": {"hidden_size": 1024}},
+    }
+    cfg_17 = {
+        "model_type": "qwen3_asr",
+        "quantization": {"bits": 4},
+        "thinker_config": {"text_config": {"hidden_size": 2048}},
+    }
+
+    ok_two = _make_qwen3_dir(
+        tmp_path / "two_ok",
+        cfg=cfg_06,
+        shards={"p1.safetensors": shard_a, "p2.safetensors": shard_b},
+        weight_map={"a": "p1.safetensors", "b": "p2.safetensors"},
+    )
+    assert asr_mod._inspect_qwen3_asr_dir(ok_two, model="qwen3_asr_06b")[0] is True
+
+    # Multishard fingerprint changes when ONLY the 2nd shard changes.
+    fp_before = local_asr_model_fingerprint(str(ok_two), model="qwen3_asr_06b")
+    (ok_two / "p2.safetensors").write_bytes(
+        _st_blob({"b": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]}}, b"12345678")
+    )
+    fp_after = local_asr_model_fingerprint(str(ok_two), model="qwen3_asr_06b")
+    assert fp_before is not None and fp_after is not None and fp_before != fp_after
+
+    # Swapped shards, wrong key, and duplicate key across shards all fail.
+    swapped = _make_qwen3_dir(
+        tmp_path / "two_swapped",
+        cfg=cfg_06,
+        shards={"p1.safetensors": shard_b, "p2.safetensors": shard_a},
+        weight_map={"a": "p1.safetensors", "b": "p2.safetensors"},
+    )
+    assert asr_mod._inspect_qwen3_asr_dir(swapped, model="qwen3_asr_06b")[0] is False
+
+    dup_shards = _make_qwen3_dir(
+        tmp_path / "two_dup",
+        cfg=cfg_06,
+        shards={"p1.safetensors": shard_a, "p2.safetensors": shard_a},
+        weight_map={"a": "p1.safetensors", "b": "p2.safetensors"},
+    )
+    assert asr_mod._inspect_qwen3_asr_dir(dup_shards, model="qwen3_asr_06b")[0] is False
+
+    wrong_key = _make_qwen3_dir(
+        tmp_path / "wrong_key",
+        cfg=cfg_06,
+        shards={"model.safetensors": shard_b},
+        weight_map={"a": "model.safetensors"},
+    )
+    assert asr_mod._inspect_qwen3_asr_dir(wrong_key, model="qwen3_asr_06b")[0] is False
+
+    # 3. Symlink containment: all escaping file symlinks AND root directory symlinks are rejected.
+    for escaped in (
+        "config.json",
+        "vocab.json",
+        "model.safetensors.index.json",
+        "model.safetensors",
+    ):
+        sym_case = _make_qwen3_dir(
+            tmp_path / f"esc_{escaped}",
+            cfg=cfg_06,
+            shards={"model.safetensors": shard_a},
+            weight_map={"a": "model.safetensors"},
+        )
+        outside = tmp_path / f"outside_{escaped}"
+        (sym_case / escaped).rename(outside)
+        (sym_case / escaped).symlink_to(outside)
+        assert asr_mod._inspect_qwen3_asr_dir(sym_case, model="qwen3_asr_06b")[0] is False
+
+    real_dir = _make_qwen3_dir(
+        tmp_path / "real_06b_dir",
+        cfg=cfg_06,
+        shards={"model.safetensors": shard_a},
+        weight_map={"a": "model.safetensors"},
+    )
+    symlink_cache = tmp_path / "symlink_cache"
+    symlink_cache.mkdir()
+    dir_symlink = symlink_cache / QWEN3_ASR_06B_DIR_NAME
+    dir_symlink.symlink_to(real_dir)
+    assert asr_mod._inspect_qwen3_asr_dir(dir_symlink, model="qwen3_asr_06b")[0] is False
+    assert resolve_local_qwen3_asr_dir(str(symlink_cache), model="qwen3_asr_06b") is None
+
+    # 4. Variant identity check when MYSKY_LOCAL_ASR_MODEL_DIR points directly to one variant.
+    dir_06 = _make_qwen3_dir(
+        tmp_path / QWEN3_ASR_06B_DIR_NAME,
+        cfg=cfg_06,
+        shards={"model.safetensors": shard_a},
+        weight_map={"a": "model.safetensors"},
+    )
+    dir_17 = _make_qwen3_dir(
+        tmp_path / QWEN3_ASR_17B_DIR_NAME,
+        cfg=cfg_17,
+        shards={"model.safetensors": shard_a},
+        weight_map={"a": "model.safetensors"},
+    )
+    monkeypatch.setattr(asr_mod, "is_apple_silicon", lambda: True)
+    monkeypatch.setattr(
+        asr_mod.importlib.util, "find_spec", lambda name: object() if name == "mlx_audio" else None
+    )
+    ok_mm_1, msg_mm_1 = probe_local_asr_status(str(dir_06), model="qwen3_asr_17b")
+    assert ok_mm_1 is False and "不匹配" in msg_mm_1 and str(tmp_path) not in msg_mm_1
+    ok_mm_2, msg_mm_2 = probe_local_asr_status(str(dir_17), model="qwen3_asr_06b")
+    assert ok_mm_2 is False and "不匹配" in msg_mm_2 and str(tmp_path) not in msg_mm_2
+
+    # Architecture hidden_size=1024 takes precedence over custom quant bits=4.
+    custom_06_4bit = _make_qwen3_dir(
+        tmp_path / "custom_06_4bit",
+        cfg={
+            "model_type": "qwen3_asr",
+            "quantization": {"bits": 4},
+            "thinker_config": {"text_config": {"hidden_size": 1024}},
+        },
+        shards={"model.safetensors": shard_a},
+        weight_map={"a": "model.safetensors"},
+    )
+    assert asr_mod._inspect_qwen3_asr_dir(custom_06_4bit, model="qwen3_asr_06b")[0] is True
+    assert asr_mod._inspect_qwen3_asr_dir(custom_06_4bit, model="qwen3_asr_17b")[0] is False
+
+    # Backend ensure_ready rejects mismatched single dir before invoking loader.
+    loader_called: list[str] = []
+
+    async def _check_backend_mismatch_and_mlx_close() -> None:
+        mismatch_backend = Qwen3MlxLocalASRBackend(
+            model="qwen3_asr_17b",
+            model_dir=str(dir_06),
+            model_loader=lambda p: loader_called.append(p) or object(),
+        )
+        try:
+            with pytest.raises(RuntimeError, match="不匹配"):
+                await mismatch_backend.ensure_ready()
+            assert loader_called == []
+        finally:
+            await mismatch_backend.close()
+
+        # Qwen3MlxLocalASRBackend.close() clears recognizer, ready flag, and calls mx.clear_cache().
+        cleared: list[bool] = []
+        fake_mlx = types.ModuleType("mlx")
+        fake_mx = types.ModuleType("mlx.core")
+        fake_mx.synchronize = lambda: None  # type: ignore[attr-defined]
+        fake_mx.clear_cache = lambda: cleared.append(True)  # type: ignore[attr-defined]
+        fake_ma = types.ModuleType("mlx_audio")
+        fake_ma_stt = types.ModuleType("mlx_audio.stt")
+        fake_ma_utils = types.ModuleType("mlx_audio.stt.utils")
+
+        class _DummyMlxModel:
+            def generate(self, *_a: object, **_kw: object) -> str:
+                return ""
+
+        fake_ma_utils.load_model = lambda _p: _DummyMlxModel()  # type: ignore[attr-defined]
+        fake_mods = {
+            "mlx": fake_mlx,
+            "mlx.core": fake_mx,
+            "mlx_audio": fake_ma,
+            "mlx_audio.stt": fake_ma_stt,
+            "mlx_audio.stt.utils": fake_ma_utils,
+        }
+        with monkeypatch.context() as mp:
+            for mod_name, mod_obj in fake_mods.items():
+                mp.setitem(sys.modules, mod_name, mod_obj)
+            mlx_backend = Qwen3MlxLocalASRBackend(model="qwen3_asr_06b", model_dir=str(dir_06))
+            await mlx_backend.ensure_ready()
+            assert mlx_backend._ready is True and mlx_backend._recognizer is not None
+            await mlx_backend.close()
+            assert mlx_backend._ready is False
+            assert mlx_backend._recognizer is None
+            assert mlx_backend._mx_module is None
+            assert cleared == [True]
+
+    asyncio.run(_check_backend_mismatch_and_mlx_close())
+
+    # 5. Hidden .stage / .backup directories are excluded from discovery.
+    hidden_root = tmp_path / "hidden_scan"
+    _make_qwen3_dir(
+        hidden_root / ".qwen3_asr_06b-stage.tmp123",
+        cfg=cfg_06,
+        shards={"model.safetensors": shard_a},
+        weight_map={"a": "model.safetensors"},
+    )
+    _make_qwen3_dir(
+        hidden_root / ".qwen3_asr_06b-backup.tmp456",
+        cfg=cfg_06,
+        shards={"model.safetensors": shard_a},
+        weight_map={"a": "model.safetensors"},
+    )
+    assert resolve_local_qwen3_asr_dir(str(hidden_root), model="qwen3_asr_06b") is None
+
+    # 6. Non-dir target cleanup (regular file and symlink) + concurrent installer serialization.
+    def _dl_for_tag(tag: str) -> models_mod.DownloadFn:
+        def _dl(url: str, dest: pathlib.Path) -> None:
+            name = url.rsplit("/", 1)[-1]
+            if name == "config.json":
+                dest.write_text(json.dumps({**cfg_06, "tag": tag}), encoding="utf-8")
+            elif name == "model.safetensors.index.json":
+                dest.write_text(
+                    json.dumps({"weight_map": {"a": "model.safetensors"}}),
+                    encoding="utf-8",
+                )
+            elif name == "model.safetensors":
+                dest.write_bytes(shard_a)
+            else:
+                dest.write_text("{}", encoding="utf-8")
+
+        return _dl
+
+    for kind in ("file", "symlink"):
+        dest_root = tmp_path / f"nondir_{kind}"
+        dest_root.mkdir()
+        target_slot = dest_root / QWEN3_ASR_06B_DIR_NAME
+        ext_dir = dest_root / "external_keep"
+        if kind == "file":
+            target_slot.write_bytes(b"not-a-dir")
+        else:
+            _make_qwen3_dir(
+                ext_dir,
+                cfg={**cfg_06, "tag": "external"},
+                shards={"model.safetensors": shard_a},
+                weight_map={"a": "model.safetensors"},
+            )
+            target_slot.symlink_to(ext_dir)
+        res = setup_local_voice_models(
+            models_dir=dest_root,
+            skip_vad=True,
+            skip_denoiser=True,
+            force=True,
+            download_fn=_dl_for_tag("fresh"),
+        )
+        assert res["artifacts"]["qwen3_asr_06b"]["status"] == "downloaded"
+        assert [p.name for p in dest_root.iterdir() if p.name.startswith(".")] == []
+        assert (
+            json.loads((target_slot / "config.json").read_text(encoding="utf-8"))["tag"] == "fresh"
+        )
+        if kind == "symlink":
+            assert (
+                json.loads((ext_dir / "config.json").read_text(encoding="utf-8"))["tag"]
+                == "external"
+            )
+
+    # Concurrent writers targeting the same model serialize cleanly with zero orphan backups.
+    conc_root = tmp_path / "concurrent_install"
+    conc_target = conc_root / QWEN3_ASR_06B_DIR_NAME
+    _make_qwen3_dir(
+        conc_target,
+        cfg={**cfg_06, "tag": "initial"},
+        shards={"model.safetensors": shard_a},
+        weight_map={"a": "model.safetensors"},
+    )
+    in_gap = threading.Event()
+    release_gap = threading.Event()
+    real_replace = os.replace
+
+    def _paused_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        real_replace(src, dst)
+        if pathlib.Path(src) == conc_target and not in_gap.is_set():
+            in_gap.set()
+            release_gap.wait(5.0)
+
+    monkeypatch.setattr(models_mod, "_INSTALL_LOCK_TIMEOUT_S", 0.3)
+    with (
+        monkeypatch.context() as mp,
+        concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        mp.setattr(os, "replace", _paused_replace)
+        fut_a = pool.submit(
+            setup_local_voice_models,
+            models_dir=conc_root,
+            skip_vad=True,
+            skip_denoiser=True,
+            force=True,
+            download_fn=_dl_for_tag("writer_a"),
+        )
+        assert in_gap.wait(3.0)
+        assert resolve_local_qwen3_asr_dir(str(conc_root), model="qwen3_asr_06b") is None
+        fut_b = pool.submit(
+            setup_local_voice_models,
+            models_dir=conc_root,
+            skip_vad=True,
+            skip_denoiser=True,
+            force=True,
+            download_fn=_dl_for_tag("writer_b"),
+        )
+        with pytest.raises(BlockingIOError):
+            fut_b.result(timeout=3.0)
+        release_gap.set()
+        res_a = fut_a.result(timeout=3.0)
+    assert res_a["artifacts"]["qwen3_asr_06b"]["status"] == "downloaded"
+    assert [p.name for p in conc_root.iterdir() if p.name.startswith(".")] == []
+    assert (
+        json.loads((conc_target / "config.json").read_text(encoding="utf-8"))["tag"] == "writer_a"
+    )
+
+    # 7. Extra visible *.safetensors files (truncated, symlink, duplicate key) must fail
+    #    inspection, invalidate the fingerprint, and be repaired by ordinary force=False install.
+    for extra_kind in ("truncated", "extra_link", "duplicate"):
+        extra_root = tmp_path / f"extra_{extra_kind}"
+        extra_target = extra_root / QWEN3_ASR_06B_DIR_NAME
+        _make_qwen3_dir(
+            extra_target,
+            cfg={**cfg_06, "tag": "before"},
+            shards={"model.safetensors": shard_a},
+            weight_map={"a": "model.safetensors"},
+        )
+        fp_clean = local_asr_model_fingerprint(str(extra_root), model="qwen3_asr_06b")
+        stale = extra_target / "stale.safetensors"
+        ext_blob = extra_root / "outside_extra.safetensors"
+        if extra_kind == "truncated":
+            stale.write_bytes(b"short")
+        elif extra_kind == "extra_link":
+            ext_blob.write_bytes(shard_b)
+            stale.symlink_to(ext_blob)
+        else:
+            stale.write_bytes(shard_a)
+
+        assert asr_mod._inspect_qwen3_asr_dir(extra_target, model="qwen3_asr_06b")[0] is False
+        fp_dirty = local_asr_model_fingerprint(str(extra_root), model="qwen3_asr_06b")
+        assert fp_clean is not None and fp_dirty is not None and fp_dirty != fp_clean
+
+        repaired = setup_local_voice_models(
+            models_dir=extra_root,
+            skip_vad=True,
+            skip_denoiser=True,
+            force=False,
+            download_fn=_dl_for_tag("repaired"),
+        )
+        assert repaired["artifacts"]["qwen3_asr_06b"]["status"] == "downloaded"
+        assert not stale.exists() and not stale.is_symlink()
+        assert asr_mod._inspect_qwen3_asr_dir(extra_target, model="qwen3_asr_06b")[0] is True
+        if extra_kind == "extra_link":
+            assert ext_blob.read_bytes() == shard_b
+
+    # Bracketed directory path (`cache[v2]`) is handled without glob wildcard bugs.
+    bracket_root = tmp_path / "cache[v2]"
+    bracket_target = bracket_root / QWEN3_ASR_06B_DIR_NAME
+    _make_qwen3_dir(
+        bracket_target,
+        cfg=cfg_06,
+        shards={"model.safetensors": shard_a},
+        weight_map={"a": "model.safetensors"},
+    )
+    assert asr_mod._inspect_qwen3_asr_dir(bracket_target, model="qwen3_asr_06b")[0] is True
