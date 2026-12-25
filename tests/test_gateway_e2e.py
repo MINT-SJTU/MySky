@@ -1449,15 +1449,15 @@ def test_gateway_capabilities_advertise_duplex_and_action_format() -> None:
             assert "asr_configured" not in welcome
             assert "external_asr_configured" not in welcome
 
-    # 3) Default AppSettings() uses full-duplex (vllm_native, skydive_17, 1.5 FPS).
+    # 3) Default AppSettings() uses full-duplex (vllm_mysky, skydive_17, 1.5 FPS).
     default_cfg = AppSettings()
     assert default_cfg.model.provider == "duplex"
-    assert default_cfg.duplex.profile == "vllm_native"
+    assert default_cfg.duplex.profile == "vllm_mysky"
     assert default_cfg.duplex.action_format == "skydive_17"
     with TestClient(create_gateway_app(default_cfg)) as client:
         health = client.get("/healthz").json()
         assert health["provider"] == "duplex"
-        assert health["duplex_profile"] == "vllm_native"
+        assert health["duplex_profile"] == "vllm_mysky"
         assert health["action_format"] == "skydive_17"
         assert health["video_stream_fps"] == 1.5
         assert "native_audio_stream" not in health

@@ -1,4 +1,4 @@
-"""Native stock-vLLM HTTP/SSE full-duplex vision-action planner (`profile="vllm_native"`).
+"""Native stock-vLLM HTTP/SSE full-duplex vision-action planner (`profile="vllm_mysky"`).
 
 Targets any unmodified OpenAI-compatible `vllm serve` endpoint (`/v1/chat/completions`)
 using standard `image_url` payloads, `chat_template_kwargs={"enable_thinking": false}`,
@@ -152,9 +152,9 @@ class VllmDuplexPlanner(VisionPlanner):
         *,
         client: httpx.AsyncClient | None = None,
     ) -> None:
-        if settings.profile != "vllm_native":
+        if settings.profile != "vllm_mysky":
             raise ValueError(
-                f"VllmDuplexPlanner requires profile='vllm_native', got {settings.profile!r}"
+                f"VllmDuplexPlanner requires profile='vllm_mysky', got {settings.profile!r}"
             )
         _validate_header_token(settings.api_key)
         self._endpoint = _resolve_completions_endpoint(settings)

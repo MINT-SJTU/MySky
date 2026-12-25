@@ -189,7 +189,7 @@ def _build_mock_vllm_app(
                 else:
                     text_out = (
                         "<|respond|>"
-                        + json.dumps({"action": "done", "reason": "Confirmed via vllm_native"})
+                        + json.dumps({"action": "done", "reason": "Confirmed via vllm_mysky"})
                         + "<|im_end|>"
                     )
             sse_chunks = [
@@ -215,7 +215,7 @@ def _build_mock_vllm_app(
     return app
 
 
-async def _run_vllm_native_bench(
+async def _run_vllm_mysky_bench(
     *,
     action_format: ActionFormat,
     video_stream_fps: float,
@@ -236,8 +236,8 @@ async def _run_vllm_native_bench(
     port = server.servers[0].sockets[0].getsockname()[1]
     cfg = DuplexSettings(
         base_url=f"http://127.0.0.1:{port}/v1",
-        model="synthetic-vllm_native",
-        profile="vllm_native",
+        model="synthetic-vllm_mysky",
+        profile="vllm_mysky",
         action_format=action_format,
         video_stream_fps=max(0.0, min(4.0, video_stream_fps)),
     )
@@ -289,7 +289,7 @@ async def _run_vllm_native_bench(
         await srv_task
 
     return {
-        "profile": "vllm_native",
+        "profile": "vllm_mysky",
         "action_format": action_format,
         "silent_gate_noop": silent_res.action.kind is ActionKind.NOOP,
         "step1_action": step1_res.action.kind.value,
@@ -303,13 +303,13 @@ async def _run_vllm_native_bench(
 
 async def run_duplex_bench(
     *,
-    profile: DuplexProfile = "vllm_native",
+    profile: DuplexProfile = "vllm_mysky",
     action_format: ActionFormat = "skydive_17",
     video_stream_fps: float = 1.5,
 ) -> dict[str, Any]:
     """Run an offline 3-turn benchmark (silent gate + Step 1 text goal click + Step 2 visual follow-up)."""
-    if profile == "vllm_native":
-        return await _run_vllm_native_bench(
+    if profile == "vllm_mysky":
+        return await _run_vllm_mysky_bench(
             action_format=action_format,
             video_stream_fps=video_stream_fps,
         )

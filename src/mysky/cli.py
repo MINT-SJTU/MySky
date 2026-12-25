@@ -130,7 +130,7 @@ def build_parser() -> argparse.ArgumentParser:
     gw.add_argument(
         "--duplex-base-url",
         default=None,
-        help="Standard OpenAI-compatible vLLM base URL for vllm_native profile (e.g. http://127.0.0.1:8001/v1)",
+        help="Standard OpenAI-compatible vLLM base URL for vllm_mysky profile (e.g. http://127.0.0.1:8001/v1)",
     )
     gw.add_argument(
         "--duplex-url", default=None, help="External Realtime full-duplex WebSocket URL"
@@ -138,7 +138,7 @@ def build_parser() -> argparse.ArgumentParser:
     gw.add_argument("--duplex-model", default=None, help="External full-duplex model name")
     gw.add_argument(
         "--duplex-profile",
-        choices=["vllm_native", "aura_silent", "minicpm_tdm"],
+        choices=["vllm_mysky", "aura_silent", "minicpm_tdm"],
         default=None,
     )
     gw.add_argument(
@@ -190,8 +190,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     bench.add_argument(
         "--profile",
-        choices=["vllm_native", "aura_silent", "minicpm_tdm"],
-        default="vllm_native",
+        choices=["vllm_mysky", "aura_silent", "minicpm_tdm"],
+        default="vllm_mysky",
     )
     bench.add_argument(
         "--action-format",
@@ -394,7 +394,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         transport_ok = (
             report.get("http_requests") == 3
-            if args.profile == "vllm_native"
+            if args.profile == "vllm_mysky"
             else report.get("ws_connections") == 1
         )
         ok = (
@@ -434,13 +434,13 @@ def main(argv: list[str] | None = None) -> int:
         effective_base_url = settings.duplex.base_url
         if args.duplex_base_url:
             effective_base_url = args.duplex_base_url
-        elif args.duplex_url and effective_profile == "vllm_native":
+        elif args.duplex_url and effective_profile == "vllm_mysky":
             if args.duplex_url.strip().lower().startswith(("http://", "https://")):
                 effective_base_url = args.duplex_url
             else:
                 print(
                     "Configuration error: --duplex-url with a non-HTTP(S) URL is not valid for "
-                    "profile='vllm_native'; pass --duplex-base-url http(s)://... or select "
+                    "profile='vllm_mysky'; pass --duplex-base-url http(s)://... or select "
                     "--duplex-profile aura_silent|minicpm_tdm",
                     file=sys.stderr,
                 )

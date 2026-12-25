@@ -142,7 +142,7 @@ def _build_default_planner(settings: AppSettings) -> VisionPlanner:
     if settings.model.provider == "mock":
         return ScriptedPlanner()
     if settings.model.provider == "duplex":
-        if settings.duplex.profile == "vllm_native":
+        if settings.duplex.profile == "vllm_mysky":
             return VllmDuplexPlanner(settings.duplex)
         return RealtimeDuplexPlanner(settings.duplex)
     return OpenAICompatPlanner(settings.model)

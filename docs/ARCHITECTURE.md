@@ -19,11 +19,11 @@ src/mysky/
 │   ├── pipeline.py        # 5-layer anti-noise & barge-in speech gate (80Hz HPF + DenoiserHook + VAD + SNR + onset)
 │   └── asr.py             # On-device ONNX ASR backend abstraction (FireRedASR2-CTC / Mock)
 ├── duplex/
-│   ├── vllm_duplex.py      # Native stock-vLLM HTTP/SSE full-duplex planner (default vllm_native profile)
+│   ├── vllm_duplex.py      # Native stock-vLLM HTTP/SSE full-duplex planner (default vllm_mysky profile)
 │   ├── realtime_adapter.py # Legacy Realtime Omni WebSocket planner (aura_silent & minicpm_tdm)
 │   ├── _prompts.py         # Shared non-transport duplex prompt formatting & action-parsing helpers
 │   ├── gating.py           # Cognitive silent-token detection & control tag stripping
-│   └── bench.py            # Offline synthetic 3-turn full-duplex benchmark (vllm_native + WS profiles)
+│   └── bench.py            # Offline synthetic 3-turn full-duplex benchmark (vllm_mysky + WS profiles)
 ├── providers/
 │   ├── base.py            # VisionPlanner interface & TurnContext
 │   ├── openai_compat.py   # Explicit OpenAI-compatible HTTP vision-action planner (MYSKY_MODEL_PROVIDER=openai_compat)
