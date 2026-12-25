@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import pathlib
 import shutil
+import stat
+import sys
 import tarfile
 import tempfile
-from collections.abc import Callable
+import threading
+import time
+from collections.abc import Callable, Iterator
 from typing import Any, Literal
 from urllib.parse import urljoin, urlsplit
 
@@ -35,7 +40,6 @@ DownloadSource = Literal["huggingface", "modelscope"]
 DEFAULT_HF_BASE_URL = "https://huggingface.co"
 MODELSCOPE_BASE_URL = "https://modelscope.cn"
 QWEN3_ASR_INDEX_FILENAME = "model.safetensors.index.json"
-QWEN3_ASR_DEFAULT_SHARD_FILENAME = "model.safetensors"
 
 FIRERED_ASR2_DIR_NAME = "sherpa-onnx-fire-red-asr2-ctc-zh_en-int8-2026-02-25"
 FIRERED_ASR2_URL = (
@@ -55,6 +59,111 @@ GTCRN_DENOISER_URL = (
 DownloadFn = Callable[[str, pathlib.Path], None]
 _MAX_ARCHIVE_EXTRACT_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB safety cap against tar bombs
 _MAX_DOWNLOAD_REDIRECTS = 10
+_INSTALL_LOCK_TIMEOUT_S = 2.5
+_INPROC_INSTALL_LOCKS_GUARD = threading.Lock()
+_INPROC_INSTALL_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _remove_path(path: pathlib.Path) -> None:
+    """Remove a file, symlink (without following it), or directory tree cleanly."""
+    try:
+        if path.is_symlink() or not path.is_dir():
+            path.unlink(missing_ok=True)
+        else:
+            shutil.rmtree(path, ignore_errors=True)
+    except OSError:
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
+
+
+def _install_lock_key_and_path(target_dir: pathlib.Path) -> tuple[str, pathlib.Path | None]:
+    try:
+        slot = str(target_dir.parent.resolve() / target_dir.name)
+    except OSError:
+        slot = str(target_dir)
+    digest = hashlib.sha256(slot.encode("utf-8", errors="surrogateescape")).hexdigest()[:24]
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    lock_dir = pathlib.Path(tempfile.gettempdir()) / f"mysky-model-locks-{uid}"
+    try:
+        lock_dir.mkdir(mode=0o700, exist_ok=True)
+        st = lock_dir.lstat()
+        if not stat.S_ISDIR(st.st_mode):
+            return digest, None
+        if hasattr(os, "getuid") and st.st_uid != uid:
+            return digest, None
+    except OSError:
+        return digest, None
+    return digest, lock_dir / f"{digest}.lock"
+
+
+@contextlib.contextmanager
+def _target_install_lock(
+    target_dir: pathlib.Path,
+    *,
+    timeout_s: float = _INSTALL_LOCK_TIMEOUT_S,
+) -> Iterator[None]:
+    """Serialize atomic publish, rollback, and cleanup for the same model target directory."""
+    key, lock_path = _install_lock_key_and_path(target_dir)
+    with _INPROC_INSTALL_LOCKS_GUARD:
+        inproc_lock = _INPROC_INSTALL_LOCKS.setdefault(key, threading.Lock())
+    deadline = time.monotonic() + max(0.1, float(timeout_s))
+    if not inproc_lock.acquire(timeout=max(0.05, deadline - time.monotonic())):
+        raise BlockingIOError(f"Another MySky installer is updating {target_dir.name}")
+    lock_fd: int | None = None
+    file_locked = False
+    try:
+        if lock_path is not None:
+            open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            with contextlib.suppress(OSError):
+                lock_fd = os.open(str(lock_path), open_flags, 0o600)
+        if lock_fd is not None:
+            if sys.platform == "win32":
+                import msvcrt
+
+                while True:
+                    try:
+                        os.lseek(lock_fd, 0, os.SEEK_SET)
+                        msvcrt.locking(lock_fd, msvcrt.LK_NBLCK, 1)
+                        file_locked = True
+                        break
+                    except OSError as exc:
+                        if time.monotonic() >= deadline:
+                            raise BlockingIOError(
+                                f"Another MySky installer is updating {target_dir.name}"
+                            ) from exc
+                        time.sleep(0.01)
+            else:
+                import fcntl
+
+                while True:
+                    try:
+                        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        file_locked = True
+                        break
+                    except BlockingIOError as exc:
+                        if time.monotonic() >= deadline:
+                            raise BlockingIOError(
+                                f"Another MySky installer is updating {target_dir.name}"
+                            ) from exc
+                        time.sleep(0.01)
+        yield
+    finally:
+        if lock_fd is not None:
+            if file_locked:
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    with contextlib.suppress(OSError):
+                        os.lseek(lock_fd, 0, os.SEEK_SET)
+                        msvcrt.locking(lock_fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    with contextlib.suppress(OSError):
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(lock_fd)
+        inproc_lock.release()
 
 
 def _validate_https_download_url(url: str, *, label: str = "model URL") -> str:
@@ -236,36 +345,51 @@ def _install_firered_archive(
         if files is None or not _has_complete_firered_files(*files):
             raise ValueError("Extracted FireRedASR2 model or tokens.txt failed completeness check")
 
-        if target_dir.exists():
-            backup_dir = pathlib.Path(
-                tempfile.mkdtemp(prefix=".firered-backup.", dir=str(models_dir))
-            )
-            shutil.rmtree(backup_dir)
-            os.replace(target_dir, backup_dir)
-        try:
-            if extracted_dir == stage_dir:
-                os.replace(stage_dir, target_dir)
-            else:
-                os.replace(extracted_dir, target_dir)
-        except BaseException:
-            if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
-                with contextlib.suppress(OSError):
-                    os.replace(backup_dir, target_dir)
-            raise
-        if backup_dir is not None and backup_dir.exists():
-            shutil.rmtree(backup_dir, ignore_errors=True)
-        installed = _model_files_in_dir(target_dir)
-        assert installed is not None
-        return {
-            "status": "downloaded",
-            "path": str(target_dir),
-            "model_bytes": installed[0].stat().st_size,
-        }
+        with _target_install_lock(target_dir):
+            existing_now = _model_files_in_dir(target_dir)
+            if (
+                not force
+                and existing_now is not None
+                and _has_complete_firered_files(*existing_now)
+            ):
+                return {
+                    "status": "skipped",
+                    "path": str(target_dir),
+                    "model_bytes": existing_now[0].stat().st_size,
+                }
+            if target_dir.is_symlink() or target_dir.exists():
+                backup_dir = pathlib.Path(
+                    tempfile.mkdtemp(prefix=".firered-backup.", dir=str(models_dir))
+                )
+                shutil.rmtree(backup_dir)
+                os.replace(target_dir, backup_dir)
+            try:
+                if extracted_dir == stage_dir:
+                    os.replace(stage_dir, target_dir)
+                else:
+                    os.replace(extracted_dir, target_dir)
+            except BaseException:
+                if backup_dir is not None and (backup_dir.is_symlink() or backup_dir.exists()):
+                    if not target_dir.is_symlink() and not target_dir.exists():
+                        with contextlib.suppress(OSError):
+                            os.replace(backup_dir, target_dir)
+                    if target_dir.is_symlink() or target_dir.exists():
+                        _remove_path(backup_dir)
+                raise
+            if backup_dir is not None and (backup_dir.is_symlink() or backup_dir.exists()):
+                _remove_path(backup_dir)
+            installed = _model_files_in_dir(target_dir)
+            assert installed is not None
+            return {
+                "status": "downloaded",
+                "path": str(target_dir),
+                "model_bytes": installed[0].stat().st_size,
+            }
     finally:
         with contextlib.suppress(OSError):
             tmp_archive.unlink(missing_ok=True)
-        if stage_dir.exists():
-            shutil.rmtree(stage_dir, ignore_errors=True)
+        if stage_dir.is_symlink() or stage_dir.exists():
+            _remove_path(stage_dir)
 
 
 def qwen3_asr_file_url(
@@ -345,29 +469,39 @@ def _install_qwen3_asr_model(
         if not ok_dir:
             raise ValueError(f"Downloaded Qwen3-ASR files failed completeness check: {detail}")
 
-        if target_dir.exists():
-            backup_dir = pathlib.Path(
-                tempfile.mkdtemp(prefix=f".{model}-backup.", dir=str(models_dir))
-            )
-            shutil.rmtree(backup_dir)
-            os.replace(target_dir, backup_dir)
-        try:
-            os.replace(stage_dir, target_dir)
-        except BaseException:
-            if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
-                with contextlib.suppress(OSError):
-                    os.replace(backup_dir, target_dir)
-            raise
-        if backup_dir is not None and backup_dir.exists():
-            shutil.rmtree(backup_dir, ignore_errors=True)
-        return {
-            "status": "downloaded",
-            "path": str(target_dir),
-            "model_bytes": _qwen3_weights_bytes(target_dir),
-        }
+        with _target_install_lock(target_dir):
+            if not force and _has_complete_qwen3_asr_dir(target_dir, model=model):
+                return {
+                    "status": "skipped",
+                    "path": str(target_dir),
+                    "model_bytes": _qwen3_weights_bytes(target_dir),
+                }
+            if target_dir.is_symlink() or target_dir.exists():
+                backup_dir = pathlib.Path(
+                    tempfile.mkdtemp(prefix=f".{model}-backup.", dir=str(models_dir))
+                )
+                shutil.rmtree(backup_dir)
+                os.replace(target_dir, backup_dir)
+            try:
+                os.replace(stage_dir, target_dir)
+            except BaseException:
+                if backup_dir is not None and (backup_dir.is_symlink() or backup_dir.exists()):
+                    if not target_dir.is_symlink() and not target_dir.exists():
+                        with contextlib.suppress(OSError):
+                            os.replace(backup_dir, target_dir)
+                    if target_dir.is_symlink() or target_dir.exists():
+                        _remove_path(backup_dir)
+                raise
+            if backup_dir is not None and (backup_dir.is_symlink() or backup_dir.exists()):
+                _remove_path(backup_dir)
+            return {
+                "status": "downloaded",
+                "path": str(target_dir),
+                "model_bytes": _qwen3_weights_bytes(target_dir),
+            }
     finally:
-        if stage_dir.exists():
-            shutil.rmtree(stage_dir, ignore_errors=True)
+        if stage_dir.is_symlink() or stage_dir.exists():
+            _remove_path(stage_dir)
 
 
 def setup_local_voice_models(

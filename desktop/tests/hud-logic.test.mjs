@@ -35,7 +35,12 @@ import {
   normalizeVoiceHotkey as tsNormalizeVoiceHotkey,
 } from "../src/shared/voiceHotkey.ts";
 import {
+  DEFAULT_LOCAL_ASR_MODEL as SHARED_DEFAULT_LOCAL_ASR_MODEL,
+  normalizeLocalAsrModel as sharedNormalizeLocalAsrModel,
+} from "../src/shared/types.ts";
+import {
   buildSparsePatch,
+  DEFAULT_LOCAL_ASR_MODEL as SETTINGS_DEFAULT_LOCAL_ASR_MODEL,
   DEFAULT_VOICE_HOTKEY_MAC as SETTINGS_DEFAULT_VOICE_HOTKEY_MAC,
   DEFAULT_VOICE_HOTKEY_OTHER as SETTINGS_DEFAULT_VOICE_HOTKEY_OTHER,
   describeLocalAudioCapabilities,
@@ -45,6 +50,7 @@ import {
   formatUpdateVersion,
   getDefaultVoiceHotkey as settingsGetDefaultVoiceHotkey,
   isSafeExternalHttpsUrl,
+  normalizeLocalAsrModel as settingsNormalizeLocalAsrModel,
   normalizeUpdateChannel,
   normalizeUpdateIntervalHours,
   normalizeVoiceChannel,
@@ -95,6 +101,7 @@ import {
   deriveVoiceActivityPhase,
   formatAudioFinalErrorToast,
   formatNativeAvCapability,
+  formatVoiceSettingsChangeToast,
   HUD_MOTION_TIMINGS,
   isConflictingStopPreviewFinal,
   isPointInHudRegions,
@@ -6562,4 +6569,80 @@ test("voiceHotkey: MySkyHudClient handles hotkey.toggle_voice and UI wiring stay
   assert.ok(hudPillTsx.includes("voiceHotkeyLabel"));
   assert.ok(hudPillTsx.includes("hotkeySuffix"));
   assert.equal(hudPillTsx.includes("⇧⌘M"), false, "HudPill must not hardcode ⇧⌘M");
+});
+
+test("local ASR model normalization single source of truth and HUD model-only switch toast copy", () => {
+  assert.equal(SHARED_DEFAULT_LOCAL_ASR_MODEL, "qwen3_asr_06b");
+  assert.equal(SETTINGS_DEFAULT_LOCAL_ASR_MODEL, SHARED_DEFAULT_LOCAL_ASR_MODEL);
+  assert.equal(settingsNormalizeLocalAsrModel, sharedNormalizeLocalAsrModel);
+  assert.equal(sharedNormalizeLocalAsrModel("qwen3_asr_17b"), "qwen3_asr_17b");
+  assert.equal(sharedNormalizeLocalAsrModel("firered_asr2"), "firered_asr2");
+  assert.equal(sharedNormalizeLocalAsrModel("unknown"), "qwen3_asr_06b");
+  assert.equal(sharedNormalizeLocalAsrModel(undefined), "qwen3_asr_06b");
+
+  // Model-only switch surfaces distinct model-switch copy (not denoise copy).
+  assert.equal(
+    formatVoiceSettingsChangeToast({
+      action: "reconnect_graceful",
+      channelChanged: false,
+      asrModelChanged: true,
+      audioTuningChanged: false,
+    }),
+    "已切换本地语音模型",
+  );
+  assert.equal(
+    formatVoiceSettingsChangeToast({
+      action: "defer_reopen_switch",
+      channelChanged: false,
+      asrModelChanged: true,
+      audioTuningChanged: false,
+    }),
+    "已切换本地语音模型，收尾后自动重连",
+  );
+  // Denoise/sensitivity-only change keeps denoise copy.
+  assert.equal(
+    formatVoiceSettingsChangeToast({
+      action: "reconnect_graceful",
+      channelChanged: false,
+      asrModelChanged: false,
+      audioTuningChanged: true,
+    }),
+    "已更新降噪与收音设置",
+  );
+  assert.equal(
+    formatVoiceSettingsChangeToast({
+      action: "defer_reopen_switch",
+      channelChanged: false,
+      asrModelChanged: false,
+      audioTuningChanged: true,
+    }),
+    "已更新降噪与收音设置，收尾后自动重连",
+  );
+  // Combined model + tuning change and channel switch copy.
+  assert.equal(
+    formatVoiceSettingsChangeToast({
+      action: "reconnect_immediate",
+      channelChanged: false,
+      asrModelChanged: true,
+      audioTuningChanged: true,
+    }),
+    "已更新本地语音模型与收音设置",
+  );
+  assert.equal(
+    formatVoiceSettingsChangeToast({
+      action: "reconnect_graceful",
+      channelChanged: true,
+      asrModelChanged: true,
+      audioTuningChanged: false,
+    }),
+    "已切换为本机极速识别",
+  );
+
+  const useHudVoiceSrc = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../src/hud/useHudVoice.ts"),
+    "utf8",
+  );
+  assert.ok(useHudVoiceSrc.includes("normalizeLocalAsrModel"));
+  assert.ok(useHudVoiceSrc.includes("formatVoiceSettingsChangeToast"));
+  assert.equal(useHudVoiceSrc.includes("const toAsrModel"), false);
 });

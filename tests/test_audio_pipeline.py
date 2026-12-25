@@ -2627,8 +2627,18 @@ def test_qwen3_asr_default_mlx_backend_installer_and_no_firered_download(
         elif url == GTCRN_DENOISER_URL:
             dest_tmp.write_bytes(b"g" * 60_000)
         elif url.endswith("/config.json"):
+            is_17b = "1.7B" in url
             dest_tmp.write_text(
-                json.dumps({"model_type": "qwen3_asr", "quantization": {"bits": 8}}),
+                json.dumps(
+                    {
+                        "model_type": "qwen3_asr",
+                        "quantization": {"bits": 4 if is_17b else 8},
+                        "thinker_config": {
+                            "text_config": {"hidden_size": 2048 if is_17b else 1024},
+                            "audio_config": {"d_model": 1024 if is_17b else 896},
+                        },
+                    }
+                ),
                 encoding="utf-8",
             )
         elif url.endswith("/model.safetensors.index.json"):
@@ -2799,3 +2809,401 @@ def test_qwen3_asr_default_mlx_backend_installer_and_no_firered_download(
     )
     assert parsed_fr.asr_model == "firered_asr2"
     assert parsed_fr.source == "modelscope"
+
+
+def test_qwen3_asr_strict_safetensors_symlink_variant_and_atomic_install(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import concurrent.futures
+    import json
+    import os
+    import struct
+    import sys
+    import threading
+    import types
+
+    import mysky.audio.asr as asr_mod
+    import mysky.audio.models as models_mod
+    from mysky.audio import (
+        QWEN3_ASR_06B_DIR_NAME,
+        QWEN3_ASR_17B_DIR_NAME,
+        Qwen3MlxLocalASRBackend,
+        local_asr_model_fingerprint,
+        probe_local_asr_status,
+        resolve_local_qwen3_asr_dir,
+        setup_local_voice_models,
+    )
+
+    def _st_blob(header_obj: dict[str, object] | bytes, payload: bytes) -> bytes:
+        raw_hdr = (
+            header_obj
+            if isinstance(header_obj, bytes)
+            else json.dumps(header_obj, separators=(",", ":")).encode("utf-8")
+        )
+        return struct.pack("<Q", len(raw_hdr)) + raw_hdr + payload
+
+    def _make_qwen3_dir(
+        root: pathlib.Path,
+        *,
+        cfg: dict[str, object],
+        shards: dict[str, bytes],
+        weight_map: dict[str, str] | None = None,
+    ) -> pathlib.Path:
+        root.mkdir(parents=True, exist_ok=True)
+        for fname in asr_mod.QWEN3_ASR_METADATA_FILES:
+            (root / fname).write_text("{}", encoding="utf-8")
+        (root / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        for sname, sbytes in shards.items():
+            (root / sname).write_bytes(sbytes)
+        if weight_map is not None:
+            (root / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": weight_map}), encoding="utf-8"
+            )
+        return root
+
+    # 1. Strict O(1) safetensors header validation: valid dtypes/shapes/empty/scalar pass;
+    #    bad dtype, shape mismatch, hole, overlap, bool dim, duplicate JSON key all fail.
+    valid_multi = _st_blob(
+        {
+            "__metadata__": {"format": "mlx"},
+            "empty": {"dtype": "F16", "shape": [0, 4], "data_offsets": [0, 0]},
+            "scalar": {"dtype": "BOOL", "shape": [], "data_offsets": [0, 1]},
+            "qweight": {"dtype": "U32", "shape": [2], "data_offsets": [1, 9]},
+            "fp4": {"dtype": "F4", "shape": [4], "data_offsets": [9, 11]},
+        },
+        b"\x00" * 11,
+    )
+    st_ok = tmp_path / "valid_multi.safetensors"
+    st_ok.write_bytes(valid_multi)
+    assert asr_mod._inspect_safetensors_keys(st_ok) == {"empty", "scalar", "qweight", "fp4"}
+    assert asr_mod._inspect_safetensors_file(st_ok) is True
+
+    bad_blobs: dict[str, bytes] = {
+        "bad_dtype": _st_blob(
+            {"a": {"dtype": "INVALID", "shape": [1], "data_offsets": [0, 4]}}, b"\x00" * 4
+        ),
+        "shape_mismatch": _st_blob(
+            {"a": {"dtype": "F32", "shape": [2], "data_offsets": [0, 4]}}, b"\x00" * 4
+        ),
+        "bool_dim": _st_blob(
+            {"a": {"dtype": "F32", "shape": [True], "data_offsets": [0, 4]}}, b"\x00" * 4
+        ),
+        "hole": _st_blob(
+            {"a": {"dtype": "F16", "shape": [1], "data_offsets": [2, 4]}}, b"\x00" * 4
+        ),
+        "overlap": _st_blob(
+            {
+                "a": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]},
+                "b": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]},
+            },
+            b"\x00" * 4,
+        ),
+        "dup_json_key": _st_blob(
+            b'{"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},'
+            b'"a":{"dtype":"F32","shape":[1],"data_offsets":[4,8]}}',
+            b"\x00" * 8,
+        ),
+        "bad_fp4_odd": _st_blob(
+            {"a": {"dtype": "F4", "shape": [3], "data_offsets": [0, 2]}}, b"\x00" * 2
+        ),
+    }
+    for name, blob in bad_blobs.items():
+        p = tmp_path / f"{name}.safetensors"
+        p.write_bytes(blob)
+        assert asr_mod._inspect_safetensors_file(p) is False, f"Expected {name} to fail"
+
+    # 2. Per-shard weight_map key ownership & global uniqueness across shards.
+    shard_a = _st_blob({"a": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}}, b"aaaa")
+    shard_b = _st_blob({"b": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}}, b"bbbb")
+    cfg_06 = {
+        "model_type": "qwen3_asr",
+        "quantization": {"bits": 8},
+        "thinker_config": {"text_config": {"hidden_size": 1024}},
+    }
+    cfg_17 = {
+        "model_type": "qwen3_asr",
+        "quantization": {"bits": 4},
+        "thinker_config": {"text_config": {"hidden_size": 2048}},
+    }
+
+    ok_two = _make_qwen3_dir(
+        tmp_path / "two_ok",
+        cfg=cfg_06,
+        shards={"p1.safetensors": shard_a, "p2.safetensors": shard_b},
+        weight_map={"a": "p1.safetensors", "b": "p2.safetensors"},
+    )
+    assert asr_mod._inspect_qwen3_asr_dir(ok_two, model="qwen3_asr_06b")[0] is True
+
+    # Multishard fingerprint changes when ONLY the 2nd shard changes.
+    fp_before = local_asr_model_fingerprint(str(ok_two), model="qwen3_asr_06b")
+    (ok_two / "p2.safetensors").write_bytes(
+        _st_blob({"b": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]}}, b"12345678")
+    )
+    fp_after = local_asr_model_fingerprint(str(ok_two), model="qwen3_asr_06b")
+    assert fp_before is not None and fp_after is not None and fp_before != fp_after
+
+    # Swapped shards, wrong key, and duplicate key across shards all fail.
+    swapped = _make_qwen3_dir(
+        tmp_path / "two_swapped",
+        cfg=cfg_06,
+        shards={"p1.safetensors": shard_b, "p2.safetensors": shard_a},
+        weight_map={"a": "p1.safetensors", "b": "p2.safetensors"},
+    )
+    assert asr_mod._inspect_qwen3_asr_dir(swapped, model="qwen3_asr_06b")[0] is False
+
+    dup_shards = _make_qwen3_dir(
+        tmp_path / "two_dup",
+        cfg=cfg_06,
+        shards={"p1.safetensors": shard_a, "p2.safetensors": shard_a},
+        weight_map={"a": "p1.safetensors", "b": "p2.safetensors"},
+    )
+    assert asr_mod._inspect_qwen3_asr_dir(dup_shards, model="qwen3_asr_06b")[0] is False
+
+    wrong_key = _make_qwen3_dir(
+        tmp_path / "wrong_key",
+        cfg=cfg_06,
+        shards={"model.safetensors": shard_b},
+        weight_map={"a": "model.safetensors"},
+    )
+    assert asr_mod._inspect_qwen3_asr_dir(wrong_key, model="qwen3_asr_06b")[0] is False
+
+    # 3. Symlink containment: all escaping file symlinks AND root directory symlinks are rejected.
+    for escaped in (
+        "config.json",
+        "vocab.json",
+        "model.safetensors.index.json",
+        "model.safetensors",
+    ):
+        sym_case = _make_qwen3_dir(
+            tmp_path / f"esc_{escaped}",
+            cfg=cfg_06,
+            shards={"model.safetensors": shard_a},
+            weight_map={"a": "model.safetensors"},
+        )
+        outside = tmp_path / f"outside_{escaped}"
+        (sym_case / escaped).rename(outside)
+        (sym_case / escaped).symlink_to(outside)
+        assert asr_mod._inspect_qwen3_asr_dir(sym_case, model="qwen3_asr_06b")[0] is False
+
+    real_dir = _make_qwen3_dir(
+        tmp_path / "real_06b_dir",
+        cfg=cfg_06,
+        shards={"model.safetensors": shard_a},
+        weight_map={"a": "model.safetensors"},
+    )
+    symlink_cache = tmp_path / "symlink_cache"
+    symlink_cache.mkdir()
+    dir_symlink = symlink_cache / QWEN3_ASR_06B_DIR_NAME
+    dir_symlink.symlink_to(real_dir)
+    assert asr_mod._inspect_qwen3_asr_dir(dir_symlink, model="qwen3_asr_06b")[0] is False
+    assert resolve_local_qwen3_asr_dir(str(symlink_cache), model="qwen3_asr_06b") is None
+
+    # 4. Variant identity check when MYSKY_LOCAL_ASR_MODEL_DIR points directly to one variant.
+    dir_06 = _make_qwen3_dir(
+        tmp_path / QWEN3_ASR_06B_DIR_NAME,
+        cfg=cfg_06,
+        shards={"model.safetensors": shard_a},
+        weight_map={"a": "model.safetensors"},
+    )
+    dir_17 = _make_qwen3_dir(
+        tmp_path / QWEN3_ASR_17B_DIR_NAME,
+        cfg=cfg_17,
+        shards={"model.safetensors": shard_a},
+        weight_map={"a": "model.safetensors"},
+    )
+    monkeypatch.setattr(asr_mod, "is_apple_silicon", lambda: True)
+    monkeypatch.setattr(
+        asr_mod.importlib.util, "find_spec", lambda name: object() if name == "mlx_audio" else None
+    )
+    ok_mm_1, msg_mm_1 = probe_local_asr_status(str(dir_06), model="qwen3_asr_17b")
+    assert ok_mm_1 is False and "不匹配" in msg_mm_1 and str(tmp_path) not in msg_mm_1
+    ok_mm_2, msg_mm_2 = probe_local_asr_status(str(dir_17), model="qwen3_asr_06b")
+    assert ok_mm_2 is False and "不匹配" in msg_mm_2 and str(tmp_path) not in msg_mm_2
+
+    # Architecture hidden_size=1024 takes precedence over custom quant bits=4.
+    custom_06_4bit = _make_qwen3_dir(
+        tmp_path / "custom_06_4bit",
+        cfg={
+            "model_type": "qwen3_asr",
+            "quantization": {"bits": 4},
+            "thinker_config": {"text_config": {"hidden_size": 1024}},
+        },
+        shards={"model.safetensors": shard_a},
+        weight_map={"a": "model.safetensors"},
+    )
+    assert asr_mod._inspect_qwen3_asr_dir(custom_06_4bit, model="qwen3_asr_06b")[0] is True
+    assert asr_mod._inspect_qwen3_asr_dir(custom_06_4bit, model="qwen3_asr_17b")[0] is False
+
+    # Backend ensure_ready rejects mismatched single dir before invoking loader.
+    loader_called: list[str] = []
+
+    async def _check_backend_mismatch_and_mlx_close() -> None:
+        mismatch_backend = Qwen3MlxLocalASRBackend(
+            model="qwen3_asr_17b",
+            model_dir=str(dir_06),
+            model_loader=lambda p: loader_called.append(p) or object(),
+        )
+        try:
+            with pytest.raises(RuntimeError, match="不匹配"):
+                await mismatch_backend.ensure_ready()
+            assert loader_called == []
+        finally:
+            await mismatch_backend.close()
+
+        # Qwen3MlxLocalASRBackend.close() clears recognizer, ready flag, and calls mx.clear_cache().
+        cleared: list[bool] = []
+        fake_mlx = types.ModuleType("mlx")
+        fake_mx = types.ModuleType("mlx.core")
+        fake_mx.synchronize = lambda: None  # type: ignore[attr-defined]
+        fake_mx.clear_cache = lambda: cleared.append(True)  # type: ignore[attr-defined]
+        fake_ma = types.ModuleType("mlx_audio")
+        fake_ma_stt = types.ModuleType("mlx_audio.stt")
+        fake_ma_utils = types.ModuleType("mlx_audio.stt.utils")
+
+        class _DummyMlxModel:
+            def generate(self, *_a: object, **_kw: object) -> str:
+                return ""
+
+        fake_ma_utils.load_model = lambda _p: _DummyMlxModel()  # type: ignore[attr-defined]
+        fake_mods = {
+            "mlx": fake_mlx,
+            "mlx.core": fake_mx,
+            "mlx_audio": fake_ma,
+            "mlx_audio.stt": fake_ma_stt,
+            "mlx_audio.stt.utils": fake_ma_utils,
+        }
+        with monkeypatch.context() as mp:
+            for mod_name, mod_obj in fake_mods.items():
+                mp.setitem(sys.modules, mod_name, mod_obj)
+            mlx_backend = Qwen3MlxLocalASRBackend(model="qwen3_asr_06b", model_dir=str(dir_06))
+            await mlx_backend.ensure_ready()
+            assert mlx_backend._ready is True and mlx_backend._recognizer is not None
+            await mlx_backend.close()
+            assert mlx_backend._ready is False
+            assert mlx_backend._recognizer is None
+            assert mlx_backend._mx_module is None
+            assert cleared == [True]
+
+    asyncio.run(_check_backend_mismatch_and_mlx_close())
+
+    # 5. Hidden .stage / .backup directories are excluded from discovery.
+    hidden_root = tmp_path / "hidden_scan"
+    _make_qwen3_dir(
+        hidden_root / ".qwen3_asr_06b-stage.tmp123",
+        cfg=cfg_06,
+        shards={"model.safetensors": shard_a},
+        weight_map={"a": "model.safetensors"},
+    )
+    _make_qwen3_dir(
+        hidden_root / ".qwen3_asr_06b-backup.tmp456",
+        cfg=cfg_06,
+        shards={"model.safetensors": shard_a},
+        weight_map={"a": "model.safetensors"},
+    )
+    assert resolve_local_qwen3_asr_dir(str(hidden_root), model="qwen3_asr_06b") is None
+
+    # 6. Non-dir target cleanup (regular file and symlink) + concurrent installer serialization.
+    def _dl_for_tag(tag: str) -> models_mod.DownloadFn:
+        def _dl(url: str, dest: pathlib.Path) -> None:
+            name = url.rsplit("/", 1)[-1]
+            if name == "config.json":
+                dest.write_text(json.dumps({**cfg_06, "tag": tag}), encoding="utf-8")
+            elif name == "model.safetensors.index.json":
+                dest.write_text(
+                    json.dumps({"weight_map": {"a": "model.safetensors"}}),
+                    encoding="utf-8",
+                )
+            elif name == "model.safetensors":
+                dest.write_bytes(shard_a)
+            else:
+                dest.write_text("{}", encoding="utf-8")
+
+        return _dl
+
+    for kind in ("file", "symlink"):
+        dest_root = tmp_path / f"nondir_{kind}"
+        dest_root.mkdir()
+        target_slot = dest_root / QWEN3_ASR_06B_DIR_NAME
+        ext_dir = dest_root / "external_keep"
+        if kind == "file":
+            target_slot.write_bytes(b"not-a-dir")
+        else:
+            _make_qwen3_dir(
+                ext_dir,
+                cfg={**cfg_06, "tag": "external"},
+                shards={"model.safetensors": shard_a},
+                weight_map={"a": "model.safetensors"},
+            )
+            target_slot.symlink_to(ext_dir)
+        res = setup_local_voice_models(
+            models_dir=dest_root,
+            skip_vad=True,
+            skip_denoiser=True,
+            force=True,
+            download_fn=_dl_for_tag("fresh"),
+        )
+        assert res["artifacts"]["qwen3_asr_06b"]["status"] == "downloaded"
+        assert [p.name for p in dest_root.iterdir() if p.name.startswith(".")] == []
+        assert (
+            json.loads((target_slot / "config.json").read_text(encoding="utf-8"))["tag"] == "fresh"
+        )
+        if kind == "symlink":
+            assert (
+                json.loads((ext_dir / "config.json").read_text(encoding="utf-8"))["tag"]
+                == "external"
+            )
+
+    # Concurrent writers targeting the same model serialize cleanly with zero orphan backups.
+    conc_root = tmp_path / "concurrent_install"
+    conc_target = conc_root / QWEN3_ASR_06B_DIR_NAME
+    _make_qwen3_dir(
+        conc_target,
+        cfg={**cfg_06, "tag": "initial"},
+        shards={"model.safetensors": shard_a},
+        weight_map={"a": "model.safetensors"},
+    )
+    in_gap = threading.Event()
+    release_gap = threading.Event()
+    real_replace = os.replace
+
+    def _paused_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        real_replace(src, dst)
+        if pathlib.Path(src) == conc_target and not in_gap.is_set():
+            in_gap.set()
+            release_gap.wait(5.0)
+
+    monkeypatch.setattr(models_mod, "_INSTALL_LOCK_TIMEOUT_S", 0.3)
+    with (
+        monkeypatch.context() as mp,
+        concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        mp.setattr(os, "replace", _paused_replace)
+        fut_a = pool.submit(
+            setup_local_voice_models,
+            models_dir=conc_root,
+            skip_vad=True,
+            skip_denoiser=True,
+            force=True,
+            download_fn=_dl_for_tag("writer_a"),
+        )
+        assert in_gap.wait(3.0)
+        assert resolve_local_qwen3_asr_dir(str(conc_root), model="qwen3_asr_06b") is None
+        fut_b = pool.submit(
+            setup_local_voice_models,
+            models_dir=conc_root,
+            skip_vad=True,
+            skip_denoiser=True,
+            force=True,
+            download_fn=_dl_for_tag("writer_b"),
+        )
+        with pytest.raises(BlockingIOError):
+            fut_b.result(timeout=3.0)
+        release_gap.set()
+        res_a = fut_a.result(timeout=3.0)
+    assert res_a["artifacts"]["qwen3_asr_06b"]["status"] == "downloaded"
+    assert [p.name for p in conc_root.iterdir() if p.name.startswith(".")] == []
+    assert (
+        json.loads((conc_target / "config.json").read_text(encoding="utf-8"))["tag"] == "writer_a"
+    )

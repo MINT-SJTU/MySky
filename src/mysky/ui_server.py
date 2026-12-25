@@ -436,7 +436,17 @@ _LOCAL_ASR_SAFE_PREFIXES: tuple[str, ...] = (
     "本机",
     "检测到不兼容",
     "Qwen3-ASR",
+    "语音设置",
 )
+
+
+async def _close_local_asr_no_throw(backend: ASRBackend) -> None:
+    with contextlib.suppress(Exception):
+        await backend.close()
+
+
+async def _close_local_asr_safe(backend: ASRBackend) -> None:
+    await asyncio.shield(_close_local_asr_no_throw(backend))
 
 
 def _sanitize_local_asr_error(exc: Exception) -> str:
@@ -1278,7 +1288,15 @@ class UiControlHub:
         self._local_asr_model_loaded: LocalAsrModel | None = None
         self._local_asr_refs: dict[int, int] = {}
         self._retired_local_asrs: dict[int, ASRBackend] = {}
-        self._local_asr_lock = asyncio.Lock()
+        self._local_asr_load_lock = asyncio.Lock()
+        self._local_asr_gen: int = 0
+        self._pending_local_asr_prewarm: bool = False
+        self._closing_retired_local_asrs: int = 0
+        init_ui_settings = store.get()
+        self._local_asr_desired_channel: VoiceChannel = init_ui_settings.voice_channel
+        self._local_asr_desired_model: LocalAsrModel = coerce_local_asr_model(
+            init_ui_settings.local_asr_model, DEFAULT_LOCAL_ASR_MODEL
+        )
         self._local_asr_load_error: tuple[tuple[Any, ...], str] | None = None
         self._closed: bool = False
         self._prewarm_task: asyncio.Task[None] | None = None
@@ -1696,6 +1714,23 @@ class UiControlHub:
             return None
         return detail
 
+    def _retire_active_local_asr_sync(self) -> ASRBackend | None:
+        """Synchronously detach the cached local ASR backend, returning it if idle to close."""
+        old = self._local_asr
+        if old is None:
+            return None
+        self._local_asr = None
+        self._local_asr_model_loaded = None
+        self._local_asr_load_error = None
+        key = id(old)
+        if self._local_asr_refs.get(key, 0) > 0:
+            self._retired_local_asrs[key] = old
+            return None
+        return old
+
+    def _has_draining_local_asr(self) -> bool:
+        return bool(self._retired_local_asrs) or self._closing_retired_local_asrs > 0
+
     def prewarm_local_asr_background(self) -> None:
         """Warm up the selected on-device ASR model in the background without blocking startup."""
         selected = self.audio_settings.local_asr_model
@@ -1710,6 +1745,10 @@ class UiControlHub:
             )
         ):
             return
+        if self._has_draining_local_asr():
+            self._pending_local_asr_prewarm = True
+            return
+        self._pending_local_asr_prewarm = False
         if self._prewarm_task is not None and not self._prewarm_task.done():
             self._prewarm_task.cancel()
         try:
@@ -1719,10 +1758,16 @@ class UiControlHub:
 
         async def _prewarm() -> None:
             try:
-                await self.get_local_asr(model=selected)
+                backend, _ = await self.acquire_local_asr(model=selected, _for_prewarm=True)
+                try:
+                    return
+                finally:
+                    await self.release_local_asr(backend)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                if "语音设置已更新" in str(exc):
+                    return
                 logging.getLogger(__name__).warning(
                     "Local ASR prewarm skipped: %s", _sanitize_local_asr_error(exc)
                 )
@@ -1742,39 +1787,49 @@ class UiControlHub:
         """Retire a stale cached local ASR backend when settings switch models or disable voice."""
         if self._closed or self._local_asr_override is not None:
             return
+        target_model = coerce_local_asr_model(settings.local_asr_model, DEFAULT_LOCAL_ASR_MODEL)
+        settings_changed = (
+            settings.voice_channel != self._local_asr_desired_channel
+            or target_model != self._local_asr_desired_model
+        )
+        self._local_asr_desired_channel = settings.voice_channel
+        self._local_asr_desired_model = target_model
         should_retire = (
             settings.voice_channel == "off"
             or (
                 self._local_asr_model_loaded is not None
-                and self._local_asr_model_loaded != settings.local_asr_model
+                and self._local_asr_model_loaded != target_model
             )
-            or (self._prewarm_model is not None and self._prewarm_model != settings.local_asr_model)
+            or (self._prewarm_model is not None and self._prewarm_model != target_model)
         )
-        if should_retire and self._prewarm_task is not None and not self._prewarm_task.done():
-            self._prewarm_task.cancel()
+        if settings_changed or should_retire:
+            self._local_asr_gen += 1
+            if self._prewarm_task is not None and not self._prewarm_task.done():
+                self._prewarm_task.cancel()
         old_to_close: ASRBackend | None = None
-        async with self._local_asr_lock:
-            if self._local_asr is not None and (
-                settings.voice_channel == "off"
-                or self._local_asr_model_loaded != settings.local_asr_model
-            ):
-                old = self._local_asr
-                self._local_asr = None
-                self._local_asr_model_loaded = None
-                self._local_asr_load_error = None
-                key = id(old)
-                if self._local_asr_refs.get(key, 0) > 0:
-                    self._retired_local_asrs[key] = old
-                else:
-                    old_to_close = old
+        if self._local_asr is not None and (
+            settings.voice_channel == "off" or self._local_asr_model_loaded != target_model
+        ):
+            old_to_close = self._retire_active_local_asr_sync()
+        if settings.voice_channel == "off":
+            self._pending_local_asr_prewarm = False
+            self._local_asr_load_error = None
+        elif settings_changed or should_retire:
+            self._local_asr_load_error = None
         if old_to_close is not None:
-            with contextlib.suppress(Exception):
-                await old_to_close.close()
-        if settings.voice_channel == "local":
-            self.prewarm_local_asr_background()
+            await _close_local_asr_safe(old_to_close)
+        if settings.voice_channel == "local" and not self._closed:
+            if self._has_draining_local_asr():
+                self._pending_local_asr_prewarm = True
+            else:
+                self._pending_local_asr_prewarm = False
+                self.prewarm_local_asr_background()
 
     async def acquire_local_asr(
-        self, model: LocalAsrModel | None = None
+        self,
+        model: LocalAsrModel | None = None,
+        *,
+        _for_prewarm: bool = False,
     ) -> tuple[ASRBackend, LocalAsrModel]:
         """Acquire a ref-counted handle to the selected on-device ASR backend."""
         if self._closed:
@@ -1789,76 +1844,137 @@ class UiControlHub:
         )
         if self._local_asr_override is not None:
             return self._local_asr_override, selected
-        old_to_close: ASRBackend | None = None
-        async with self._local_asr_lock:
+
+        live_now = self._store.get()
+        live_model_now = coerce_local_asr_model(live_now.local_asr_model, DEFAULT_LOCAL_ASR_MODEL)
+        if live_model_now != selected or (not _for_prewarm and live_now.voice_channel == "off"):
+            raise RuntimeError("语音设置已更新，请重新开启麦克风。")
+        if self._local_asr is not None and self._local_asr_model_loaded == selected:
+            key = id(self._local_asr)
+            self._local_asr_refs[key] = self._local_asr_refs.get(key, 0) + 1
+            return self._local_asr, selected
+
+        async with self._local_asr_load_lock:
             if self._closed:
                 raise RuntimeError("UI hub is closed")
+            live = self._store.get()
+            live_model = coerce_local_asr_model(live.local_asr_model, DEFAULT_LOCAL_ASR_MODEL)
+            if live_model != selected or (not _for_prewarm and live.voice_channel == "off"):
+                raise RuntimeError("语音设置已更新，请重新开启麦克风。")
+            if _for_prewarm and self._has_draining_local_asr():
+                self._pending_local_asr_prewarm = True
+                raise RuntimeError("语音设置已更新，请重新开启麦克风。")
             if self._local_asr is not None and self._local_asr_model_loaded == selected:
                 key = id(self._local_asr)
                 self._local_asr_refs[key] = self._local_asr_refs.get(key, 0) + 1
                 return self._local_asr, selected
+
             if self._local_asr is not None and self._local_asr_model_loaded != selected:
-                old = self._local_asr
-                self._local_asr = None
-                self._local_asr_model_loaded = None
-                old_key = id(old)
-                if self._local_asr_refs.get(old_key, 0) > 0:
-                    self._retired_local_asrs[old_key] = old
-                else:
-                    old_to_close = old
-            backend = build_local_asr_backend(replace(cfg, local_asr_model=selected))
+                old_to_close = self._retire_active_local_asr_sync()
+                if old_to_close is not None:
+                    await _close_local_asr_safe(old_to_close)
+
+            if self._closed:
+                raise RuntimeError("UI hub is closed")
+            gen_before = self._local_asr_gen
+            live_before = self._store.get()
+            live_model_before = coerce_local_asr_model(
+                live_before.local_asr_model, DEFAULT_LOCAL_ASR_MODEL
+            )
+            if live_model_before != selected or (
+                not _for_prewarm and live_before.voice_channel == "off"
+            ):
+                raise RuntimeError("语音设置已更新，请重新开启麦克风。")
+
+            backend = build_local_asr_backend(
+                replace(self.audio_settings, local_asr_model=selected)
+            )
             try:
                 await backend.ensure_ready()
             except BaseException as exc:
                 if isinstance(exc, Exception):
-                    fp = self._local_asr_files_fingerprint(selected)
-                    if fp is not None:
-                        self._local_asr_load_error = (fp, _sanitize_local_asr_error(exc))
-                await backend.close()
-                if old_to_close is not None:
-                    with contextlib.suppress(Exception):
-                        await old_to_close.close()
+                    live_err = self._store.get()
+                    live_err_model = coerce_local_asr_model(
+                        live_err.local_asr_model, DEFAULT_LOCAL_ASR_MODEL
+                    )
+                    if (
+                        not self._closed
+                        and self._local_asr_gen == gen_before
+                        and live_err.voice_channel != "off"
+                        and live_err_model == selected
+                    ):
+                        fp = self._local_asr_files_fingerprint(selected)
+                        if fp is not None:
+                            self._local_asr_load_error = (fp, _sanitize_local_asr_error(exc))
+                await _close_local_asr_safe(backend)
                 raise
+
             if self._closed:
-                await backend.close()
-                if old_to_close is not None:
-                    with contextlib.suppress(Exception):
-                        await old_to_close.close()
+                await _close_local_asr_safe(backend)
                 raise RuntimeError("UI hub is closed")
+
+            live_after = self._store.get()
+            live_model_after = coerce_local_asr_model(
+                live_after.local_asr_model, DEFAULT_LOCAL_ASR_MODEL
+            )
+            if (
+                self._local_asr_gen != gen_before
+                or live_after.voice_channel == "off"
+                or live_model_after != selected
+            ):
+                await _close_local_asr_safe(backend)
+                raise RuntimeError("语音设置已更新，请重新开启麦克风。")
+
             self._local_asr_load_error = None
             self._local_asr = backend
             self._local_asr_model_loaded = selected
             key = id(backend)
             self._local_asr_refs[key] = self._local_asr_refs.get(key, 0) + 1
-        if old_to_close is not None:
-            with contextlib.suppress(Exception):
-                await old_to_close.close()
-        return backend, selected
+            return backend, selected
 
     async def release_local_asr(self, backend: ASRBackend) -> None:
         """Release a session handle and close retired ASR backends once idle."""
         if backend is self._local_asr_override:
             return
+        # Mutate refcount and retired registry synchronously before any await so
+        # CancelledError can never skip decrementing refs or leak a retired backend.
+        key = id(backend)
         to_close: ASRBackend | None = None
-        async with self._local_asr_lock:
-            key = id(backend)
-            remaining = max(0, self._local_asr_refs.get(key, 0) - 1)
-            if remaining > 0:
-                self._local_asr_refs[key] = remaining
-            else:
-                self._local_asr_refs.pop(key, None)
-                retired = self._retired_local_asrs.pop(key, None)
-                if retired is not None:
-                    to_close = retired
-        if to_close is not None:
-            with contextlib.suppress(Exception):
-                await to_close.close()
+        remaining = max(0, self._local_asr_refs.get(key, 0) - 1)
+        if remaining > 0:
+            self._local_asr_refs[key] = remaining
+            return
+        self._local_asr_refs.pop(key, None)
+        retired = self._retired_local_asrs.pop(key, None)
+        if retired is not None:
+            to_close = retired
+            self._closing_retired_local_asrs += 1
+        if to_close is None:
+            return
+
+        async def _finish_retired_close(target: ASRBackend) -> None:
+            try:
+                await _close_local_asr_no_throw(target)
+            finally:
+                self._closing_retired_local_asrs = max(0, self._closing_retired_local_asrs - 1)
+                if (
+                    self._pending_local_asr_prewarm
+                    and not self._has_draining_local_asr()
+                    and not self._closed
+                    and self._store.get().voice_channel == "local"
+                ):
+                    self._pending_local_asr_prewarm = False
+                    self.prewarm_local_asr_background()
+
+        await asyncio.shield(_finish_retired_close(to_close))
 
     async def get_local_asr(self, model: LocalAsrModel | None = None) -> ASRBackend:
         """Return the cached on-device ASR backend, loading the selected model on first use."""
         backend, _ = await self.acquire_local_asr(model=model)
-        await self.release_local_asr(backend)
-        return backend
+        try:
+            return backend
+        finally:
+            await self.release_local_asr(backend)
 
     def active_run_id(self) -> int | None:
         """Return the active run generation when a task is in progress, else `None`."""
@@ -2872,8 +2988,11 @@ class UiControlHub:
                 htask.cancel()
         self._hotkey_tasks.clear()
         await self._updater.stop_background()
+        self._local_asr_gen += 1
+        self._pending_local_asr_prewarm = False
         prewarm = self._prewarm_task
         self._prewarm_task = None
+        self._prewarm_model = None
         if prewarm is not None and not prewarm.done():
             prewarm.cancel()
             with contextlib.suppress(BaseException):
@@ -2888,18 +3007,16 @@ class UiControlHub:
                     timeout=2.0,
                 )
         asrs_to_close: list[ASRBackend] = []
-        async with self._local_asr_lock:
-            if self._local_asr is not None:
-                asrs_to_close.append(self._local_asr)
-                self._local_asr = None
-                self._local_asr_model_loaded = None
-            if self._retired_local_asrs:
-                asrs_to_close.extend(self._retired_local_asrs.values())
-                self._retired_local_asrs.clear()
-            self._local_asr_refs.clear()
+        if self._local_asr is not None:
+            asrs_to_close.append(self._local_asr)
+            self._local_asr = None
+            self._local_asr_model_loaded = None
+        if self._retired_local_asrs:
+            asrs_to_close.extend(self._retired_local_asrs.values())
+            self._retired_local_asrs.clear()
+        self._local_asr_refs.clear()
         for asr_obj in asrs_to_close:
-            with contextlib.suppress(Exception):
-                await asr_obj.close()
+            await _close_local_asr_safe(asr_obj)
 
 
 _SETTINGS_CONFLICT_DETAILS: dict[str, str] = {
@@ -3503,74 +3620,75 @@ async def _run_local_asr_loop(
         await _send_audio_json(ws, send_lock, {"type": "audio.error", "detail": detail})
         return
 
-    gate, gate_meta = _build_ui_audio_gate(ctx, defer_utterance_enhance=True)
-    utt_origin_run: dict[str, int | None] = {}
-    utt_stop_epoch: dict[str, int] = {}
-
-    async def _send_locked(payload: dict[str, Any]) -> None:
-        mtype = payload.get("type")
-        if mtype == "transcript.error":
-            raw_uid = payload.get("utterance_id")
-            uid_clean = str(raw_uid).strip() if raw_uid is not None else ""
-            stale_err = _is_utt_stale(
-                raw_uid,
-                utt_origin_run,
-                ctx.hub.active_run_id(),
-                stop_epochs=utt_stop_epoch,
-                current_stop_epoch=ctx.hub.stop_epoch,
-            )
-            if uid_clean:
-                utt_origin_run.pop(uid_clean, None)
-                utt_stop_epoch.pop(uid_clean, None)
-            if not stale_err:
-                await ctx.hub.hold_barge_in(
-                    reason="error",
-                    utterance_id=uid_clean or None,
-                    audio_session_id=session_tag,
-                )
-        elif mtype == "transcript.partial":
-            if _is_utt_stale(
-                payload.get("utterance_id"),
-                utt_origin_run,
-                ctx.hub.active_run_id(),
-                stop_epochs=utt_stop_epoch,
-                current_stop_epoch=ctx.hub.stop_epoch,
-            ):
-                return
-        elif mtype == "transcript.final":
-            _apply_stale_run_guard(
-                payload,
-                utt_origin_run,
-                ctx.hub.active_run_id(),
-                stop_epochs=utt_stop_epoch,
-                current_stop_epoch=ctx.hub.stop_epoch,
-            )
-        await _send_audio_json(ws, send_lock, payload)
-
-    runner = AudioStreamSession(
-        send_json=_send_locked,
-        asr=local_asr,
-        sample_rate=sample_rate,
-        prompt_hints=audio_cfg.asr_suppress_prompts,
-        utterance_enhancer=extract_utterance_enhancer(gate),
-    )
-    await _send_audio_json(
-        ws,
-        send_lock,
-        {
-            "type": "audio.ready",
-            "sample_rate": sample_rate,
-            "asr_mode": "local",
-            "asr_backend": active_asr_model,
-            "flush_ack": True,
-            "audio_session_id": session_tag,
-            "denoise_mode": gate_meta.requested_denoise_mode,
-            "effective_denoise_mode": gate_meta.effective_denoise_mode,
-            "vad_backend": gate_meta.vad_backend,
-            "voice_sensitivity": gate_meta.voice_sensitivity,
-        },
-    )
+    runner: AudioStreamSession | None = None
     try:
+        gate, gate_meta = _build_ui_audio_gate(ctx, defer_utterance_enhance=True)
+        utt_origin_run: dict[str, int | None] = {}
+        utt_stop_epoch: dict[str, int] = {}
+
+        async def _send_locked(payload: dict[str, Any]) -> None:
+            mtype = payload.get("type")
+            if mtype == "transcript.error":
+                raw_uid = payload.get("utterance_id")
+                uid_clean = str(raw_uid).strip() if raw_uid is not None else ""
+                stale_err = _is_utt_stale(
+                    raw_uid,
+                    utt_origin_run,
+                    ctx.hub.active_run_id(),
+                    stop_epochs=utt_stop_epoch,
+                    current_stop_epoch=ctx.hub.stop_epoch,
+                )
+                if uid_clean:
+                    utt_origin_run.pop(uid_clean, None)
+                    utt_stop_epoch.pop(uid_clean, None)
+                if not stale_err:
+                    await ctx.hub.hold_barge_in(
+                        reason="error",
+                        utterance_id=uid_clean or None,
+                        audio_session_id=session_tag,
+                    )
+            elif mtype == "transcript.partial":
+                if _is_utt_stale(
+                    payload.get("utterance_id"),
+                    utt_origin_run,
+                    ctx.hub.active_run_id(),
+                    stop_epochs=utt_stop_epoch,
+                    current_stop_epoch=ctx.hub.stop_epoch,
+                ):
+                    return
+            elif mtype == "transcript.final":
+                _apply_stale_run_guard(
+                    payload,
+                    utt_origin_run,
+                    ctx.hub.active_run_id(),
+                    stop_epochs=utt_stop_epoch,
+                    current_stop_epoch=ctx.hub.stop_epoch,
+                )
+            await _send_audio_json(ws, send_lock, payload)
+
+        runner = AudioStreamSession(
+            send_json=_send_locked,
+            asr=local_asr,
+            sample_rate=sample_rate,
+            prompt_hints=audio_cfg.asr_suppress_prompts,
+            utterance_enhancer=extract_utterance_enhancer(gate),
+        )
+        await _send_audio_json(
+            ws,
+            send_lock,
+            {
+                "type": "audio.ready",
+                "sample_rate": sample_rate,
+                "asr_mode": "local",
+                "asr_backend": active_asr_model,
+                "flush_ack": True,
+                "audio_session_id": session_tag,
+                "denoise_mode": gate_meta.requested_denoise_mode,
+                "effective_denoise_mode": gate_meta.effective_denoise_mode,
+                "vad_backend": gate_meta.vad_backend,
+                "voice_sensitivity": gate_meta.voice_sensitivity,
+            },
+        )
         while True:
             pkt = await ws.receive()
             if pkt.get("type") == "websocket.disconnect":
@@ -3615,8 +3733,11 @@ async def _run_local_asr_loop(
     except WebSocketDisconnect:
         return
     finally:
-        await runner.close()
-        await ctx.hub.release_local_asr(local_asr)
+        try:
+            if runner is not None:
+                await runner.close()
+        finally:
+            await ctx.hub.release_local_asr(local_asr)
 
 
 async def _run_ws_hud_audio(ws: WebSocket, ctx: _UiAppContext) -> None:

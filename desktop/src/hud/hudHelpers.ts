@@ -306,6 +306,29 @@ export function decideVoiceSettingsChangeAction(params: {
 }
 
 /**
+ * Return concise Chinese HUD toast copy matching what actually changed in voice settings
+ * (channel switch vs local ASR model switch vs denoise/sensitivity tuning).
+ */
+export function formatVoiceSettingsChangeToast(params: {
+  action: "defer_reopen_switch" | "reconnect_graceful" | "reconnect_immediate";
+  channelChanged: boolean;
+  asrModelChanged: boolean;
+  audioTuningChanged: boolean;
+}): string {
+  const deferred = params.action === "defer_reopen_switch";
+  if (params.channelChanged) {
+    return deferred ? "已切换为本机极速识别，收尾后自动重连" : "已切换为本机极速识别";
+  }
+  if (params.asrModelChanged && !params.audioTuningChanged) {
+    return deferred ? "已切换本地语音模型，收尾后自动重连" : "已切换本地语音模型";
+  }
+  if (params.asrModelChanged && params.audioTuningChanged) {
+    return deferred ? "已更新本地语音模型与收音设置，收尾后自动重连" : "已更新本地语音模型与收音设置";
+  }
+  return deferred ? "已更新降噪与收音设置，收尾后自动重连" : "已更新降噪与收音设置";
+}
+
+/**
  * Pure speech-onset decision: trigger acoustic barge-in immediately when a task
  * is active and not yet paused for barge-in; otherwise stay in normal listening.
  */

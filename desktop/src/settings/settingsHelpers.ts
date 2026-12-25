@@ -1,19 +1,21 @@
-import type {
-  AudioCapabilities,
-  LocalAsrModel,
-  SafetyMode,
-  UiSettings,
-  UiSettingsPatch,
-  UpdateChannel,
-  UpdateIntervalHours,
-  UpdateStatusSnapshot,
-  VoiceChannel,
-  VoiceDenoiseMode,
-  VoiceSensitivity,
-  WorkMode,
-} from "../shared/types";
+import {
+  DEFAULT_LOCAL_ASR_MODEL,
+  normalizeLocalAsrModel,
+  type AudioCapabilities,
+  type LocalAsrModel,
+  type SafetyMode,
+  type UiSettings,
+  type UiSettingsPatch,
+  type UpdateChannel,
+  type UpdateIntervalHours,
+  type UpdateStatusSnapshot,
+  type VoiceChannel,
+  type VoiceDenoiseMode,
+  type VoiceSensitivity,
+  type WorkMode,
+} from "../shared/types.ts";
 
-export const DEFAULT_LOCAL_ASR_MODEL: LocalAsrModel = "qwen3_asr_06b";
+export { DEFAULT_LOCAL_ASR_MODEL, normalizeLocalAsrModel };
 export const DEFAULT_VOICE_HOTKEY_MAC = "RightOption";
 export const DEFAULT_VOICE_HOTKEY_OTHER = "F5";
 
@@ -99,12 +101,6 @@ export function normalizeUpdateChannel(raw: unknown): UpdateChannel {
 
 export function normalizeVoiceChannel(raw: unknown): VoiceChannel {
   return raw === "off" ? "off" : "local";
-}
-
-export function normalizeLocalAsrModel(raw: unknown): LocalAsrModel {
-  if (raw === "qwen3_asr_17b") return "qwen3_asr_17b";
-  if (raw === "firered_asr2") return "firered_asr2";
-  return DEFAULT_LOCAL_ASR_MODEL;
 }
 
 export function toDraft(s: UiSettings, platform = ""): SettingsDraft {

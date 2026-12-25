@@ -16,14 +16,15 @@ import {
   isPureVoiceFiller,
   isShortActiveVoiceDraft,
 } from "../shared/copy";
-import type {
-  HudStatus,
-  LocalAsrModel,
-  NoticeItem,
-  UiSettings,
-  VoiceChannel,
-  VoiceDenoiseMode,
-  VoiceSensitivity,
+import {
+  normalizeLocalAsrModel,
+  type HudStatus,
+  type LocalAsrModel,
+  type NoticeItem,
+  type UiSettings,
+  type VoiceChannel,
+  type VoiceDenoiseMode,
+  type VoiceSensitivity,
 } from "../shared/types";
 import {
   decideSpeechStartAction,
@@ -31,6 +32,7 @@ import {
   decideVoiceSettingsChangeAction,
   deriveVoiceActivityPhase,
   formatAudioFinalErrorToast,
+  formatVoiceSettingsChangeToast,
   isConflictingStopPreviewFinal,
   isUnpromotedStreamingInitStatus,
   mergeUtteranceChunk,
@@ -1424,12 +1426,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     const boundSettings = settingsRef.current;
     const boundChannel: VoiceChannel =
       boundSettings?.voice_channel === "off" ? "off" : "local";
-    const boundAsrModel: LocalAsrModel =
-      boundSettings?.local_asr_model === "qwen3_asr_17b"
-        ? "qwen3_asr_17b"
-        : boundSettings?.local_asr_model === "firered_asr2"
-          ? "firered_asr2"
-          : "qwen3_asr_06b";
+    const boundAsrModel: LocalAsrModel = normalizeLocalAsrModel(boundSettings?.local_asr_model);
     activeAudioBindingRef.current = boundSettings
       ? {
           channel: boundChannel,
@@ -1883,16 +1880,10 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
           ? "off"
           : "local";
       const nextChannel: VoiceChannel = next.voice_channel === "off" ? "off" : "local";
-      const toAsrModel = (raw: unknown): LocalAsrModel =>
-        raw === "qwen3_asr_17b"
-          ? "qwen3_asr_17b"
-          : raw === "firered_asr2"
-            ? "firered_asr2"
-            : "qwen3_asr_06b";
       const effectivePrevAsrModel: LocalAsrModel = bound
         ? bound.localAsrModel
-        : toAsrModel(prev.local_asr_model);
-      const nextAsrModel: LocalAsrModel = toAsrModel(next.local_asr_model);
+        : normalizeLocalAsrModel(prev.local_asr_model);
+      const nextAsrModel: LocalAsrModel = normalizeLocalAsrModel(next.local_asr_model);
       const effectivePrevDenoise: VoiceDenoiseMode = bound
         ? bound.denoiseMode
         : (prev.voice_denoise_mode ?? "balanced");
@@ -1902,10 +1893,10 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       const nextDenoise: VoiceDenoiseMode = next.voice_denoise_mode ?? "balanced";
       const nextSensitivity: VoiceSensitivity = next.voice_sensitivity ?? "balanced";
       const channelChanged = effectivePrevChannel !== nextChannel;
-      const audioConfigChanged =
-        effectivePrevAsrModel !== nextAsrModel ||
-        effectivePrevDenoise !== nextDenoise ||
-        effectivePrevSensitivity !== nextSensitivity;
+      const asrModelChanged = effectivePrevAsrModel !== nextAsrModel;
+      const audioTuningChanged =
+        effectivePrevDenoise !== nextDenoise || effectivePrevSensitivity !== nextSensitivity;
+      const audioConfigChanged = asrModelChanged || audioTuningChanged;
       const action = decideVoiceSettingsChangeAction({
         prevChannel: effectivePrevChannel,
         nextChannel,
@@ -1930,9 +1921,12 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       }
       if (action === "defer_reopen_switch") {
         showToast(
-          channelChanged
-            ? "已切换为本机极速识别，收尾后自动重连"
-            : "已更新降噪与收音设置，收尾后自动重连",
+          formatVoiceSettingsChangeToast({
+            action,
+            channelChanged,
+            asrModelChanged,
+            audioTuningChanged,
+          }),
           2600,
           { tone: "info" },
         );
@@ -1946,9 +1940,16 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       if (action === "reconnect_graceful" || action === "reconnect_immediate") {
         teardownAudio({ graceful: action === "reconnect_graceful" });
         void toggleVoiceImpl({ autoReopen: true });
-        showToast(channelChanged ? "已切换为本机极速识别" : "已更新降噪与收音设置", 2400, {
-          tone: "info",
-        });
+        showToast(
+          formatVoiceSettingsChangeToast({
+            action,
+            channelChanged,
+            asrModelChanged,
+            audioTuningChanged,
+          }),
+          2400,
+          { tone: "info" },
+        );
       }
     },
     [showToast, teardownAudio, toggleVoiceImpl],
