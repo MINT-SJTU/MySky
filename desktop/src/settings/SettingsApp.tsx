@@ -14,11 +14,10 @@ import type {
   VoiceSensitivity,
 } from "../shared/types";
 import {
-  DEFAULT_VOICE_HOTKEY,
+  classifyRecorderKeyDown,
+  classifyRecorderKeyUp,
   formatVoiceHotkeyDisplay,
-  formatVoiceHotkeyTokens,
-  isSinglePrintableVoiceHotkey,
-  keyboardEventToVoiceHotkey,
+  getDefaultVoiceHotkey,
 } from "../shared/voiceHotkey";
 import {
   buildSparsePatch,
@@ -141,8 +140,8 @@ function SettingsEditor({
   const [audioCapabilities, setAudioCapabilities] = useState<AudioCapabilities | null>(
     initialCapabilities,
   );
-  const [baseDraft, setBaseDraft] = useState(() => toDraft(initial));
-  const [draft, setDraft] = useState(() => toDraft(initial));
+  const [baseDraft, setBaseDraft] = useState(() => toDraft(initial, platform));
+  const [draft, setDraft] = useState(() => toDraft(initial, platform));
   const [dirtyKeys, setDirtyKeys] = useState<Set<DraftKey>>(() => new Set());
   const [busy, setBusy] = useState<"save" | "probe" | null>(null);
   const [hotkeyState, setHotkeyState] = useState<VoiceHotkeyState | null>(null);
@@ -164,7 +163,7 @@ function SettingsEditor({
   const devDrawerRef = useRef<HTMLElement | null>(null);
   const recorderBtnRef = useRef<HTMLButtonElement | null>(null);
   const recordingHotkeyRef = useRef(false);
-  const sawModifierDuringRecordRef = useRef(false);
+  const pendingModifierKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!devOpen) return;
@@ -217,7 +216,7 @@ function SettingsEditor({
   const stopHotkeyRecording = (opts?: { clearHint?: boolean }) => {
     const wasRecording = recordingHotkeyRef.current;
     recordingHotkeyRef.current = false;
-    sawModifierDuringRecordRef.current = false;
+    pendingModifierKeyRef.current = null;
     setRecordingHotkey(false);
     setRecordingPreview("");
     if (opts?.clearHint) {
@@ -231,7 +230,7 @@ function SettingsEditor({
 
   const startHotkeyRecording = () => {
     if (busyRef.current) return;
-    sawModifierDuringRecordRef.current = false;
+    pendingModifierKeyRef.current = null;
     setCaptureHint(null);
     setRecordingPreview("");
     recordingHotkeyRef.current = true;
@@ -277,41 +276,46 @@ function SettingsEditor({
       ev.preventDefault();
       ev.stopPropagation();
       if (ev.repeat) return;
-      const result = keyboardEventToVoiceHotkey(ev, platform);
+      const result = classifyRecorderKeyDown(ev, platform);
       if (result.kind === "cancel") {
         stopHotkeyRecording({ clearHint: true });
         return;
       }
-      if (result.kind === "modifier_only") {
-        sawModifierDuringRecordRef.current = true;
+      if (result.kind === "modifier_pending") {
+        if (pendingModifierKeyRef.current && pendingModifierKeyRef.current !== result.key) {
+          pendingModifierKeyRef.current = null;
+          setRecordingPreview("");
+          setCaptureHint({ tone: "warn", text: "只需按单个按键，不用组合键" });
+          return;
+        }
+        pendingModifierKeyRef.current = result.key;
         setRecordingPreview(result.label);
         setCaptureHint(null);
         return;
       }
-      if (result.kind === "reserved" || result.kind === "unsupported") {
-        sawModifierDuringRecordRef.current = false;
+      if (result.kind === "combo_rejected") {
+        pendingModifierKeyRef.current = null;
+        setRecordingPreview("");
+        setCaptureHint({ tone: "warn", text: result.message });
+        return;
+      }
+      if (result.kind === "unsupported") {
+        pendingModifierKeyRef.current = null;
         setRecordingPreview("");
         setCaptureHint({ tone: "error", text: result.message });
         return;
       }
-      update({ voice_hotkey: result.accelerator, voice_hotkey_enabled: true });
+      update({ voice_hotkey: result.key, voice_hotkey_enabled: true });
       stopHotkeyRecording({ clearHint: true });
     };
     const onKeyUp = (ev: KeyboardEvent) => {
       if (!recordingHotkeyRef.current) return;
-      if (
-        sawModifierDuringRecordRef.current &&
-        !ev.metaKey &&
-        !ev.ctrlKey &&
-        !ev.altKey &&
-        !ev.shiftKey
-      ) {
-        sawModifierDuringRecordRef.current = false;
-        setRecordingPreview("");
-        setCaptureHint({
-          tone: "warn",
-          text: "暂不支持单独修饰键，请与主键同按（如 ⌥+Space）或直接按任意单键（如 F5、`、Space）",
-        });
+      ev.preventDefault();
+      ev.stopPropagation();
+      const result = classifyRecorderKeyUp(ev, pendingModifierKeyRef.current);
+      if (result.kind === "key") {
+        update({ voice_hotkey: result.key, voice_hotkey_enabled: true });
+        stopHotkeyRecording({ clearHint: true });
       }
     };
     const onWindowBlur = () => {
@@ -342,6 +346,7 @@ function SettingsEditor({
       baseDraftRef.current,
       dirtyKeysRef.current,
       remote,
+      platform,
     );
     savedRef.current = remote;
     baseDraftRef.current = result.nextBase;
@@ -685,7 +690,7 @@ function SettingsEditor({
   const reset = (next: UiSettings) => {
     stopHotkeyRecording({ clearHint: true });
     latestRevisionRef.current = next.revision;
-    const freshDraft = toDraft(next);
+    const freshDraft = toDraft(next, platform);
     const emptyDirty = new Set<DraftKey>();
     savedRef.current = next;
     baseDraftRef.current = freshDraft;
@@ -789,15 +794,14 @@ function SettingsEditor({
       if (!res.ok) throw new Error(data?.detail || "保存失败。");
       const savedData = data as UiSettings;
       reset(savedData);
+      const fallbackDefault = getDefaultVoiceHotkey(platform);
       let nextHk: VoiceHotkeyState | null = null;
       if (window.myskyDesktop?.syncVoiceHotkey) {
         try {
           nextHk = await window.myskyDesktop.syncVoiceHotkey({
             enabled: savedData.voice_hotkey_enabled !== false,
             accelerator:
-              typeof savedData.voice_hotkey === "string"
-                ? savedData.voice_hotkey
-                : DEFAULT_VOICE_HOTKEY,
+              typeof savedData.voice_hotkey === "string" ? savedData.voice_hotkey : fallbackDefault,
           });
           if (nextHk && typeof nextHk === "object") {
             setHotkeyState(nextHk);
@@ -809,7 +813,9 @@ function SettingsEditor({
       if (nextHk && !nextHk.ok && nextHk.enabled) {
         setNotice({
           ok: false,
-          text: "已保存，但热键注册失败（可能被其他应用占用），请更换按键。",
+          text: nextHk.error
+            ? `已保存，但${nextHk.error}`
+            : "已保存，但语音按键未生效，请更换按键。",
         });
       } else {
         setNotice({ ok: true, text: "已保存并生效" });
@@ -1018,19 +1024,16 @@ function SettingsEditor({
 
   const isContinuous = draft.work_mode === "continuous";
   const voiceEnabled = draft.voice_channel !== "off";
+  const defaultHotkey = getDefaultVoiceHotkey(platform);
   const hotkeyDirty = dirtyKeys.has("voice_hotkey_enabled") || dirtyKeys.has("voice_hotkey");
-  const hotkeyTokens = formatVoiceHotkeyTokens(draft.voice_hotkey, platform);
   const hotkeyDisplay = formatVoiceHotkeyDisplay(draft.voice_hotkey, platform);
-  const defaultHotkeyDisplay = formatVoiceHotkeyDisplay(DEFAULT_VOICE_HOTKEY, platform);
-  const isSinglePrintableHotkey =
-    draft.voice_hotkey_enabled && isSinglePrintableVoiceHotkey(draft.voice_hotkey);
   const hotkeyRegisterFailed = Boolean(
     !hotkeyDirty && hotkeyState && !hotkeyState.ok && hotkeyState.enabled,
   );
   const hotkeySwitchBadge: { text: string; tone: "ok" | "info" | "error" } | null = hotkeyDirty
     ? { text: "未保存", tone: "info" }
     : hotkeyRegisterFailed
-      ? { text: "注册失败", tone: "error" }
+      ? { text: "未生效", tone: "error" }
       : draft.voice_hotkey_enabled && hotkeyState?.active
         ? { text: "已生效", tone: "ok" }
         : null;
@@ -1165,10 +1168,10 @@ function SettingsEditor({
                 <>
                   <SwitchRow
                     className="conditional"
-                    title="全局语音热键"
+                    title="语音按键"
                     badge={hotkeySwitchBadge?.text}
                     badgeTone={hotkeySwitchBadge?.tone}
-                    desc="按一下开始语音输入并开始对话，再按一下关闭语音；支持任意单键或组合键，可随时关闭"
+                    desc="按一下开始语音，再按一下关闭"
                     checked={draft.voice_hotkey_enabled}
                     onChange={(voice_hotkey_enabled) => {
                       if (!voice_hotkey_enabled) {
@@ -1181,13 +1184,13 @@ function SettingsEditor({
                     <>
                       <div className="pref-row conditional hotkey-row">
                         <span className="pref-copy">
-                          <span className="pref-title">触发按键</span>
+                          <span className="pref-title">绑定按键</span>
                           <span className="pref-desc">
                             {recordingHotkey
-                              ? "正在监听按键：请按任意单键（如 F5、`、Space）或组合键，按 Esc 取消"
-                              : draft.voice_hotkey
-                                ? `当前绑定：${hotkeyDisplay}（默认 ${defaultHotkeyDisplay}），点击右侧按键框可重新绑定`
-                                : "当前未绑定按键，点击右侧按钮按下任意单键或组合键即可绑定"}
+                              ? "请按任意单个按键（按 Esc 取消）"
+                              : hotkeyDirty
+                                ? "已更改，点击底部「保存」生效"
+                                : "点击右侧后按任意单个按键即可"}
                           </span>
                           {captureHint && (
                             <span
@@ -1218,35 +1221,31 @@ function SettingsEditor({
                             {recordingHotkey ? (
                               <>
                                 <span className="hotkey-recorder-live">
-                                  {recordingPreview || "请按下任意按键…"}
+                                  {recordingPreview || "请按单个按键…"}
                                 </span>
                                 <span className="hotkey-recorder-sub">Esc 取消</span>
                               </>
                             ) : (
                               <>
                                 <span className="hotkey-kbd-group">
-                                  {hotkeyTokens.length > 0 ? (
-                                    hotkeyTokens.map((tok, idx) => (
-                                      <kbd key={`${tok}-${idx}`} className="hotkey-kbd">
-                                        {tok}
-                                      </kbd>
-                                    ))
+                                  {hotkeyDisplay ? (
+                                    <kbd className="hotkey-kbd">{hotkeyDisplay}</kbd>
                                   ) : (
                                     <span className="hotkey-unbound">未绑定</span>
                                   )}
                                 </span>
-                                <span className="hotkey-recorder-sub">点击绑定</span>
+                                <span className="hotkey-recorder-sub">点击修改</span>
                               </>
                             )}
                           </button>
-                          {draft.voice_hotkey !== DEFAULT_VOICE_HOTKEY && (
+                          {draft.voice_hotkey !== defaultHotkey && (
                             <button
                               type="button"
                               className="btn subtle hotkey-reset"
                               onClick={() => {
                                 stopHotkeyRecording({ clearHint: true });
                                 update({
-                                  voice_hotkey: DEFAULT_VOICE_HOTKEY,
+                                  voice_hotkey: defaultHotkey,
                                   voice_hotkey_enabled: true,
                                 });
                               }}
@@ -1256,20 +1255,12 @@ function SettingsEditor({
                           )}
                         </div>
                       </div>
-                      {isSinglePrintableHotkey && (
-                        <div className="pref-row pref-alert conditional" role="status">
-                          <span className="pref-alert-dot" aria-hidden="true" />
-                          <span className="pref-alert-text">
-                            当前绑定了单个可输入按键（{hotkeyDisplay}），开启期间在任意应用中按该键都会直接触发语音输入并拦截正常打字；如需恢复输入，可随时关闭上方开关或改绑为功能键（如 F5）或组合键。
-                          </span>
-                        </div>
-                      )}
                       {hotkeyRegisterFailed && (
                         <div className="pref-row pref-alert error conditional" role="alert">
                           <span className="pref-alert-dot" aria-hidden="true" />
                           <span className="pref-alert-text">
                             {hotkeyState?.error ||
-                              "该热键可能已被系统或其他应用占用，请更换按键。"}
+                              "该按键可能已被系统或其他应用占用，请更换其他单键。"}
                           </span>
                         </div>
                       )}

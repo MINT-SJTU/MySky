@@ -74,6 +74,7 @@ from .protocol import ActionKind, DesktopAction, ExecutionReceipt, ProtocolError
 from .runtime import (
     DesktopRuntime,
     LocalDesktopRuntime,
+    MacOSModifierHotkeyMonitor,
     VirtualDesktopRuntime,
     register_macos_main_loop,
 )
@@ -95,7 +96,8 @@ UI_TOKEN_HEADER = "x-mysky-ui-token"
 WS_SUBPROTOCOL = "mysky.ui.v1"
 WS_TICKET_PREFIX = "mysky-ticket."
 DEFAULT_UI_PORT = 8765
-DEFAULT_VOICE_HOTKEY = "CommandOrControl+Shift+M"
+DEFAULT_VOICE_HOTKEY_MAC = "RightOption"
+DEFAULT_VOICE_HOTKEY_OTHER = "F5"
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _EDITABLE_SETTING_FIELDS: tuple[str, ...] = (
     "work_mode",
@@ -121,30 +123,72 @@ _EDITABLE_SETTING_FIELDS: tuple[str, ...] = (
     "auto_update_channel",
 )
 
-_VOICE_HOTKEY_MODIFIER_ALIASES: dict[str, str] = {
-    "commandorcontrol": "CommandOrControl",
-    "cmdorctrl": "CommandOrControl",
-    "command": "Command",
-    "cmd": "Command",
-    "control": "Control",
-    "ctrl": "Control",
-    "alt": "Alt",
-    "option": "Alt",
-    "opt": "Alt",
-    "super": "Super",
-    "meta": "Super",
-    "shift": "Shift",
+
+def default_voice_hotkey(platform: str | None = None) -> str:
+    """Return the platform default single-key voice toggle binding."""
+    plat = (sys.platform if platform is None else platform).strip().lower()
+    if plat.startswith("darwin") or "mac" in plat:
+        return DEFAULT_VOICE_HOTKEY_MAC
+    return DEFAULT_VOICE_HOTKEY_OTHER
+
+
+DEFAULT_VOICE_HOTKEY = default_voice_hotkey()
+
+_VOICE_HOTKEY_SINGLE_MODIFIER_ALIASES: dict[str, str] = {
+    "rightoption": "RightOption",
+    "altright": "RightOption",
+    "optionright": "RightOption",
+    "rightalt": "RightOption",
+    "leftoption": "LeftOption",
+    "altleft": "LeftOption",
+    "optionleft": "LeftOption",
+    "leftalt": "LeftOption",
+    "rightcommand": "RightCommand",
+    "metaright": "RightCommand",
+    "commandright": "RightCommand",
+    "cmdright": "RightCommand",
+    "rightcmd": "RightCommand",
+    "leftcommand": "LeftCommand",
+    "metaleft": "LeftCommand",
+    "commandleft": "LeftCommand",
+    "cmdleft": "LeftCommand",
+    "leftcmd": "LeftCommand",
+    "rightcontrol": "RightControl",
+    "controlright": "RightControl",
+    "ctrlright": "RightControl",
+    "rightctrl": "RightControl",
+    "leftcontrol": "LeftControl",
+    "controlleft": "LeftControl",
+    "ctrlleft": "LeftControl",
+    "leftctrl": "LeftControl",
+    "rightshift": "RightShift",
+    "shiftright": "RightShift",
+    "leftshift": "LeftShift",
+    "shiftleft": "LeftShift",
+    "capslock": "CapsLock",
+    "fn": "Fn",
+    "globe": "Fn",
 }
-_VOICE_HOTKEY_MODIFIER_ORDER: tuple[str, ...] = (
-    "CommandOrControl",
-    "Command",
-    "Control",
-    "Alt",
-    "Super",
-    "Shift",
-)
-_VOICE_HOTKEY_UNSUPPORTED_MODIFIERS: frozenset[str] = frozenset(
-    {"capslock", "numlock", "scrolllock", "fn", "altgr", "altgraph", "os"}
+_VOICE_HOTKEY_AMBIGUOUS_MODIFIERS: frozenset[str] = frozenset(
+    {
+        "commandorcontrol",
+        "cmdorctrl",
+        "command",
+        "cmd",
+        "control",
+        "ctrl",
+        "alt",
+        "option",
+        "opt",
+        "super",
+        "meta",
+        "shift",
+        "altgr",
+        "altgraph",
+        "os",
+        "numlock",
+        "scrolllock",
+    }
 )
 _VOICE_HOTKEY_NAMED_KEYS: dict[str, str] = {
     "space": "Space",
@@ -192,73 +236,53 @@ _VOICE_HOTKEY_PUNCTUATION: frozenset[str] = frozenset(
 )
 
 
-def _normalize_voice_hotkey_main_key(token: str) -> str:
-    low = token.lower()
-    if low in {"escape", "esc"}:
+def normalize_voice_hotkey(raw: str) -> str:
+    """Validate and canonicalize a single-key voice toggle binding (no multi-key combos)."""
+    if not isinstance(raw, str):
+        raise ValueError("voice_hotkey must be a string")
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) > 64:
+        raise ValueError("voice_hotkey is too long")
+    if "+" in cleaned:
         raise ValueError(
-            "Escape is reserved for cancel and emergency stop (CommandOrControl+Shift+Escape)"
+            "voice_hotkey only supports a single key (combos with '+' are not allowed; "
+            "use 'Plus' for literal plus)"
         )
-    if low in _VOICE_HOTKEY_UNSUPPORTED_MODIFIERS:
-        raise ValueError("voice_hotkey requires a non-modifier main key")
-    if len(token) == 1:
-        if ("a" <= token <= "z") or ("A" <= token <= "Z"):
-            return token.upper()
-        if "0" <= token <= "9":
-            return token
-        if token in _VOICE_HOTKEY_PUNCTUATION:
-            return token
+
+    low = cleaned.lower()
+    if low in {"escape", "esc"}:
+        raise ValueError("Escape is reserved for cancel and emergency stop")
+    if low in _VOICE_HOTKEY_AMBIGUOUS_MODIFIERS:
+        raise ValueError(
+            f"Ambiguous modifier key '{cleaned}'; specify a concrete single key such as RightOption or F5"
+        )
+
+    single_mod = _VOICE_HOTKEY_SINGLE_MODIFIER_ALIASES.get(low)
+    if single_mod is not None:
+        return single_mod
+
+    if len(cleaned) == 1:
+        if ("a" <= cleaned <= "z") or ("A" <= cleaned <= "Z"):
+            return cleaned.upper()
+        if "0" <= cleaned <= "9":
+            return cleaned
+        if cleaned in _VOICE_HOTKEY_PUNCTUATION:
+            return cleaned
+
     if low.startswith("f"):
         suffix = low[1:]
         if suffix and suffix.isascii() and suffix.isdigit() and not suffix.startswith("0"):
             num = int(suffix)
             if 1 <= num <= 24:
                 return f"F{num}"
+
     named = _VOICE_HOTKEY_NAMED_KEYS.get(low)
     if named is not None:
         return named
-    raise ValueError(f"Unsupported key in voice_hotkey: {token}")
 
-
-def normalize_voice_hotkey(raw: str) -> str:
-    """Validate and canonicalize an Electron globalShortcut accelerator for voice toggle."""
-    if not isinstance(raw, str):
-        raise ValueError("voice_hotkey must be a string")
-    cleaned = raw.strip()
-    if not cleaned:
-        return ""
-    if len(cleaned) > 128:
-        raise ValueError("voice_hotkey is too long")
-
-    raw_parts = cleaned.split("+")
-    parts: list[str] = []
-    for seg in raw_parts:
-        part = seg.strip()
-        if not part:
-            raise ValueError("Malformed voice_hotkey accelerator")
-        parts.append(part)
-
-    modifiers: set[str] = set()
-    main_key: str | None = None
-    for part in parts:
-        low = part.lower()
-        canonical_mod = _VOICE_HOTKEY_MODIFIER_ALIASES.get(low)
-        if canonical_mod is not None:
-            if canonical_mod in modifiers:
-                raise ValueError(f"Duplicate modifier in voice_hotkey: {canonical_mod}")
-            modifiers.add(canonical_mod)
-            continue
-        normalized_key = _normalize_voice_hotkey_main_key(part)
-        if main_key is not None:
-            raise ValueError("voice_hotkey must specify exactly one main key")
-        main_key = normalized_key
-
-    if "CommandOrControl" in modifiers and ("Command" in modifiers or "Control" in modifiers):
-        raise ValueError("voice_hotkey cannot mix CommandOrControl with Command or Control")
-    if main_key is None:
-        raise ValueError("voice_hotkey requires a non-modifier main key")
-
-    ordered_mods = [mod for mod in _VOICE_HOTKEY_MODIFIER_ORDER if mod in modifiers]
-    return "+".join([*ordered_mods, main_key])
+    raise ValueError(f"Unsupported key in voice_hotkey: {cleaned}")
 
 
 _CSP_POLICY = (
@@ -484,7 +508,7 @@ class UiSettings(BaseModel):
     work_mode: WorkMode = "continuous"
     voice_channel: VoiceChannel = "local"
     voice_hotkey_enabled: bool = True
-    voice_hotkey: str = DEFAULT_VOICE_HOTKEY
+    voice_hotkey: str = Field(default_factory=default_voice_hotkey)
     voice_denoise_mode: DenoiseMode = "balanced"
     voice_sensitivity: VoiceSensitivity = "balanced"
     voice_auto_send: bool = True
@@ -739,6 +763,21 @@ class CaptureExclusionsRequest(BaseModel):
             return None
         if isinstance(value, bool) or not isinstance(value, int) or not (1 <= value <= 0x7FFFFFFF):
             raise ValueError("owner_pid must be a positive 32-bit integer")
+        return value
+
+
+class VoiceHotkeyCaptureRequest(BaseModel):
+    """Pause or resume the native single-modifier voice hotkey monitor during key recording."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    suspended: bool
+
+    @field_validator("suspended", mode="before")
+    @classmethod
+    def _validate_suspended(cls, value: Any) -> bool:
+        if not isinstance(value, bool):
+            raise ValueError("suspended must be a boolean")
         return value
 
 
@@ -1224,6 +1263,12 @@ class UiControlHub:
         self._local_asr_load_error: tuple[tuple[Any, ...], str] | None = None
         self._closed: bool = False
         self._prewarm_task: asyncio.Task[None] | None = None
+        self._event_loop: asyncio.AbstractEventLoop | None = None
+        self._hotkey_tasks: set[asyncio.Task[None]] = set()
+        self._hotkey_monitor = MacOSModifierHotkeyMonitor(
+            on_trigger=self._schedule_hotkey_toggle_voice,
+            enable_os_tap=(not virtual_runtime and runtime_factory is None),
+        )
         self._trace_verbose = (
             _trace_verbose_enabled() if trace_verbose is None else bool(trace_verbose)
         )
@@ -1318,6 +1363,44 @@ class UiControlHub:
     def start_background_updater(self) -> None:
         if self._auto_update_background and not self._closed:
             self._updater.start_background()
+
+    def _schedule_hotkey_toggle_voice(self) -> None:
+        if self._closed:
+            return
+        loop = self._event_loop
+        if loop is None or loop.is_closed():
+            return
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(self._dispatch_hotkey_toggle_voice_on_loop)
+
+    def _dispatch_hotkey_toggle_voice_on_loop(self) -> None:
+        if self._closed or not self._clients:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(self.broadcast({"type": "hotkey.toggle_voice"}))
+        self._hotkey_tasks.add(task)
+        task.add_done_callback(self._hotkey_tasks.discard)
+
+    def start_native_hotkey_monitor(self) -> dict[str, Any]:
+        with contextlib.suppress(RuntimeError):
+            self._event_loop = asyncio.get_running_loop()
+        return self.sync_native_hotkey()
+
+    def sync_native_hotkey(self, settings: UiSettings | None = None) -> dict[str, Any]:
+        cfg = settings if settings is not None else self._store.get()
+        return self._hotkey_monitor.configure(
+            enabled=bool(cfg.voice_hotkey_enabled),
+            key=cfg.voice_hotkey,
+        )
+
+    def native_hotkey_status(self) -> dict[str, Any]:
+        return self._hotkey_monitor.status()
+
+    def set_native_hotkey_suspended(self, suspended: bool) -> dict[str, Any]:
+        return self._hotkey_monitor.set_suspended(suspended)
 
     @property
     def latest_trace_path(self) -> pathlib.Path:
@@ -1800,6 +1883,9 @@ class UiControlHub:
         return None
 
     async def register(self, ws: Any, *, observer: bool = False) -> None:
+        if self._event_loop is None:
+            with contextlib.suppress(RuntimeError):
+                self._event_loop = asyncio.get_running_loop()
         if observer:
             self._observers.add(ws)
             await self._send_safe(
@@ -1868,6 +1954,7 @@ class UiControlHub:
                 protected_titles=tuple(settings.protected_titles),
             )
         self.sync_act_while_speaking_policy(settings)
+        self.sync_native_hotkey(settings)
         self._updater.configure(
             enabled=settings.auto_update_enabled,
             interval_hours=settings.auto_update_interval_hours,
@@ -2649,6 +2736,11 @@ class UiControlHub:
 
     async def close(self) -> None:
         self._closed = True
+        self._hotkey_monitor.stop()
+        for htask in list(self._hotkey_tasks):
+            if not htask.done():
+                htask.cancel()
+        self._hotkey_tasks.clear()
         await self._updater.stop_background()
         prewarm = self._prewarm_task
         self._prewarm_task = None
@@ -2959,6 +3051,14 @@ def _register_api_routes(app: FastAPI, ctx: _UiAppContext) -> None:
     @app.put("/api/settings")
     async def api_put_settings(patch: UiSettingsPatch) -> Response:
         return await _update_settings_response(ctx, patch)
+
+    @app.get("/api/voice-hotkey/status")
+    async def api_voice_hotkey_status() -> dict[str, Any]:
+        return ctx.hub.native_hotkey_status()
+
+    @app.post("/api/voice-hotkey/capture")
+    async def api_voice_hotkey_capture(req: VoiceHotkeyCaptureRequest) -> dict[str, Any]:
+        return ctx.hub.set_native_hotkey_suspended(req.suspended)
 
     @app.post("/api/gateway/probe")
     async def api_probe_gateway(req: GatewayProbeRequest) -> dict[str, Any]:
@@ -3551,6 +3651,7 @@ def create_ui_app(
         if store.get().voice_channel == "local":
             hub.prewarm_local_asr_background()
         hub.start_background_updater()
+        hub.start_native_hotkey_monitor()
         try:
             yield
         finally:

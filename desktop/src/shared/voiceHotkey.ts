@@ -1,4 +1,5 @@
-export const DEFAULT_VOICE_HOTKEY = "CommandOrControl+Shift+M";
+export const DEFAULT_VOICE_HOTKEY_MAC = "RightOption";
+export const DEFAULT_VOICE_HOTKEY_OTHER = "F5";
 export const EMERGENCY_STOP_ACCELERATOR = "CommandOrControl+Shift+Escape";
 
 export interface VoiceHotkeyNormalizeResult {
@@ -7,50 +8,87 @@ export interface VoiceHotkeyNormalizeResult {
   error: string;
 }
 
-export type VoiceHotkeyCaptureResult =
+export type RecorderKeyDownResult =
   | { kind: "cancel" }
-  | { kind: "reserved"; message: string }
-  | { kind: "modifier_only"; label: string; hint: string }
-  | { kind: "accelerator"; accelerator: string; isSinglePrintable: boolean }
+  | { kind: "key"; key: string }
+  | { kind: "modifier_pending"; key: string; label: string }
+  | { kind: "combo_rejected"; message: string }
   | { kind: "unsupported"; message: string };
+
+export type RecorderKeyUpResult = { kind: "key"; key: string } | { kind: "ignore" };
 
 export type KeyboardEventLike = Pick<
   KeyboardEvent,
   "key" | "code" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey"
 >;
 
-const MODIFIER_ALIASES: Readonly<Record<string, string>> = {
-  commandorcontrol: "CommandOrControl",
-  cmdorctrl: "CommandOrControl",
-  command: "Command",
-  cmd: "Command",
-  control: "Control",
-  ctrl: "Control",
-  alt: "Alt",
-  option: "Alt",
-  opt: "Alt",
-  super: "Super",
-  meta: "Super",
-  shift: "Shift",
+const SINGLE_MODIFIER_ALIASES: Readonly<Record<string, string>> = {
+  rightoption: "RightOption",
+  altright: "RightOption",
+  optionright: "RightOption",
+  rightalt: "RightOption",
+  leftoption: "LeftOption",
+  altleft: "LeftOption",
+  optionleft: "LeftOption",
+  leftalt: "LeftOption",
+  rightcommand: "RightCommand",
+  metaright: "RightCommand",
+  commandright: "RightCommand",
+  cmdright: "RightCommand",
+  rightcmd: "RightCommand",
+  leftcommand: "LeftCommand",
+  metaleft: "LeftCommand",
+  commandleft: "LeftCommand",
+  cmdleft: "LeftCommand",
+  leftcmd: "LeftCommand",
+  rightcontrol: "RightControl",
+  controlright: "RightControl",
+  ctrlright: "RightControl",
+  rightctrl: "RightControl",
+  leftcontrol: "LeftControl",
+  controlleft: "LeftControl",
+  ctrlleft: "LeftControl",
+  leftctrl: "LeftControl",
+  rightshift: "RightShift",
+  shiftright: "RightShift",
+  leftshift: "LeftShift",
+  shiftleft: "LeftShift",
+  capslock: "CapsLock",
+  fn: "Fn",
+  globe: "Fn",
 };
 
-const MODIFIER_ORDER: readonly string[] = [
-  "CommandOrControl",
-  "Command",
-  "Control",
-  "Alt",
-  "Super",
-  "Shift",
-];
+export const SINGLE_MODIFIER_KEYS: ReadonlySet<string> = new Set([
+  "RightOption",
+  "LeftOption",
+  "RightCommand",
+  "LeftCommand",
+  "RightControl",
+  "LeftControl",
+  "RightShift",
+  "LeftShift",
+  "CapsLock",
+  "Fn",
+]);
 
-const UNSUPPORTED_MODIFIERS: ReadonlySet<string> = new Set([
-  "capslock",
-  "numlock",
-  "scrolllock",
-  "fn",
+const AMBIGUOUS_MODIFIERS: ReadonlySet<string> = new Set([
+  "commandorcontrol",
+  "cmdorctrl",
+  "command",
+  "cmd",
+  "control",
+  "ctrl",
+  "alt",
+  "option",
+  "opt",
+  "super",
+  "meta",
+  "shift",
   "altgr",
   "altgraph",
   "os",
+  "numlock",
+  "scrolllock",
 ]);
 
 const NAMED_KEYS: Readonly<Record<string, string>> = {
@@ -109,51 +147,17 @@ const PUNCTUATION_KEYS: ReadonlySet<string> = new Set([
   "/",
 ]);
 
-const PRINTABLE_NAMED_KEYS: ReadonlySet<string> = new Set([
-  "Space",
-  "Tab",
-  "Return",
-  "Backspace",
-  "Delete",
-  "Plus",
-  "num0",
-  "num1",
-  "num2",
-  "num3",
-  "num4",
-  "num5",
-  "num6",
-  "num7",
-  "num8",
-  "num9",
-  "numdec",
-  "numadd",
-  "numsub",
-  "nummult",
-  "numdiv",
-]);
-
-const LONE_MODIFIER_CODES: ReadonlySet<string> = new Set([
-  "MetaLeft",
-  "MetaRight",
-  "ControlLeft",
-  "ControlRight",
-  "AltLeft",
-  "AltRight",
-  "ShiftLeft",
-  "ShiftRight",
-  "CapsLock",
-]);
-
-const LONE_MODIFIER_KEYS: ReadonlySet<string> = new Set([
-  "Meta",
-  "Control",
-  "Alt",
-  "AltGraph",
-  "Shift",
-  "CapsLock",
-  "OS",
-]);
+const MODIFIER_CODE_TO_KEY: Readonly<Record<string, string>> = {
+  AltRight: "RightOption",
+  AltLeft: "LeftOption",
+  MetaRight: "RightCommand",
+  MetaLeft: "LeftCommand",
+  ControlRight: "RightControl",
+  ControlLeft: "LeftControl",
+  ShiftRight: "RightShift",
+  ShiftLeft: "LeftShift",
+  Fn: "Fn",
+};
 
 const CODE_TO_MAIN_KEY: Readonly<Record<string, string>> = {
   Space: "Space",
@@ -214,7 +218,17 @@ const KEY_FALLBACK_ALIASES: Readonly<Record<string, string>> = {
   MediaPlayPause: "MediaPlayPause",
 };
 
-const MAC_KEY_SYMBOLS: Readonly<Record<string, string>> = {
+const MAC_DISPLAY_LABELS: Readonly<Record<string, string>> = {
+  RightOption: "右 ⌥",
+  LeftOption: "左 ⌥",
+  RightCommand: "右 ⌘",
+  LeftCommand: "左 ⌘",
+  RightControl: "右 ⌃",
+  LeftControl: "左 ⌃",
+  RightShift: "右 ⇧",
+  LeftShift: "左 ⇧",
+  CapsLock: "Caps Lock",
+  Fn: "Fn",
   Return: "↩",
   Backspace: "⌫",
   Delete: "⌦",
@@ -226,123 +240,79 @@ const MAC_KEY_SYMBOLS: Readonly<Record<string, string>> = {
   Plus: "+",
 };
 
+const OTHER_DISPLAY_LABELS: Readonly<Record<string, string>> = {
+  RightOption: "Right Alt",
+  LeftOption: "Left Alt",
+  RightCommand: "Right Meta",
+  LeftCommand: "Left Meta",
+  RightControl: "Right Ctrl",
+  LeftControl: "Left Ctrl",
+  RightShift: "Right Shift",
+  LeftShift: "Left Shift",
+  CapsLock: "Caps Lock",
+  Fn: "Fn",
+  Plus: "+",
+};
+
 function isMacPlatform(platform?: string): boolean {
   const lower = (platform || "").toLowerCase();
   return lower.startsWith("darwin") || lower.includes("mac");
 }
 
-function normalizeMainKey(token: string): { ok: boolean; key: string; error: string } {
-  const low = token.toLowerCase();
-  if (low === "escape" || low === "esc") {
-    return {
-      ok: false,
-      key: "",
-      error: "Escape 保留用于取消与全局紧急停止 (CommandOrControl+Shift+Escape)，无法占用",
-    };
-  }
-  if (UNSUPPORTED_MODIFIERS.has(low)) {
-    return { ok: false, key: "", error: "暂不支持单独修饰键或锁定键，请改用其他按键" };
-  }
-  if (token.length === 1) {
-    const code = token.charCodeAt(0);
-    if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122)) {
-      return { ok: true, key: token.toUpperCase(), error: "" };
-    }
-    if (code >= 48 && code <= 57) {
-      return { ok: true, key: token, error: "" };
-    }
-    if (PUNCTUATION_KEYS.has(token)) {
-      return { ok: true, key: token, error: "" };
-    }
-  }
-  const fnMatch = /^f([1-9]|1[0-9]|2[0-4])$/.exec(low);
-  if (fnMatch) {
-    return { ok: true, key: `F${fnMatch[1]}`, error: "" };
-  }
-  if (Object.prototype.hasOwnProperty.call(NAMED_KEYS, low)) {
-    return { ok: true, key: NAMED_KEYS[low], error: "" };
-  }
-  return { ok: false, key: "", error: `不支持的按键：${token}` };
+export function getDefaultVoiceHotkey(platform = ""): string {
+  return isMacPlatform(platform) ? DEFAULT_VOICE_HOTKEY_MAC : DEFAULT_VOICE_HOTKEY_OTHER;
 }
 
 export function normalizeVoiceHotkey(raw: unknown): VoiceHotkeyNormalizeResult {
   if (typeof raw !== "string") {
-    return { ok: false, accelerator: "", error: "热键格式无效，必须是字符串" };
+    return { ok: false, accelerator: "", error: "按键格式无效，必须是字符串" };
   }
   const cleaned = raw.trim();
   if (!cleaned) {
     return { ok: true, accelerator: "", error: "" };
   }
-  if (cleaned.length > 128) {
-    return { ok: false, accelerator: "", error: "热键长度超出限制" };
+  if (cleaned.length > 64) {
+    return { ok: false, accelerator: "", error: "按键格式过长" };
+  }
+  if (cleaned.includes("+")) {
+    return { ok: false, accelerator: "", error: "只需绑定单个按键，不支持组合键" };
   }
 
-  const rawParts = cleaned.split("+");
-  const parts: string[] = [];
-  for (let i = 0; i < rawParts.length; i += 1) {
-    const seg = rawParts[i].trim();
-    if (!seg) {
-      return { ok: false, accelerator: "", error: "热键格式无效（包含空白或多余的 + 号）" };
-    }
-    parts.push(seg);
+  const low = cleaned.toLowerCase();
+  if (low === "escape" || low === "esc") {
+    return { ok: false, accelerator: "", error: "Esc 保留用于取消与停止，请改用其他单键" };
   }
-
-  const modifiers = new Set<string>();
-  let mainKey = "";
-  for (let i = 0; i < parts.length; i += 1) {
-    const part = parts[i];
-    const low = part.toLowerCase();
-    if (Object.prototype.hasOwnProperty.call(MODIFIER_ALIASES, low)) {
-      const canonicalMod = MODIFIER_ALIASES[low];
-      if (modifiers.has(canonicalMod)) {
-        return { ok: false, accelerator: "", error: `热键包含重复修饰键：${canonicalMod}` };
-      }
-      modifiers.add(canonicalMod);
-      continue;
-    }
-    const keyRes = normalizeMainKey(part);
-    if (!keyRes.ok) {
-      return { ok: false, accelerator: "", error: keyRes.error };
-    }
-    if (mainKey) {
-      return { ok: false, accelerator: "", error: "热键只能包含一个主键" };
-    }
-    mainKey = keyRes.key;
+  if (AMBIGUOUS_MODIFIERS.has(low)) {
+    return { ok: false, accelerator: "", error: "请绑定具体的单个按键（例如右 Option 或 F5）" };
   }
-
-  if (modifiers.has("CommandOrControl") && (modifiers.has("Command") || modifiers.has("Control"))) {
-    return {
-      ok: false,
-      accelerator: "",
-      error: "CommandOrControl 不可与 Command 或 Control 同时使用",
-    };
+  if (Object.prototype.hasOwnProperty.call(SINGLE_MODIFIER_ALIASES, low)) {
+    return { ok: true, accelerator: SINGLE_MODIFIER_ALIASES[low], error: "" };
   }
-  if (!mainKey) {
-    return { ok: false, accelerator: "", error: "暂不支持单独修饰键，请配合主键或改用单键" };
+  if (cleaned.length === 1) {
+    const code = cleaned.charCodeAt(0);
+    if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122)) {
+      return { ok: true, accelerator: cleaned.toUpperCase(), error: "" };
+    }
+    if (code >= 48 && code <= 57) {
+      return { ok: true, accelerator: cleaned, error: "" };
+    }
+    if (PUNCTUATION_KEYS.has(cleaned)) {
+      return { ok: true, accelerator: cleaned, error: "" };
+    }
   }
-
-  const orderedMods = MODIFIER_ORDER.filter((mod) => modifiers.has(mod));
-  const accelerator = orderedMods.length > 0 ? `${orderedMods.join("+")}+${mainKey}` : mainKey;
-  return { ok: true, accelerator, error: "" };
+  const fnMatch = /^f([1-9]|1[0-9]|2[0-4])$/.exec(low);
+  if (fnMatch) {
+    return { ok: true, accelerator: `F${fnMatch[1]}`, error: "" };
+  }
+  if (Object.prototype.hasOwnProperty.call(NAMED_KEYS, low)) {
+    return { ok: true, accelerator: NAMED_KEYS[low], error: "" };
+  }
+  return { ok: false, accelerator: "", error: `不支持的按键：${cleaned}` };
 }
 
-export function isSinglePrintableVoiceHotkey(accelerator: string): boolean {
-  const norm = normalizeVoiceHotkey(accelerator);
-  if (!norm.ok || !norm.accelerator) return false;
-  const parts = norm.accelerator.split("+");
-  const mainKey = parts[parts.length - 1];
-  const mods = parts.slice(0, -1);
-  if (mods.length > 0 && !(mods.length === 1 && mods[0] === "Shift")) {
-    return false;
-  }
-  if (mainKey.length === 1) {
-    const code = mainKey.charCodeAt(0);
-    if ((code >= 65 && code <= 90) || (code >= 48 && code <= 57)) {
-      return true;
-    }
-    return PUNCTUATION_KEYS.has(mainKey);
-  }
-  return PRINTABLE_NAMED_KEYS.has(mainKey);
+export function isSingleModifierVoiceHotkey(key: string): boolean {
+  const norm = normalizeVoiceHotkey(key);
+  return Boolean(norm.ok && norm.accelerator && SINGLE_MODIFIER_KEYS.has(norm.accelerator));
 }
 
 function codeToMainKey(code: string): string {
@@ -365,136 +335,115 @@ function fallbackKeyToMainKey(key: string): string {
   if (Object.prototype.hasOwnProperty.call(KEY_FALLBACK_ALIASES, key)) {
     return KEY_FALLBACK_ALIASES[key];
   }
-  const norm = normalizeMainKey(key);
-  return norm.ok ? norm.key : "";
+  const norm = normalizeVoiceHotkey(key);
+  return norm.ok ? norm.accelerator : "";
 }
 
-export function keyboardEventToVoiceHotkey(
+export function formatVoiceHotkeyDisplay(key: string, platform = ""): string {
+  const norm = normalizeVoiceHotkey(key);
+  if (!norm.ok || !norm.accelerator) return "";
+  const canonical = norm.accelerator;
+  if (isMacPlatform(platform)) {
+    return MAC_DISPLAY_LABELS[canonical] ?? canonical;
+  }
+  return OTHER_DISPLAY_LABELS[canonical] ?? canonical;
+}
+
+export function formatVoiceHotkeyTokens(key: string, platform = ""): string[] {
+  const display = formatVoiceHotkeyDisplay(key, platform);
+  return display ? [display] : [];
+}
+
+function hasOtherModifierHeld(
+  modKey: string,
+  flags: { metaKey: boolean; ctrlKey: boolean; altKey: boolean; shiftKey: boolean },
+): boolean {
+  if (modKey === "RightOption" || modKey === "LeftOption") {
+    return flags.metaKey || flags.ctrlKey || flags.shiftKey;
+  }
+  if (modKey === "RightCommand" || modKey === "LeftCommand") {
+    return flags.ctrlKey || flags.altKey || flags.shiftKey;
+  }
+  if (modKey === "RightControl" || modKey === "LeftControl") {
+    return flags.metaKey || flags.altKey || flags.shiftKey;
+  }
+  if (modKey === "RightShift" || modKey === "LeftShift") {
+    return flags.metaKey || flags.ctrlKey || flags.altKey;
+  }
+  return flags.metaKey || flags.ctrlKey || flags.altKey || flags.shiftKey;
+}
+
+export function classifyRecorderKeyDown(
   ev: KeyboardEventLike,
   platform = "",
-): VoiceHotkeyCaptureResult {
+): RecorderKeyDownResult {
   const code = typeof ev.code === "string" ? ev.code : "";
   const key = typeof ev.key === "string" ? ev.key : "";
   const metaKey = Boolean(ev.metaKey);
   const ctrlKey = Boolean(ev.ctrlKey);
   const altKey = Boolean(ev.altKey);
   const shiftKey = Boolean(ev.shiftKey);
-  const isMac = isMacPlatform(platform);
 
   if (code === "Escape" || key === "Escape" || key === "Esc") {
-    if (!metaKey && !ctrlKey && !altKey && !shiftKey) {
-      return { kind: "cancel" };
+    return { kind: "cancel" };
+  }
+
+  if (code === "CapsLock" || key === "CapsLock") {
+    if (metaKey || ctrlKey || altKey || shiftKey) {
+      return { kind: "combo_rejected", message: "只需按单个按键，不用组合键" };
     }
-    if (shiftKey && !altKey && (metaKey || ctrlKey)) {
-      return {
-        kind: "reserved",
-        message: "⇧⌘Esc / Ctrl+Shift+Esc 为全局紧急停止保留快捷键，无法占用",
-      };
+    return { kind: "key", key: "CapsLock" };
+  }
+
+  if (Object.prototype.hasOwnProperty.call(MODIFIER_CODE_TO_KEY, code)) {
+    const modKey = MODIFIER_CODE_TO_KEY[code];
+    if (hasOtherModifierHeld(modKey, { metaKey, ctrlKey, altKey, shiftKey })) {
+      return { kind: "combo_rejected", message: "只需按单个按键，不用组合键" };
     }
     return {
-      kind: "reserved",
-      message: "Esc 保留用于取消与收起，请改用其他按键",
+      kind: "modifier_pending",
+      key: modKey,
+      label: formatVoiceHotkeyDisplay(modKey, platform),
     };
   }
 
-  if (LONE_MODIFIER_CODES.has(code) || LONE_MODIFIER_KEYS.has(key)) {
-    const heldCtrl =
-      ctrlKey || code === "ControlLeft" || code === "ControlRight" || key === "Control";
-    const heldAlt =
-      altKey ||
-      code === "AltLeft" ||
-      code === "AltRight" ||
-      key === "Alt" ||
-      key === "AltGraph";
-    const heldShift =
-      shiftKey || code === "ShiftLeft" || code === "ShiftRight" || key === "Shift";
-    const heldMeta =
-      metaKey || code === "MetaLeft" || code === "MetaRight" || key === "Meta" || key === "OS";
+  if (!code && AMBIGUOUS_MODIFIERS.has(key.toLowerCase())) {
+    return { kind: "unsupported", message: "无法识别左右修饰键，请改按其他单个按键" };
+  }
 
-    const tokens: string[] = [];
-    if (isMac) {
-      if (heldCtrl) tokens.push("⌃");
-      if (heldAlt) tokens.push("⌥");
-      if (heldShift) tokens.push("⇧");
-      if (heldMeta) tokens.push("⌘");
-    } else {
-      if (heldCtrl) tokens.push("Ctrl");
-      if (heldAlt) tokens.push("Alt");
-      if (heldMeta) tokens.push("Meta");
-      if (heldShift) tokens.push("Shift");
-    }
-    return {
-      kind: "modifier_only",
-      label: tokens.length > 0 ? `${tokens.join(" + ")} + …` : "请按下主键…",
-      hint: "组合键请同时按下主键（如 ⌥+Space），或直接按任意单键（如 F5、`、Space 等）",
-    };
+  if (metaKey || ctrlKey || altKey || shiftKey) {
+    return { kind: "combo_rejected", message: "只需按单个按键，不用组合键" };
   }
 
   const mainKey = code ? codeToMainKey(code) : fallbackKeyToMainKey(key);
   if (!mainKey) {
+    return { kind: "unsupported", message: "该按键暂不支持，请按其他单个按键" };
+  }
+
+  const norm = normalizeVoiceHotkey(mainKey);
+  if (!norm.ok || !norm.accelerator) {
     return {
       kind: "unsupported",
-      message: "当前按键暂不支持作为全局热键，请改用其他单键或组合键",
+      message: norm.error || "该按键暂不支持，请按其他单个按键",
     };
   }
-
-  const mods: string[] = [];
-  if (isMac) {
-    if (metaKey) mods.push("Command");
-    if (ctrlKey) mods.push("Control");
-    if (altKey) mods.push("Alt");
-    if (shiftKey) mods.push("Shift");
-  } else {
-    if (ctrlKey) mods.push("Control");
-    if (altKey) mods.push("Alt");
-    if (metaKey) mods.push("Super");
-    if (shiftKey) mods.push("Shift");
-  }
-
-  const rawAccel = mods.length > 0 ? `${mods.join("+")}+${mainKey}` : mainKey;
-  const normalized = normalizeVoiceHotkey(rawAccel);
-  if (!normalized.ok || !normalized.accelerator) {
-    return {
-      kind: "unsupported",
-      message: normalized.error || "当前按键暂不支持作为全局热键，请改用其他单键或组合键",
-    };
-  }
-  return {
-    kind: "accelerator",
-    accelerator: normalized.accelerator,
-    isSinglePrintable: isSinglePrintableVoiceHotkey(normalized.accelerator),
-  };
+  return { kind: "key", key: norm.accelerator };
 }
 
-export function formatVoiceHotkeyTokens(accelerator: string, platform = ""): string[] {
-  const norm = normalizeVoiceHotkey(accelerator);
-  if (!norm.ok || !norm.accelerator) return [];
-  const parts = norm.accelerator.split("+");
-  const mainKey = parts[parts.length - 1];
-  const modSet = new Set(parts.slice(0, -1));
-  const tokens: string[] = [];
+export function classifyRecorderKeyUp(
+  ev: Pick<KeyboardEvent, "key" | "code">,
+  pendingModifierKey: string | null,
+): RecorderKeyUpResult {
+  const code = typeof ev.code === "string" ? ev.code : "";
+  const key = typeof ev.key === "string" ? ev.key : "";
 
-  if (isMacPlatform(platform)) {
-    if (modSet.has("Control")) tokens.push("⌃");
-    if (modSet.has("Alt")) tokens.push("⌥");
-    if (modSet.has("Shift")) tokens.push("⇧");
-    if (modSet.has("CommandOrControl") || modSet.has("Command") || modSet.has("Super")) {
-      tokens.push("⌘");
-    }
-    tokens.push(MAC_KEY_SYMBOLS[mainKey] ?? mainKey);
-    return tokens;
+  if (code === "CapsLock" || key === "CapsLock") {
+    return { kind: "key", key: "CapsLock" };
   }
 
-  if (modSet.has("CommandOrControl") || modSet.has("Control")) tokens.push("Ctrl");
-  if (modSet.has("Alt")) tokens.push("Alt");
-  if (modSet.has("Command") || modSet.has("Super")) tokens.push("Meta");
-  if (modSet.has("Shift")) tokens.push("Shift");
-  tokens.push(mainKey === "Plus" ? "+" : mainKey);
-  return tokens;
-}
+  if (pendingModifierKey && MODIFIER_CODE_TO_KEY[code] === pendingModifierKey) {
+    return { kind: "key", key: pendingModifierKey };
+  }
 
-export function formatVoiceHotkeyDisplay(accelerator: string, platform = ""): string {
-  const tokens = formatVoiceHotkeyTokens(accelerator, platform);
-  if (tokens.length === 0) return "";
-  return isMacPlatform(platform) ? tokens.join("") : tokens.join("+");
+  return { kind: "ignore" };
 }

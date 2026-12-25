@@ -24,10 +24,15 @@ from mysky.config import AppSettings
 from mysky.gateway import create_gateway_app
 from mysky.protocol import ActionKind, DesktopAction, NormCoord
 from mysky.providers import ScriptedPlanner
-from mysky.runtime import VirtualDesktopRuntime
+from mysky.runtime import (
+    MacOSModifierHotkeyMonitor,
+    SingleModifierTapDetector,
+    VirtualDesktopRuntime,
+)
 from mysky.safety import SafetyGuard
 from mysky.ui_server import (
-    DEFAULT_VOICE_HOTKEY,
+    DEFAULT_VOICE_HOTKEY_MAC,
+    DEFAULT_VOICE_HOTKEY_OTHER,
     UI_TOKEN_HEADER,
     WS_SUBPROTOCOL,
     WS_TICKET_PREFIX,
@@ -36,6 +41,7 @@ from mysky.ui_server import (
     UiSettingsStore,
     _PendingConfirm,
     create_ui_app,
+    default_voice_hotkey,
     derive_gateway_http_health,
     normalize_voice_hotkey,
     parse_gateway_url,
@@ -4221,21 +4227,34 @@ async def test_rev4_hud_audio_channel_guard_and_offline_gtcrn_reconfig_offloop(
 
 
 def test_voice_hotkey_normalization_and_defaults() -> None:
+    assert default_voice_hotkey("darwin") == DEFAULT_VOICE_HOTKEY_MAC == "RightOption"
+    assert default_voice_hotkey("linux") == DEFAULT_VOICE_HOTKEY_OTHER == "F5"
+    assert default_voice_hotkey("win32") == DEFAULT_VOICE_HOTKEY_OTHER == "F5"
+
     defaults = UiSettings()
     assert defaults.voice_hotkey_enabled is True
-    assert defaults.voice_hotkey == DEFAULT_VOICE_HOTKEY == "CommandOrControl+Shift+M"
+    assert defaults.voice_hotkey == default_voice_hotkey()
 
     assert normalize_voice_hotkey("") == ""
     assert normalize_voice_hotkey("   ") == ""
+    assert normalize_voice_hotkey("RightOption") == "RightOption"
+    assert normalize_voice_hotkey("altright") == "RightOption"
+    assert normalize_voice_hotkey("optionleft") == "LeftOption"
+    assert normalize_voice_hotkey("metaright") == "RightCommand"
+    assert normalize_voice_hotkey("cmdleft") == "LeftCommand"
+    assert normalize_voice_hotkey("ctrlright") == "RightControl"
+    assert normalize_voice_hotkey("controlleft") == "LeftControl"
+    assert normalize_voice_hotkey("shiftright") == "RightShift"
+    assert normalize_voice_hotkey("shiftleft") == "LeftShift"
+    assert normalize_voice_hotkey("capslock") == "CapsLock"
+    assert normalize_voice_hotkey("globe") == "Fn"
     assert normalize_voice_hotkey("f5") == "F5"
     assert normalize_voice_hotkey("F24") == "F24"
     assert normalize_voice_hotkey("space") == "Space"
     assert normalize_voice_hotkey("`") == "`"
+    assert normalize_voice_hotkey("k") == "K"
     assert normalize_voice_hotkey("enter") == "Return"
-    assert normalize_voice_hotkey("option+space") == "Alt+Space"
-    assert normalize_voice_hotkey("shift+cmdorctrl+m") == "CommandOrControl+Shift+M"
-    assert normalize_voice_hotkey("Shift + Ctrl + Alt + f6") == "Control+Alt+Shift+F6"
-    assert normalize_voice_hotkey("ctrl+plus") == "Control+Plus"
+    assert normalize_voice_hotkey("plus") == "Plus"
     assert normalize_voice_hotkey("num5") == "num5"
     assert normalize_voice_hotkey("volumeup") == "VolumeUp"
 
@@ -4244,29 +4263,105 @@ def test_voice_hotkey_normalization_and_defaults() -> None:
         normalize_voice_hotkey(non_str)
 
     for bad_raw in (
+        "CommandOrControl+Shift+M",
+        "Alt+Space",
+        "Alt+M",
+        "Ctrl+Space",
+        "Shift+F5",
+        "RightOption+M",
         "Alt",
+        "Option",
         "Command",
-        "Shift",
         "Control",
-        "CapsLock",
+        "Shift",
+        "Super",
+        "Meta",
         "Escape",
         "Esc",
         "CommandOrControl+Shift+Escape",
-        "Command+Shift+Escape",
-        "Control+Shift+Escape",
-        "Ctrl+Control+M",
-        "CommandOrControl+Command+M",
-        "CommandOrControl+Control+M",
         "Ctrl++",
-        "+M",
-        "Ctrl+",
-        "A+B",
+        "+",
         "F0",
         "F25",
         "UnknownKey",
     ):
         with pytest.raises(ValueError):
             normalize_voice_hotkey(bad_raw)
+
+
+def test_single_modifier_tap_detector_and_monitor() -> None:
+    det = SingleModifierTapDetector("RightOption", max_tap_s=0.65, debounce_s=0.22)
+    right_opt_kc = 61
+    right_opt_mask = 0x80000
+    caps_mask = 0x10000
+    shift_kc = 60
+    shift_mask = 0x20000
+
+    # Clean solo tap triggers on release.
+    assert det.handle_flags_changed(right_opt_kc, right_opt_mask, 1.0) is False
+    assert det.handle_flags_changed(right_opt_kc, 0, 1.15) is True
+
+    # Rapid double tap within debounce window is suppressed.
+    assert det.handle_flags_changed(right_opt_kc, right_opt_mask, 1.20) is False
+    assert det.handle_flags_changed(right_opt_kc, 0, 1.25) is False
+
+    # Tap after debounce window triggers again even when CapsLock (0x10000) is active.
+    assert det.handle_flags_changed(right_opt_kc, right_opt_mask | caps_mask, 2.0) is False
+    assert det.handle_flags_changed(right_opt_kc, caps_mask, 2.10) is True
+
+    # Holding longer than max_tap_s does NOT trigger.
+    assert det.handle_flags_changed(right_opt_kc, right_opt_mask, 3.0) is False
+    assert det.handle_flags_changed(right_opt_kc, 0, 3.80) is False
+
+    # Option+KeyDown or Option+MouseDown cancels armed tap.
+    assert det.handle_flags_changed(right_opt_kc, right_opt_mask, 5.0) is False
+    det.handle_other_input()
+    assert det.handle_flags_changed(right_opt_kc, 0, 5.10) is False
+
+    # Option+Shift combo does NOT trigger.
+    assert det.handle_flags_changed(right_opt_kc, right_opt_mask, 6.0) is False
+    assert det.handle_flags_changed(shift_kc, right_opt_mask | shift_mask, 6.05) is False
+    assert det.handle_flags_changed(right_opt_kc, shift_mask, 6.12) is False
+
+    # LeftOption (keycode 58) does NOT trigger a RightOption detector.
+    assert det.handle_flags_changed(58, right_opt_mask, 7.0) is False
+    assert det.handle_flags_changed(58, 0, 7.10) is False
+
+    # CapsLock toggle key triggers cleanly on solo tap and respects debounce & other modifiers.
+    caps_det = SingleModifierTapDetector("CapsLock", debounce_s=0.22)
+    assert caps_det.handle_flags_changed(57, caps_mask, 1.0) is True
+    assert caps_det.handle_flags_changed(57, 0, 1.10) is False
+    assert caps_det.handle_flags_changed(57, caps_mask | shift_mask, 2.0) is False
+    assert caps_det.handle_flags_changed(57, 0, 2.5) is True
+
+    # Monitor lifecycle with enable_os_tap=False (virtual/deterministic mode).
+    mon = MacOSModifierHotkeyMonitor(on_trigger=lambda: None, enable_os_tap=False)
+    st = mon.configure(enabled=True, key="RightOption")
+    assert st == {
+        "backend": "native_modifier",
+        "ok": True,
+        "enabled": True,
+        "active": True,
+        "suspended": False,
+        "accelerator": "RightOption",
+        "error": "",
+    }
+    st_susp = mon.set_suspended(True)
+    assert st_susp["suspended"] is True and st_susp["active"] is False
+    st_res = mon.set_suspended(False)
+    assert st_res["suspended"] is False and st_res["active"] is True
+    st_f5 = mon.configure(enabled=True, key="F5")
+    assert st_f5["backend"] == "none" and st_f5["enabled"] is False
+    mon.stop()
+
+    # Monitor on non-macOS with enable_os_tap=True reports clear error for single modifiers.
+    with patch("mysky.runtime.macos_hotkey.sys.platform", "linux"):
+        linux_mon = MacOSModifierHotkeyMonitor(on_trigger=lambda: None, enable_os_tap=True)
+        linux_st = linux_mon.configure(enabled=True, key="RightOption")
+        assert linux_st["ok"] is False
+        assert linux_st["active"] is False
+        assert "F5" in linux_st["error"]
+        linux_mon.stop()
 
 
 def test_voice_hotkey_settings_persistence_reload_validation_and_corrupt_fallback(
@@ -4281,17 +4376,18 @@ def test_voice_hotkey_settings_persistence_reload_validation_and_corrupt_fallbac
         assert initial.status_code == 200
         body = initial.json()
         assert body["voice_hotkey_enabled"] is True
-        assert body["voice_hotkey"] == DEFAULT_VOICE_HOTKEY
+        assert body["voice_hotkey"] == default_voice_hotkey()
         rev = body["revision"]
 
-        # Persist single keys, normalized combo, empty unbound string, and disabled flag.
+        # Persist single modifier keys, regular single keys, unbound empty string, and disabled flag.
         for payload, expected_enabled, expected_key in (
+            ({"voice_hotkey": "RightOption"}, True, "RightOption"),
+            ({"voice_hotkey": "capslock"}, True, "CapsLock"),
             ({"voice_hotkey": "f5"}, True, "F5"),
             ({"voice_hotkey": "Space"}, True, "Space"),
             ({"voice_hotkey": "`"}, True, "`"),
-            ({"voice_hotkey": "option+space"}, True, "Alt+Space"),
             ({"voice_hotkey": ""}, True, ""),
-            ({"voice_hotkey": "F6", "voice_hotkey_enabled": False}, False, "F6"),
+            ({"voice_hotkey": "RightOption", "voice_hotkey_enabled": False}, False, "RightOption"),
         ):
             resp = client.put(
                 "/api/settings",
@@ -4304,17 +4400,15 @@ def test_voice_hotkey_settings_persistence_reload_validation_and_corrupt_fallbac
             assert updated["voice_hotkey"] == expected_key
             rev = updated["revision"]
 
-        # Invalid bindings and non-boolean enabled flag are rejected with 400 or 422.
+        # Combos, ambiguous modifiers, Escape, and malformed values are rejected with 400 or 422.
         for bad_patch in (
+            {"voice_hotkey": "CommandOrControl+Shift+M"},
+            {"voice_hotkey": "Alt+Space"},
             {"voice_hotkey": "Alt"},
-            {"voice_hotkey": "CapsLock"},
             {"voice_hotkey": "Escape"},
             {"voice_hotkey": "CommandOrControl+Shift+Escape"},
-            {"voice_hotkey": "Command+Shift+Escape"},
-            {"voice_hotkey": "Control+Shift+Escape"},
             {"voice_hotkey": "Ctrl++"},
             {"voice_hotkey": "UnknownKey"},
-            {"voice_hotkey": "CommandOrControl+Command+M"},
             {"voice_hotkey_enabled": "yes"},
         ):
             bad_resp = client.put(
@@ -4324,19 +4418,71 @@ def test_voice_hotkey_settings_persistence_reload_validation_and_corrupt_fallbac
             )
             assert bad_resp.status_code in {400, 422}, f"expected rejection for {bad_patch}"
 
-        # Re-enable with F5 and verify persistence across a fresh app reload from disk.
-        final_resp = client.put(
+        # Re-enable RightOption and verify /api/voice-hotkey/status & /api/voice-hotkey/capture + WS dispatch.
+        en_resp = client.put(
             "/api/settings",
             headers=hdrs,
             json={
                 "expected_revision": rev,
                 "work_mode": "step",
                 "voice_hotkey_enabled": True,
-                "voice_hotkey": "F5",
+                "voice_hotkey": "RightOption",
             },
         )
-        assert final_resp.status_code == 200
+        assert en_resp.status_code == 200
+        rev = en_resp.json()["revision"]
 
+        assert client.get("/api/voice-hotkey/status").status_code == 401
+        hk_st = client.get("/api/voice-hotkey/status", headers=hdrs)
+        assert hk_st.status_code == 200
+        assert hk_st.json() == {
+            "backend": "native_modifier",
+            "ok": True,
+            "enabled": True,
+            "active": True,
+            "suspended": False,
+            "accelerator": "RightOption",
+            "error": "",
+        }
+
+        cap_on = client.post("/api/voice-hotkey/capture", headers=hdrs, json={"suspended": True})
+        assert cap_on.status_code == 200
+        assert cap_on.json()["suspended"] is True
+        assert cap_on.json()["active"] is False
+
+        assert (
+            client.post(
+                "/api/voice-hotkey/capture", headers=hdrs, json={"suspended": "yes"}
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                "/api/voice-hotkey/capture",
+                headers=hdrs,
+                json={"suspended": False, "extra_field": 1},
+            ).status_code
+            == 422
+        )
+
+        cap_off = client.post("/api/voice-hotkey/capture", headers=hdrs, json={"suspended": False})
+        assert cap_off.status_code == 200
+        assert cap_off.json()["suspended"] is False
+        assert cap_off.json()["active"] is True
+
+        # Triggering the native hotkey callback sends `hotkey.toggle_voice` to HUD WS client ONLY.
+        with (
+            client.websocket_connect("/ws/hud", headers=hdrs) as ws_hud,
+            client.websocket_connect("/ws/hud?role=observer", headers=hdrs) as ws_obs,
+        ):
+            assert ws_hud.receive_json()["type"] == "snapshot"
+            assert ws_obs.receive_json()["type"] == "snapshot"
+            app.state.mysky_ui_hub._schedule_hotkey_toggle_voice()
+            assert ws_hud.receive_json() == {"type": "hotkey.toggle_voice"}
+            ws_obs.send_json({"type": "ping"})
+            assert ws_obs.receive_json() == {"type": "pong"}
+
+    # Verify reload from disk persists RightOption.
     reloaded_app = create_ui_app(AppSettings(), virtual_runtime=True, state_dir=state_dir)
     with TestClient(reloaded_app) as client2:
         reloaded = client2.get("/api/settings", headers=_auth_headers(reloaded_app))
@@ -4344,12 +4490,12 @@ def test_voice_hotkey_settings_persistence_reload_validation_and_corrupt_fallbac
         data = reloaded.json()
         assert data["work_mode"] == "step"
         assert data["voice_hotkey_enabled"] is True
-        assert data["voice_hotkey"] == "F5"
+        assert data["voice_hotkey"] == "RightOption"
 
-    # Corrupt voice_hotkey and voice_hotkey_enabled on disk fall back safely without losing other settings.
+    # Legacy combo `CommandOrControl+Shift+M` and corrupt enabled flag on disk fall back safely.
     settings_file = state_dir / "ui_settings.json"
     disk_data = json.loads(settings_file.read_text(encoding="utf-8"))
-    disk_data["voice_hotkey"] = "CommandOrControl+Shift+Escape"
+    disk_data["voice_hotkey"] = "CommandOrControl+Shift+M"
     disk_data["voice_hotkey_enabled"] = "not-a-bool"
     disk_data["voice_tts"] = True
     settings_file.write_text(json.dumps(disk_data), encoding="utf-8")
@@ -4359,4 +4505,4 @@ def test_voice_hotkey_settings_persistence_reload_validation_and_corrupt_fallbac
     assert recovered.work_mode == "step"
     assert recovered.voice_tts is True
     assert recovered.voice_hotkey_enabled is True
-    assert recovered.voice_hotkey == DEFAULT_VOICE_HOTKEY
+    assert recovered.voice_hotkey == default_voice_hotkey()

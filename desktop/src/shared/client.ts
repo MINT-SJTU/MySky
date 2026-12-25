@@ -108,6 +108,7 @@ export interface HudClientCallbacks {
   onConfirmRequest: (req: ConfirmRequest | null, status?: HudStatus) => void;
   onConfirmResolved: (requestId: string, approved: boolean, status?: HudStatus) => void;
   onNotice: (item: NoticeItem) => void;
+  onToggleVoice?: () => void;
   onTraceEvent?: (event: TraceEvent) => void;
   onTraceCleared?: () => void;
 }
@@ -643,6 +644,8 @@ export class MySkyHudClient {
           step: typeof msg.step === "number" ? msg.step : undefined,
           ...(msg.speculative === true ? { speculative: true } : {}),
         });
+      } else if (mtype === "hotkey.toggle_voice") {
+        this.cb.onToggleVoice?.();
       } else if (mtype === "trace.event") {
         if (msg.event && typeof msg.event === "object") {
           this.cb.onTraceEvent?.(msg.event as TraceEvent);

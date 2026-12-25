@@ -12,7 +12,15 @@ import type {
   WorkMode,
 } from "../shared/types";
 
-export const DEFAULT_VOICE_HOTKEY = "CommandOrControl+Shift+M";
+export const DEFAULT_VOICE_HOTKEY_MAC = "RightOption";
+export const DEFAULT_VOICE_HOTKEY_OTHER = "F5";
+
+export function getDefaultVoiceHotkey(platform = ""): string {
+  const lower = (platform || "").toLowerCase();
+  return lower.startsWith("darwin") || lower.includes("mac")
+    ? DEFAULT_VOICE_HOTKEY_MAC
+    : DEFAULT_VOICE_HOTKEY_OTHER;
+}
 
 export interface SettingsDraft {
   work_mode: WorkMode;
@@ -90,12 +98,13 @@ export function normalizeVoiceChannel(raw: unknown): VoiceChannel {
   return raw === "off" ? "off" : "local";
 }
 
-export function toDraft(s: UiSettings): SettingsDraft {
+export function toDraft(s: UiSettings, platform = ""): SettingsDraft {
   return {
     work_mode: s.work_mode,
     voice_channel: normalizeVoiceChannel(s.voice_channel),
     voice_hotkey_enabled: s.voice_hotkey_enabled !== false,
-    voice_hotkey: typeof s.voice_hotkey === "string" ? s.voice_hotkey : DEFAULT_VOICE_HOTKEY,
+    voice_hotkey:
+      typeof s.voice_hotkey === "string" ? s.voice_hotkey : getDefaultVoiceHotkey(platform),
     voice_denoise_mode: s.voice_denoise_mode ?? "balanced",
     voice_sensitivity: s.voice_sensitivity ?? "balanced",
     voice_auto_send: s.voice_auto_send,
@@ -140,6 +149,7 @@ export function rebaseDraftOnRemote(
   prevBase: SettingsDraft,
   dirtyKeys: ReadonlySet<DraftKey>,
   remote: UiSettings,
+  platform = "",
 ): {
   nextDraft: SettingsDraft;
   nextBase: SettingsDraft;
@@ -148,7 +158,7 @@ export function rebaseDraftOnRemote(
   originTokenDropped: boolean;
   otherConflict: boolean;
 } {
-  const freshBase = toDraft(remote);
+  const freshBase = toDraft(remote, platform);
   const nextDraft: SettingsDraft = { ...freshBase };
   const nextDirty = new Set<DraftKey>();
   let safetyConflict = false;

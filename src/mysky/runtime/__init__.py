@@ -14,15 +14,27 @@ from .macos_ax import (
     parse_macos_window_identity,
     warm_macos_ax_for_pid,
 )
+from .macos_hotkey import (
+    PRIMARY_MODIFIER_MASKS,
+    SINGLE_MODIFIER_KEYS,
+    SINGLE_MODIFIER_SPECS,
+    MacOSModifierHotkeyMonitor,
+    SingleModifierTapDetector,
+)
 from .virtual import VirtualButton, VirtualDesktopRuntime
 
 __all__ = [
+    "PRIMARY_MODIFIER_MASKS",
+    "SINGLE_MODIFIER_KEYS",
+    "SINGLE_MODIFIER_SPECS",
     "AXActivationResult",
     "AttrResult",
     "DesktopRuntime",
     "ElementAttrResult",
     "LocalDesktopRuntime",
+    "MacOSModifierHotkeyMonitor",
     "NormalizedBox",
+    "SingleModifierTapDetector",
     "VirtualButton",
     "VirtualDesktopRuntime",
     "WindowInfo",

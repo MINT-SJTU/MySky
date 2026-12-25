@@ -1,50 +1,87 @@
 "use strict";
 
 /**
- * Pure main-process global voice hotkey grammar, printable-key classification,
- * and registration lifecycle controller.
+ * Pure main-process single-key voice hotkey grammar and Electron globalShortcut
+ * lifecycle controller.
  *
- * Kept dependency-free (zero Electron imports) so both `desktop/electron/main.cjs`
- * and Node unit tests can exercise identical validation, suspension, debounce,
- * and emergency-stop isolation guarantees.
+ * Single-modifier bindings (e.g. RightOption on macOS) are delegated to the local
+ * daemon's passive Quartz tap (`delegatedToNative: true`), while regular/function
+ * single keys (e.g. F5, `, Space) are registered via Electron `globalShortcut`.
+ * Multi-key combos containing `+` are strictly rejected.
  */
 
-const DEFAULT_VOICE_HOTKEY = "CommandOrControl+Shift+M";
+const DEFAULT_VOICE_HOTKEY_MAC = "RightOption";
+const DEFAULT_VOICE_HOTKEY_OTHER = "F5";
 const EMERGENCY_STOP_ACCELERATOR = "CommandOrControl+Shift+Escape";
 const VOICE_HOTKEY_DEBOUNCE_MS = 220;
 
-const MODIFIER_ALIASES = Object.freeze({
-  commandorcontrol: "CommandOrControl",
-  cmdorctrl: "CommandOrControl",
-  command: "Command",
-  cmd: "Command",
-  control: "Control",
-  ctrl: "Control",
-  alt: "Alt",
-  option: "Alt",
-  opt: "Alt",
-  super: "Super",
-  meta: "Super",
-  shift: "Shift",
+const SINGLE_MODIFIER_ALIASES = Object.freeze({
+  rightoption: "RightOption",
+  altright: "RightOption",
+  optionright: "RightOption",
+  rightalt: "RightOption",
+  leftoption: "LeftOption",
+  altleft: "LeftOption",
+  optionleft: "LeftOption",
+  leftalt: "LeftOption",
+  rightcommand: "RightCommand",
+  metaright: "RightCommand",
+  commandright: "RightCommand",
+  cmdright: "RightCommand",
+  rightcmd: "RightCommand",
+  leftcommand: "LeftCommand",
+  metaleft: "LeftCommand",
+  commandleft: "LeftCommand",
+  cmdleft: "LeftCommand",
+  leftcmd: "LeftCommand",
+  rightcontrol: "RightControl",
+  controlright: "RightControl",
+  ctrlright: "RightControl",
+  rightctrl: "RightControl",
+  leftcontrol: "LeftControl",
+  controlleft: "LeftControl",
+  ctrlleft: "LeftControl",
+  leftctrl: "LeftControl",
+  rightshift: "RightShift",
+  shiftright: "RightShift",
+  leftshift: "LeftShift",
+  shiftleft: "LeftShift",
+  capslock: "CapsLock",
+  fn: "Fn",
+  globe: "Fn",
 });
 
-const MODIFIER_ORDER = Object.freeze([
-  "CommandOrControl",
-  "Command",
-  "Control",
-  "Alt",
-  "Super",
-  "Shift",
+const SINGLE_MODIFIER_KEYS = new Set([
+  "RightOption",
+  "LeftOption",
+  "RightCommand",
+  "LeftCommand",
+  "RightControl",
+  "LeftControl",
+  "RightShift",
+  "LeftShift",
+  "CapsLock",
+  "Fn",
 ]);
 
-const UNSUPPORTED_MODIFIERS = new Set([
-  "capslock",
-  "numlock",
-  "scrolllock",
-  "fn",
+const AMBIGUOUS_MODIFIERS = new Set([
+  "commandorcontrol",
+  "cmdorctrl",
+  "command",
+  "cmd",
+  "control",
+  "ctrl",
+  "alt",
+  "option",
+  "opt",
+  "super",
+  "meta",
+  "shift",
   "altgr",
   "altgraph",
   "os",
+  "numlock",
+  "scrolllock",
 ]);
 
 const NAMED_KEYS = Object.freeze({
@@ -91,163 +128,83 @@ const NAMED_KEYS = Object.freeze({
 
 const PUNCTUATION_KEYS = new Set(["`", "-", "=", "[", "]", "\\", ";", "'", ",", ".", "/"]);
 
-const PRINTABLE_NAMED_KEYS = new Set([
-  "Space",
-  "Tab",
-  "Return",
-  "Backspace",
-  "Delete",
-  "Plus",
-  "num0",
-  "num1",
-  "num2",
-  "num3",
-  "num4",
-  "num5",
-  "num6",
-  "num7",
-  "num8",
-  "num9",
-  "numdec",
-  "numadd",
-  "numsub",
-  "nummult",
-  "numdiv",
-]);
-
-function normalizeMainKey(token) {
-  const low = token.toLowerCase();
-  if (low === "escape" || low === "esc") {
-    return {
-      ok: false,
-      key: "",
-      error: "Escape 保留用于取消与全局紧急停止 (CommandOrControl+Shift+Escape)，无法占用",
-    };
-  }
-  if (UNSUPPORTED_MODIFIERS.has(low)) {
-    return { ok: false, key: "", error: "暂不支持单独修饰键或锁定键，请改用其他按键" };
-  }
-  if (token.length === 1) {
-    const code = token.charCodeAt(0);
-    if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122)) {
-      return { ok: true, key: token.toUpperCase(), error: "" };
-    }
-    if (code >= 48 && code <= 57) {
-      return { ok: true, key: token, error: "" };
-    }
-    if (PUNCTUATION_KEYS.has(token)) {
-      return { ok: true, key: token, error: "" };
-    }
-  }
-  const fnMatch = /^f([1-9]|1[0-9]|2[0-4])$/.exec(low);
-  if (fnMatch) {
-    return { ok: true, key: `F${fnMatch[1]}`, error: "" };
-  }
-  if (Object.prototype.hasOwnProperty.call(NAMED_KEYS, low)) {
-    return { ok: true, key: NAMED_KEYS[low], error: "" };
-  }
-  return { ok: false, key: "", error: `不支持的按键：${token}` };
+function getDefaultVoiceHotkey(platform = "") {
+  const lower = String(platform || "").toLowerCase();
+  return lower.startsWith("darwin") || lower.includes("mac")
+    ? DEFAULT_VOICE_HOTKEY_MAC
+    : DEFAULT_VOICE_HOTKEY_OTHER;
 }
 
 /**
- * Validate and canonicalize an Electron `globalShortcut` accelerator string.
+ * Validate and canonicalize a single-key voice toggle binding (no multi-key combos).
  * Mirrors Python `normalize_voice_hotkey()` and TypeScript `normalizeVoiceHotkey()`.
  */
 function normalizeVoiceHotkey(raw) {
   if (typeof raw !== "string") {
-    return { ok: false, accelerator: "", error: "热键格式无效，必须是字符串" };
+    return { ok: false, accelerator: "", error: "按键格式无效，必须是字符串" };
   }
   const cleaned = raw.trim();
   if (!cleaned) {
     return { ok: true, accelerator: "", error: "" };
   }
-  if (cleaned.length > 128) {
-    return { ok: false, accelerator: "", error: "热键长度超出限制" };
+  if (cleaned.length > 64) {
+    return { ok: false, accelerator: "", error: "按键格式过长" };
+  }
+  if (cleaned.includes("+")) {
+    return { ok: false, accelerator: "", error: "只需绑定单个按键，不支持组合键" };
   }
 
-  const rawParts = cleaned.split("+");
-  const parts = [];
-  for (let i = 0; i < rawParts.length; i += 1) {
-    const seg = rawParts[i].trim();
-    if (!seg) {
-      return { ok: false, accelerator: "", error: "热键格式无效（包含空白或多余的 + 号）" };
-    }
-    parts.push(seg);
+  const low = cleaned.toLowerCase();
+  if (low === "escape" || low === "esc") {
+    return { ok: false, accelerator: "", error: "Esc 保留用于取消与停止，请改用其他单键" };
   }
+  if (AMBIGUOUS_MODIFIERS.has(low)) {
+    return { ok: false, accelerator: "", error: "请绑定具体的单个按键（例如右 Option 或 F5）" };
+  }
+  if (Object.prototype.hasOwnProperty.call(SINGLE_MODIFIER_ALIASES, low)) {
+    return { ok: true, accelerator: SINGLE_MODIFIER_ALIASES[low], error: "" };
+  }
+  if (cleaned.length === 1) {
+    const code = cleaned.charCodeAt(0);
+    if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122)) {
+      return { ok: true, accelerator: cleaned.toUpperCase(), error: "" };
+    }
+    if (code >= 48 && code <= 57) {
+      return { ok: true, accelerator: cleaned, error: "" };
+    }
+    if (PUNCTUATION_KEYS.has(cleaned)) {
+      return { ok: true, accelerator: cleaned, error: "" };
+    }
+  }
+  const fnMatch = /^f([1-9]|1[0-9]|2[0-4])$/.exec(low);
+  if (fnMatch) {
+    return { ok: true, accelerator: `F${fnMatch[1]}`, error: "" };
+  }
+  if (Object.prototype.hasOwnProperty.call(NAMED_KEYS, low)) {
+    return { ok: true, accelerator: NAMED_KEYS[low], error: "" };
+  }
+  return { ok: false, accelerator: "", error: `不支持的按键：${cleaned}` };
+}
 
-  const modifiers = new Set();
-  let mainKey = "";
-  for (let i = 0; i < parts.length; i += 1) {
-    const part = parts[i];
-    const low = part.toLowerCase();
-    if (Object.prototype.hasOwnProperty.call(MODIFIER_ALIASES, low)) {
-      const canonicalMod = MODIFIER_ALIASES[low];
-      if (modifiers.has(canonicalMod)) {
-        return { ok: false, accelerator: "", error: `热键包含重复修饰键：${canonicalMod}` };
-      }
-      modifiers.add(canonicalMod);
-      continue;
-    }
-    const keyRes = normalizeMainKey(part);
-    if (!keyRes.ok) {
-      return { ok: false, accelerator: "", error: keyRes.error };
-    }
-    if (mainKey) {
-      return { ok: false, accelerator: "", error: "热键只能包含一个主键" };
-    }
-    mainKey = keyRes.key;
-  }
-
-  if (modifiers.has("CommandOrControl") && (modifiers.has("Command") || modifiers.has("Control"))) {
-    return {
-      ok: false,
-      accelerator: "",
-      error: "CommandOrControl 不可与 Command 或 Control 同时使用",
-    };
-  }
-  if (!mainKey) {
-    return { ok: false, accelerator: "", error: "暂不支持单独修饰键，请配合主键或改用单键" };
-  }
-
-  const orderedMods = MODIFIER_ORDER.filter((mod) => modifiers.has(mod));
-  const accelerator = orderedMods.length > 0 ? `${orderedMods.join("+")}+${mainKey}` : mainKey;
-  return { ok: true, accelerator, error: "" };
+function isSingleModifierVoiceHotkey(key) {
+  const norm = normalizeVoiceHotkey(key);
+  return Boolean(norm.ok && norm.accelerator && SINGLE_MODIFIER_KEYS.has(norm.accelerator));
 }
 
 /**
- * Return true when an accelerator uses 0 modifiers or Shift-only on a printable
- * typing/editing key (which intercepts normal text input globally while active).
- */
-function isSinglePrintableVoiceHotkey(accelerator) {
-  const norm = normalizeVoiceHotkey(accelerator);
-  if (!norm.ok || !norm.accelerator) return false;
-  const parts = norm.accelerator.split("+");
-  const mainKey = parts[parts.length - 1];
-  const mods = parts.slice(0, -1);
-  if (mods.length > 0 && !(mods.length === 1 && mods[0] === "Shift")) {
-    return false;
-  }
-  if (mainKey.length === 1) {
-    const code = mainKey.charCodeAt(0);
-    if ((code >= 65 && code <= 90) || (code >= 48 && code <= 57)) {
-      return true;
-    }
-    return PUNCTUATION_KEYS.has(mainKey);
-  }
-  return PRINTABLE_NAMED_KEYS.has(mainKey);
-}
-
-/**
- * Manage registration, rebinding, capture suspension, and debounce for the global
- * voice toggle shortcut without ever touching `EMERGENCY_STOP_ACCELERATOR`.
+ * Manage Electron `globalShortcut` registration for non-modifier single keys and
+ * delegate single-modifier keys (`RightOption`, `CapsLock`, etc.) to the daemon's
+ * native monitor, never touching `EMERGENCY_STOP_ACCELERATOR`.
  */
 function createVoiceHotkeyController({
   globalShortcut,
   onTrigger,
   now = () => Date.now(),
   debounceMs = VOICE_HOTKEY_DEBOUNCE_MS,
+  defaultAccelerator = DEFAULT_VOICE_HOTKEY_OTHER,
 } = {}) {
-  let desired = { enabled: true, accelerator: DEFAULT_VOICE_HOTKEY };
+  const initialAccel = normalizeVoiceHotkey(defaultAccelerator).accelerator;
+  let desired = { enabled: true, accelerator: initialAccel };
   let registeredAccelerator = null;
   let captureSuspended = false;
   let lastError = "";
@@ -258,7 +215,8 @@ function createVoiceHotkeyController({
     enabled: true,
     active: false,
     suspended: false,
-    accelerator: DEFAULT_VOICE_HOTKEY,
+    delegatedToNative: SINGLE_MODIFIER_KEYS.has(initialAccel),
+    accelerator: initialAccel,
     error: "",
   };
 
@@ -289,22 +247,12 @@ function createVoiceHotkeyController({
         enabled: false,
         active: false,
         suspended: false,
+        delegatedToNative: false,
         accelerator: desired.accelerator,
         error: "",
       });
     }
-    if (captureSuspended) {
-      unregisterCurrent();
-      lastError = "";
-      return setState({
-        ok: true,
-        enabled: Boolean(desired.enabled),
-        active: false,
-        suspended: true,
-        accelerator: desired.accelerator,
-        error: "",
-      });
-    }
+
     if (!desired.enabled || !desired.accelerator) {
       unregisterCurrent();
       lastError = "";
@@ -312,13 +260,42 @@ function createVoiceHotkeyController({
         ok: true,
         enabled: false,
         active: false,
-        suspended: false,
+        suspended: Boolean(captureSuspended),
+        delegatedToNative: false,
         accelerator: desired.accelerator,
         error: "",
       });
     }
 
     const target = desired.accelerator;
+    if (SINGLE_MODIFIER_KEYS.has(target)) {
+      unregisterCurrent();
+      lastError = "";
+      return setState({
+        ok: true,
+        enabled: true,
+        active: false,
+        suspended: Boolean(captureSuspended),
+        delegatedToNative: true,
+        accelerator: target,
+        error: "",
+      });
+    }
+
+    if (captureSuspended) {
+      unregisterCurrent();
+      lastError = "";
+      return setState({
+        ok: true,
+        enabled: true,
+        active: false,
+        suspended: true,
+        delegatedToNative: false,
+        accelerator: target,
+        error: "",
+      });
+    }
+
     const stillRegistered =
       registeredAccelerator === target &&
       !(
@@ -333,6 +310,7 @@ function createVoiceHotkeyController({
         enabled: true,
         active: true,
         suspended: false,
+        delegatedToNative: false,
         accelerator: target,
         error: "",
       });
@@ -340,12 +318,13 @@ function createVoiceHotkeyController({
 
     unregisterCurrent();
     if (!globalShortcut || typeof globalShortcut.register !== "function") {
-      lastError = "该热键可能已被系统或其他应用占用，请更换按键";
+      lastError = "该按键可能已被系统或其他应用占用，请更换其他单键";
       return setState({
         ok: false,
         enabled: true,
         active: false,
         suspended: false,
+        delegatedToNative: false,
         accelerator: target,
         error: lastError,
       });
@@ -378,12 +357,13 @@ function createVoiceHotkeyController({
 
     if (!registered) {
       registeredAccelerator = null;
-      lastError = "该热键可能已被系统或其他应用占用，请更换按键";
+      lastError = "该按键可能已被系统或其他应用占用，请更换其他单键";
       return setState({
         ok: false,
         enabled: true,
         active: false,
         suspended: false,
+        delegatedToNative: false,
         accelerator: target,
         error: lastError,
       });
@@ -396,6 +376,7 @@ function createVoiceHotkeyController({
       enabled: true,
       active: true,
       suspended: false,
+      delegatedToNative: false,
       accelerator: target,
       error: "",
     });
@@ -414,12 +395,13 @@ function createVoiceHotkeyController({
       unregisterCurrent();
       if (enabled) {
         desired = { enabled: true, accelerator: "" };
-        lastError = norm.error || "热键格式无效，请重新录制按键";
+        lastError = norm.error || "按键格式无效，请重新绑定";
         return setState({
           ok: false,
           enabled: true,
           active: false,
           suspended: Boolean(captureSuspended),
+          delegatedToNative: false,
           accelerator: "",
           error: lastError,
         });
@@ -431,6 +413,7 @@ function createVoiceHotkeyController({
         enabled: false,
         active: false,
         suspended: Boolean(captureSuspended),
+        delegatedToNative: false,
         accelerator: "",
         error: "",
       });
@@ -469,6 +452,7 @@ function createVoiceHotkeyController({
       enabled: false,
       active: false,
       suspended: false,
+      delegatedToNative: false,
       accelerator: desired.accelerator,
       error: "",
     });
@@ -483,10 +467,13 @@ function createVoiceHotkeyController({
 }
 
 module.exports = {
-  DEFAULT_VOICE_HOTKEY,
+  DEFAULT_VOICE_HOTKEY_MAC,
+  DEFAULT_VOICE_HOTKEY_OTHER,
   EMERGENCY_STOP_ACCELERATOR,
   VOICE_HOTKEY_DEBOUNCE_MS,
+  SINGLE_MODIFIER_KEYS,
+  getDefaultVoiceHotkey,
+  isSingleModifierVoiceHotkey,
   normalizeVoiceHotkey,
-  isSinglePrintableVoiceHotkey,
   createVoiceHotkeyController,
 };

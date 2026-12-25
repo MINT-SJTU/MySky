@@ -16,7 +16,7 @@ import type {
   UiSettings,
   UpdateStatusSnapshot,
 } from "../shared/types";
-import { DEFAULT_VOICE_HOTKEY, formatVoiceHotkeyDisplay } from "../shared/voiceHotkey";
+import { formatVoiceHotkeyDisplay, getDefaultVoiceHotkey } from "../shared/voiceHotkey";
 import {
   deriveOverlayCaption,
   extractOverlayActionFromTrace,
@@ -969,6 +969,8 @@ export function HudApp() {
       const shellCfg = window.myskyDesktop ? await window.myskyDesktop.getConfig() : null;
       const fallback = resolveBrowserDaemonConfig();
       if (!mounted) return;
+      const resolvedPlatform =
+        shellCfg?.platform || (typeof navigator !== "undefined" ? navigator.platform || "" : "");
       if (shellCfg?.platform) {
         setPlatform(shellCfg.platform);
       }
@@ -1010,7 +1012,7 @@ export function HudApp() {
                 accelerator:
                   typeof cfgSettings.voice_hotkey === "string"
                     ? cfgSettings.voice_hotkey
-                    : DEFAULT_VOICE_HOTKEY,
+                    : getDefaultVoiceHotkey(resolvedPlatform),
               })
               .catch(() => {});
             if (!st.confirmation) clearConfirmUi();
@@ -1031,7 +1033,9 @@ export function HudApp() {
               ?.syncVoiceHotkey?.({
                 enabled: next.voice_hotkey_enabled !== false,
                 accelerator:
-                  typeof next.voice_hotkey === "string" ? next.voice_hotkey : DEFAULT_VOICE_HOTKEY,
+                  typeof next.voice_hotkey === "string"
+                    ? next.voice_hotkey
+                    : getDefaultVoiceHotkey(resolvedPlatform),
               })
               .catch(() => {});
             if (prev) {
@@ -1115,6 +1119,9 @@ export function HudApp() {
             } else if (item.kind === "action" && item.ok === false) {
               showToast(friendly.slice(0, 36), 3200, { tone: "error" });
             }
+          },
+          onToggleVoice: () => {
+            void toggleVoiceRef.current();
           },
           onTraceEvent: (ev: TraceEvent) => {
             const overlayEvent = extractOverlayActionFromTrace(ev);
@@ -1386,7 +1393,7 @@ export function HudApp() {
         ? settings.voice_hotkey
           ? formatVoiceHotkeyDisplay(settings.voice_hotkey, platform)
           : ""
-        : formatVoiceHotkeyDisplay(DEFAULT_VOICE_HOTKEY, platform);
+        : formatVoiceHotkeyDisplay(getDefaultVoiceHotkey(platform), platform);
   const captionNoticeText = captionNotice
     ? humanizeNoticeText(captionNotice.text, {
         ok: captionNotice.ok,
