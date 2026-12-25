@@ -1,6 +1,6 @@
 # Single-GPU `vllm_mysky` & Selective FP8 Deployment Guide
 
-MySky's default full-duplex profile **`vllm_mysky`** (`src/mysky/duplex/vllm_duplex.py`) connects directly to unmodified **`vllm serve`** over HTTP/SSE (`/v1/chat/completions`), eliminating the legacy 4-stage `vLLM-Omni` pipeline and WebSocket `session.update` round-trips.
+MySky's default full-duplex profile **`vllm_mysky`** (`src/mysky/duplex/vllm_duplex.py`) connects directly to unmodified **`vllm serve`** over HTTP/SSE (`/v1/chat/completions`).
 
 This guide covers two complementary optimizations on top of `vllm_mysky` for single **24 GB GPUs** (such as RTX 4090 `sm_89` and RTX 3090) and minimum per-step latency:
 
@@ -13,7 +13,7 @@ This guide covers two complementary optimizations on top of `vllm_mysky` for sin
 
 Hybrid vision-language models such as `MySky-9B-v2` (Qwen3.5-9B: 27-layer ViT + 24-layer Gated DeltaNet + 8-layer GQA) require ~18.8 GiB of raw weights in BF16. Using `scripts/export_selective_fp8.py`, you can export a **`compressed-tensors` `float-quantized`** checkpoint (~11.1 GiB) that keeps all accuracy-sensitive modules in native BF16:
 
-- **Preserved in BF16**: Vision encoder & merger (`visual.*`), token embeddings (`embed_tokens`), `lm_head`, Gated DeltaNet depthwise convolution / narrow gate projections (`conv1d`, `in_proj_ba`), and any optional `mtp.*` speculative head.
+- **Preserved in BF16**: Vision encoder & merger (`visual.*`), token embeddings (`embed_tokens`), `lm_head`, Gated DeltaNet depthwise convolution / narrow gate projections (`conv1d`, `in_proj_ba`, `in_proj_a`, `in_proj_b`), and any optional `mtp.*` speculative head.
 - **Quantized to per-channel `float8_e4m3fn` (with dynamic per-token FP8 activations)**: The 200 large LLM attention, GDN (`in_proj_qkv`, `in_proj_z`, `out_proj`), and MLP linear projections.
 
 ```bash
@@ -104,13 +104,16 @@ export MYSKY_DUPLEX_MAX_IMAGE_ROUNDS=1
 
 Measured on identical single-GPU hardware (isolated A100-80GB, `1280x720` real desktop screenshots, `temperature=0.0`, `skydive_17` format):
 
-### Online Latency A/B (12-Token Action Turn, `move X,Y\nclick`)
+### Online Latency A/B (`1280x720` Real Desktop Screenshots, Single Isolated A100-80GB)
 
-| Configuration | GPUs / Model VRAM | TTFT p50 | Decode ITL p50 | 12-tok E2E p50 | Warm 1-tok `stop` |
+Measurements below report median (`p50`) latencies across `skydive_17` turns at `temperature=0.0` (both short 12-token desktop action turns such as `move X,Y\nclick` and sustained 32-token generation turns):
+
+| Configuration | GPUs / Checkpoint Size | Warm TTFT p50 | Decode ITL p50 | Warm 12-tok Action E2E p50 | Warm 32-tok E2E p50 |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| Legacy 4-stage `vLLM-Omni` (`2f` + sync `session.update`) | 2 GPUs / `50.3 GiB` | `169.8–182.0 ms` | `~13.5 ms/tok` | `287.0 ms` | `198.5 ms` (`530 ms` spike at Turn 7) |
-| Single-stage vLLM V1 BF16 + `Compact1f` | 1 GPU / `17.7 GiB` | `73.4 ms` | `10.4 ms/tok` | `187.1 ms` | `~84 ms` |
-| **Single-stage vLLM V1 Selective FP8 + `Compact1f`** | **1 GPU / `11.1 GiB`** | **`73.8 ms`** | **`6.64 ms/tok` (`150.6 tok/s`)** | **`153.7 ms` (`1.87x`)** | **`~80 ms` (`2.48x`)** |
+| Multi-stage Realtime baseline (`2f` + sync `session.update`) | 2 GPUs / `~50.3 GiB` total VRAM | `169.8–182.0 ms` | `~13.5 ms/tok` | `287.0 ms` *(Turn 7 spike `530 ms`)* | — |
+| Single-stage vLLM V1 BF16 + `Compact1f` | 1 GPU / `17.7 GiB` | `73.4 ms` | `10.4 ms/tok` | `198.6 ms` *(cold Turn 1: `187.1 ms`)* | — |
+| Single-stage vLLM V1 Selective FP8 + `Append4f` (4-frame history) | 1 GPU / `11.1 GiB` | `151.2 ms` *(cold Turn 1: `116.6 ms`)* | `7.57 ms/tok` | — | `385.6 ms` *(cold Turn 1: `349.6 ms`)* |
+| **Single-stage vLLM V1 Selective FP8 + `Compact1f`** | **1 GPU / `11.1 GiB`** | **`73.8–77.4 ms`** | **`6.64–7.51 ms/tok`** | **`153.7 ms`** *(short `stop`: `~80 ms`)* | **`309.9 ms`** |
 
 ### Official 1:1 Accuracy Verification (`MySky-Pilot-9B-v2.1` Release Gates)
 
