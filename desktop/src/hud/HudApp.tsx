@@ -16,6 +16,7 @@ import type {
   UiSettings,
   UpdateStatusSnapshot,
 } from "../shared/types";
+import { formatVoiceHotkeyDisplay, getDefaultVoiceHotkey } from "../shared/voiceHotkey";
 import {
   deriveOverlayCaption,
   extractOverlayActionFromTrace,
@@ -54,6 +55,9 @@ export function HudApp() {
   const [toastTone, setToastTone] = useState<"info" | "warn" | "error">("info");
   const [hasPendingStart, setHasPendingStart] = useState(false);
   const [captionNotice, setCaptionNotice] = useState<NoticeItem | null>(null);
+  const [platform, setPlatform] = useState(() =>
+    typeof navigator !== "undefined" ? navigator.platform || "" : "",
+  );
   const [overlayEnabled, setOverlayEnabled] = useState(() =>
     Boolean(typeof window !== "undefined" && window.myskyDesktop?.sendOverlayEvent),
   );
@@ -965,6 +969,11 @@ export function HudApp() {
       const shellCfg = window.myskyDesktop ? await window.myskyDesktop.getConfig() : null;
       const fallback = resolveBrowserDaemonConfig();
       if (!mounted) return;
+      const resolvedPlatform =
+        shellCfg?.platform || (typeof navigator !== "undefined" ? navigator.platform || "" : "");
+      if (shellCfg?.platform) {
+        setPlatform(shellCfg.platform);
+      }
       if (typeof shellCfg?.overlayEnabled === "boolean") {
         setOverlayEnabled(shellCfg.overlayEnabled);
       }
@@ -997,6 +1006,15 @@ export function HudApp() {
             applyHudStatus(st, { resetBaseline: true });
             settingsRef.current = cfgSettings;
             setSettings(cfgSettings);
+            void window.myskyDesktop
+              ?.syncVoiceHotkey?.({
+                enabled: cfgSettings.voice_hotkey_enabled !== false,
+                accelerator:
+                  typeof cfgSettings.voice_hotkey === "string"
+                    ? cfgSettings.voice_hotkey
+                    : getDefaultVoiceHotkey(resolvedPlatform),
+              })
+              .catch(() => {});
             if (!st.confirmation) clearConfirmUi();
             refreshUpdateStatus();
           },
@@ -1011,6 +1029,15 @@ export function HudApp() {
             const prev = settingsRef.current;
             settingsRef.current = next;
             setSettings(next);
+            void window.myskyDesktop
+              ?.syncVoiceHotkey?.({
+                enabled: next.voice_hotkey_enabled !== false,
+                accelerator:
+                  typeof next.voice_hotkey === "string"
+                    ? next.voice_hotkey
+                    : getDefaultVoiceHotkey(resolvedPlatform),
+              })
+              .catch(() => {});
             if (prev) {
               handleVoiceSettingsChangeRef.current(prev, next);
             }
@@ -1092,6 +1119,9 @@ export function HudApp() {
             } else if (item.kind === "action" && item.ok === false) {
               showToast(friendly.slice(0, 36), 3200, { tone: "error" });
             }
+          },
+          onToggleVoice: () => {
+            void toggleVoiceRef.current();
           },
           onTraceEvent: (ev: TraceEvent) => {
             const overlayEvent = extractOverlayActionFromTrace(ev);
@@ -1356,6 +1386,14 @@ export function HudApp() {
       (!showNoticeSheet || toastText !== hudNoticeText),
   );
   const micDisabled = !connected || (!voiceActive && settings?.voice_channel === "off");
+  const voiceHotkeyLabel =
+    settings?.voice_hotkey_enabled === false
+      ? ""
+      : typeof settings?.voice_hotkey === "string"
+        ? settings.voice_hotkey
+          ? formatVoiceHotkeyDisplay(settings.voice_hotkey, platform)
+          : ""
+        : formatVoiceHotkeyDisplay(getDefaultVoiceHotkey(platform), platform);
   const captionNoticeText = captionNotice
     ? humanizeNoticeText(captionNotice.text, {
         ok: captionNotice.ok,
@@ -1465,6 +1503,7 @@ export function HudApp() {
           drainingReopen={drainingReopen}
           micOn={micOn}
           micDisabled={micDisabled}
+          voiceHotkeyLabel={voiceHotkeyLabel}
           audioLevel={audioLevel}
           briefText={briefText}
           input={input}

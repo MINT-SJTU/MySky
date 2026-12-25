@@ -5,6 +5,7 @@ import vm from "node:vm";
 
 const requireCjs = createRequire(import.meta.url);
 const hudPassthroughMod = requireCjs("../../electron/hudPassthrough.cjs");
+const voiceHotkeyMod = requireCjs("../../electron/voiceHotkey.cjs");
 
 const MAIN_CJS_SOURCE = fs.readFileSync(
   new URL("../../electron/main.cjs", import.meta.url),
@@ -58,6 +59,9 @@ export async function bootMainShell(options = {}) {
     recordPinningOps = false,
     nextWidStart = 4100,
     httpRequest = null,
+    daemonSettings = null,
+    daemonHotkeyStatus = null,
+    registerShortcut = null,
     cursorPoint: initialCursorPoint = { x: 100, y: 100 },
     zoomFactor: initialZoomFactor = 1,
   } = options;
@@ -90,6 +94,9 @@ export async function bootMainShell(options = {}) {
   const appEvents = {};
   const screenHandlers = {};
   const shortcuts = {};
+  const shortcutOps = [];
+  const hotkeyCaptureCalls = [];
+  let nativeHotkeySuspended = false;
   const windows = [];
 
   class BaseMockBrowserWindow {
@@ -323,10 +330,27 @@ export async function bootMainShell(options = {}) {
     },
     globalShortcut: {
       register(accel, cb) {
-        shortcuts[accel] = cb;
-        return true;
+        const ok =
+          typeof registerShortcut === "function" ? Boolean(registerShortcut(accel, cb)) : true;
+        shortcutOps.push(["register", accel, ok]);
+        if (ok) {
+          shortcuts[accel] = cb;
+        }
+        return ok;
       },
-      unregisterAll() {},
+      unregister(accel) {
+        shortcutOps.push(["unregister", accel]);
+        delete shortcuts[accel];
+      },
+      isRegistered(accel) {
+        return Object.prototype.hasOwnProperty.call(shortcuts, accel);
+      },
+      unregisterAll() {
+        shortcutOps.push(["unregisterAll"]);
+        for (const k of Object.keys(shortcuts)) {
+          delete shortcuts[k];
+        }
+      },
     },
     Menu: {
       buildFromTemplate(items) {
@@ -352,6 +376,7 @@ export async function bootMainShell(options = {}) {
   const modules = {
     electron,
     "./hudPassthrough.cjs": hudPassthroughMod,
+    "./voiceHotkey.cjs": voiceHotkeyMod,
     "node:path": path,
     "node:crypto": { randomBytes: () => Buffer.from("0123456789abcdef0123456789abcdef") },
     "node:child_process": { spawn: () => ({ once() {}, kill() {} }) },
@@ -368,9 +393,84 @@ export async function bootMainShell(options = {}) {
     },
     "node:fs": { mkdirSync() {}, existsSync: () => false },
     "node:http": {
-      request: httpRequest || (() => ({ on() {}, destroy() {}, end() {} })),
-      get(_u, _o, cb) {
-        const obj = { ok: true, service: "mysky-ui", runtime: "virtual" };
+      request(opts, cb) {
+        if (httpRequest) {
+          return httpRequest(opts, cb);
+        }
+        return {
+          on() {},
+          destroy() {},
+          end(body) {
+            if (opts && opts.path === "/api/voice-hotkey/capture") {
+              let parsed = {};
+              try {
+                parsed = JSON.parse(String(body || "{}"));
+              } catch (_err) {
+                parsed = {};
+              }
+              nativeHotkeySuspended = Boolean(parsed.suspended);
+              hotkeyCaptureCalls.push({
+                path: opts.path,
+                token: opts.headers?.["x-mysky-ui-token"],
+                suspended: nativeHotkeySuspended,
+              });
+              const statusPayload =
+                typeof daemonHotkeyStatus === "function"
+                  ? daemonHotkeyStatus({ suspended: nativeHotkeySuspended })
+                  : daemonHotkeyStatus
+                    ? {
+                        ...daemonHotkeyStatus,
+                        suspended: nativeHotkeySuspended,
+                        active: Boolean(daemonHotkeyStatus.ok && !nativeHotkeySuspended),
+                      }
+                    : {
+                        backend: "native_modifier",
+                        ok: true,
+                        enabled: true,
+                        active: !nativeHotkeySuspended,
+                        suspended: nativeHotkeySuspended,
+                        accelerator:
+                          (daemonSettings && daemonSettings.voice_hotkey) || "RightOption",
+                        error: "",
+                      };
+              cb?.({
+                statusCode: 200,
+                on(k, fn) {
+                  if (k === "data") fn(Buffer.from(JSON.stringify(statusPayload)));
+                  if (k === "end") fn();
+                },
+                resume() {},
+              });
+              return;
+            }
+            cb?.({ statusCode: 200, resume() {} });
+          },
+        };
+      },
+      get(u, _o, cb) {
+        const urlStr = String(u);
+        let obj = { ok: true, service: "mysky-ui", runtime: "virtual" };
+        if (urlStr.endsWith("/api/settings") && daemonSettings !== null) {
+          obj = daemonSettings;
+        } else if (urlStr.endsWith("/api/voice-hotkey/status")) {
+          obj =
+            typeof daemonHotkeyStatus === "function"
+              ? daemonHotkeyStatus({ suspended: nativeHotkeySuspended })
+              : daemonHotkeyStatus !== null
+                ? {
+                    ...daemonHotkeyStatus,
+                    suspended: Boolean(daemonHotkeyStatus.suspended || nativeHotkeySuspended),
+                  }
+                : {
+                    backend: "native_modifier",
+                    ok: true,
+                    enabled: true,
+                    active: !nativeHotkeySuspended,
+                    suspended: nativeHotkeySuspended,
+                    accelerator: (daemonSettings && daemonSettings.voice_hotkey) || "RightOption",
+                    error: "",
+                  };
+        }
         cb({
           statusCode: 200,
           on(k, fn) {
@@ -420,6 +520,8 @@ export async function bootMainShell(options = {}) {
     appEvents,
     screenHandlers,
     shortcuts,
+    shortcutOps,
+    hotkeyCaptureCalls,
     paths,
     getLastMenuItems: () => lastMenuItems,
     getMenuCallback: () => menuCallback,

@@ -12,9 +12,21 @@ import type {
   WorkMode,
 } from "../shared/types";
 
+export const DEFAULT_VOICE_HOTKEY_MAC = "RightOption";
+export const DEFAULT_VOICE_HOTKEY_OTHER = "F5";
+
+export function getDefaultVoiceHotkey(platform = ""): string {
+  const lower = (platform || "").toLowerCase();
+  return lower.startsWith("darwin") || lower.includes("mac")
+    ? DEFAULT_VOICE_HOTKEY_MAC
+    : DEFAULT_VOICE_HOTKEY_OTHER;
+}
+
 export interface SettingsDraft {
   work_mode: WorkMode;
   voice_channel: VoiceChannel;
+  voice_hotkey_enabled: boolean;
+  voice_hotkey: string;
   voice_denoise_mode: VoiceDenoiseMode;
   voice_sensitivity: VoiceSensitivity;
   voice_auto_send: boolean;
@@ -86,10 +98,13 @@ export function normalizeVoiceChannel(raw: unknown): VoiceChannel {
   return raw === "off" ? "off" : "local";
 }
 
-export function toDraft(s: UiSettings): SettingsDraft {
+export function toDraft(s: UiSettings, platform = ""): SettingsDraft {
   return {
     work_mode: s.work_mode,
     voice_channel: normalizeVoiceChannel(s.voice_channel),
+    voice_hotkey_enabled: s.voice_hotkey_enabled !== false,
+    voice_hotkey:
+      typeof s.voice_hotkey === "string" ? s.voice_hotkey : getDefaultVoiceHotkey(platform),
     voice_denoise_mode: s.voice_denoise_mode ?? "balanced",
     voice_sensitivity: s.voice_sensitivity ?? "balanced",
     voice_auto_send: s.voice_auto_send,
@@ -134,6 +149,7 @@ export function rebaseDraftOnRemote(
   prevBase: SettingsDraft,
   dirtyKeys: ReadonlySet<DraftKey>,
   remote: UiSettings,
+  platform = "",
 ): {
   nextDraft: SettingsDraft;
   nextBase: SettingsDraft;
@@ -142,7 +158,7 @@ export function rebaseDraftOnRemote(
   originTokenDropped: boolean;
   otherConflict: boolean;
 } {
-  const freshBase = toDraft(remote);
+  const freshBase = toDraft(remote, platform);
   const nextDraft: SettingsDraft = { ...freshBase };
   const nextDirty = new Set<DraftKey>();
   let safetyConflict = false;
@@ -193,6 +209,12 @@ export function buildSparsePatch(
   const patch: UiSettingsPatch = { expected_revision: saved.revision };
   if (dirtyKeys.has("work_mode")) patch.work_mode = draft.work_mode;
   if (dirtyKeys.has("voice_channel")) patch.voice_channel = draft.voice_channel;
+  if (dirtyKeys.has("voice_hotkey_enabled")) {
+    patch.voice_hotkey_enabled = draft.voice_hotkey_enabled;
+  }
+  if (dirtyKeys.has("voice_hotkey")) {
+    patch.voice_hotkey = draft.voice_hotkey;
+  }
   if (dirtyKeys.has("voice_denoise_mode")) patch.voice_denoise_mode = draft.voice_denoise_mode;
   if (dirtyKeys.has("voice_sensitivity")) patch.voice_sensitivity = draft.voice_sensitivity;
   if (dirtyKeys.has("voice_auto_send")) patch.voice_auto_send = draft.voice_auto_send;

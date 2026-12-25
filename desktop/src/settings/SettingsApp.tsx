@@ -10,8 +10,15 @@ import type {
   UpdateStatusSnapshot,
   VoiceChannel,
   VoiceDenoiseMode,
+  VoiceHotkeyState,
   VoiceSensitivity,
 } from "../shared/types";
+import {
+  classifyRecorderKeyDown,
+  classifyRecorderKeyUp,
+  formatVoiceHotkeyDisplay,
+  getDefaultVoiceHotkey,
+} from "../shared/voiceHotkey";
 import {
   buildSparsePatch,
   describeLocalAudioCapabilities,
@@ -68,6 +75,7 @@ function ChevronGlyph() {
 function SwitchRow({
   title,
   badge,
+  badgeTone,
   desc,
   checked,
   onChange,
@@ -76,6 +84,7 @@ function SwitchRow({
 }: {
   title: string;
   badge?: string;
+  badgeTone?: "ok" | "info" | "warn" | "error";
   desc?: string;
   checked: boolean;
   onChange: (next: boolean) => void;
@@ -89,7 +98,15 @@ function SwitchRow({
       <span className="pref-copy">
         <span className="pref-title-row">
           <span className="pref-title">{title}</span>
-          {badge && <span className="pref-badge pref-badge-rec">{badge}</span>}
+          {badge && (
+            <span
+              className={`pref-badge pref-badge-rec${
+                badgeTone && badgeTone !== "ok" ? ` ${badgeTone}` : ""
+              }`}
+            >
+              {badge}
+            </span>
+          )}
         </span>
         {desc && <span className="pref-desc">{desc}</span>}
       </span>
@@ -109,11 +126,13 @@ function SwitchRow({
 function SettingsEditor({
   http,
   uiToken,
+  platform,
   initial,
   initialCapabilities,
 }: {
   http: string;
   uiToken: string;
+  platform: string;
   initial: UiSettings;
   initialCapabilities: AudioCapabilities | null;
 }) {
@@ -121,10 +140,17 @@ function SettingsEditor({
   const [audioCapabilities, setAudioCapabilities] = useState<AudioCapabilities | null>(
     initialCapabilities,
   );
-  const [baseDraft, setBaseDraft] = useState(() => toDraft(initial));
-  const [draft, setDraft] = useState(() => toDraft(initial));
+  const [baseDraft, setBaseDraft] = useState(() => toDraft(initial, platform));
+  const [draft, setDraft] = useState(() => toDraft(initial, platform));
   const [dirtyKeys, setDirtyKeys] = useState<Set<DraftKey>>(() => new Set());
   const [busy, setBusy] = useState<"save" | "probe" | null>(null);
+  const [hotkeyState, setHotkeyState] = useState<VoiceHotkeyState | null>(null);
+  const [recordingHotkey, setRecordingHotkey] = useState(false);
+  const [recordingPreview, setRecordingPreview] = useState("");
+  const [captureHint, setCaptureHint] = useState<{
+    tone: "info" | "warn" | "error";
+    text: string;
+  } | null>(null);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatusSnapshot | null>(null);
   const [updateStatusLoaded, setUpdateStatusLoaded] = useState(false);
   const [updatePollTick, setUpdatePollTick] = useState(0);
@@ -135,6 +161,9 @@ function SettingsEditor({
   const [probeMsg, setProbeMsg] = useState<Notice | null>(null);
   const [devOpen, setDevOpen] = useState(false);
   const devDrawerRef = useRef<HTMLElement | null>(null);
+  const recorderBtnRef = useRef<HTMLButtonElement | null>(null);
+  const recordingHotkeyRef = useRef(false);
+  const pendingModifierKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!devOpen) return;
@@ -182,6 +211,32 @@ function SettingsEditor({
   dirtyKeysRef.current = dirtyKeys;
   busyRef.current = busy;
   updateBusyRef.current = updateBusy;
+  recordingHotkeyRef.current = recordingHotkey;
+
+  const stopHotkeyRecording = (opts?: { clearHint?: boolean }) => {
+    const wasRecording = recordingHotkeyRef.current;
+    recordingHotkeyRef.current = false;
+    pendingModifierKeyRef.current = null;
+    setRecordingHotkey(false);
+    setRecordingPreview("");
+    if (opts?.clearHint) {
+      setCaptureHint(null);
+    }
+    recorderBtnRef.current?.blur();
+    if (wasRecording) {
+      void window.myskyDesktop?.setHotkeyCapture?.(false).catch(() => {});
+    }
+  };
+
+  const startHotkeyRecording = () => {
+    if (busyRef.current) return;
+    pendingModifierKeyRef.current = null;
+    setCaptureHint(null);
+    setRecordingPreview("");
+    recordingHotkeyRef.current = true;
+    setRecordingHotkey(true);
+    void window.myskyDesktop?.setHotkeyCapture?.(true).catch(() => {});
+  };
 
   const dirty = dirtyKeys.size > 0;
 
@@ -190,10 +245,99 @@ function SettingsEditor({
   }, [dirty]);
 
   useEffect(() => {
+    let alive = true;
+    void window.myskyDesktop
+      ?.getVoiceHotkeyState?.()
+      .then((st) => {
+        if (alive && st && typeof st === "object") {
+          setHotkeyState(st);
+        }
+      })
+      .catch(() => {});
+    const offHotkeyState = window.myskyDesktop?.onVoiceHotkeyState?.((st) => {
+      if (alive && st && typeof st === "object") {
+        setHotkeyState(st);
+      }
+    });
     return () => {
+      alive = false;
+      offHotkeyState?.();
       window.myskyDesktop?.setSettingsDirty?.(false);
+      if (recordingHotkeyRef.current) {
+        recordingHotkeyRef.current = false;
+        void window.myskyDesktop?.setHotkeyCapture?.(false).catch(() => {});
+      }
     };
   }, []);
+
+  useEffect(() => {
+    if (!recordingHotkey) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (ev.repeat) return;
+      const result = classifyRecorderKeyDown(ev, platform);
+      if (result.kind === "cancel") {
+        stopHotkeyRecording({ clearHint: true });
+        return;
+      }
+      if (result.kind === "modifier_pending") {
+        if (pendingModifierKeyRef.current && pendingModifierKeyRef.current !== result.key) {
+          pendingModifierKeyRef.current = null;
+          setRecordingPreview("");
+          setCaptureHint({ tone: "warn", text: "只需按单个按键，不用组合键" });
+          return;
+        }
+        pendingModifierKeyRef.current = result.key;
+        setRecordingPreview(result.label);
+        setCaptureHint(null);
+        return;
+      }
+      if (result.kind === "combo_rejected") {
+        pendingModifierKeyRef.current = null;
+        setRecordingPreview("");
+        setCaptureHint({ tone: "warn", text: result.message });
+        return;
+      }
+      if (result.kind === "unsupported") {
+        pendingModifierKeyRef.current = null;
+        setRecordingPreview("");
+        setCaptureHint({ tone: "error", text: result.message });
+        return;
+      }
+      update({ voice_hotkey: result.key, voice_hotkey_enabled: true });
+      stopHotkeyRecording({ clearHint: true });
+    };
+    const onKeyUp = (ev: KeyboardEvent) => {
+      if (!recordingHotkeyRef.current) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const result = classifyRecorderKeyUp(ev, pendingModifierKeyRef.current);
+      if (result.kind === "key") {
+        update({ voice_hotkey: result.key, voice_hotkey_enabled: true });
+        stopHotkeyRecording({ clearHint: true });
+      }
+    };
+    const onWindowBlur = () => {
+      stopHotkeyRecording();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        stopHotkeyRecording();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("keyup", onKeyUp, true);
+    window.addEventListener("blur", onWindowBlur);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("keyup", onKeyUp, true);
+      window.removeEventListener("blur", onWindowBlur);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [recordingHotkey, platform]);
 
   const applyRemoteRebase = (remote: UiSettings) => {
     latestRevisionRef.current = remote.revision;
@@ -202,6 +346,7 @@ function SettingsEditor({
       baseDraftRef.current,
       dirtyKeysRef.current,
       remote,
+      platform,
     );
     savedRef.current = remote;
     baseDraftRef.current = result.nextBase;
@@ -398,6 +543,14 @@ function SettingsEditor({
       inFlightGetGenRef.current = reqGen;
       refreshAudioCapabilities();
       refreshUpdateStatus();
+      void window.myskyDesktop
+        ?.getVoiceHotkeyState?.()
+        .then((st) => {
+          if (!unmountedRef.current && st && typeof st === "object") {
+            setHotkeyState(st);
+          }
+        })
+        .catch(() => {});
       try {
         const res = await fetch(`${http}/api/settings`, {
           cache: "no-store",
@@ -535,8 +688,9 @@ function SettingsEditor({
   };
 
   const reset = (next: UiSettings) => {
+    stopHotkeyRecording({ clearHint: true });
     latestRevisionRef.current = next.revision;
-    const freshDraft = toDraft(next);
+    const freshDraft = toDraft(next, platform);
     const emptyDirty = new Set<DraftKey>();
     savedRef.current = next;
     baseDraftRef.current = freshDraft;
@@ -595,6 +749,7 @@ function SettingsEditor({
 
   const save = async () => {
     if (busyRef.current || dirtyKeysRef.current.size === 0) return;
+    stopHotkeyRecording({ clearHint: true });
     if (confirmRetryTimerRef.current !== null) {
       window.clearTimeout(confirmRetryTimerRef.current);
       confirmRetryTimerRef.current = null;
@@ -637,8 +792,34 @@ function SettingsEditor({
         throw new Error("配置已被其他操作更新，请重试。");
       }
       if (!res.ok) throw new Error(data?.detail || "保存失败。");
-      reset(data as UiSettings);
-      setNotice({ ok: true, text: "已保存并生效" });
+      const savedData = data as UiSettings;
+      reset(savedData);
+      const fallbackDefault = getDefaultVoiceHotkey(platform);
+      let nextHk: VoiceHotkeyState | null = null;
+      if (window.myskyDesktop?.syncVoiceHotkey) {
+        try {
+          nextHk = await window.myskyDesktop.syncVoiceHotkey({
+            enabled: savedData.voice_hotkey_enabled !== false,
+            accelerator:
+              typeof savedData.voice_hotkey === "string" ? savedData.voice_hotkey : fallbackDefault,
+          });
+          if (nextHk && typeof nextHk === "object") {
+            setHotkeyState(nextHk);
+          }
+        } catch {
+          nextHk = null;
+        }
+      }
+      if (nextHk && !nextHk.ok && nextHk.enabled) {
+        setNotice({
+          ok: false,
+          text: nextHk.error
+            ? `已保存，但${nextHk.error}`
+            : "已保存，但语音按键未生效，请更换按键。",
+        });
+      } else {
+        setNotice({ ok: true, text: "已保存并生效" });
+      }
       refreshUpdateStatus();
     } catch (err) {
       setNotice({ ok: false, text: err instanceof Error ? err.message : "无法连接本地服务。" });
@@ -843,6 +1024,19 @@ function SettingsEditor({
 
   const isContinuous = draft.work_mode === "continuous";
   const voiceEnabled = draft.voice_channel !== "off";
+  const defaultHotkey = getDefaultVoiceHotkey(platform);
+  const hotkeyDirty = dirtyKeys.has("voice_hotkey_enabled") || dirtyKeys.has("voice_hotkey");
+  const hotkeyDisplay = formatVoiceHotkeyDisplay(draft.voice_hotkey, platform);
+  const hotkeyRegisterFailed = Boolean(
+    !hotkeyDirty && hotkeyState && !hotkeyState.ok && hotkeyState.enabled,
+  );
+  const hotkeySwitchBadge: { text: string; tone: "ok" | "info" | "error" } | null = hotkeyDirty
+    ? { text: "未保存", tone: "info" }
+    : hotkeyRegisterFailed
+      ? { text: "未生效", tone: "error" }
+      : draft.voice_hotkey_enabled && hotkeyState?.active
+        ? { text: "已生效", tone: "ok" }
+        : null;
   const audioStatus = describeLocalAudioCapabilities(audioCapabilities, draft.voice_denoise_mode);
   const updateDesc = updateStatus
     ? describeUpdateState(updateStatus)
@@ -958,7 +1152,13 @@ function SettingsEditor({
                   className="pref-select"
                   aria-label="语音识别方式"
                   value={draft.voice_channel}
-                  onChange={(e) => update({ voice_channel: e.target.value as VoiceChannel })}
+                  onChange={(e) => {
+                    const nextChannel = e.target.value as VoiceChannel;
+                    if (nextChannel === "off") {
+                      stopHotkeyRecording({ clearHint: true });
+                    }
+                    update({ voice_channel: nextChannel });
+                  }}
                 >
                   <option value="local">本机极速识别（默认，FireRedASR2 离线）</option>
                   <option value="off">关闭语音</option>
@@ -966,6 +1166,106 @@ function SettingsEditor({
               </div>
               {voiceEnabled && (
                 <>
+                  <SwitchRow
+                    className="conditional"
+                    title="语音按键"
+                    badge={hotkeySwitchBadge?.text}
+                    badgeTone={hotkeySwitchBadge?.tone}
+                    desc="按一下开始语音，再按一下关闭"
+                    checked={draft.voice_hotkey_enabled}
+                    onChange={(voice_hotkey_enabled) => {
+                      if (!voice_hotkey_enabled) {
+                        stopHotkeyRecording({ clearHint: true });
+                      }
+                      update({ voice_hotkey_enabled });
+                    }}
+                  />
+                  {draft.voice_hotkey_enabled && (
+                    <>
+                      <div className="pref-row conditional hotkey-row">
+                        <span className="pref-copy">
+                          <span className="pref-title">绑定按键</span>
+                          <span className="pref-desc">
+                            {recordingHotkey
+                              ? "请按任意单个按键（按 Esc 取消）"
+                              : hotkeyDirty
+                                ? "已更改，点击底部「保存」生效"
+                                : "点击右侧后按任意单个按键即可"}
+                          </span>
+                          {captureHint && (
+                            <span
+                              role="status"
+                              className={`hotkey-capture-hint ${captureHint.tone}`}
+                            >
+                              {captureHint.text}
+                            </span>
+                          )}
+                        </span>
+                        <div className="hotkey-actions">
+                          <button
+                            ref={recorderBtnRef}
+                            type="button"
+                            className={`hotkey-recorder${recordingHotkey ? " is-recording" : ""}${
+                              !draft.voice_hotkey ? " is-empty" : ""
+                            }`}
+                            aria-pressed={recordingHotkey}
+                            data-recording={recordingHotkey ? "true" : "false"}
+                            onClick={() => {
+                              if (recordingHotkey) {
+                                stopHotkeyRecording({ clearHint: true });
+                              } else {
+                                startHotkeyRecording();
+                              }
+                            }}
+                          >
+                            {recordingHotkey ? (
+                              <>
+                                <span className="hotkey-recorder-live">
+                                  {recordingPreview || "请按单个按键…"}
+                                </span>
+                                <span className="hotkey-recorder-sub">Esc 取消</span>
+                              </>
+                            ) : (
+                              <>
+                                <span className="hotkey-kbd-group">
+                                  {hotkeyDisplay ? (
+                                    <kbd className="hotkey-kbd">{hotkeyDisplay}</kbd>
+                                  ) : (
+                                    <span className="hotkey-unbound">未绑定</span>
+                                  )}
+                                </span>
+                                <span className="hotkey-recorder-sub">点击修改</span>
+                              </>
+                            )}
+                          </button>
+                          {draft.voice_hotkey !== defaultHotkey && (
+                            <button
+                              type="button"
+                              className="btn subtle hotkey-reset"
+                              onClick={() => {
+                                stopHotkeyRecording({ clearHint: true });
+                                update({
+                                  voice_hotkey: defaultHotkey,
+                                  voice_hotkey_enabled: true,
+                                });
+                              }}
+                            >
+                              恢复默认
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {hotkeyRegisterFailed && (
+                        <div className="pref-row pref-alert error conditional" role="alert">
+                          <span className="pref-alert-dot" aria-hidden="true" />
+                          <span className="pref-alert-text">
+                            {hotkeyState?.error ||
+                              "该按键可能已被系统或其他应用占用，请更换其他单键。"}
+                          </span>
+                        </div>
+                      )}
+                    </>
+                  )}
                   <div className="pref-row conditional">
                     <span className="pref-copy">
                       <span className="pref-title">降噪模式</span>
@@ -1561,6 +1861,7 @@ export function SettingsApp() {
   const [loaded, setLoaded] = useState<{
     http: string;
     uiToken: string;
+    platform: string;
     settings: UiSettings;
     audioCapabilities: AudioCapabilities | null;
   } | null>(null);
@@ -1575,6 +1876,8 @@ export function SettingsApp() {
         const fallback = resolveBrowserDaemonConfig();
         const http = (shellCfg?.daemonHttp || fallback.daemonHttp).replace(/\/+$/, "");
         const uiToken = shellCfg?.uiToken || fallback.uiToken;
+        const platform =
+          shellCfg?.platform || (typeof navigator !== "undefined" ? navigator.platform || "" : "");
         const res = await fetch(`${http}/api/settings`, {
           signal: controller.signal,
           headers: buildUiAuthHeaders(uiToken),
@@ -1582,7 +1885,7 @@ export function SettingsApp() {
         if (!res.ok) throw new Error(res.statusText);
         const settings = (await res.json()) as UiSettings;
         if (!controller.signal.aborted) {
-          setLoaded({ http, uiToken, settings, audioCapabilities: null });
+          setLoaded({ http, uiToken, platform, settings, audioCapabilities: null });
         }
       } catch {
         if (!controller.signal.aborted) setFailed(true);
@@ -1617,6 +1920,7 @@ export function SettingsApp() {
         <SettingsEditor
           http={loaded.http}
           uiToken={loaded.uiToken}
+          platform={loaded.platform}
           initial={loaded.settings}
           initialCapabilities={loaded.audioCapabilities}
         />

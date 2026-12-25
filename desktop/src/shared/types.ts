@@ -85,6 +85,8 @@ export interface HudStatus {
 export interface UiSettings {
   work_mode: WorkMode;
   voice_channel: VoiceChannel;
+  voice_hotkey_enabled?: boolean;
+  voice_hotkey?: string;
   voice_denoise_mode: VoiceDenoiseMode;
   voice_sensitivity: VoiceSensitivity;
   voice_auto_send: boolean;
@@ -112,6 +114,8 @@ export interface UiSettingsPatch {
   expected_gateway_url?: string;
   work_mode?: WorkMode;
   voice_channel?: VoiceChannel;
+  voice_hotkey_enabled?: boolean;
+  voice_hotkey?: string;
   voice_denoise_mode?: VoiceDenoiseMode;
   voice_sensitivity?: VoiceSensitivity;
   voice_auto_send?: boolean;
@@ -221,6 +225,15 @@ export interface ShellConfig {
   overlayEnabled?: boolean;
 }
 
+export interface VoiceHotkeyState {
+  ok: boolean;
+  enabled: boolean;
+  active: boolean;
+  suspended: boolean;
+  accelerator: string;
+  error: string;
+}
+
 export interface HudLayout {
   expanded: boolean;
   width: number;
@@ -300,6 +313,12 @@ export type OverlayEvent =
 
 export interface MySkyDesktopBridge {
   getConfig: () => Promise<ShellConfig>;
+  getVoiceHotkeyState?: () => Promise<VoiceHotkeyState>;
+  syncVoiceHotkey?: (payload: {
+    enabled: boolean;
+    accelerator: string;
+  }) => Promise<VoiceHotkeyState>;
+  setHotkeyCapture?: (active: boolean) => Promise<VoiceHotkeyState>;
   copyText?: (text: string) => Promise<boolean>;
   relaunchApp?: () => Promise<boolean>;
   openExternalUrl?: (url: string) => Promise<boolean>;
@@ -337,6 +356,7 @@ export interface MySkyDesktopBridge {
   onOverlayEnabled?: (cb: (enabled: boolean) => void) => () => void;
   onTracePassthrough?: (cb: (passthrough: boolean) => void) => () => void;
   onSettingsRefresh: (cb: () => void) => () => void;
+  onVoiceHotkeyState?: (cb: (state: VoiceHotkeyState) => void) => () => void;
 }
 
 declare global {
