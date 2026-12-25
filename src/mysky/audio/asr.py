@@ -898,6 +898,20 @@ def resolve_local_qwen3_asr_dir(
     return None
 
 
+def _list_visible_safetensors_entries(directory: pathlib.Path) -> list[pathlib.Path] | None:
+    """List visible `*.safetensors` entries via `iterdir()` without glob wildcard expansion."""
+    try:
+        entries = [
+            entry
+            for entry in directory.iterdir()
+            if not entry.name.startswith(".") and entry.name.endswith(".safetensors")
+        ]
+    except OSError:
+        return None
+    entries.sort(key=lambda p: p.name)
+    return entries
+
+
 def _inspect_qwen3_asr_dir(
     directory: pathlib.Path,
     *,
@@ -940,6 +954,10 @@ def _inspect_qwen3_asr_dir(
     if resolved_shards is None:
         return False, _incomplete_qwen3_model_msg(target_model)
     shards, expected_by_shard = resolved_shards
+
+    visible_entries = _list_visible_safetensors_entries(directory)
+    if visible_entries is None or {entry.name for entry in visible_entries} != set(shards):
+        return False, _incomplete_qwen3_model_msg(target_model)
 
     seen_keys: set[str] = set()
     for shard_name in shards:
@@ -1162,7 +1180,7 @@ class _LocalASRBackendBase(ASRBackend):
         with self._futures_lock:
             for fut in list(self._pending_futures):
                 fut.cancel()
-        self._executor.shutdown(wait=False, cancel_futures=True)
+        await asyncio.to_thread(self._executor.shutdown, wait=True, cancel_futures=True)
         self._release_resources_sync()
 
 
@@ -1228,11 +1246,15 @@ class FireRedLocalASRBackend(_LocalASRBackendBase):
                     decoding_method=self.decoding_method,
                     provider=self.provider,
                 )
+                if self._closed:
+                    raise RuntimeError("Local ASR backend is closed")
                 if self._recognizer_factory is None:
                     probe_stream = rec.create_stream()
                     probe_stream.accept_waveform(16000, np.zeros(1600, dtype=np.float32))
                     rec.decode_stream(probe_stream)
             except Exception as exc:
+                if self._closed:
+                    raise RuntimeError("Local ASR backend is closed") from exc
                 msg = f"本机 FireRedASR2 模型加载失败（{type(exc).__name__}）"
                 raise RuntimeError(msg) from exc
             if self._closed:
@@ -1351,8 +1373,20 @@ class Qwen3MlxLocalASRBackend(_LocalASRBackendBase):
                     raise RuntimeError(_MISSING_MLX_AUDIO_MSG) from exc
                 loader = load_model
             label = qwen3_asr_display_name(self.model)
+            mx_mod: Any | None = None
+            if self._model_loader is None:
+                with contextlib.suppress(ImportError):
+                    import mlx.core as imported_mx
+
+                    mx_mod = imported_mx
+                    if not self._closed:
+                        self._mx_module = imported_mx
+            if self._closed:
+                raise RuntimeError("Local ASR backend is closed")
             try:
                 loaded = loader(str(target_dir))
+                if self._closed:
+                    raise RuntimeError("Local ASR backend is closed")
                 if self._model_loader is None:
                     # Warm up Metal shaders with a tiny 100ms silent array (no hotwords, tiny cap)
                     # so first user utterance avoids JIT compile latency.
@@ -1362,25 +1396,26 @@ class Qwen3MlxLocalASRBackend(_LocalASRBackendBase):
                         max_tokens=8,
                         language=self.language,
                     )
-                    with contextlib.suppress(ImportError):
-                        import mlx.core as mx
-
-                        self._mx_module = mx
-                        mx.synchronize()
+                    if self._closed:
+                        raise RuntimeError("Local ASR backend is closed")
+                    if mx_mod is not None:
+                        sync_fn = getattr(mx_mod, "synchronize", None)
+                        if callable(sync_fn):
+                            sync_fn()
             except Exception as exc:
+                if self._closed:
+                    raise RuntimeError("Local ASR backend is closed") from exc
                 msg = f"本机 {label} 模型加载失败（{type(exc).__name__}）"
                 raise RuntimeError(msg) from exc
             if self._closed:
-                self._release_resources_sync()
                 raise RuntimeError("Local ASR backend is closed")
             self._recognizer = loaded
             self._ready = True
-            if self._closed:
-                self._release_resources_sync()
-                raise RuntimeError("Local ASR backend is closed")
             return self._recognizer
 
     def _decode_samples_sync(self, rec: Any, samples: np.ndarray, sample_rate: int) -> str:
+        if self._closed:
+            return ""
         wav16 = _resample_to_16k(samples, sample_rate)
         res = rec.generate(
             wav16,
@@ -1389,6 +1424,8 @@ class Qwen3MlxLocalASRBackend(_LocalASRBackendBase):
             language=self.language,
             hotwords=list(self.hotwords) if self.hotwords else None,
         )
+        if self._closed:
+            return ""
         if self._model_loader is None:
             mx = self._mx_module
             if mx is None:
@@ -1396,11 +1433,14 @@ class Qwen3MlxLocalASRBackend(_LocalASRBackendBase):
                     import mlx.core as mx_mod
 
                     mx = mx_mod
-                    self._mx_module = mx_mod
-            if mx is not None:
+                    if not self._closed:
+                        self._mx_module = mx_mod
+            if mx is not None and not self._closed:
                 sync_fn = getattr(mx, "synchronize", None)
                 if callable(sync_fn):
                     sync_fn()
+        if self._closed:
+            return ""
         if res is None:
             raw_text = ""
         elif isinstance(res, str):
@@ -1479,6 +1519,22 @@ def local_asr_model_fingerprint(
             parts.extend((name, st.st_size, st.st_mtime_ns))
         except OSError:
             parts.append((name, None))
+    visible_entries = _list_visible_safetensors_entries(target_dir)
+    if visible_entries is not None:
+        for entry in visible_entries:
+            try:
+                lst = entry.lstat()
+                parts.extend(
+                    (
+                        "st",
+                        entry.name,
+                        stat.S_ISLNK(lst.st_mode),
+                        lst.st_size,
+                        lst.st_mtime_ns,
+                    )
+                )
+            except OSError:
+                parts.append(("st", entry.name, None))
     return tuple(parts)
 
 

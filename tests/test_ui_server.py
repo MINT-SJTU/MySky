@@ -4890,3 +4890,233 @@ async def test_ui_hub_local_asr_lifecycle_early_disconnect_deferred_prewarm_and_
                 assert "不匹配" in msg["detail"]
                 assert str(tmp_path) not in msg["detail"]
         assert loaded_paths == []
+
+
+@pytest.mark.asyncio
+async def test_ui_hub_qwen3_worker_thread_serialization_and_inflight_disconnect(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import contextlib
+    import struct
+    import sys
+    import threading
+    import time
+    import types
+
+    import mysky.audio.asr as asr_mod
+    from mysky.audio import QWEN3_ASR_06B_DIR_NAME, QWEN3_ASR_17B_DIR_NAME
+    from mysky.ui_server import UiControlHub, UiSettings, UiSettingsPatch, UiSettingsStore
+
+    def _populate_variant(root: pathlib.Path, dir_name: str, bits: int, hidden: int) -> None:
+        target = root / dir_name
+        target.mkdir(parents=True, exist_ok=True)
+        for fname in asr_mod.QWEN3_ASR_METADATA_FILES:
+            (target / fname).write_text("{}", encoding="utf-8")
+        (target / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": "qwen3_asr",
+                    "quantization": {"bits": bits},
+                    "thinker_config": {"text_config": {"hidden_size": hidden}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        hdr = json.dumps({"a": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}}).encode(
+            "utf-8"
+        )
+        (target / "model.safetensors").write_bytes(struct.pack("<Q", len(hdr)) + hdr + b"abcd")
+        (target / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"a": "model.safetensors"}}),
+            encoding="utf-8",
+        )
+
+    models_root = tmp_path / "models"
+    _populate_variant(models_root, QWEN3_ASR_06B_DIR_NAME, 8, 1024)
+    _populate_variant(models_root, QWEN3_ASR_17B_DIR_NAME, 4, 2048)
+
+    # 1. Cold-load & warmup model switch 0.6B -> 1.7B: reconcile returns immediately without
+    #    blocking, old worker thread exits before mx.clear_cache() and before 1.7B starts.
+    async def _run_race_scenario(scenario: str) -> None:
+        trace: list[tuple[str, int, tuple[int, ...]]] = []
+        trace_lock = threading.Lock()
+        active_bits: set[int] = set()
+        old_entered = threading.Event()
+        release_old = threading.Event()
+        new_warmed = threading.Event()
+
+        def _mark(ev: str, bits: int = 0) -> None:
+            with trace_lock:
+                if ev.startswith("enter-"):
+                    active_bits.add(bits)
+                trace.append((ev, bits, tuple(sorted(active_bits))))
+                if ev.startswith("exit-"):
+                    active_bits.discard(bits)
+
+        class _BoundaryModel:
+            def __init__(self, path_str: str) -> None:
+                cfg = json.loads((pathlib.Path(path_str) / "config.json").read_text("utf-8"))
+                self.bits = int(cfg["quantization"]["bits"])
+                if scenario == "loader" and self.bits == 8:
+                    _mark("enter-load", 8)
+                    old_entered.set()
+                    release_old.wait(4.0)
+                    _mark("exit-load", 8)
+
+            def generate(self, samples: np.ndarray, **kw: Any) -> str:
+                _ = samples, kw
+                _mark("enter-warm", self.bits)
+                if scenario == "warmup" and self.bits == 8:
+                    old_entered.set()
+                    release_old.wait(4.0)
+                _mark("exit-warm", self.bits)
+                if self.bits == 4:
+                    new_warmed.set()
+                return ""
+
+        fake_mods = {
+            n: types.ModuleType(n)
+            for n in ("mlx_audio", "mlx_audio.stt", "mlx_audio.stt.utils", "mlx", "mlx.core")
+        }
+        ma_utils: Any = fake_mods["mlx_audio.stt.utils"]
+        mx_core: Any = fake_mods["mlx.core"]
+        ma_utils.load_model = _BoundaryModel
+        mx_core.synchronize = lambda: _mark("sync")
+        mx_core.clear_cache = lambda: _mark("clear")
+
+        with monkeypatch.context() as mp:
+            for mod_name, mod_obj in fake_mods.items():
+                mp.setitem(sys.modules, mod_name, mod_obj)
+            mp.setattr(asr_mod, "is_apple_silicon", lambda: True)
+            base_cfg = AppSettings()
+            cfg = replace(
+                base_cfg,
+                audio=replace(base_cfg.audio, local_asr_model_dir=str(models_root)),
+            )
+            store = UiSettingsStore(tmp_path / f"race_{scenario}", UiSettings())
+            hub = UiControlHub(cfg, store, virtual_runtime=True, auto_update_background=False)
+            try:
+                hub.prewarm_local_asr_background()
+                assert await asyncio.to_thread(old_entered.wait, 3.0)
+                t_put = time.monotonic()
+                updated = store.update(
+                    UiSettingsPatch(
+                        expected_revision=store.get().revision,
+                        local_asr_model="qwen3_asr_17b",
+                    )
+                )
+                await hub.reconcile_local_asr(updated)
+                assert time.monotonic() - t_put < 0.2
+                # While old 0.6B worker is still blocked, 1.7B must not have started or cleared.
+                await asyncio.sleep(0.05)
+                assert not new_warmed.is_set()
+                release_old.set()
+                assert await asyncio.to_thread(new_warmed.wait, 3.0)
+                for _ in range(100):
+                    if hub._local_asr_model_loaded == "qwen3_asr_17b":
+                        break
+                    await asyncio.sleep(0.01)
+                assert hub._local_asr_model_loaded == "qwen3_asr_17b"
+            finally:
+                await hub.close()
+
+        has_overlap = any(len(row[2]) > 1 for row in trace)
+        clear_while_active = any(row[0] == "clear" and row[2] for row in trace)
+        assert not has_overlap, f"Worker overlap in {scenario}: {trace}"
+        assert not clear_while_active, f"clear_cache while active in {scenario}: {trace}"
+        if scenario == "loader":
+            assert not any(row[0] == "enter-warm" and row[1] == 8 for row in trace)
+
+    for race_scenario in ("loader", "warmup"):
+        await _run_race_scenario(race_scenario)
+
+    # 2. Mid-decode disconnect + switch 0.6B -> 1.7B waits for decode worker thread exit before
+    #    mx.clear_cache() and before 1.7B warmup, and never resurrects _mx_module on closed old.
+    decode_active = threading.Event()
+    release_decode = threading.Event()
+    decode_events: list[tuple[str, bool]] = []
+
+    class _DecodeBoundary:
+        def __init__(self, path_str: str) -> None:
+            cfg = json.loads((pathlib.Path(path_str) / "config.json").read_text("utf-8"))
+            self.bits = int(cfg["quantization"]["bits"])
+
+        def generate(self, samples: np.ndarray, **kw: Any) -> str:
+            _ = samples
+            if kw.get("max_tokens") == 8:
+                decode_events.append((f"warm{self.bits}", decode_active.is_set()))
+                return ""
+            decode_active.set()
+            decode_events.append(("decode-start", True))
+            release_decode.wait(4.0)
+            decode_active.clear()
+            decode_events.append(("decode-end", False))
+            return "spoken"
+
+    fake_mods2 = {
+        n: types.ModuleType(n)
+        for n in ("mlx_audio", "mlx_audio.stt", "mlx_audio.stt.utils", "mlx", "mlx.core")
+    }
+    ma_utils2: Any = fake_mods2["mlx_audio.stt.utils"]
+    mx_core2: Any = fake_mods2["mlx.core"]
+    ma_utils2.load_model = _DecodeBoundary
+    mx_core2.synchronize = lambda: decode_events.append(("sync", decode_active.is_set()))
+    mx_core2.clear_cache = lambda: decode_events.append(("clear", decode_active.is_set()))
+
+    with monkeypatch.context() as mp:
+        for mod_name, mod_obj in fake_mods2.items():
+            mp.setitem(sys.modules, mod_name, mod_obj)
+        mp.setattr(asr_mod, "is_apple_silicon", lambda: True)
+        base_cfg = AppSettings()
+        cfg = replace(
+            base_cfg,
+            audio=replace(base_cfg.audio, local_asr_model_dir=str(models_root)),
+        )
+        store = UiSettingsStore(tmp_path / "inflight_disconnect", UiSettings())
+        hub = UiControlHub(cfg, store, virtual_runtime=True, auto_update_background=False)
+        try:
+            old_backend, active_model = await hub.acquire_local_asr("qwen3_asr_06b")
+            assert active_model == "qwen3_asr_06b"
+            wave = np.sin(2.0 * np.pi * 440.0 * np.arange(3200) / 16000.0) * 12000.0
+            pcm = wave.astype("<i2").tobytes()
+            decode_task = asyncio.create_task(old_backend.transcribe(pcm, sample_rate=16000))
+            assert await asyncio.to_thread(decode_active.wait, 3.0)
+
+            switched = store.update(
+                UiSettingsPatch(
+                    expected_revision=store.get().revision,
+                    local_asr_model="qwen3_asr_17b",
+                )
+            )
+            await hub.reconcile_local_asr(switched)
+            assert hub._pending_local_asr_prewarm is True
+
+            # Simulate abrupt WS disconnect mid-decode: cancel transcribe & release handle.
+            decode_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await decode_task
+            rel_task = asyncio.create_task(hub.release_local_asr(old_backend))
+            await asyncio.sleep(0.05)
+            # While decode thread is still blocked, clear_cache & 1.7B warmup must not have run.
+            assert ("clear", True) not in decode_events
+            assert ("warm4", True) not in decode_events
+            assert hub._local_asr_model_loaded is None
+
+            release_decode.set()
+            await asyncio.wait_for(rel_task, timeout=3.0)
+            for _ in range(100):
+                if hub._local_asr_model_loaded == "qwen3_asr_17b":
+                    break
+                await asyncio.sleep(0.01)
+            assert hub._local_asr_model_loaded == "qwen3_asr_17b"
+            assert isinstance(old_backend, asr_mod.Qwen3MlxLocalASRBackend)
+            assert old_backend._closed is True
+            assert old_backend._recognizer is None
+            assert old_backend._mx_module is None
+            assert not any(t.is_alive() for t in old_backend._executor._threads)
+        finally:
+            await hub.close()
+
+    assert ("warm4", True) not in decode_events
+    assert ("clear", True) not in decode_events

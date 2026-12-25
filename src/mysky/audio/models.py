@@ -415,9 +415,15 @@ def qwen3_asr_file_url(
 
 def _qwen3_weights_bytes(target_dir: pathlib.Path) -> int:
     total = 0
-    for shard in target_dir.glob("*.safetensors"):
+    try:
+        entries = list(target_dir.iterdir())
+    except OSError:
+        return 0
+    for shard in entries:
+        if shard.name.startswith(".") or not shard.name.endswith(".safetensors"):
+            continue
         with contextlib.suppress(OSError):
-            if shard.is_file():
+            if not shard.is_symlink() and shard.is_file():
                 total += shard.stat().st_size
     return total
 

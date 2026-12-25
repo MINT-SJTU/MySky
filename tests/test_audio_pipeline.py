@@ -3207,3 +3207,53 @@ def test_qwen3_asr_strict_safetensors_symlink_variant_and_atomic_install(
     assert (
         json.loads((conc_target / "config.json").read_text(encoding="utf-8"))["tag"] == "writer_a"
     )
+
+    # 7. Extra visible *.safetensors files (truncated, symlink, duplicate key) must fail
+    #    inspection, invalidate the fingerprint, and be repaired by ordinary force=False install.
+    for extra_kind in ("truncated", "extra_link", "duplicate"):
+        extra_root = tmp_path / f"extra_{extra_kind}"
+        extra_target = extra_root / QWEN3_ASR_06B_DIR_NAME
+        _make_qwen3_dir(
+            extra_target,
+            cfg={**cfg_06, "tag": "before"},
+            shards={"model.safetensors": shard_a},
+            weight_map={"a": "model.safetensors"},
+        )
+        fp_clean = local_asr_model_fingerprint(str(extra_root), model="qwen3_asr_06b")
+        stale = extra_target / "stale.safetensors"
+        ext_blob = extra_root / "outside_extra.safetensors"
+        if extra_kind == "truncated":
+            stale.write_bytes(b"short")
+        elif extra_kind == "extra_link":
+            ext_blob.write_bytes(shard_b)
+            stale.symlink_to(ext_blob)
+        else:
+            stale.write_bytes(shard_a)
+
+        assert asr_mod._inspect_qwen3_asr_dir(extra_target, model="qwen3_asr_06b")[0] is False
+        fp_dirty = local_asr_model_fingerprint(str(extra_root), model="qwen3_asr_06b")
+        assert fp_clean is not None and fp_dirty is not None and fp_dirty != fp_clean
+
+        repaired = setup_local_voice_models(
+            models_dir=extra_root,
+            skip_vad=True,
+            skip_denoiser=True,
+            force=False,
+            download_fn=_dl_for_tag("repaired"),
+        )
+        assert repaired["artifacts"]["qwen3_asr_06b"]["status"] == "downloaded"
+        assert not stale.exists() and not stale.is_symlink()
+        assert asr_mod._inspect_qwen3_asr_dir(extra_target, model="qwen3_asr_06b")[0] is True
+        if extra_kind == "extra_link":
+            assert ext_blob.read_bytes() == shard_b
+
+    # Bracketed directory path (`cache[v2]`) is handled without glob wildcard bugs.
+    bracket_root = tmp_path / "cache[v2]"
+    bracket_target = bracket_root / QWEN3_ASR_06B_DIR_NAME
+    _make_qwen3_dir(
+        bracket_target,
+        cfg=cfg_06,
+        shards={"model.safetensors": shard_a},
+        weight_map={"a": "model.safetensors"},
+    )
+    assert asr_mod._inspect_qwen3_asr_dir(bracket_target, model="qwen3_asr_06b")[0] is True
