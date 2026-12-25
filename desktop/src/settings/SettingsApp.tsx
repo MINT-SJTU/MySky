@@ -4,6 +4,7 @@ import { humanizeProbeError } from "../shared/copy";
 import type {
   AudioCapabilities,
   GatewayProbeResult,
+  LocalAsrModel,
   SafetyMode,
   UiSettings,
   UpdateChannel,
@@ -21,6 +22,7 @@ import {
 } from "../shared/voiceHotkey";
 import {
   buildSparsePatch,
+  describeLocalAsrModel,
   describeLocalAudioCapabilities,
   describeUpdateState,
   describeVoiceDenoiseMode,
@@ -30,6 +32,7 @@ import {
   formatUpdateVersion,
   isSafeExternalHttpsUrl,
   normalizeGatewayOrigin,
+  normalizeLocalAsrModel,
   normalizeUpdateChannel,
   normalizeUpdateIntervalHours,
   rebaseDraftOnRemote,
@@ -820,6 +823,7 @@ function SettingsEditor({
       } else {
         setNotice({ ok: true, text: "已保存并生效" });
       }
+      refreshAudioCapabilities();
       refreshUpdateStatus();
     } catch (err) {
       setNotice({ ok: false, text: err instanceof Error ? err.message : "无法连接本地服务。" });
@@ -1037,7 +1041,11 @@ function SettingsEditor({
       : draft.voice_hotkey_enabled && hotkeyState?.active
         ? { text: "已生效", tone: "ok" }
         : null;
-  const audioStatus = describeLocalAudioCapabilities(audioCapabilities, draft.voice_denoise_mode);
+  const audioStatus = describeLocalAudioCapabilities(
+    audioCapabilities,
+    draft.voice_denoise_mode,
+    draft.local_asr_model,
+  );
   const updateDesc = updateStatus
     ? describeUpdateState(updateStatus)
     : updateStatusLoaded
@@ -1145,7 +1153,7 @@ function SettingsEditor({
                 <span className="pref-copy">
                   <span className="pref-title">语音识别方式</span>
                   <span className="pref-desc">
-                    采用本机 FireRedASR2-CTC 中英双语离线模型，单次识别约数十毫秒、每 250ms 刷新实时字幕且不占远端显卡
+                    本机离线中英双语语音识别，默认使用 Qwen3-ASR-0.6B（MLX 8bit），保留小红书 FireRedASR2-CTC 作为按需下载备选且不占远端显卡
                   </span>
                 </span>
                 <select
@@ -1160,12 +1168,36 @@ function SettingsEditor({
                     update({ voice_channel: nextChannel });
                   }}
                 >
-                  <option value="local">本机极速识别（默认，FireRedASR2 离线）</option>
+                  <option value="local">本机离线识别（默认）</option>
                   <option value="off">关闭语音</option>
                 </select>
               </div>
               {voiceEnabled && (
                 <>
+                  <div className="pref-row conditional">
+                    <span className="pref-copy">
+                      <span className="pref-title">本地语音模型</span>
+                      <span className="pref-desc">
+                        {describeLocalAsrModel(draft.local_asr_model)}
+                      </span>
+                    </span>
+                    <select
+                      className="pref-select"
+                      aria-label="本地语音模型"
+                      value={draft.local_asr_model}
+                      onChange={(e) =>
+                        update({
+                          local_asr_model: normalizeLocalAsrModel(
+                            e.target.value as LocalAsrModel,
+                          ),
+                        })
+                      }
+                    >
+                      <option value="qwen3_asr_06b">Qwen3-ASR-0.6B（默认 · 推荐）</option>
+                      <option value="qwen3_asr_17b">Qwen3-ASR-1.7B（高精备选）</option>
+                      <option value="firered_asr2">FireRedASR2-CTC（小红书 · CPU 备选）</option>
+                    </select>
+                  </div>
                   <SwitchRow
                     className="conditional"
                     title="语音按键"

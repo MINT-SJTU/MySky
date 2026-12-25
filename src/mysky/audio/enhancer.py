@@ -13,8 +13,20 @@ from typing import Any, Literal
 
 import numpy as np
 
-from ..config import AudioSettings, DenoiseMode, VoiceSensitivity
-from .asr import _default_model_cache_root, probe_local_asr_status
+from ..config import (
+    DEFAULT_LOCAL_ASR_MODEL,
+    AudioSettings,
+    DenoiseMode,
+    LocalAsrModel,
+    VoiceSensitivity,
+)
+from .asr import (
+    _default_model_cache_root,
+    coerce_local_asr_model,
+    is_apple_silicon,
+    probe_local_asr_status,
+    qwen3_asr_display_name,
+)
 from .pipeline import AudioGatePipeline, DenoiserHook, EnergySpectralVad, VadHook
 
 NeuralVadKind = Literal["silero", "fire_red"]
@@ -220,15 +232,23 @@ def coerce_voice_sensitivity(raw: object, default: VoiceSensitivity) -> VoiceSen
 
 
 def probe_local_audio_capabilities(audio_cfg: AudioSettings | None = None) -> dict[str, Any]:
-    """Inspect local `sherpa-onnx` availability and discovered VAD / GTCRN / ASR models."""
+    """Inspect local ASR (`mlx-audio` / `sherpa-onnx`) availability and discovered VAD / GTCRN / ASR models."""
     if audio_cfg is not None:
+        local_asr_model: LocalAsrModel = coerce_local_asr_model(
+            audio_cfg.local_asr_model, DEFAULT_LOCAL_ASR_MODEL
+        )
         local_asr_model_dir = audio_cfg.local_asr_model_dir
         vad_model_path = audio_cfg.vad_model_path
         denoiser_model_path = audio_cfg.denoiser_model_path
     else:
+        local_asr_model = coerce_local_asr_model(
+            os.environ.get("MYSKY_LOCAL_ASR_MODEL", ""), DEFAULT_LOCAL_ASR_MODEL
+        )
         local_asr_model_dir = os.environ.get("MYSKY_LOCAL_ASR_MODEL_DIR", "").strip()
         vad_model_path = os.environ.get("MYSKY_VAD_MODEL_PATH", "").strip()
         denoiser_model_path = os.environ.get("MYSKY_DENOISER_MODEL_PATH", "").strip()
+    apple_silicon = is_apple_silicon()
+    mlx_audio_installed = importlib.util.find_spec("mlx_audio") is not None
     sherpa_installed = importlib.util.find_spec("sherpa_onnx") is not None
     silero_path = resolve_silero_vad_model(vad_model_path, local_asr_model_dir=local_asr_model_dir)
     firered_vad_path = resolve_firered_vad_model(
@@ -238,15 +258,23 @@ def probe_local_audio_capabilities(audio_cfg: AudioSettings | None = None) -> di
     gtcrn_path = resolve_gtcrn_denoiser_model(
         denoiser_model_path, local_asr_model_dir=local_asr_model_dir
     )
-    local_asr_ready, local_asr_detail = probe_local_asr_status(local_asr_model_dir)
-    if not sherpa_installed:
+    local_asr_ready, local_asr_detail = probe_local_asr_status(
+        local_asr_model_dir, model=local_asr_model
+    )
+    if local_asr_model == "firered_asr2":
+        if not sherpa_installed:
+            local_asr_ready = False
+    elif not (apple_silicon and mlx_audio_installed):
         local_asr_ready = False
     neural_vad_ready = bool(sherpa_installed and neural_vad is not None)
     vad_backend: VadBackendKind = (
         neural_vad[1] if (sherpa_installed and neural_vad is not None) else "energy"
     )
     return {
+        "apple_silicon": apple_silicon,
+        "mlx_audio_installed": mlx_audio_installed,
         "sherpa_onnx_installed": sherpa_installed,
+        "local_asr_model": local_asr_model,
         "local_asr_ready": bool(local_asr_ready),
         "local_asr_detail": local_asr_detail,
         "silero_vad_ready": bool(sherpa_installed and silero_path is not None),
@@ -263,17 +291,22 @@ def probe_local_audio_capabilities(audio_cfg: AudioSettings | None = None) -> di
 def public_local_audio_capabilities(audio_cfg: AudioSettings | None = None) -> dict[str, Any]:
     """Return HTTP-safe local audio readiness flags and user hints (never raw host paths)."""
     caps = probe_local_audio_capabilities(audio_cfg)
+    apple_silicon = bool(caps["apple_silicon"])
+    mlx_audio_installed = bool(caps["mlx_audio_installed"])
     sherpa_installed = bool(caps["sherpa_onnx_installed"])
+    local_asr_model: LocalAsrModel = coerce_local_asr_model(
+        caps.get("local_asr_model"), DEFAULT_LOCAL_ASR_MODEL
+    )
     silero_ready = bool(caps["silero_vad_ready"])
     neural_vad_ready = bool(caps["neural_vad_ready"])
     gtcrn_ready = bool(caps["gtcrn_denoiser_ready"])
     local_asr_ready = bool(caps["local_asr_ready"])
     vad_backend = str(caps["vad_backend"])
+    local_asr_detail = str(caps.get("local_asr_detail") or "")
 
     if not sherpa_installed:
         vad_hint = "未安装 sherpa-onnx，当前使用能量频谱 VAD 回退"
         gtcrn_hint = "未安装 sherpa-onnx，深度降噪将自动回退到标准降噪"
-        asr_hint = "未安装 sherpa-onnx（运行 pip install 'mysky[local-asr]'）"
     else:
         if vad_backend == "silero":
             vad_hint = "Silero 神经 VAD 已就绪"
@@ -288,16 +321,40 @@ def public_local_audio_capabilities(audio_cfg: AudioSettings | None = None) -> d
             if gtcrn_ready
             else "未检测到 gtcrn_simple.onnx（运行 mysky setup-voice 后生效，当前自动回退到标准降噪）"
         )
-        local_asr_detail = str(caps.get("local_asr_detail") or "")
-        if local_asr_ready:
-            asr_hint = "FireRedASR2-CTC 离线识别已就绪"
+
+    if local_asr_model == "firered_asr2":
+        if not sherpa_installed:
+            asr_hint = "未安装 sherpa-onnx（运行 pip install 'mysky[local-asr]'）"
+        elif local_asr_ready:
+            asr_hint = "FireRedASR2-CTC（小红书备选）离线识别已就绪"
         elif "不兼容" in local_asr_detail or "不完整" in local_asr_detail:
             asr_hint = local_asr_detail
         else:
-            asr_hint = "未检测到 FireRedASR2 模型（运行 mysky setup-voice 一键下载）"
+            asr_hint = "未检测到 FireRedASR2 模型（按需下载：运行 mysky setup-voice --asr-model firered_asr2）"
+    else:
+        qwen_label = qwen3_asr_display_name(local_asr_model)
+        quant_tag = "MLX 4bit" if local_asr_model == "qwen3_asr_17b" else "MLX 8bit"
+        setup_cmd = (
+            "mysky setup-voice"
+            if local_asr_model == DEFAULT_LOCAL_ASR_MODEL
+            else f"mysky setup-voice --asr-model {local_asr_model}"
+        )
+        if not apple_silicon:
+            asr_hint = "Qwen3-ASR (MLX) 仅支持 Apple Silicon macOS；当前平台请切换为小红书备选模型 FireRedASR2-CTC"
+        elif not mlx_audio_installed:
+            asr_hint = "未安装 mlx-audio（运行 pip install 'mysky[local-asr]'）"
+        elif local_asr_ready:
+            asr_hint = f"{qwen_label} ({quant_tag}) 离线识别已就绪"
+        elif "不兼容" in local_asr_detail or "不完整" in local_asr_detail:
+            asr_hint = local_asr_detail
+        else:
+            asr_hint = f"未检测到 {qwen_label} 模型（运行 {setup_cmd} 一键下载）"
 
     return {
+        "apple_silicon": apple_silicon,
+        "mlx_audio_installed": mlx_audio_installed,
         "sherpa_onnx_installed": sherpa_installed,
+        "local_asr_model": local_asr_model,
         "local_asr_ready": local_asr_ready,
         "silero_vad_ready": silero_ready,
         "neural_vad_ready": neural_vad_ready,

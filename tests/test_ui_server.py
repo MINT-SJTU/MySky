@@ -1964,7 +1964,7 @@ async def test_ui_local_asr_prewarm_on_settings_switch_clean_close_and_error_red
         ui_token="tok-prewarm-default",
     )
     with (
-        patch("mysky.ui_server.FireRedLocalASRBackend", _FakeLocalBackend),
+        patch("mysky.ui_server.build_local_asr_backend", lambda _cfg: _FakeLocalBackend()),
         TestClient(app_default),
     ):
         for _ in range(50):
@@ -1986,7 +1986,7 @@ async def test_ui_local_asr_prewarm_on_settings_switch_clean_close_and_error_red
         ui_token="tok-prewarm",
     )
     with (
-        patch("mysky.ui_server.FireRedLocalASRBackend", _FakeLocalBackend),
+        patch("mysky.ui_server.build_local_asr_backend", lambda _cfg: _FakeLocalBackend()),
         TestClient(app) as client,
     ):
         assert created == []
@@ -2033,7 +2033,7 @@ async def test_ui_local_asr_prewarm_on_settings_switch_clean_close_and_error_red
         ui_token="tok-close",
     )
     hub2 = app2.state.mysky_ui_hub
-    with patch("mysky.ui_server.FireRedLocalASRBackend", _SlowLocalBackend):
+    with patch("mysky.ui_server.build_local_asr_backend", lambda _cfg: _SlowLocalBackend()):
         hub2.prewarm_local_asr_background()
         await asyncio.wait_for(started.wait(), timeout=1.0)
         await hub2.close()
@@ -2056,11 +2056,11 @@ async def test_ui_local_asr_prewarm_on_settings_switch_clean_close_and_error_red
         UiSettingsPatch(expected_revision=cur3.revision, voice_channel="local")
     )
 
-    async def _fail_with_path() -> Any:
+    async def _fail_with_path(*_args: Any, **_kwargs: Any) -> Any:
         raise OSError("cannot read /secret/private/dir/model.int8.onnx")
 
     with (
-        patch.object(app3.state.mysky_ui_hub, "get_local_asr", side_effect=_fail_with_path),
+        patch.object(app3.state.mysky_ui_hub, "acquire_local_asr", side_effect=_fail_with_path),
         TestClient(app3) as client,
     ):
         tk = client.post(
@@ -2087,7 +2087,7 @@ def test_doctor_checks_local_asr_status_and_conditional_warning(
     seen_dirs: list[str] = []
     custom_model_dir = str(tmp_path / "custom-sensevoice")
 
-    def _probe_unready(model_dir: str = "") -> tuple[bool, str]:
+    def _probe_unready(model_dir: str = "", **_kw: object) -> tuple[bool, str]:
         seen_dirs.append(model_dir)
         return False, "未找到本机 SenseVoice 模型文件"
 
@@ -2122,7 +2122,7 @@ def test_doctor_checks_local_asr_status_and_conditional_warning(
     assert rep_local_unready["local_asr_ready"] is False
     assert any("local ASR not ready" in w for w in rep_local_unready["warnings"])
 
-    def _probe_ready(_dir: str = "") -> tuple[bool, str]:
+    def _probe_ready(_dir: str = "", **_kw: object) -> tuple[bool, str]:
         return True, "files_present_unverified"
 
     monkeypatch.setattr(desktop_mod, "probe_local_asr_status", _probe_ready)
@@ -2134,7 +2134,16 @@ def test_doctor_checks_local_asr_status_and_conditional_warning(
     assert rep_local_ready["local_asr_detail"] == "files_present_unverified"
     assert not any("local ASR" in w for w in rep_local_ready["warnings"])
 
-    # sherpa_onnx_installed=False must override local_asr_ready so fields never contradict.
+    # mlx_audio_installed=False overrides local_asr_ready for default Qwen3-ASR.
+    monkeypatch.setattr(desktop_mod, "_has_module", lambda name: name != "mlx_audio")
+    rep_qwen_inconsistent = desktop_mod.doctor_checks()
+    assert rep_qwen_inconsistent["mlx_audio_installed"] is False
+    assert rep_qwen_inconsistent["local_asr_ready"] is False
+    assert "mlx-audio" in rep_qwen_inconsistent["local_asr_detail"]
+    assert any("local ASR not ready" in w for w in rep_qwen_inconsistent["warnings"])
+
+    # sherpa_onnx_installed=False overrides local_asr_ready when optional FireRedASR2 is selected.
+    monkeypatch.setenv("MYSKY_LOCAL_ASR_MODEL", "firered_asr2")
     monkeypatch.setattr(desktop_mod, "_has_module", lambda name: name != "sherpa_onnx")
     rep_inconsistent = desktop_mod.doctor_checks()
     assert rep_inconsistent["sherpa_onnx_installed"] is False
@@ -3894,6 +3903,7 @@ def test_ui_denoise_modes_sensitivity_health_capabilities_and_audio_ready(
         # 1. Defaults & /api/health capability probe (never leaks raw local filesystem paths).
         s0 = client.get("/api/settings", headers=headers).json()
         assert s0["voice_channel"] == "local"
+        assert s0["local_asr_model"] == "qwen3_asr_06b"
         assert s0["voice_denoise_mode"] == "balanced"
         assert s0["voice_sensitivity"] == "balanced"
 
@@ -3939,7 +3949,7 @@ def test_ui_denoise_modes_sensitivity_health_capabilities_and_audio_ready(
             ready = ws.receive_json()
             assert ready["type"] == "audio.ready"
             assert ready["asr_mode"] == "local"
-            assert ready["asr_backend"] == "firered"
+            assert ready["asr_backend"] == "qwen3_asr_06b"
             assert ready["denoise_mode"] == "neural"
             assert ready["effective_denoise_mode"] == "balanced"
             assert ready["vad_backend"] == "energy"
@@ -3958,6 +3968,46 @@ def test_ui_denoise_modes_sensitivity_health_capabilities_and_audio_ready(
                 if ev.get("type") == "audio.flushed":
                     break
             assert seen_final is True
+
+        # 4. Switching local_asr_model persists, rejects invalid values, and guards expected_local_asr_model.
+        bad_asr = client.put(
+            "/api/settings",
+            headers=headers,
+            json={"expected_revision": s1["revision"], "local_asr_model": "unknown_asr"},
+        )
+        assert bad_asr.status_code == 422
+
+        upd_fr = client.put(
+            "/api/settings",
+            headers=headers,
+            json={"expected_revision": s1["revision"], "local_asr_model": "firered_asr2"},
+        )
+        assert upd_fr.status_code == 200
+        assert upd_fr.json()["local_asr_model"] == "firered_asr2"
+        h_fr = client.get("/api/health", headers=headers).json()
+        assert h_fr["audio_capabilities"]["local_asr_model"] == "firered_asr2"
+
+        tk_mismatch = client.post(
+            "/api/ws-ticket", headers=headers, json={"scope": "audio"}
+        ).json()["ticket"]
+        with client.websocket_connect(
+            "/ws/hud-audio?expected_voice_channel=local&expected_local_asr_model=qwen3_asr_06b",
+            subprotocols=[WS_SUBPROTOCOL, f"{WS_TICKET_PREFIX}{tk_mismatch}"],
+        ) as ws_mis:
+            err_msg = ws_mis.receive_json()
+            assert err_msg["type"] == "audio.error"
+            assert err_msg["code"] == "settings_mismatch"
+
+        tk_fr = client.post("/api/ws-ticket", headers=headers, json={"scope": "audio"}).json()[
+            "ticket"
+        ]
+        with client.websocket_connect(
+            "/ws/hud-audio?expected_voice_channel=local&expected_local_asr_model=firered_asr2",
+            subprotocols=[WS_SUBPROTOCOL, f"{WS_TICKET_PREFIX}{tk_fr}"],
+        ) as ws_fr:
+            ready_fr = ws_fr.receive_json()
+            assert ready_fr["type"] == "audio.ready"
+            assert ready_fr["asr_backend"] == "firered_asr2"
 
 
 @pytest.mark.asyncio
@@ -4506,3 +4556,71 @@ def test_voice_hotkey_settings_persistence_reload_validation_and_corrupt_fallbac
     assert recovered.voice_tts is True
     assert recovered.voice_hotkey_enabled is True
     assert recovered.voice_hotkey == default_voice_hotkey()
+
+
+@pytest.mark.asyncio
+async def test_ui_hub_local_asr_model_hot_switch_refcounted_close(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import mysky.ui_server as ui_mod
+    from mysky.audio import ASRBackend
+    from mysky.ui_server import UiControlHub, UiSettings, UiSettingsPatch, UiSettingsStore
+
+    created: list[tuple[str, _StubBackend]] = []
+
+    class _StubBackend(ASRBackend):
+        def __init__(self, model_name: str) -> None:
+            self.model_name = model_name
+            self.closed = False
+
+        async def ensure_ready(self) -> None:
+            return None
+
+        async def transcribe(self, pcm16: bytes, *, sample_rate: int = 16000) -> str:
+            return self.model_name if pcm16 else ""
+
+        async def close(self) -> None:
+            self.closed = True
+
+    def _fake_build(audio_cfg: Any) -> _StubBackend:
+        b = _StubBackend(str(audio_cfg.local_asr_model))
+        created.append((str(audio_cfg.local_asr_model), b))
+        return b
+
+    monkeypatch.setattr(ui_mod, "build_local_asr_backend", _fake_build)
+    store = UiSettingsStore(tmp_path / "asr_switch_state", UiSettings())
+    hub = UiControlHub(AppSettings(), store, virtual_runtime=True, auto_update_background=False)
+    try:
+        # 1. Acquire default qwen3_asr_06b while a live session holds a reference.
+        b_qwen, model_qwen = await hub.acquire_local_asr()
+        assert model_qwen == "qwen3_asr_06b"
+        assert isinstance(b_qwen, _StubBackend) and b_qwen.closed is False
+
+        # 2. Switch to firered_asr2 while b_qwen is still referenced -> must stay open until released.
+        updated = store.update(
+            UiSettingsPatch(expected_revision=store.get().revision, local_asr_model="firered_asr2")
+        )
+        await hub.reconcile_local_asr(updated)
+        assert b_qwen.closed is False
+
+        # Acquiring new model returns firered_asr2 immediately.
+        b_fr, model_fr = await hub.acquire_local_asr()
+        assert model_fr == "firered_asr2"
+        assert isinstance(b_fr, _StubBackend) and b_fr is not b_qwen and b_fr.closed is False
+
+        # Releasing the last ref on retired b_qwen closes it automatically.
+        await hub.release_local_asr(b_qwen)
+        assert b_qwen.closed is True
+        assert b_fr.closed is False
+
+        # 3. Switching voice_channel off when idle closes b_fr immediately.
+        await hub.release_local_asr(b_fr)
+        assert b_fr.closed is False
+        off_cfg = store.update(
+            UiSettingsPatch(expected_revision=store.get().revision, voice_channel="off")
+        )
+        await hub.reconcile_local_asr(off_cfg)
+        assert b_fr.closed is True
+    finally:
+        await hub.close()

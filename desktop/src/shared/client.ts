@@ -2,6 +2,7 @@ import type {
   AudioTranscriptEvent,
   ConfirmRequest,
   HudStatus,
+  LocalAsrModel,
   NoticeItem,
   TraceEvent,
   UiSettings,
@@ -138,6 +139,7 @@ export type AudioErrorSource = "audio.error" | "transcript.error";
 
 export interface AudioStreamOpenOptions {
   expectedVoiceChannel?: VoiceChannel;
+  expectedLocalAsrModel?: LocalAsrModel;
 }
 
 export interface AudioStreamCallbacks {
@@ -762,10 +764,16 @@ export class MySkyHudClient {
   ): AudioStreamHandle {
     const wsBase = this.httpBase.replace(/^http/, "ws").replace(/\/+$/, "");
     let audioWs = wsBase ? `${wsBase}/ws/hud-audio` : "/ws/hud-audio";
+    const params = new URLSearchParams();
     if (opts?.expectedVoiceChannel) {
-      const params = new URLSearchParams();
       params.set("expected_voice_channel", opts.expectedVoiceChannel);
-      audioWs = `${audioWs}?${params.toString()}`;
+    }
+    if (opts?.expectedLocalAsrModel) {
+      params.set("expected_local_asr_model", opts.expectedLocalAsrModel);
+    }
+    const qs = params.toString();
+    if (qs) {
+      audioWs = `${audioWs}?${qs}`;
     }
     return new AudioStreamHandle(this.httpBase, audioWs, callbacks, this.uiToken);
   }

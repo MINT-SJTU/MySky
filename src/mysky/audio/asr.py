@@ -1,4 +1,4 @@
-"""Pluggable ASR backend interfaces (local FireRedASR2-CTC ONNX, Mock)."""
+"""Pluggable ASR backend interfaces (local Qwen3-ASR MLX default, FireRedASR2-CTC ONNX optional, Mock)."""
 
 from __future__ import annotations
 
@@ -6,9 +6,13 @@ import asyncio
 import concurrent.futures
 import contextlib
 import importlib.util
+import json
 import os
 import pathlib
+import platform
 import re
+import struct
+import sys
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -16,17 +20,129 @@ from typing import Any
 
 import numpy as np
 
+from ..config import DEFAULT_LOCAL_ASR_MODEL, LOCAL_ASR_MODELS, AudioSettings, LocalAsrModel
+
 _SENSEVOICE_TAG_RE = re.compile(r"<\|[^|>]+\|>")
 _CTC_SPECIAL_TOKEN_RE = re.compile(r"<[a-z][a-z0-9_]*>", re.IGNORECASE)
 _MIN_FIRERED_MODEL_BYTES = 1_000_000
 _MIN_TOKEN_LINES = 1000
 _FIRERED_ONNX_MODEL_TYPE = "fire-red-asr-2-ctc"
+_MAX_SAFETENSORS_HEADER_BYTES = 64 * 1024 * 1024
+
+QWEN3_ASR_06B_REPO_ID = "mlx-community/Qwen3-ASR-0.6B-8bit"
+QWEN3_ASR_17B_REPO_ID = "mlx-community/Qwen3-ASR-1.7B-4bit"
+QWEN3_ASR_06B_DIR_NAME = "mlx-community--Qwen3-ASR-0.6B-8bit"
+QWEN3_ASR_17B_DIR_NAME = "mlx-community--Qwen3-ASR-1.7B-4bit"
+QWEN3_ASR_METADATA_FILES: tuple[str, ...] = (
+    "config.json",
+    "generation_config.json",
+    "preprocessor_config.json",
+    "chat_template.json",
+    "tokenizer_config.json",
+    "vocab.json",
+    "merges.txt",
+)
+DEFAULT_QWEN3_ASR_HOTWORDS: tuple[str, ...] = (
+    "MySky",
+    "Chrome",
+    "Google Chrome",
+    "Safari",
+    "VS Code",
+    "Terminal",
+    "Finder",
+    "TextEdit",
+    "GitHub",
+    "WeChat",
+    "微信",
+    "飞书",
+    "小红书",
+    "B站",
+    "知乎",
+    "Command",
+    "Escape",
+    "Confirm",
+)
+
 _MISSING_SHERPA_ONNX_MSG = "未安装 sherpa-onnx（运行 pip install 'mysky[local-asr]'）"
-_MISSING_FIRERED_MODEL_MSG = "未找到本机 FireRedASR2 模型文件（请运行 mysky setup-voice 一键下载，或设置 MYSKY_LOCAL_ASR_MODEL_DIR）"
-_INCOMPLETE_FIRERED_MODEL_MSG = "本机 FireRedASR2 模型或词表文件不完整（请运行 mysky setup-voice --force 重新下载，或检查 MYSKY_LOCAL_ASR_MODEL_DIR）"
-_INCOMPATIBLE_FIRERED_MODEL_MSG = "检测到不兼容的旧版本机语音模型，MySky 已升级为 FireRedASR2-CTC（请运行 mysky setup-voice 重新下载，并清空或更新 MYSKY_LOCAL_ASR_MODEL_DIR；文字输入不受影响）"
+_MISSING_MLX_AUDIO_MSG = "未安装 mlx-audio（运行 pip install 'mysky[local-asr]'）"
+_NON_APPLE_SILICON_QWEN3_MSG = (
+    "Qwen3-ASR (MLX) 仅支持 Apple Silicon macOS；当前平台请切换为小红书备选模型 FireRedASR2-CTC"
+    "（在设置中选择或运行 mysky setup-voice --asr-model firered_asr2）"
+)
+_MISSING_FIRERED_MODEL_MSG = (
+    "未找到本机 FireRedASR2 模型文件（请运行 mysky setup-voice --asr-model firered_asr2 按需下载，"
+    "或设置 MYSKY_LOCAL_ASR_MODEL_DIR）"
+)
+_INCOMPLETE_FIRERED_MODEL_MSG = (
+    "本机 FireRedASR2 模型或词表文件不完整（请运行 mysky setup-voice --asr-model firered_asr2 --force 重新下载，"
+    "或检查 MYSKY_LOCAL_ASR_MODEL_DIR）"
+)
+_INCOMPATIBLE_FIRERED_MODEL_MSG = (
+    "检测到不兼容的旧版本机语音模型，备选 CPU 引擎要求 FireRedASR2-CTC"
+    "（请运行 mysky setup-voice --asr-model firered_asr2 重新下载，并清空或更新 MYSKY_LOCAL_ASR_MODEL_DIR；文字输入不受影响）"
+)
 _UPGRADE_SHERPA_FIRERED_MSG = "本机 sherpa-onnx 版本过旧，不支持 FireRedASR2-CTC（请运行 pip install -U 'mysky[local-asr]' 升级）"
 _CLOSED_SENTINEL: Any = object()
+
+
+def is_apple_silicon() -> bool:
+    """Return True iff the current host is Apple Silicon macOS (`darwin` + `arm64`)."""
+    return sys.platform == "darwin" and platform.machine().lower() in {"arm64", "aarch64"}
+
+
+def coerce_local_asr_model(
+    raw: object, default: LocalAsrModel = DEFAULT_LOCAL_ASR_MODEL
+) -> LocalAsrModel:
+    if isinstance(raw, str):
+        clean = raw.strip().lower()
+        if clean == "qwen3_asr_06b":
+            return "qwen3_asr_06b"
+        if clean == "qwen3_asr_17b":
+            return "qwen3_asr_17b"
+        if clean == "firered_asr2":
+            return "firered_asr2"
+    return default
+
+
+def qwen3_asr_display_name(model: LocalAsrModel) -> str:
+    return "Qwen3-ASR-1.7B" if model == "qwen3_asr_17b" else "Qwen3-ASR-0.6B"
+
+
+def qwen3_asr_dir_name(model: LocalAsrModel) -> str:
+    return QWEN3_ASR_17B_DIR_NAME if model == "qwen3_asr_17b" else QWEN3_ASR_06B_DIR_NAME
+
+
+def qwen3_asr_repo_id(model: LocalAsrModel) -> str:
+    return QWEN3_ASR_17B_REPO_ID if model == "qwen3_asr_17b" else QWEN3_ASR_06B_REPO_ID
+
+
+def _setup_cmd_for_model(model: LocalAsrModel) -> str:
+    if model == DEFAULT_LOCAL_ASR_MODEL:
+        return "mysky setup-voice"
+    return f"mysky setup-voice --asr-model {model}"
+
+
+def _missing_qwen3_model_msg(model: LocalAsrModel) -> str:
+    label = qwen3_asr_display_name(model)
+    cmd = _setup_cmd_for_model(model)
+    return f"未找到本机 {label} 模型文件（请运行 {cmd} 一键下载，或设置 MYSKY_LOCAL_ASR_MODEL_DIR）"
+
+
+def _incomplete_qwen3_model_msg(model: LocalAsrModel) -> str:
+    label = qwen3_asr_display_name(model)
+    cmd = _setup_cmd_for_model(model)
+    return f"本机 {label} 模型或权重文件不完整（请运行 {cmd} --force 重新下载，或检查 MYSKY_LOCAL_ASR_MODEL_DIR）"
+
+
+def _incompatible_qwen3_model_msg(model: LocalAsrModel, detected_type: str) -> str:
+    label = qwen3_asr_display_name(model)
+    cmd = _setup_cmd_for_model(model)
+    clean = re.sub(r"[^A-Za-z0-9._-]+", "", (detected_type or "").strip())[:40]
+    suffix = f"（{clean}）" if clean else ""
+    return (
+        f"检测到不兼容的本机语音模型{suffix}，当前选择需要 {label}"
+        f"（请运行 {cmd} 重新下载，或更新 MYSKY_LOCAL_ASR_MODEL_DIR；文字输入不受影响）"
+    )
 
 
 def _incompatible_firered_model_msg(detected_type: str) -> str:
@@ -34,8 +150,8 @@ def _incompatible_firered_model_msg(detected_type: str) -> str:
     if not clean:
         return _INCOMPATIBLE_FIRERED_MODEL_MSG
     return (
-        f"检测到不兼容的本机语音模型（{clean}），MySky 已升级为 FireRedASR2-CTC"
-        "（请运行 mysky setup-voice 重新下载，并清空或更新 MYSKY_LOCAL_ASR_MODEL_DIR；文字输入不受影响）"
+        f"检测到不兼容的本机语音模型（{clean}），备选 CPU 引擎要求 FireRedASR2-CTC"
+        "（请运行 mysky setup-voice --asr-model firered_asr2 重新下载，并清空或更新 MYSKY_LOCAL_ASR_MODEL_DIR；文字输入不受影响）"
     )
 
 
@@ -426,14 +542,213 @@ def _has_complete_firered_files(model_path: pathlib.Path, tokens_path: pathlib.P
     return _inspect_firered_files(model_path, tokens_path)[0]
 
 
-def probe_local_asr_status(model_dir: str = "") -> tuple[bool, str]:
-    """Check whether local `sherpa-onnx` FireRedASR2-CTC runtime and model weights are installed."""
-    if importlib.util.find_spec("sherpa_onnx") is None:
-        return False, _MISSING_SHERPA_ONNX_MSG
-    files = resolve_local_firered_files(model_dir)
-    if files is None:
-        return False, _MISSING_FIRERED_MODEL_MSG
-    return _inspect_firered_files(*files)
+def _is_safe_shard_filename(name: str) -> bool:
+    clean = name.strip()
+    if not clean or "/" in clean or "\\" in clean or ".." in clean:
+        return False
+    return clean.endswith(".safetensors")
+
+
+def _inspect_safetensors_file(path: pathlib.Path) -> bool:
+    """Validate safetensors header JSON and verify exact non-truncated byte length in O(1) I/O."""
+    try:
+        file_size = path.stat().st_size
+    except OSError:
+        return False
+    if file_size < 16:
+        return False
+    try:
+        with path.open("rb") as fh:
+            raw_len = fh.read(8)
+            if len(raw_len) != 8:
+                return False
+            header_len = int(struct.unpack("<Q", raw_len)[0])
+            if (
+                header_len < 2
+                or header_len > _MAX_SAFETENSORS_HEADER_BYTES
+                or 8 + header_len > file_size
+            ):
+                return False
+            header_raw = fh.read(header_len)
+            if len(header_raw) != header_len:
+                return False
+        header = json.loads(header_raw.decode("utf-8", errors="strict"))
+    except (OSError, UnicodeDecodeError, ValueError, struct.error):
+        return False
+    if not isinstance(header, dict):
+        return False
+    max_end = 0
+    tensor_count = 0
+    for key, entry in header.items():
+        if key == "__metadata__":
+            continue
+        if not isinstance(entry, dict):
+            return False
+        offsets = entry.get("data_offsets")
+        if (
+            not isinstance(offsets, list)
+            or len(offsets) != 2
+            or isinstance(offsets[0], bool)
+            or isinstance(offsets[1], bool)
+            or not isinstance(offsets[0], int)
+            or not isinstance(offsets[1], int)
+            or offsets[0] < 0
+            or offsets[1] < offsets[0]
+        ):
+            return False
+        tensor_count += 1
+        if offsets[1] > max_end:
+            max_end = offsets[1]
+    if tensor_count == 0:
+        return False
+    return 8 + header_len + max_end == file_size
+
+
+def _is_qwen3_variant_dir_name(name: str, model: LocalAsrModel) -> bool:
+    low = name.lower()
+    if "qwen3" not in low or "asr" not in low:
+        return False
+    if model == "qwen3_asr_17b":
+        return "1.7b" in low or "17b" in low
+    return "0.6b" in low or "06b" in low
+
+
+def _dir_has_qwen3_config(directory: pathlib.Path) -> bool:
+    try:
+        return directory.is_dir() and (directory / "config.json").is_file()
+    except OSError:
+        return False
+
+
+def resolve_local_qwen3_asr_dir(
+    model_dir: str = "",
+    *,
+    model: LocalAsrModel = DEFAULT_LOCAL_ASR_MODEL,
+) -> pathlib.Path | None:
+    """Locate a local Qwen3-ASR MLX model directory on disk without confusing variants or FireRed."""
+    target_model: LocalAsrModel = "qwen3_asr_17b" if model == "qwen3_asr_17b" else "qwen3_asr_06b"
+    explicit = model_dir.strip()
+    if explicit:
+        root = pathlib.Path(explicit).expanduser()
+        if _dir_has_qwen3_config(root):
+            return root
+        roots = [root]
+    else:
+        roots = [_default_model_cache_root()]
+
+    canonical_name = qwen3_asr_dir_name(target_model)
+    for root in roots:
+        canonical = root / canonical_name
+        if _dir_has_qwen3_config(canonical):
+            return canonical
+        try:
+            if not root.is_dir():
+                continue
+            entries = list(root.iterdir())
+        except OSError:
+            continue
+        children: list[pathlib.Path] = []
+        for entry in entries:
+            with contextlib.suppress(OSError):
+                if entry.is_dir() and _is_qwen3_variant_dir_name(entry.name, target_model):
+                    children.append(entry)
+        children.sort(key=lambda p: p.name)
+        for child in children:
+            if _dir_has_qwen3_config(child):
+                return child
+    return None
+
+
+def _inspect_qwen3_asr_dir(
+    directory: pathlib.Path,
+    *,
+    model: LocalAsrModel = DEFAULT_LOCAL_ASR_MODEL,
+) -> tuple[bool, str]:
+    """Verify Qwen3-ASR config, tokenizer metadata, and non-truncated safetensors weights."""
+    target_model: LocalAsrModel = "qwen3_asr_17b" if model == "qwen3_asr_17b" else "qwen3_asr_06b"
+    try:
+        if not directory.is_dir():
+            return False, _missing_qwen3_model_msg(target_model)
+        cfg_path = directory / "config.json"
+        if not cfg_path.is_file() or cfg_path.stat().st_size <= 0:
+            return False, _incomplete_qwen3_model_msg(target_model)
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8", errors="strict"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return False, _incomplete_qwen3_model_msg(target_model)
+
+    if not isinstance(cfg, dict):
+        return False, _incomplete_qwen3_model_msg(target_model)
+    detected_type = str(cfg.get("model_type") or "").strip()
+    if detected_type != "qwen3_asr":
+        return False, _incompatible_qwen3_model_msg(target_model, detected_type)
+
+    for fname in QWEN3_ASR_METADATA_FILES:
+        fpath = directory / fname
+        try:
+            if not fpath.is_file() or fpath.stat().st_size <= 0:
+                return False, _incomplete_qwen3_model_msg(target_model)
+        except OSError:
+            return False, _incomplete_qwen3_model_msg(target_model)
+
+    shards: list[str] = []
+    index_path = directory / "model.safetensors.index.json"
+    if index_path.is_file():
+        try:
+            idx_obj = json.loads(index_path.read_text(encoding="utf-8", errors="strict"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            return False, _incomplete_qwen3_model_msg(target_model)
+        weight_map = idx_obj.get("weight_map") if isinstance(idx_obj, dict) else None
+        if not isinstance(weight_map, dict) or not weight_map:
+            return False, _incomplete_qwen3_model_msg(target_model)
+        seen_shards: set[str] = set()
+        for raw_shard in weight_map.values():
+            if not isinstance(raw_shard, str) or not _is_safe_shard_filename(raw_shard):
+                return False, _incomplete_qwen3_model_msg(target_model)
+            if raw_shard not in seen_shards:
+                seen_shards.add(raw_shard)
+                shards.append(raw_shard)
+    else:
+        shards = ["model.safetensors"]
+
+    for shard_name in shards:
+        shard_path = directory / shard_name
+        if not _inspect_safetensors_file(shard_path):
+            return False, _incomplete_qwen3_model_msg(target_model)
+
+    return True, "files_present_unverified"
+
+
+def _has_complete_qwen3_asr_dir(
+    directory: pathlib.Path,
+    *,
+    model: LocalAsrModel = DEFAULT_LOCAL_ASR_MODEL,
+) -> bool:
+    return _inspect_qwen3_asr_dir(directory, model=model)[0]
+
+
+def probe_local_asr_status(
+    model_dir: str = "",
+    *,
+    model: LocalAsrModel = DEFAULT_LOCAL_ASR_MODEL,
+) -> tuple[bool, str]:
+    """Check whether the selected local ASR runtime and model weights are installed and intact."""
+    selected = coerce_local_asr_model(model, DEFAULT_LOCAL_ASR_MODEL)
+    if selected == "firered_asr2":
+        if importlib.util.find_spec("sherpa_onnx") is None:
+            return False, _MISSING_SHERPA_ONNX_MSG
+        files = resolve_local_firered_files(model_dir)
+        if files is None:
+            return False, _MISSING_FIRERED_MODEL_MSG
+        return _inspect_firered_files(*files)
+
+    if not is_apple_silicon():
+        return False, _NON_APPLE_SILICON_QWEN3_MSG
+    if importlib.util.find_spec("mlx_audio") is None:
+        return False, _MISSING_MLX_AUDIO_MSG
+    target_dir = resolve_local_qwen3_asr_dir(model_dir, model=selected)
+    if target_dir is None:
+        return False, _missing_qwen3_model_msg(selected)
+    return _inspect_qwen3_asr_dir(target_dir, model=selected)
 
 
 class ASRBackend(ABC):
@@ -490,7 +805,7 @@ class _LocalOnnxASRBackendBase(ASRBackend):
         raise NotImplementedError
 
     @abstractmethod
-    def _format_decode_result(self, res: Any) -> str:
+    def _decode_samples_sync(self, rec: Any, samples: np.ndarray, sample_rate: int) -> str:
         raise NotImplementedError
 
     def _decode_sync(self, pcm16: bytes, sample_rate: int) -> str:
@@ -515,12 +830,10 @@ class _LocalOnnxASRBackendBase(ASRBackend):
             pad_samples = int(max(8000, int(sample_rate)) * self._leading_silence_pad_s)
             if pad_samples > 0:
                 samples = np.concatenate((np.zeros(pad_samples, dtype=np.float32), samples))
-        stream = rec.create_stream()
-        stream.accept_waveform(sample_rate, samples)
-        rec.decode_stream(stream)
+        text = self._decode_samples_sync(rec, samples, sample_rate)
         if self._closed:
             return ""
-        return self._format_decode_result(stream.result)
+        return text
 
     async def _await_executor_future(
         self,
@@ -681,7 +994,195 @@ class FireRedLocalASRBackend(_LocalOnnxASRBackendBase):
             self._recognizer = rec
             return self._recognizer
 
+    def _decode_samples_sync(self, rec: Any, samples: np.ndarray, sample_rate: int) -> str:
+        stream = rec.create_stream()
+        stream.accept_waveform(sample_rate, samples)
+        rec.decode_stream(stream)
+        return self._format_decode_result(stream.result)
+
     def _format_decode_result(self, res: Any) -> str:
         raw_text = str(getattr(res, "text", "") or "")
         cleaned = _CTC_SPECIAL_TOKEN_RE.sub("", strip_sensevoice_tags(raw_text))
         return cleaned.strip()
+
+
+def _resample_to_16k(samples: np.ndarray, sample_rate: int) -> np.ndarray:
+    if sample_rate == 16000 or samples.size <= 1:
+        return np.ascontiguousarray(samples, dtype=np.float32)
+    target_len = max(1, round(samples.size * 16000 / float(sample_rate)))
+    old_x = np.linspace(0.0, 1.0, num=samples.size, endpoint=False, dtype=np.float64)
+    new_x = np.linspace(0.0, 1.0, num=target_len, endpoint=False, dtype=np.float64)
+    return np.interp(new_x, old_x, samples).astype(np.float32)
+
+
+def _merge_qwen3_hotwords(extra_hotwords: tuple[str, ...] | list[str] | None) -> tuple[str, ...]:
+    merged: list[str] = []
+    seen: set[str] = set()
+    for term in (*DEFAULT_QWEN3_ASR_HOTWORDS, *(extra_hotwords or ())):
+        clean = str(term).strip()
+        if not clean:
+            continue
+        key = clean.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(clean)
+    return tuple(merged)
+
+
+class Qwen3MlxLocalASRBackend(_LocalOnnxASRBackendBase):
+    """On-device Qwen3-ASR (0.6B-8bit / 1.7B-4bit) Apple Silicon MLX recognizer via `mlx-audio`."""
+
+    def __init__(
+        self,
+        *,
+        model: LocalAsrModel = DEFAULT_LOCAL_ASR_MODEL,
+        model_dir: str = "",
+        language: str = "Chinese",
+        hotwords: tuple[str, ...] | list[str] | None = None,
+        max_tokens: int = 256,
+        model_loader: Callable[[str], Any] | None = None,
+    ) -> None:
+        super().__init__(model_dir=model_dir, num_threads=1)
+        self.model: LocalAsrModel = "qwen3_asr_17b" if model == "qwen3_asr_17b" else "qwen3_asr_06b"
+        # Pin language="Chinese" by default so English-heavy desktop hotwords never cause
+        # Qwen3-ASR-1.7B to mis-trigger `language English<asr_text>` translation on ZH+EN speech.
+        self.language = (language or "Chinese").strip() or "Chinese"
+        self.hotwords = _merge_qwen3_hotwords(hotwords)
+        self.max_tokens = max(32, min(1024, int(max_tokens)))
+        self._model_loader = model_loader
+
+    def _ensure_loaded_sync(self) -> Any:
+        if self._closed:
+            raise RuntimeError("Local ASR backend is closed")
+        if self._recognizer is not None:
+            return self._recognizer
+        with self._load_lock:
+            if self._closed:
+                raise RuntimeError("Local ASR backend is closed")
+            if self._recognizer is not None:
+                return self._recognizer
+            if self._model_loader is None and not is_apple_silicon():
+                raise RuntimeError(_NON_APPLE_SILICON_QWEN3_MSG)
+            target_dir = resolve_local_qwen3_asr_dir(self.model_dir, model=self.model)
+            if target_dir is None:
+                raise RuntimeError(_missing_qwen3_model_msg(self.model))
+            loader: Callable[[str], Any]
+            if self._model_loader is not None:
+                loader = self._model_loader
+            else:
+                ok_dir, detail = _inspect_qwen3_asr_dir(target_dir, model=self.model)
+                if not ok_dir:
+                    raise RuntimeError(detail)
+                try:
+                    from mlx_audio.stt.utils import load_model
+                except ImportError as exc:
+                    raise RuntimeError(_MISSING_MLX_AUDIO_MSG) from exc
+                loader = load_model
+            label = qwen3_asr_display_name(self.model)
+            try:
+                loaded = loader(str(target_dir))
+                if self._model_loader is None:
+                    # Warm up Metal shaders with a tiny 100ms silent array (no hotwords, tiny cap)
+                    # so first user utterance avoids JIT compile latency.
+                    loaded.generate(
+                        np.zeros(1600, dtype=np.float32),
+                        temperature=0.0,
+                        max_tokens=8,
+                        language=self.language,
+                    )
+                    with contextlib.suppress(ImportError):
+                        import mlx.core as mx
+
+                        mx.synchronize()
+            except Exception as exc:
+                msg = f"本机 {label} 模型加载失败（{type(exc).__name__}）"
+                raise RuntimeError(msg) from exc
+            if self._closed:
+                raise RuntimeError("Local ASR backend is closed")
+            self._recognizer = loaded
+            return self._recognizer
+
+    def _decode_samples_sync(self, rec: Any, samples: np.ndarray, sample_rate: int) -> str:
+        wav16 = _resample_to_16k(samples, sample_rate)
+        res = rec.generate(
+            wav16,
+            temperature=0.0,
+            max_tokens=self.max_tokens,
+            language=self.language,
+            hotwords=list(self.hotwords) if self.hotwords else None,
+        )
+        if self._model_loader is None:
+            with contextlib.suppress(ImportError):
+                import mlx.core as mx
+
+                mx.synchronize()
+        if res is None:
+            raw_text = ""
+        elif isinstance(res, str):
+            raw_text = res
+        elif isinstance(res, dict):
+            raw_text = str(res.get("text") or "")
+        else:
+            raw_text = str(getattr(res, "text", "") or "")
+        cleaned = _CTC_SPECIAL_TOKEN_RE.sub("", strip_sensevoice_tags(raw_text))
+        return cleaned.strip()
+
+
+def build_local_asr_backend(audio_cfg: AudioSettings) -> _LocalOnnxASRBackendBase:
+    """Instantiate the configured on-device ASR backend (`qwen3_asr_*` default, `firered_asr2` optional)."""
+    selected = coerce_local_asr_model(audio_cfg.local_asr_model, DEFAULT_LOCAL_ASR_MODEL)
+    if selected == "firered_asr2":
+        return FireRedLocalASRBackend(
+            model_dir=audio_cfg.local_asr_model_dir,
+            num_threads=audio_cfg.local_asr_threads,
+        )
+    return Qwen3MlxLocalASRBackend(
+        model=selected,
+        model_dir=audio_cfg.local_asr_model_dir,
+        hotwords=audio_cfg.local_asr_hotwords,
+    )
+
+
+def local_asr_model_fingerprint(
+    model_dir: str = "",
+    *,
+    model: LocalAsrModel = DEFAULT_LOCAL_ASR_MODEL,
+) -> tuple[Any, ...] | None:
+    """Return a lightweight stat fingerprint for the currently selected on-device ASR files."""
+    selected = coerce_local_asr_model(model, DEFAULT_LOCAL_ASR_MODEL)
+    if selected == "firered_asr2":
+        files = resolve_local_firered_files(model_dir)
+        if files is None:
+            return None
+        model_path, tokens_path = files
+        try:
+            ms = model_path.stat()
+            ts = tokens_path.stat()
+        except OSError:
+            return None
+        return (
+            selected,
+            str(model_path),
+            ms.st_size,
+            ms.st_mtime_ns,
+            str(tokens_path),
+            ts.st_size,
+            ts.st_mtime_ns,
+        )
+
+    target_dir = resolve_local_qwen3_asr_dir(model_dir, model=selected)
+    if target_dir is None:
+        return None
+    parts: list[Any] = [selected, str(target_dir)]
+    for name in (*QWEN3_ASR_METADATA_FILES, "model.safetensors.index.json", "model.safetensors"):
+        p = target_dir / name
+        try:
+            st = p.stat()
+            parts.extend((name, st.st_size, st.st_mtime_ns))
+        except OSError:
+            parts.append((name, None))
+    return tuple(parts)
+
+
+assert LOCAL_ASR_MODELS  # keep re-export referenced

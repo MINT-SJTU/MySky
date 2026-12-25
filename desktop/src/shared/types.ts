@@ -1,5 +1,6 @@
 export type WorkMode = "continuous" | "step";
 export type VoiceChannel = "local" | "off";
+export type LocalAsrModel = "qwen3_asr_06b" | "qwen3_asr_17b" | "firered_asr2";
 export type VoiceDenoiseMode = "off" | "balanced" | "neural";
 export type VoiceSensitivity = "high" | "balanced" | "strict";
 export type VadBackendKind = "silero" | "fire_red" | "energy";
@@ -45,7 +46,10 @@ export interface UpdateStatusSnapshot {
 }
 
 export interface AudioCapabilities {
+  apple_silicon?: boolean;
+  mlx_audio_installed?: boolean;
   sherpa_onnx_installed: boolean;
+  local_asr_model?: LocalAsrModel;
   local_asr_ready: boolean;
   silero_vad_ready: boolean;
   neural_vad_ready: boolean;
@@ -85,6 +89,7 @@ export interface HudStatus {
 export interface UiSettings {
   work_mode: WorkMode;
   voice_channel: VoiceChannel;
+  local_asr_model?: LocalAsrModel;
   voice_hotkey_enabled?: boolean;
   voice_hotkey?: string;
   voice_denoise_mode: VoiceDenoiseMode;
@@ -114,6 +119,7 @@ export interface UiSettingsPatch {
   expected_gateway_url?: string;
   work_mode?: WorkMode;
   voice_channel?: VoiceChannel;
+  local_asr_model?: LocalAsrModel;
   voice_hotkey_enabled?: boolean;
   voice_hotkey?: string;
   voice_denoise_mode?: VoiceDenoiseMode;

@@ -4242,6 +4242,7 @@ test("issue #32: selectable denoise modes, sensitivity controls, FireRedASR2 sin
     revision: 3,
   };
   const draft0 = toDraft(baseSettings);
+  assert.equal(draft0.local_asr_model, "qwen3_asr_06b");
   assert.equal(draft0.voice_denoise_mode, "balanced");
   assert.equal(draft0.voice_sensitivity, "balanced");
   assert.equal(normalizeVoiceChannel("gateway"), "local");
@@ -4250,19 +4251,22 @@ test("issue #32: selectable denoise modes, sensitivity controls, FireRedASR2 sin
 
   const draftEdited = {
     ...draft0,
+    local_asr_model: "firered_asr2",
     voice_denoise_mode: "neural",
     voice_sensitivity: "high",
   };
-  const dirty = new Set(["voice_denoise_mode", "voice_sensitivity"]);
+  const dirty = new Set(["local_asr_model", "voice_denoise_mode", "voice_sensitivity"]);
   assert.deepEqual(buildSparsePatch(draftEdited, baseSettings, dirty), {
     expected_revision: 3,
+    local_asr_model: "firered_asr2",
     voice_denoise_mode: "neural",
     voice_sensitivity: "high",
   });
 
-  // Remote update to unrelated field preserves local denoise/sensitivity edits on rebase.
+  // Remote update to unrelated field preserves local ASR model & denoise/sensitivity edits on rebase.
   const remoteUpdated = { ...baseSettings, voice_tts: true, revision: 4 };
   const rebased = rebaseDraftOnRemote(draftEdited, draft0, dirty, remoteUpdated);
+  assert.equal(rebased.nextDraft.local_asr_model, "firered_asr2");
   assert.equal(rebased.nextDraft.voice_denoise_mode, "neural");
   assert.equal(rebased.nextDraft.voice_sensitivity, "high");
   assert.equal(rebased.nextDraft.voice_tts, true);
@@ -4346,12 +4350,14 @@ test("issue #32: selectable denoise modes, sensitivity controls, FireRedASR2 sin
     "defer_reopen_switch",
   );
 
-  // 5. SettingsApp.tsx & useHudVoice.ts wiring checks: FireRedASR2 single local model, no language dropdown.
+  // 5. SettingsApp.tsx & useHudVoice.ts wiring checks: Qwen3-ASR default + optional FireRedASR2 fallback.
   const settingsTsx = fs.readFileSync(
     path.resolve(import.meta.dirname, "../src/settings/SettingsApp.tsx"),
     "utf8",
   );
-  assert.ok(settingsTsx.includes("FireRedASR2 离线"), "expected FireRedASR2 local label");
+  assert.ok(settingsTsx.includes('aria-label="本地语音模型"'), "expected local ASR model selector");
+  assert.ok(settingsTsx.includes("Qwen3-ASR-0.6B（默认"), "expected Qwen3-ASR-0.6B default label");
+  assert.ok(settingsTsx.includes("FireRedASR2-CTC（小红书"), "expected optional FireRedASR2 fallback label");
   assert.ok(!settingsTsx.includes("SenseVoice"), "SettingsApp should not reference SenseVoice");
   assert.ok(!settingsTsx.includes("local_asr_language"), "SettingsApp must not expose language selector");
   assert.ok(!settingsTsx.includes("远端网关识别"), "SettingsApp must not expose removed remote gateway voice option");
@@ -4372,8 +4378,9 @@ test("issue #32: selectable denoise modes, sensitivity controls, FireRedASR2 sin
   assert.ok(voiceHookSrc.includes("audioConfigChanged"), "useHudVoice must reconnect on audio config change");
   assert.ok(
     voiceHookSrc.includes("pendingReopenTokenRef") &&
-      voiceHookSrc.includes("expectedVoiceChannel"),
-    "useHudVoice must revoke queued reopen and bind expected voice channel on open",
+      voiceHookSrc.includes("expectedVoiceChannel") &&
+      voiceHookSrc.includes("expectedLocalAsrModel"),
+    "useHudVoice must revoke queued reopen and bind expected voice channel + ASR model on open",
   );
   assert.ok(
     voiceHookSrc.includes("isAmbiguousStopDraft(") &&
@@ -4700,6 +4707,7 @@ test("issue #32: selectable denoise modes, sensitivity controls, FireRedASR2 sin
       },
       {
         expectedVoiceChannel: "local",
+        expectedLocalAsrModel: "qwen3_asr_06b",
       },
     );
     stream.closeImmediate();
@@ -4707,6 +4715,7 @@ test("issue #32: selectable denoise modes, sensitivity controls, FireRedASR2 sin
     const parsedUrl = new URL(openedUrls[0]);
     assert.equal(parsedUrl.pathname, "/ws/hud-audio");
     assert.equal(parsedUrl.searchParams.get("expected_voice_channel"), "local");
+    assert.equal(parsedUrl.searchParams.get("expected_local_asr_model"), "qwen3_asr_06b");
     assert.equal(parsedUrl.searchParams.get("expected_gateway_url"), null);
     assert.equal(parsedUrl.searchParams.get("expected_settings_revision"), null);
     assert.equal(parsedUrl.searchParams.get("expected_endpoint_epoch"), null);

@@ -18,6 +18,7 @@ import {
 } from "../shared/copy";
 import type {
   HudStatus,
+  LocalAsrModel,
   NoticeItem,
   UiSettings,
   VoiceChannel,
@@ -131,6 +132,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
   const drainingStreamRef = useRef<AudioStreamHandle | null>(null);
   const activeAudioBindingRef = useRef<{
     channel: VoiceChannel;
+    localAsrModel: LocalAsrModel;
     denoiseMode: VoiceDenoiseMode;
     sensitivity: VoiceSensitivity;
   } | null>(null);
@@ -1422,15 +1424,24 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     const boundSettings = settingsRef.current;
     const boundChannel: VoiceChannel =
       boundSettings?.voice_channel === "off" ? "off" : "local";
+    const boundAsrModel: LocalAsrModel =
+      boundSettings?.local_asr_model === "qwen3_asr_17b"
+        ? "qwen3_asr_17b"
+        : boundSettings?.local_asr_model === "firered_asr2"
+          ? "firered_asr2"
+          : "qwen3_asr_06b";
     activeAudioBindingRef.current = boundSettings
       ? {
           channel: boundChannel,
+          localAsrModel: boundAsrModel,
           denoiseMode: voiceDenoiseMode,
           sensitivity: voiceSensitivity,
         }
       : null;
 
-    const openOpts = boundSettings ? { expectedVoiceChannel: boundChannel } : undefined;
+    const openOpts = boundSettings
+      ? { expectedVoiceChannel: boundChannel, expectedLocalAsrModel: boundAsrModel }
+      : undefined;
 
     let handle: AudioStreamHandle | null = null;
     handle = client.openAudioStream(
@@ -1872,6 +1883,16 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
           ? "off"
           : "local";
       const nextChannel: VoiceChannel = next.voice_channel === "off" ? "off" : "local";
+      const toAsrModel = (raw: unknown): LocalAsrModel =>
+        raw === "qwen3_asr_17b"
+          ? "qwen3_asr_17b"
+          : raw === "firered_asr2"
+            ? "firered_asr2"
+            : "qwen3_asr_06b";
+      const effectivePrevAsrModel: LocalAsrModel = bound
+        ? bound.localAsrModel
+        : toAsrModel(prev.local_asr_model);
+      const nextAsrModel: LocalAsrModel = toAsrModel(next.local_asr_model);
       const effectivePrevDenoise: VoiceDenoiseMode = bound
         ? bound.denoiseMode
         : (prev.voice_denoise_mode ?? "balanced");
@@ -1882,7 +1903,9 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       const nextSensitivity: VoiceSensitivity = next.voice_sensitivity ?? "balanced";
       const channelChanged = effectivePrevChannel !== nextChannel;
       const audioConfigChanged =
-        effectivePrevDenoise !== nextDenoise || effectivePrevSensitivity !== nextSensitivity;
+        effectivePrevAsrModel !== nextAsrModel ||
+        effectivePrevDenoise !== nextDenoise ||
+        effectivePrevSensitivity !== nextSensitivity;
       const action = decideVoiceSettingsChangeAction({
         prevChannel: effectivePrevChannel,
         nextChannel,

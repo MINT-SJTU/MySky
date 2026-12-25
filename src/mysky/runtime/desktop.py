@@ -29,8 +29,13 @@ from typing import Any, NamedTuple
 
 from PIL import Image
 
-from ..audio import probe_local_asr_status, public_local_audio_capabilities
-from ..config import SafetySettings
+from ..audio import (
+    coerce_local_asr_model,
+    is_apple_silicon,
+    probe_local_asr_status,
+    public_local_audio_capabilities,
+)
+from ..config import DEFAULT_LOCAL_ASR_MODEL, SafetySettings
 from ..protocol import (
     DEFAULT_AX_MAX_DEPTH,
     ActionKind,
@@ -708,23 +713,34 @@ def doctor_checks() -> dict[str, Any]:
     """Report OS display/input readiness and safety warnings without mutating system state."""
     system = platform.system().lower()
     warnings: list[str] = []
+    apple_silicon = is_apple_silicon()
+    mlx_audio_installed = _has_module("mlx_audio")
     sherpa_installed = _has_module("sherpa_onnx")
+    local_asr_model = coerce_local_asr_model(
+        os.environ.get("MYSKY_LOCAL_ASR_MODEL", ""), DEFAULT_LOCAL_ASR_MODEL
+    )
     local_asr_dir = os.environ.get("MYSKY_LOCAL_ASR_MODEL_DIR", "").strip()
-    local_asr_ready, local_asr_detail = probe_local_asr_status(local_asr_dir)
+    local_asr_ready, local_asr_detail = probe_local_asr_status(local_asr_dir, model=local_asr_model)
     audio_caps = public_local_audio_capabilities()
     if not sherpa_installed:
         audio_caps["silero_vad_ready"] = False
         audio_caps["neural_vad_ready"] = False
         audio_caps["gtcrn_denoiser_ready"] = False
         audio_caps["vad_backend"] = "energy"
-        if local_asr_ready:
+        if local_asr_model == "firered_asr2" and local_asr_ready:
             local_asr_ready = False
             local_asr_detail = "未安装 sherpa-onnx（运行 pip install 'mysky[local-asr]'）"
+    if local_asr_model != "firered_asr2" and not mlx_audio_installed and local_asr_ready:
+        local_asr_ready = False
+        local_asr_detail = "未安装 mlx-audio（运行 pip install 'mysky[local-asr]'）"
     checks: dict[str, Any] = {
         "platform": system,
         "python": sys.version.split()[0],
         "mss_installed": _has_module("mss"),
+        "apple_silicon": apple_silicon,
+        "mlx_audio_installed": mlx_audio_installed,
         "sherpa_onnx_installed": sherpa_installed,
+        "local_asr_model": local_asr_model,
         "local_asr_ready": bool(local_asr_ready),
         "local_asr_files_present": bool(local_asr_ready),
         "local_asr_verified": False,
