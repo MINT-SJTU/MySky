@@ -519,6 +519,144 @@ label.pref-row.is-disabled:hover {
   box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.07);
 }
 
+/* Global voice hotkey recorder */
+.hotkey-row {
+  align-items: center;
+}
+
+.hotkey-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.hotkey-recorder {
+  min-width: 152px;
+  min-height: 34px;
+  padding: 5px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.065);
+  color: var(--text);
+  font-family: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  transition:
+    border-color var(--ms-dur-micro) var(--ms-ease-quart),
+    background-color var(--ms-dur-micro) var(--ms-ease-quart),
+    box-shadow var(--ms-dur-micro) var(--ms-ease-quart),
+    transform var(--ms-dur-micro) var(--ms-ease-spring);
+}
+
+.hotkey-recorder:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--border-hover);
+}
+
+.hotkey-recorder:active:not(:disabled) {
+  transform: scale(0.98);
+  transition-duration: var(--ms-dur-press);
+}
+
+.hotkey-recorder:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.28);
+}
+
+.hotkey-recorder:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.hotkey-recorder.is-recording {
+  background: rgba(52, 211, 153, 0.13);
+  border-color: rgba(52, 211, 153, 0.56);
+  box-shadow: 0 0 0 3px rgba(52, 211, 153, 0.16);
+  color: #d1fae5;
+  animation: hotkeyRecordPulse 1.6s ease-in-out infinite;
+}
+
+.hotkey-recorder.is-recording:hover:not(:disabled) {
+  background: rgba(52, 211, 153, 0.17);
+  border-color: rgba(52, 211, 153, 0.72);
+}
+
+.hotkey-kbd-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.hotkey-kbd {
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 255, 255, 0.11);
+  border: 1px solid rgba(255, 255, 255, 0.19);
+  box-shadow:
+    inset 0 -1px 0 rgba(0, 0, 0, 0.36),
+    0 1px 1px rgba(0, 0, 0, 0.2);
+  color: var(--text);
+}
+
+.hotkey-unbound {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.hotkey-recorder-live {
+  font-size: 12px;
+  font-weight: 500;
+  color: #a7f3d0;
+  white-space: nowrap;
+}
+
+.hotkey-recorder-sub {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.hotkey-recorder.is-recording .hotkey-recorder-sub {
+  color: rgba(167, 243, 208, 0.78);
+}
+
+.hotkey-reset {
+  padding: 6px 11px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.hotkey-capture-hint {
+  margin-top: 4px;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.hotkey-capture-hint.info {
+  color: #bfdbfe;
+}
+
+.hotkey-capture-hint.warn {
+  color: #fde68a;
+}
+
+.hotkey-capture-hint.error {
+  color: #fecaca;
+}
+
 /* Tactile damped-spring switch */
 .ios-switch {
   position: relative;
@@ -897,6 +1035,16 @@ footer {
   }
 }
 
+@keyframes hotkeyRecordPulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 3px rgba(52, 211, 153, 0.16);
+  }
+  50% {
+    box-shadow: 0 0 0 5px rgba(52, 211, 153, 0.28);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .mode-card,
   .mode-card::after,
@@ -907,11 +1055,13 @@ footer {
   .dev-collapse,
   .field input,
   .pref-select,
+  .hotkey-recorder,
   .btn,
   .window-controls button {
     transition-duration: 1ms;
   }
   .pref-row.conditional,
+  .hotkey-recorder.is-recording,
   .footer-status.is-dirty,
   .status-feedback,
   .status-feedback.ok i {

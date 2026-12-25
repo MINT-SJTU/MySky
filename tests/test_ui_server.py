@@ -27,6 +27,7 @@ from mysky.providers import ScriptedPlanner
 from mysky.runtime import VirtualDesktopRuntime
 from mysky.safety import SafetyGuard
 from mysky.ui_server import (
+    DEFAULT_VOICE_HOTKEY,
     UI_TOKEN_HEADER,
     WS_SUBPROTOCOL,
     WS_TICKET_PREFIX,
@@ -36,6 +37,7 @@ from mysky.ui_server import (
     _PendingConfirm,
     create_ui_app,
     derive_gateway_http_health,
+    normalize_voice_hotkey,
     parse_gateway_url,
 )
 
@@ -4216,3 +4218,145 @@ async def test_rev4_hud_audio_channel_guard_and_offline_gtcrn_reconfig_offloop(
     assert built_defers == [True, True, True]
     assert len(call_tids) >= 1
     assert main_tid not in call_tids
+
+
+def test_voice_hotkey_normalization_and_defaults() -> None:
+    defaults = UiSettings()
+    assert defaults.voice_hotkey_enabled is True
+    assert defaults.voice_hotkey == DEFAULT_VOICE_HOTKEY == "CommandOrControl+Shift+M"
+
+    assert normalize_voice_hotkey("") == ""
+    assert normalize_voice_hotkey("   ") == ""
+    assert normalize_voice_hotkey("f5") == "F5"
+    assert normalize_voice_hotkey("F24") == "F24"
+    assert normalize_voice_hotkey("space") == "Space"
+    assert normalize_voice_hotkey("`") == "`"
+    assert normalize_voice_hotkey("enter") == "Return"
+    assert normalize_voice_hotkey("option+space") == "Alt+Space"
+    assert normalize_voice_hotkey("shift+cmdorctrl+m") == "CommandOrControl+Shift+M"
+    assert normalize_voice_hotkey("Shift + Ctrl + Alt + f6") == "Control+Alt+Shift+F6"
+    assert normalize_voice_hotkey("ctrl+plus") == "Control+Plus"
+    assert normalize_voice_hotkey("num5") == "num5"
+    assert normalize_voice_hotkey("volumeup") == "VolumeUp"
+
+    non_str: Any = 123
+    with pytest.raises(ValueError):
+        normalize_voice_hotkey(non_str)
+
+    for bad_raw in (
+        "Alt",
+        "Command",
+        "Shift",
+        "Control",
+        "CapsLock",
+        "Escape",
+        "Esc",
+        "CommandOrControl+Shift+Escape",
+        "Command+Shift+Escape",
+        "Control+Shift+Escape",
+        "Ctrl+Control+M",
+        "CommandOrControl+Command+M",
+        "CommandOrControl+Control+M",
+        "Ctrl++",
+        "+M",
+        "Ctrl+",
+        "A+B",
+        "F0",
+        "F25",
+        "UnknownKey",
+    ):
+        with pytest.raises(ValueError):
+            normalize_voice_hotkey(bad_raw)
+
+
+def test_voice_hotkey_settings_persistence_reload_validation_and_corrupt_fallback(
+    tmp_path: pathlib.Path,
+) -> None:
+    state_dir = tmp_path / "voice_hotkey_state"
+    app = create_ui_app(AppSettings(), virtual_runtime=True, state_dir=state_dir)
+
+    with TestClient(app) as client:
+        hdrs = _auth_headers(app)
+        initial = client.get("/api/settings", headers=hdrs)
+        assert initial.status_code == 200
+        body = initial.json()
+        assert body["voice_hotkey_enabled"] is True
+        assert body["voice_hotkey"] == DEFAULT_VOICE_HOTKEY
+        rev = body["revision"]
+
+        # Persist single keys, normalized combo, empty unbound string, and disabled flag.
+        for payload, expected_enabled, expected_key in (
+            ({"voice_hotkey": "f5"}, True, "F5"),
+            ({"voice_hotkey": "Space"}, True, "Space"),
+            ({"voice_hotkey": "`"}, True, "`"),
+            ({"voice_hotkey": "option+space"}, True, "Alt+Space"),
+            ({"voice_hotkey": ""}, True, ""),
+            ({"voice_hotkey": "F6", "voice_hotkey_enabled": False}, False, "F6"),
+        ):
+            resp = client.put(
+                "/api/settings",
+                headers=hdrs,
+                json={"expected_revision": rev, **payload},
+            )
+            assert resp.status_code == 200, resp.text
+            updated = resp.json()
+            assert updated["voice_hotkey_enabled"] is expected_enabled
+            assert updated["voice_hotkey"] == expected_key
+            rev = updated["revision"]
+
+        # Invalid bindings and non-boolean enabled flag are rejected with 400 or 422.
+        for bad_patch in (
+            {"voice_hotkey": "Alt"},
+            {"voice_hotkey": "CapsLock"},
+            {"voice_hotkey": "Escape"},
+            {"voice_hotkey": "CommandOrControl+Shift+Escape"},
+            {"voice_hotkey": "Command+Shift+Escape"},
+            {"voice_hotkey": "Control+Shift+Escape"},
+            {"voice_hotkey": "Ctrl++"},
+            {"voice_hotkey": "UnknownKey"},
+            {"voice_hotkey": "CommandOrControl+Command+M"},
+            {"voice_hotkey_enabled": "yes"},
+        ):
+            bad_resp = client.put(
+                "/api/settings",
+                headers=hdrs,
+                json={"expected_revision": rev, **bad_patch},
+            )
+            assert bad_resp.status_code in {400, 422}, f"expected rejection for {bad_patch}"
+
+        # Re-enable with F5 and verify persistence across a fresh app reload from disk.
+        final_resp = client.put(
+            "/api/settings",
+            headers=hdrs,
+            json={
+                "expected_revision": rev,
+                "work_mode": "step",
+                "voice_hotkey_enabled": True,
+                "voice_hotkey": "F5",
+            },
+        )
+        assert final_resp.status_code == 200
+
+    reloaded_app = create_ui_app(AppSettings(), virtual_runtime=True, state_dir=state_dir)
+    with TestClient(reloaded_app) as client2:
+        reloaded = client2.get("/api/settings", headers=_auth_headers(reloaded_app))
+        assert reloaded.status_code == 200
+        data = reloaded.json()
+        assert data["work_mode"] == "step"
+        assert data["voice_hotkey_enabled"] is True
+        assert data["voice_hotkey"] == "F5"
+
+    # Corrupt voice_hotkey and voice_hotkey_enabled on disk fall back safely without losing other settings.
+    settings_file = state_dir / "ui_settings.json"
+    disk_data = json.loads(settings_file.read_text(encoding="utf-8"))
+    disk_data["voice_hotkey"] = "CommandOrControl+Shift+Escape"
+    disk_data["voice_hotkey_enabled"] = "not-a-bool"
+    disk_data["voice_tts"] = True
+    settings_file.write_text(json.dumps(disk_data), encoding="utf-8")
+
+    recovered_store = UiSettingsStore(state_dir, UiSettings())
+    recovered = recovered_store.get()
+    assert recovered.work_mode == "step"
+    assert recovered.voice_tts is True
+    assert recovered.voice_hotkey_enabled is True
+    assert recovered.voice_hotkey == DEFAULT_VOICE_HOTKEY

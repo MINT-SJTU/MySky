@@ -13,6 +13,11 @@ const {
   decideHudIgnoreMouse,
   sanitizeInteractiveRects,
 } = require("./hudPassthrough.cjs");
+const {
+  DEFAULT_VOICE_HOTKEY,
+  EMERGENCY_STOP_ACCELERATOR,
+  createVoiceHotkeyController,
+} = require("./voiceHotkey.cjs");
 
 const { app, BrowserWindow, Menu, clipboard, ipcMain, screen } = electron;
 const dialog = electron.dialog;
@@ -94,6 +99,40 @@ const shell = {
   settingsDirty: false,
 };
 
+const voiceHotkeyController = createVoiceHotkeyController({
+  globalShortcut,
+  onTrigger: () => {
+    if (shell.hud && !shell.hud.isDestroyed()) {
+      shell.hud.webContents.send("hud:toggle-voice");
+    }
+  },
+});
+
+function broadcastVoiceHotkeyState(state) {
+  if (
+    shell.settings &&
+    !shell.settings.isDestroyed() &&
+    shell.settings.webContents &&
+    typeof shell.settings.webContents.send === "function"
+  ) {
+    shell.settings.webContents.send("shell:voice-hotkey-state", state);
+  }
+  if (
+    shell.hud &&
+    !shell.hud.isDestroyed() &&
+    shell.hud.webContents &&
+    typeof shell.hud.webContents.send === "function"
+  ) {
+    shell.hud.webContents.send("shell:voice-hotkey-state", state);
+  }
+}
+
+function resumeVoiceHotkeyCaptureIfSuspended() {
+  if (!voiceHotkeyController.getState().suspended) return;
+  const state = voiceHotkeyController.setCaptureSuspended(false);
+  broadcastVoiceHotkeyState(state);
+}
+
 function parseSafeExternalHttpsUrl(rawUrl) {
   if (typeof rawUrl !== "string") return null;
   const trimmed = rawUrl.trim();
@@ -124,6 +163,37 @@ function queryDaemonStatus(origin, token) {
     }
     const headers = { [UI_TOKEN_HEADER]: token };
     const req = http.get(`${origin}/api/status`, { timeout: 1000, headers }, (res) => {
+      const chunks = [];
+      res.on("data", (chunk) => chunks.push(chunk));
+      res.on("end", () => {
+        if (res.statusCode !== 200) {
+          resolve(null);
+          return;
+        }
+        try {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          resolve(parsed && typeof parsed === "object" ? parsed : null);
+        } catch (_err) {
+          resolve(null);
+        }
+      });
+    });
+    req.on("error", () => resolve(null));
+    req.on("timeout", () => {
+      if (typeof req.destroy === "function") req.destroy();
+      resolve(null);
+    });
+  });
+}
+
+function queryDaemonSettings(origin, token) {
+  return new Promise((resolve) => {
+    if (!origin || !token) {
+      resolve(null);
+      return;
+    }
+    const headers = { [UI_TOKEN_HEADER]: token };
+    const req = http.get(`${origin}/api/settings`, { timeout: 1000, headers }, (res) => {
       const chunks = [];
       res.on("data", (chunk) => chunks.push(chunk));
       res.on("end", () => {
@@ -982,9 +1052,16 @@ function openPreferencesWindow() {
       win.hide();
     }
   });
+  win.on("hide", () => {
+    resumeVoiceHotkeyCaptureIfSuspended();
+  });
+  win.on("blur", () => {
+    resumeVoiceHotkeyCaptureIfSuspended();
+  });
   win.on("closed", () => {
     shell.settings = null;
     shell.settingsDirty = false;
+    resumeVoiceHotkeyCaptureIfSuspended();
   });
 
   shell.settings = win;
@@ -1333,7 +1410,7 @@ function configurePermissions() {
 function registerEmergencyShortcut() {
   if (!globalShortcut || typeof globalShortcut.register !== "function") return;
   try {
-    const ok = globalShortcut.register("CommandOrControl+Shift+Escape", () => {
+    const ok = globalShortcut.register(EMERGENCY_STOP_ACCELERATOR, () => {
       void postDaemonStop(shell.daemonOrigin, shell.uiToken);
       if (shell.hud && !shell.hud.isDestroyed()) {
         shell.hud.webContents.send("hud:emergency-stop", "global_hotkey");
@@ -1345,15 +1422,31 @@ function registerEmergencyShortcut() {
   } catch (_err) {
     // Non-fatal in headless environments without a display manager
   }
+}
+
+async function syncVoiceHotkeyFromDaemon() {
+  let enabled = true;
+  let accelerator = DEFAULT_VOICE_HOTKEY;
   try {
-    globalShortcut.register("CommandOrControl+Shift+M", () => {
-      if (shell.hud && !shell.hud.isDestroyed()) {
-        shell.hud.webContents.send("hud:toggle-voice");
+    const settings = await queryDaemonSettings(shell.daemonOrigin, shell.uiToken);
+    if (settings && typeof settings === "object") {
+      if (typeof settings.voice_hotkey_enabled === "boolean") {
+        enabled = settings.voice_hotkey_enabled;
       }
-    });
+      if (typeof settings.voice_hotkey === "string") {
+        accelerator = settings.voice_hotkey;
+      }
+    }
   } catch (_err) {
-    // Non-fatal if another desktop app already owns this shortcut
+    // Fall back to default voice hotkey if daemon settings cannot be queried
   }
+  const state = voiceHotkeyController.sync({ enabled, accelerator });
+  if (!state.ok && state.enabled) {
+    console.error(
+      `[MySky] Warning: failed to register global voice shortcut '${state.accelerator}': ${state.error}`,
+    );
+  }
+  return state;
 }
 
 function releaseHudFocus(opts) {
@@ -1843,6 +1936,33 @@ function registerIpcEndpoints() {
     shell.settings.minimize();
   });
 
+  ipcMain.handle("shell:get-voice-hotkey-state", (event) => {
+    if (!isAnyShellWindow(event)) {
+      throw new Error("Unauthorized IPC sender");
+    }
+    return voiceHotkeyController.getState();
+  });
+
+  ipcMain.handle("shell:sync-voice-hotkey", (event, payload) => {
+    if (!isAnyShellWindow(event)) {
+      throw new Error("Unauthorized IPC sender");
+    }
+    const state = voiceHotkeyController.sync(
+      payload && typeof payload === "object" ? payload : {},
+    );
+    broadcastVoiceHotkeyState(state);
+    return state;
+  });
+
+  ipcMain.handle("settings:set-hotkey-capture", (event, active) => {
+    if (!isAuthorizedIpc(event, shell.settings)) {
+      throw new Error("Unauthorized IPC sender");
+    }
+    const state = voiceHotkeyController.setCaptureSuspended(Boolean(active));
+    broadcastVoiceHotkeyState(state);
+    return state;
+  });
+
   ipcMain.on("settings:set-dirty", (event, dirty) => {
     if (!isAuthorizedIpc(event, shell.settings)) return;
     shell.settingsDirty = Boolean(dirty);
@@ -1901,6 +2021,7 @@ app.on("before-quit", () => {
   shell.shuttingDown = true;
   stopHudHoverPoller();
   syncCaptureExclusions({ clear: true });
+  voiceHotkeyController.dispose();
   if (globalShortcut && typeof globalShortcut.unregisterAll === "function") {
     try {
       globalShortcut.unregisterAll();
@@ -1939,6 +2060,7 @@ app.whenReady()
     registerOverlayDisplaySync();
     createHudWindow();
     registerEmergencyShortcut();
+    await syncVoiceHotkeyFromDaemon();
     console.log(`[MySky] Shell ready (${shell.runtimeKind}): ${shell.daemonOrigin}/hud.html`);
   })
   .catch((err) => {

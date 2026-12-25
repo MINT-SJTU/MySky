@@ -29,6 +29,7 @@ export interface HudPillProps {
   drainingReopen?: boolean;
   micOn: boolean;
   micDisabled: boolean;
+  voiceHotkeyLabel?: string;
   audioLevel: number;
   briefText: string;
   input: string;
@@ -63,6 +64,7 @@ export function HudPill(props: HudPillProps) {
     drainingReopen = false,
     micOn,
     micDisabled,
+    voiceHotkeyLabel = "",
     audioLevel,
     briefText,
     input,
@@ -80,6 +82,7 @@ export function HudPill(props: HudPillProps) {
   } = props;
 
   const toggleDotDownRef = useRef(false);
+  const hotkeySuffix = voiceHotkeyLabel ? ` (${voiceHotkeyLabel})` : "";
   const showCollapsedWave = !isOpen && voiceActive;
   const showCollapsedSpinner =
     !isOpen &&
@@ -173,8 +176,8 @@ export function HudPill(props: HudPillProps) {
                 drainingReopen
                   ? "取消重开"
                   : voiceActive
-                    ? "关闭麦克风 (⇧⌘M)"
-                    : "语音输入 (⇧⌘M)"
+                    ? `关闭麦克风${hotkeySuffix}`
+                    : `语音输入${hotkeySuffix}`
               }
             >
               <VoiceGlyph size={14} />
@@ -254,7 +257,7 @@ export function HudPill(props: HudPillProps) {
                   className="ms-mic-trigger"
                   onClick={onToggleVoice}
                   disabled={micDisabled}
-                  title="语音输入 (⇧⌘M)"
+                  title={`语音输入${hotkeySuffix}`}
                 >
                   <VoiceGlyph size={14} />
                 </button>
@@ -273,8 +276,8 @@ export function HudPill(props: HudPillProps) {
                   drainingReopen
                     ? "取消重开"
                     : voiceActive
-                      ? "关闭麦克风 (⇧⌘M)"
-                      : "语音输入 (⇧⌘M)"
+                      ? `关闭麦克风${hotkeySuffix}`
+                      : `语音输入${hotkeySuffix}`
                 }
               >
                 <VoiceGlyph size={14} />

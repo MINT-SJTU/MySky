@@ -95,10 +95,13 @@ UI_TOKEN_HEADER = "x-mysky-ui-token"
 WS_SUBPROTOCOL = "mysky.ui.v1"
 WS_TICKET_PREFIX = "mysky-ticket."
 DEFAULT_UI_PORT = 8765
+DEFAULT_VOICE_HOTKEY = "CommandOrControl+Shift+M"
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _EDITABLE_SETTING_FIELDS: tuple[str, ...] = (
     "work_mode",
     "voice_channel",
+    "voice_hotkey_enabled",
+    "voice_hotkey",
     "voice_denoise_mode",
     "voice_sensitivity",
     "voice_auto_send",
@@ -117,6 +120,146 @@ _EDITABLE_SETTING_FIELDS: tuple[str, ...] = (
     "auto_update_interval_hours",
     "auto_update_channel",
 )
+
+_VOICE_HOTKEY_MODIFIER_ALIASES: dict[str, str] = {
+    "commandorcontrol": "CommandOrControl",
+    "cmdorctrl": "CommandOrControl",
+    "command": "Command",
+    "cmd": "Command",
+    "control": "Control",
+    "ctrl": "Control",
+    "alt": "Alt",
+    "option": "Alt",
+    "opt": "Alt",
+    "super": "Super",
+    "meta": "Super",
+    "shift": "Shift",
+}
+_VOICE_HOTKEY_MODIFIER_ORDER: tuple[str, ...] = (
+    "CommandOrControl",
+    "Command",
+    "Control",
+    "Alt",
+    "Super",
+    "Shift",
+)
+_VOICE_HOTKEY_UNSUPPORTED_MODIFIERS: frozenset[str] = frozenset(
+    {"capslock", "numlock", "scrolllock", "fn", "altgr", "altgraph", "os"}
+)
+_VOICE_HOTKEY_NAMED_KEYS: dict[str, str] = {
+    "space": "Space",
+    "tab": "Tab",
+    "return": "Return",
+    "enter": "Return",
+    "backspace": "Backspace",
+    "delete": "Delete",
+    "insert": "Insert",
+    "home": "Home",
+    "end": "End",
+    "pageup": "PageUp",
+    "pagedown": "PageDown",
+    "up": "Up",
+    "down": "Down",
+    "left": "Left",
+    "right": "Right",
+    "printscreen": "PrintScreen",
+    "plus": "Plus",
+    "num0": "num0",
+    "num1": "num1",
+    "num2": "num2",
+    "num3": "num3",
+    "num4": "num4",
+    "num5": "num5",
+    "num6": "num6",
+    "num7": "num7",
+    "num8": "num8",
+    "num9": "num9",
+    "numdec": "numdec",
+    "numadd": "numadd",
+    "numsub": "numsub",
+    "nummult": "nummult",
+    "numdiv": "numdiv",
+    "volumeup": "VolumeUp",
+    "volumedown": "VolumeDown",
+    "volumemute": "VolumeMute",
+    "medianexttrack": "MediaNextTrack",
+    "mediaprevioustrack": "MediaPreviousTrack",
+    "mediastop": "MediaStop",
+    "mediaplaypause": "MediaPlayPause",
+}
+_VOICE_HOTKEY_PUNCTUATION: frozenset[str] = frozenset(
+    {"`", "-", "=", "[", "]", "\\", ";", "'", ",", ".", "/"}
+)
+
+
+def _normalize_voice_hotkey_main_key(token: str) -> str:
+    low = token.lower()
+    if low in {"escape", "esc"}:
+        raise ValueError(
+            "Escape is reserved for cancel and emergency stop (CommandOrControl+Shift+Escape)"
+        )
+    if low in _VOICE_HOTKEY_UNSUPPORTED_MODIFIERS:
+        raise ValueError("voice_hotkey requires a non-modifier main key")
+    if len(token) == 1:
+        if ("a" <= token <= "z") or ("A" <= token <= "Z"):
+            return token.upper()
+        if "0" <= token <= "9":
+            return token
+        if token in _VOICE_HOTKEY_PUNCTUATION:
+            return token
+    if low.startswith("f"):
+        suffix = low[1:]
+        if suffix and suffix.isascii() and suffix.isdigit() and not suffix.startswith("0"):
+            num = int(suffix)
+            if 1 <= num <= 24:
+                return f"F{num}"
+    named = _VOICE_HOTKEY_NAMED_KEYS.get(low)
+    if named is not None:
+        return named
+    raise ValueError(f"Unsupported key in voice_hotkey: {token}")
+
+
+def normalize_voice_hotkey(raw: str) -> str:
+    """Validate and canonicalize an Electron globalShortcut accelerator for voice toggle."""
+    if not isinstance(raw, str):
+        raise ValueError("voice_hotkey must be a string")
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) > 128:
+        raise ValueError("voice_hotkey is too long")
+
+    raw_parts = cleaned.split("+")
+    parts: list[str] = []
+    for seg in raw_parts:
+        part = seg.strip()
+        if not part:
+            raise ValueError("Malformed voice_hotkey accelerator")
+        parts.append(part)
+
+    modifiers: set[str] = set()
+    main_key: str | None = None
+    for part in parts:
+        low = part.lower()
+        canonical_mod = _VOICE_HOTKEY_MODIFIER_ALIASES.get(low)
+        if canonical_mod is not None:
+            if canonical_mod in modifiers:
+                raise ValueError(f"Duplicate modifier in voice_hotkey: {canonical_mod}")
+            modifiers.add(canonical_mod)
+            continue
+        normalized_key = _normalize_voice_hotkey_main_key(part)
+        if main_key is not None:
+            raise ValueError("voice_hotkey must specify exactly one main key")
+        main_key = normalized_key
+
+    if "CommandOrControl" in modifiers and ("Command" in modifiers or "Control" in modifiers):
+        raise ValueError("voice_hotkey cannot mix CommandOrControl with Command or Control")
+    if main_key is None:
+        raise ValueError("voice_hotkey requires a non-modifier main key")
+
+    ordered_mods = [mod for mod in _VOICE_HOTKEY_MODIFIER_ORDER if mod in modifiers]
+    return "+".join([*ordered_mods, main_key])
+
 
 _CSP_POLICY = (
     "default-src 'self'; "
@@ -340,6 +483,8 @@ class UiSettings(BaseModel):
 
     work_mode: WorkMode = "continuous"
     voice_channel: VoiceChannel = "local"
+    voice_hotkey_enabled: bool = True
+    voice_hotkey: str = DEFAULT_VOICE_HOTKEY
     voice_denoise_mode: DenoiseMode = "balanced"
     voice_sensitivity: VoiceSensitivity = "balanced"
     voice_auto_send: bool = True
@@ -361,6 +506,18 @@ class UiSettings(BaseModel):
     auto_update_interval_hours: int = 24
     auto_update_channel: UpdateChannel = "release"
     revision: int = Field(default=1, ge=1)
+
+    @field_validator("voice_hotkey_enabled", mode="before")
+    @classmethod
+    def _validate_voice_hotkey_enabled(cls, value: Any) -> bool:
+        if not isinstance(value, bool):
+            raise ValueError("voice_hotkey_enabled must be a boolean")
+        return value
+
+    @field_validator("voice_hotkey", mode="before")
+    @classmethod
+    def _validate_voice_hotkey(cls, value: Any) -> str:
+        return normalize_voice_hotkey(value)
 
     @field_validator("auto_update_interval_hours", mode="before")
     @classmethod
@@ -481,6 +638,8 @@ class UiSettingsPatch(BaseModel):
     expected_gateway_url: str | None = None
     work_mode: WorkMode | None = None
     voice_channel: VoiceChannel | None = None
+    voice_hotkey_enabled: bool | None = None
+    voice_hotkey: str | None = None
     voice_denoise_mode: DenoiseMode | None = None
     voice_sensitivity: VoiceSensitivity | None = None
     voice_auto_send: bool | None = None
@@ -501,6 +660,22 @@ class UiSettingsPatch(BaseModel):
     auto_update_enabled: bool | None = None
     auto_update_interval_hours: int | None = None
     auto_update_channel: UpdateChannel | None = None
+
+    @field_validator("voice_hotkey_enabled", mode="before")
+    @classmethod
+    def _validate_voice_hotkey_enabled(cls, value: Any) -> bool | None:
+        if value is None:
+            return None
+        if not isinstance(value, bool):
+            raise ValueError("voice_hotkey_enabled must be a boolean")
+        return value
+
+    @field_validator("voice_hotkey", mode="before")
+    @classmethod
+    def _validate_voice_hotkey(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        return normalize_voice_hotkey(value)
 
     @field_validator("auto_update_interval_hours", mode="before")
     @classmethod

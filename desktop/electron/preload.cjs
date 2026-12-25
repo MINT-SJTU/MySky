@@ -10,6 +10,9 @@ function bindChannel(channel, listener) {
 
 contextBridge.exposeInMainWorld("myskyDesktop", {
   getConfig: () => ipcRenderer.invoke("shell:get-config"),
+  getVoiceHotkeyState: () => ipcRenderer.invoke("shell:get-voice-hotkey-state"),
+  syncVoiceHotkey: (payload) => ipcRenderer.invoke("shell:sync-voice-hotkey", payload),
+  setHotkeyCapture: (active) => ipcRenderer.invoke("settings:set-hotkey-capture", Boolean(active)),
   copyText: (text) => ipcRenderer.invoke("shell:copy-text", String(text ?? "")),
   relaunchApp: () => ipcRenderer.invoke("app:relaunch"),
   openExternalUrl: (url) => ipcRenderer.invoke("shell:open-external", String(url ?? "")),
@@ -41,4 +44,5 @@ contextBridge.exposeInMainWorld("myskyDesktop", {
   onOverlayEnabled: (cb) => bindChannel("hud:overlay-enabled", cb),
   onTracePassthrough: (cb) => bindChannel("trace:passthrough", cb),
   onSettingsRefresh: (cb) => bindChannel("settings:refresh", cb),
+  onVoiceHotkeyState: (cb) => bindChannel("shell:voice-hotkey-state", cb),
 });

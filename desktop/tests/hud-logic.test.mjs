@@ -10,6 +10,7 @@ import { bootMainShell } from "./helpers/mockElectron.mjs";
 
 const requireCjs = createRequire(import.meta.url);
 const hudPassthroughMod = requireCjs("../electron/hudPassthrough.cjs");
+const voiceHotkeyCjs = requireCjs("../electron/voiceHotkey.cjs");
 const {
   HUD_HOVER_POLL_MS,
   HUD_POINTER_HIT_PAD_PX,
@@ -22,7 +23,17 @@ const {
 } = hudPassthroughMod;
 import { buildMicAudioConstraints } from "../src/shared/audio.ts";
 import {
+  DEFAULT_VOICE_HOTKEY as TS_DEFAULT_VOICE_HOTKEY,
+  EMERGENCY_STOP_ACCELERATOR as TS_EMERGENCY_STOP_ACCELERATOR,
+  formatVoiceHotkeyDisplay,
+  formatVoiceHotkeyTokens,
+  isSinglePrintableVoiceHotkey as tsIsSinglePrintableVoiceHotkey,
+  keyboardEventToVoiceHotkey,
+  normalizeVoiceHotkey as tsNormalizeVoiceHotkey,
+} from "../src/shared/voiceHotkey.ts";
+import {
   buildSparsePatch,
+  DEFAULT_VOICE_HOTKEY as SETTINGS_DEFAULT_VOICE_HOTKEY,
   describeLocalAudioCapabilities,
   describeUpdateState,
   formatShortCommit,
@@ -4966,7 +4977,7 @@ test("issue #6: Electron main.cjs enforces app:relaunch, shell:open-external sec
         getPrimaryDisplay: () => ({ workArea: { width: 1280, height: 720, x: 0, y: 0 } }),
       },
       dialog: { showErrorBox() {} },
-      globalShortcut: { register: () => true },
+      globalShortcut: { register: () => true, unregister() {}, isRegistered: () => true },
       Menu: {
         buildFromTemplate(items) {
           lastMenuItems = items;
@@ -5022,6 +5033,7 @@ test("issue #6: Electron main.cjs enforces app:relaunch, shell:open-external sec
     const modules = {
       electron,
       "./hudPassthrough.cjs": hudPassthroughMod,
+      "./voiceHotkey.cjs": voiceHotkeyCjs,
       "node:path": path,
       "node:crypto": { randomBytes: () => Buffer.from("0123456789abcdef0123456789abcdef") },
       "node:child_process": { spawn: () => ({ once() {}, kill() {} }) },
@@ -5890,4 +5902,678 @@ test("issue #1 hardening: renderer crash/reload, menu sequence/throw safety, and
   assert.deepEqual(trace, []); // still non-passthrough while second menu is open
   secondMenuCb?.(); // current callback restores click-through
   assert.deepEqual(trace, [["hud.setIgnoreMouseEvents", true, true]]);
+});
+
+test("voiceHotkey: CJS & TS grammar, aliases, reserved keys, and single-printable checks match identically", () => {
+  const {
+    DEFAULT_VOICE_HOTKEY,
+    EMERGENCY_STOP_ACCELERATOR,
+    normalizeVoiceHotkey: cjsNormalize,
+    isSinglePrintableVoiceHotkey: cjsIsSinglePrintable,
+  } = voiceHotkeyCjs;
+
+  assert.equal(DEFAULT_VOICE_HOTKEY, "CommandOrControl+Shift+M");
+  assert.equal(TS_DEFAULT_VOICE_HOTKEY, DEFAULT_VOICE_HOTKEY);
+  assert.equal(SETTINGS_DEFAULT_VOICE_HOTKEY, DEFAULT_VOICE_HOTKEY);
+  assert.equal(EMERGENCY_STOP_ACCELERATOR, "CommandOrControl+Shift+Escape");
+  assert.equal(TS_EMERGENCY_STOP_ACCELERATOR, EMERGENCY_STOP_ACCELERATOR);
+
+  const validCases = [
+    ["", ""],
+    ["   ", ""],
+    ["f5", "F5"],
+    ["F24", "F24"],
+    ["`", "`"],
+    ["space", "Space"],
+    ["v", "V"],
+    ["enter", "Return"],
+    ["num0", "num0"],
+    ["volumeup", "VolumeUp"],
+    ["plus", "Plus"],
+    ["option+space", "Alt+Space"],
+    ["shift+cmdorctrl+m", "CommandOrControl+Shift+M"],
+    ["Shift + Ctrl + Alt + f6", "Control+Alt+Shift+F6"],
+    ["meta+shift+k", "Super+Shift+K"],
+    ["ctrl+plus", "Control+Plus"],
+  ];
+  for (const [raw, expected] of validCases) {
+    const cjsRes = cjsNormalize(raw);
+    const tsRes = tsNormalizeVoiceHotkey(raw);
+    assert.equal(cjsRes.ok, true, `CJS expected valid for ${raw}: ${cjsRes.error}`);
+    assert.equal(tsRes.ok, true, `TS expected valid for ${raw}: ${tsRes.error}`);
+    assert.equal(cjsRes.accelerator, expected);
+    assert.equal(tsRes.accelerator, expected);
+  }
+
+  const invalidCases = [
+    123,
+    null,
+    "Alt",
+    "Command",
+    "Shift",
+    "Control",
+    "CapsLock",
+    "Escape",
+    "Esc",
+    "CommandOrControl+Shift+Escape",
+    "Command+Shift+Escape",
+    "Control+Shift+Escape",
+    "Alt+Escape",
+    "Ctrl+Control+M",
+    "CommandOrControl+Command+M",
+    "CommandOrControl+Control+M",
+    "Ctrl++",
+    "+M",
+    "Ctrl+",
+    "A+B",
+    "F0",
+    "F25",
+    "UnknownKey",
+  ];
+  for (const bad of invalidCases) {
+    const cjsRes = cjsNormalize(bad);
+    const tsRes = tsNormalizeVoiceHotkey(bad);
+    assert.equal(cjsRes.ok, false, `CJS expected invalid for ${String(bad)}`);
+    assert.equal(tsRes.ok, false, `TS expected invalid for ${String(bad)}`);
+    assert.ok(cjsRes.error.length > 0);
+    assert.ok(tsRes.error.length > 0);
+  }
+
+  const printableCases = [
+    ["V", true],
+    ["0", true],
+    ["Space", true],
+    ["`", true],
+    ["Return", true],
+    ["Tab", true],
+    ["Backspace", true],
+    ["Delete", true],
+    ["Plus", true],
+    ["num5", true],
+    ["Shift+A", true],
+    ["F5", false],
+    ["F24", false],
+    ["Up", false],
+    ["Home", false],
+    ["VolumeUp", false],
+    ["MediaPlayPause", false],
+    ["Alt+Space", false],
+    ["Control+V", false],
+    ["CommandOrControl+Shift+M", false],
+    ["", false],
+  ];
+  for (const [accel, expected] of printableCases) {
+    assert.equal(cjsIsSinglePrintable(accel), expected, `CJS printable check for ${accel}`);
+    assert.equal(tsIsSinglePrintableVoiceHotkey(accel), expected, `TS printable check for ${accel}`);
+  }
+});
+
+test("voiceHotkey: keyboardEventToVoiceHotkey handles ev.code, macOS Option dead-chars, reserved keys, and display formatting", () => {
+  const makeEv = (overrides) => ({
+    key: "",
+    code: "",
+    metaKey: false,
+    ctrlKey: false,
+    altKey: false,
+    shiftKey: false,
+    ...overrides,
+  });
+
+  // Single keys
+  assert.deepEqual(keyboardEventToVoiceHotkey(makeEv({ code: "F5", key: "F5" }), "darwin"), {
+    kind: "accelerator",
+    accelerator: "F5",
+    isSinglePrintable: false,
+  });
+  assert.deepEqual(keyboardEventToVoiceHotkey(makeEv({ code: "Backquote", key: "`" }), "darwin"), {
+    kind: "accelerator",
+    accelerator: "`",
+    isSinglePrintable: true,
+  });
+  assert.deepEqual(keyboardEventToVoiceHotkey(makeEv({ code: "Space", key: " " }), "linux"), {
+    kind: "accelerator",
+    accelerator: "Space",
+    isSinglePrintable: true,
+  });
+
+  // macOS Option dead-char resilience (ev.key produces "µ" or "\u00A0", ev.code stays authoritative)
+  assert.deepEqual(
+    keyboardEventToVoiceHotkey(makeEv({ code: "KeyM", key: "µ", altKey: true }), "darwin"),
+    { kind: "accelerator", accelerator: "Alt+M", isSinglePrintable: false },
+  );
+  assert.deepEqual(
+    keyboardEventToVoiceHotkey(makeEv({ code: "Space", key: "\u00A0", altKey: true }), "darwin"),
+    { kind: "accelerator", accelerator: "Alt+Space", isSinglePrintable: false },
+  );
+
+  // Platform modifier mapping
+  assert.deepEqual(
+    keyboardEventToVoiceHotkey(
+      makeEv({ code: "KeyM", key: "M", metaKey: true, shiftKey: true }),
+      "darwin",
+    ),
+    { kind: "accelerator", accelerator: "Command+Shift+M", isSinglePrintable: false },
+  );
+  assert.deepEqual(
+    keyboardEventToVoiceHotkey(
+      makeEv({ code: "KeyM", key: "M", ctrlKey: true, shiftKey: true }),
+      "linux",
+    ),
+    { kind: "accelerator", accelerator: "Control+Shift+M", isSinglePrintable: false },
+  );
+  assert.deepEqual(
+    keyboardEventToVoiceHotkey(makeEv({ code: "KeyK", key: "k", metaKey: true }), "win32"),
+    { kind: "accelerator", accelerator: "Super+K", isSinglePrintable: false },
+  );
+
+  // Safe fallback to ev.key only when ev.code is empty
+  assert.deepEqual(keyboardEventToVoiceHotkey(makeEv({ code: "", key: "F6" }), "linux"), {
+    kind: "accelerator",
+    accelerator: "F6",
+    isSinglePrintable: false,
+  });
+
+  // Cancel, reserved emergency stop, lone modifiers, unsupported keys
+  assert.deepEqual(keyboardEventToVoiceHotkey(makeEv({ code: "Escape", key: "Escape" }), "darwin"), {
+    kind: "cancel",
+  });
+  const macEmerg = keyboardEventToVoiceHotkey(
+    makeEv({ code: "Escape", key: "Escape", metaKey: true, shiftKey: true }),
+    "darwin",
+  );
+  assert.equal(macEmerg.kind, "reserved");
+  assert.match(macEmerg.message, /紧急停止/);
+  const linuxEmerg = keyboardEventToVoiceHotkey(
+    makeEv({ code: "Escape", key: "Escape", ctrlKey: true, shiftKey: true }),
+    "linux",
+  );
+  assert.equal(linuxEmerg.kind, "reserved");
+  assert.match(linuxEmerg.message, /紧急停止/);
+  const altEsc = keyboardEventToVoiceHotkey(
+    makeEv({ code: "Escape", key: "Escape", altKey: true }),
+    "darwin",
+  );
+  assert.equal(altEsc.kind, "reserved");
+
+  const modOnly = keyboardEventToVoiceHotkey(
+    makeEv({ code: "AltLeft", key: "Alt", altKey: true }),
+    "darwin",
+  );
+  assert.equal(modOnly.kind, "modifier_only");
+  assert.equal(modOnly.label, "⌥ + …");
+  assert.match(modOnly.hint, /组合键/);
+
+  const caps = keyboardEventToVoiceHotkey(makeEv({ code: "CapsLock", key: "CapsLock" }), "darwin");
+  assert.equal(caps.kind, "modifier_only");
+
+  const unsup = keyboardEventToVoiceHotkey(
+    makeEv({ code: "IntlBackslash", key: "§" }),
+    "darwin",
+  );
+  assert.equal(unsup.kind, "unsupported");
+
+  // Display formatting on macOS vs non-macOS
+  assert.deepEqual(formatVoiceHotkeyTokens("CommandOrControl+Shift+M", "darwin"), ["⇧", "⌘", "M"]);
+  assert.equal(formatVoiceHotkeyDisplay("CommandOrControl+Shift+M", "darwin"), "⇧⌘M");
+  assert.equal(formatVoiceHotkeyDisplay("Alt+Space", "darwin"), "⌥Space");
+  assert.equal(formatVoiceHotkeyDisplay("Control+`", "darwin"), "⌃`");
+  assert.equal(formatVoiceHotkeyDisplay("F5", "darwin"), "F5");
+  assert.equal(formatVoiceHotkeyDisplay("Command+Control+Alt+Shift+Return", "darwin"), "⌃⌥⇧⌘↩");
+
+  assert.deepEqual(formatVoiceHotkeyTokens("CommandOrControl+Shift+M", "linux"), [
+    "Ctrl",
+    "Shift",
+    "M",
+  ]);
+  assert.equal(formatVoiceHotkeyDisplay("CommandOrControl+Shift+M", "linux"), "Ctrl+Shift+M");
+  assert.equal(formatVoiceHotkeyDisplay("Alt+Space", "win32"), "Alt+Space");
+  assert.equal(formatVoiceHotkeyDisplay("F5", "linux"), "F5");
+  assert.equal(formatVoiceHotkeyDisplay("", "darwin"), "");
+});
+
+test("voiceHotkey: createVoiceHotkeyController manages register, rebind, disable, capture suspend, debounce, and failures", () => {
+  const {
+    EMERGENCY_STOP_ACCELERATOR,
+    VOICE_HOTKEY_DEBOUNCE_MS,
+    createVoiceHotkeyController,
+  } = voiceHotkeyCjs;
+
+  const registered = new Map([[EMERGENCY_STOP_ACCELERATOR, () => {}]]);
+  const ops = [];
+  let failTarget = null;
+  let throwTarget = null;
+  let clock = 1000;
+  let triggerCount = 0;
+
+  const mockGs = {
+    register(accel, cb) {
+      ops.push(["register", accel]);
+      if (accel === throwTarget) throw new Error("os busy");
+      if (accel === failTarget) return false;
+      registered.set(accel, cb);
+      return true;
+    },
+    unregister(accel) {
+      ops.push(["unregister", accel]);
+      registered.delete(accel);
+    },
+    isRegistered(accel) {
+      return registered.has(accel);
+    },
+    unregisterAll() {
+      ops.push(["unregisterAll"]);
+      registered.clear();
+    },
+  };
+
+  const ctrl = createVoiceHotkeyController({
+    globalShortcut: mockGs,
+    onTrigger: () => {
+      triggerCount += 1;
+    },
+    now: () => clock,
+    debounceMs: VOICE_HOTKEY_DEBOUNCE_MS,
+  });
+
+  // 1) Initial sync registers F5; idempotent re-sync does not re-register.
+  const s1 = ctrl.sync({ enabled: true, accelerator: "f5" });
+  assert.deepEqual(s1, {
+    ok: true,
+    enabled: true,
+    active: true,
+    suspended: false,
+    accelerator: "F5",
+    error: "",
+  });
+  ops.length = 0;
+  const s1Again = ctrl.sync({ enabled: true, accelerator: "F5" });
+  assert.deepEqual(s1Again, s1);
+  assert.deepEqual(ops, []);
+
+  // 2) Debounce suppresses rapid repeats within debounceMs and allows next press after window.
+  registered.get("F5")();
+  assert.equal(triggerCount, 1);
+  clock += 100;
+  registered.get("F5")();
+  assert.equal(triggerCount, 1);
+  clock += VOICE_HOTKEY_DEBOUNCE_MS;
+  registered.get("F5")();
+  assert.equal(triggerCount, 2);
+
+  // 3) Rebind F5 -> Alt+Space unregisters ONLY F5 and keeps emergency stop intact.
+  ops.length = 0;
+  const s2 = ctrl.sync({ enabled: true, accelerator: "option+space" });
+  assert.equal(s2.ok, true);
+  assert.equal(s2.active, true);
+  assert.equal(s2.accelerator, "Alt+Space");
+  assert.deepEqual(ops, [
+    ["unregister", "F5"],
+    ["register", "Alt+Space"],
+  ]);
+  assert.equal(registered.has(EMERGENCY_STOP_ACCELERATOR), true);
+
+  // 4) Capture suspend unregisters voice key; sync while suspended queues desired without registering; resume applies it.
+  ops.length = 0;
+  const susp = ctrl.setCaptureSuspended(true);
+  assert.deepEqual(susp, {
+    ok: true,
+    enabled: true,
+    active: false,
+    suspended: true,
+    accelerator: "Alt+Space",
+    error: "",
+  });
+  assert.deepEqual(ops, [["unregister", "Alt+Space"]]);
+  assert.equal(registered.has(EMERGENCY_STOP_ACCELERATOR), true);
+
+  ops.length = 0;
+  const syncedWhileSusp = ctrl.sync({ enabled: true, accelerator: "F6" });
+  assert.deepEqual(syncedWhileSusp, {
+    ok: true,
+    enabled: true,
+    active: false,
+    suspended: true,
+    accelerator: "F6",
+    error: "",
+  });
+  assert.deepEqual(ops, []);
+
+  const resumed = ctrl.setCaptureSuspended(false);
+  assert.deepEqual(resumed, {
+    ok: true,
+    enabled: true,
+    active: true,
+    suspended: false,
+    accelerator: "F6",
+    error: "",
+  });
+  assert.deepEqual(ops, [["register", "F6"]]);
+
+  // 5) Failed register (returns false or throws) returns structured error without throwing.
+  failTarget = "F7";
+  const failed = ctrl.sync({ enabled: true, accelerator: "F7" });
+  assert.equal(failed.ok, false);
+  assert.equal(failed.enabled, true);
+  assert.equal(failed.active, false);
+  assert.equal(failed.accelerator, "F7");
+  assert.match(failed.error, /占用/);
+  failTarget = null;
+
+  throwTarget = "F8";
+  const thrown = ctrl.sync({ enabled: true, accelerator: "F8" });
+  assert.equal(thrown.ok, false);
+  assert.equal(thrown.active, false);
+  assert.match(thrown.error, /占用/);
+  throwTarget = null;
+
+  // 6) Invalid accelerator while enabled unregisters prior binding without touching emergency stop.
+  ctrl.sync({ enabled: true, accelerator: "F5" });
+  const invalid = ctrl.sync({ enabled: true, accelerator: "Escape" });
+  assert.equal(invalid.ok, false);
+  assert.equal(invalid.active, false);
+  assert.equal(registered.has("F5"), false);
+  assert.equal(registered.has(EMERGENCY_STOP_ACCELERATOR), true);
+
+  // 7) Disable and dispose cleanly unregister without ever calling unregisterAll.
+  ctrl.sync({ enabled: true, accelerator: "F5" });
+  const disabled = ctrl.sync({ enabled: false, accelerator: "F5" });
+  assert.deepEqual(disabled, {
+    ok: true,
+    enabled: false,
+    active: false,
+    suspended: false,
+    accelerator: "F5",
+    error: "",
+  });
+  assert.equal(registered.has("F5"), false);
+
+  ctrl.sync({ enabled: true, accelerator: "F5" });
+  ctrl.dispose();
+  assert.equal(registered.has("F5"), false);
+  assert.equal(registered.has(EMERGENCY_STOP_ACCELERATOR), true);
+  assert.equal(ops.some((op) => op[0] === "unregisterAll"), false);
+});
+
+test("voiceHotkey: settingsHelpers handles voice_hotkey_enabled and voice_hotkey in draft, sparse patch, and remote rebase", () => {
+  const baseSettings = {
+    work_mode: "continuous",
+    voice_channel: "local",
+    voice_denoise_mode: "balanced",
+    voice_sensitivity: "balanced",
+    voice_auto_send: true,
+    act_while_speaking: true,
+    voice_tts: false,
+    safety_mode: "supervised",
+    protect_sensitive_windows: true,
+    protect_system_settings: true,
+    takeover_guard: false,
+    use_ax_tree: false,
+    record_session: false,
+    gateway_url: "ws://127.0.0.1:8000/ws/session",
+    has_auth_token: false,
+    max_fps: 4,
+    max_steps: 20,
+    protected_titles: ["1password"],
+    auto_update_enabled: true,
+    auto_update_interval_hours: 24,
+    auto_update_channel: "release",
+    revision: 1,
+  };
+
+  // Defaults when omitted in older snapshots
+  const defaultDraft = toDraft(baseSettings);
+  assert.equal(defaultDraft.voice_hotkey_enabled, true);
+  assert.equal(defaultDraft.voice_hotkey, "CommandOrControl+Shift+M");
+
+  // Explicit disabled / custom / empty values preserved
+  const customSettings = {
+    ...baseSettings,
+    voice_hotkey_enabled: false,
+    voice_hotkey: "F5",
+    revision: 2,
+  };
+  const customDraft = toDraft(customSettings);
+  assert.equal(customDraft.voice_hotkey_enabled, false);
+  assert.equal(customDraft.voice_hotkey, "F5");
+  assert.equal(toDraft({ ...baseSettings, voice_hotkey: "" }).voice_hotkey, "");
+
+  // buildSparsePatch emits only modified fields
+  const editedDraft = { ...customDraft, voice_hotkey_enabled: true, voice_hotkey: "Alt+Space" };
+  assert.deepEqual(
+    buildSparsePatch(editedDraft, customSettings, new Set(["voice_hotkey_enabled", "voice_hotkey"])),
+    {
+      expected_revision: 2,
+      voice_hotkey_enabled: true,
+      voice_hotkey: "Alt+Space",
+    },
+  );
+  assert.deepEqual(buildSparsePatch(editedDraft, customSettings, new Set(["voice_hotkey"])), {
+    expected_revision: 2,
+    voice_hotkey: "Alt+Space",
+  });
+
+  // rebaseDraftOnRemote preserves local dirty hotkey when remote edited another field
+  const remoteOther = { ...customSettings, voice_tts: true, revision: 3 };
+  const rebasedClean = rebaseDraftOnRemote(
+    editedDraft,
+    customDraft,
+    new Set(["voice_hotkey"]),
+    remoteOther,
+  );
+  assert.equal(rebasedClean.otherConflict, false);
+  assert.equal(rebasedClean.nextDraft.voice_hotkey, "Alt+Space");
+  assert.equal(rebasedClean.nextDraft.voice_tts, true);
+
+  // rebaseDraftOnRemote flags conflict when remote also changed voice_hotkey
+  const remoteConflict = { ...customSettings, voice_hotkey: "F6", revision: 4 };
+  const rebasedConflict = rebaseDraftOnRemote(
+    editedDraft,
+    customDraft,
+    new Set(["voice_hotkey"]),
+    remoteConflict,
+  );
+  assert.equal(rebasedConflict.otherConflict, true);
+  assert.equal(rebasedConflict.nextDraft.voice_hotkey, "Alt+Space");
+});
+
+test("voiceHotkey: main.cjs syncs persisted hotkey on startup, supports live rebind/capture suspend, and protects emergency stop", async () => {
+  const { EMERGENCY_STOP_ACCELERATOR } = voiceHotkeyCjs;
+  const {
+    handlers,
+    windows,
+    hudWin,
+    shortcuts,
+    shortcutOps,
+    getLastMenuItems,
+    makeIpcEvent,
+  } = await bootMainShell({
+    daemonSettings: {
+      voice_hotkey_enabled: true,
+      voice_hotkey: "F5",
+    },
+  });
+
+  // 1) Startup loads /api/settings and registers F5 + emergency stop (not hardcoded Shift+Cmd+M).
+  assert.equal(typeof shortcuts[EMERGENCY_STOP_ACCELERATOR], "function");
+  assert.equal(typeof shortcuts["F5"], "function");
+  assert.equal(shortcuts["CommandOrControl+Shift+M"], undefined);
+
+  // Triggering F5 notifies HUD renderer.
+  hudWin.sent.length = 0;
+  shortcuts["F5"]();
+  assert.deepEqual(hudWin.sent, [["hud:toggle-voice", undefined]]);
+
+  const hudEv = makeIpcEvent(hudWin);
+  const rogueEv = {
+    sender: {},
+    senderFrame: { url: "https://untrusted.example/index.html" },
+  };
+  assert.throws(() => handlers["shell:get-voice-hotkey-state"](rogueEv), /Unauthorized IPC sender/);
+  assert.throws(
+    () => handlers["shell:sync-voice-hotkey"](rogueEv, { enabled: true, accelerator: "F6" }),
+    /Unauthorized IPC sender/,
+  );
+  assert.throws(() => handlers["settings:set-hotkey-capture"](hudEv, true), /Unauthorized IPC sender/);
+
+  assert.deepEqual(JSON.parse(JSON.stringify(handlers["shell:get-voice-hotkey-state"](hudEv))), {
+    ok: true,
+    enabled: true,
+    active: true,
+    suspended: false,
+    accelerator: "F5",
+    error: "",
+  });
+
+  // Open Preferences window for capture & broadcast tests.
+  handlers["hud:show-menu"](hudEv, { recording: false, active: false });
+  getLastMenuItems().find((it) => it.label === "偏好设置…").click();
+  const settingsWin = windows[1];
+  const settingsEv = makeIpcEvent(settingsWin);
+
+  // 2) Live rebind via shell:sync-voice-hotkey unregisters old F5 only and broadcasts to HUD & Settings.
+  hudWin.sent.length = 0;
+  settingsWin.sent.length = 0;
+  shortcutOps.length = 0;
+  const rebound = handlers["shell:sync-voice-hotkey"](settingsEv, {
+    enabled: true,
+    accelerator: "Alt+Space",
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(rebound)), {
+    ok: true,
+    enabled: true,
+    active: true,
+    suspended: false,
+    accelerator: "Alt+Space",
+    error: "",
+  });
+  assert.equal(shortcuts["F5"], undefined);
+  assert.equal(typeof shortcuts["Alt+Space"], "function");
+  assert.equal(typeof shortcuts[EMERGENCY_STOP_ACCELERATOR], "function");
+  assert.deepEqual(shortcutOps, [
+    ["unregister", "F5"],
+    ["register", "Alt+Space", true],
+  ]);
+  assert.deepEqual(JSON.parse(JSON.stringify(settingsWin.sent.at(-1))), [
+    "shell:voice-hotkey-state",
+    rebound,
+  ]);
+  assert.deepEqual(JSON.parse(JSON.stringify(hudWin.sent.at(-1))), [
+    "shell:voice-hotkey-state",
+    rebound,
+  ]);
+
+  // 3) Capture suspend/resume (explicit + auto-resume on Settings blur / hide / closed).
+  const suspended = handlers["settings:set-hotkey-capture"](settingsEv, true);
+  assert.equal(suspended.suspended, true);
+  assert.equal(suspended.active, false);
+  assert.equal(shortcuts["Alt+Space"], undefined);
+  assert.equal(typeof shortcuts[EMERGENCY_STOP_ACCELERATOR], "function");
+
+  const resumedExplicit = handlers["settings:set-hotkey-capture"](settingsEv, false);
+  assert.equal(resumedExplicit.suspended, false);
+  assert.equal(resumedExplicit.active, true);
+  assert.equal(typeof shortcuts["Alt+Space"], "function");
+
+  // Auto-resume on blur
+  handlers["settings:set-hotkey-capture"](settingsEv, true);
+  assert.equal(shortcuts["Alt+Space"], undefined);
+  settingsWin.sent.length = 0;
+  settingsWin._winEvents.blur?.();
+  assert.equal(typeof shortcuts["Alt+Space"], "function");
+  assert.equal(settingsWin.sent.at(-1)?.[0], "shell:voice-hotkey-state");
+  assert.equal(settingsWin.sent.at(-1)?.[1]?.active, true);
+  assert.equal(settingsWin.sent.at(-1)?.[1]?.suspended, false);
+
+  // Auto-resume on hide
+  handlers["settings:set-hotkey-capture"](settingsEv, true);
+  assert.equal(shortcuts["Alt+Space"], undefined);
+  settingsWin._winEvents.hide?.();
+  assert.equal(typeof shortcuts["Alt+Space"], "function");
+
+  // Auto-resume on closed
+  handlers["settings:set-hotkey-capture"](settingsEv, true);
+  assert.equal(shortcuts["Alt+Space"], undefined);
+  settingsWin._winEvents.closed?.();
+  assert.equal(typeof shortcuts["Alt+Space"], "function");
+
+  // 4) Disabling voice hotkey unregisters voice key while leaving emergency stop untouched.
+  const disabled = handlers["shell:sync-voice-hotkey"](hudEv, {
+    enabled: false,
+    accelerator: "Alt+Space",
+  });
+  assert.equal(disabled.ok, true);
+  assert.equal(disabled.enabled, false);
+  assert.equal(disabled.active, false);
+  assert.equal(shortcuts["Alt+Space"], undefined);
+  assert.equal(typeof shortcuts[EMERGENCY_STOP_ACCELERATOR], "function");
+
+  // 5) OS registration conflict on startup reports error cleanly without aborting boot.
+  const conflictShell = await bootMainShell({
+    daemonSettings: { voice_hotkey_enabled: true, voice_hotkey: "Alt+Space" },
+    registerShortcut: (accel) => accel !== "Alt+Space",
+  });
+  const conflictState = conflictShell.handlers["shell:get-voice-hotkey-state"](
+    conflictShell.makeIpcEvent(conflictShell.hudWin),
+  );
+  assert.equal(conflictState.ok, false);
+  assert.equal(conflictState.enabled, true);
+  assert.equal(conflictState.active, false);
+  assert.match(conflictState.error, /占用/);
+  assert.equal(typeof conflictShell.shortcuts[EMERGENCY_STOP_ACCELERATOR], "function");
+});
+
+test("voiceHotkey: preload.cjs, SettingsApp.tsx, HudApp.tsx, and HudPill.tsx wiring checks", () => {
+  const preloadSrc = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../electron/preload.cjs"),
+    "utf8",
+  );
+  assert.ok(
+    preloadSrc.includes(
+      'getVoiceHotkeyState: () => ipcRenderer.invoke("shell:get-voice-hotkey-state")',
+    ),
+  );
+  assert.ok(
+    preloadSrc.includes(
+      'syncVoiceHotkey: (payload) => ipcRenderer.invoke("shell:sync-voice-hotkey", payload)',
+    ),
+  );
+  assert.ok(
+    preloadSrc.includes(
+      'setHotkeyCapture: (active) => ipcRenderer.invoke("settings:set-hotkey-capture", Boolean(active))',
+    ),
+  );
+  assert.ok(
+    preloadSrc.includes(
+      'onVoiceHotkeyState: (cb) => bindChannel("shell:voice-hotkey-state", cb)',
+    ),
+  );
+
+  const settingsTsx = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../src/settings/SettingsApp.tsx"),
+    "utf8",
+  );
+  assert.ok(settingsTsx.includes('title="全局语音热键"'));
+  assert.ok(settingsTsx.includes("hotkey-recorder"));
+  assert.ok(settingsTsx.includes("恢复默认"));
+  assert.ok(settingsTsx.includes("setHotkeyCapture"));
+  assert.ok(settingsTsx.includes("syncVoiceHotkey"));
+  assert.ok(settingsTsx.includes("getVoiceHotkeyState"));
+  assert.ok(settingsTsx.includes("onVoiceHotkeyState"));
+  assert.ok(settingsTsx.includes("isSinglePrintableVoiceHotkey"));
+
+  const hudAppTsx = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../src/hud/HudApp.tsx"),
+    "utf8",
+  );
+  assert.ok(hudAppTsx.includes("syncVoiceHotkey"));
+  assert.ok(hudAppTsx.includes("formatVoiceHotkeyDisplay"));
+  assert.ok(hudAppTsx.includes("voiceHotkeyLabel={voiceHotkeyLabel}"));
+
+  const hudPillTsx = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../src/hud/HudPill.tsx"),
+    "utf8",
+  );
+  assert.ok(hudPillTsx.includes("voiceHotkeyLabel"));
+  assert.ok(hudPillTsx.includes("hotkeySuffix"));
+  assert.equal(hudPillTsx.includes("⇧⌘M"), false, "HudPill must not hardcode ⇧⌘M");
 });
