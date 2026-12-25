@@ -43,7 +43,7 @@
 <div align="center">
 <table>
   <tr>
-    <td align="center" width="25%"><strong>9B Local VLM</strong><br><sub>Stock <code>vllm serve</code> · Single 24 GB GPU</sub></td>
+    <td align="center" width="25%"><strong>9B Local VLM</strong><br><sub>Standard <code>vllm serve</code> · Single GPU</sub></td>
     <td align="center" width="25%"><strong>~350 ms / Step</strong><br><sub>9-step Apple Silicon runs</sub></td>
     <td align="center" width="25%"><strong>28K+ Trajectories</strong><br><sub>1,600+ long-horizon tasks</sub></td>
     <td align="center" width="25%"><strong>0 B Cloud Upload</strong><br><sub>Always-local SafetyGuard</sub></td>
@@ -53,7 +53,7 @@
 
 ## News
 
-- **`[2026-12]`** Shipped **Native Stock `vLLM` Full-Duplex (`profile=vllm_mysky`)**: run `MySky-9B-v2` full-duplex directly on unmodified `vllm serve` (zero `vLLM-Omni`, zero AURA patches, fits on a single 24 GB RTX 3090 / 4090 with `~16.5 GiB` online FP8 or `~21.3 GiB` BF16) with batch prefix-cache eviction and instant HTTP stream cancellation.
+- **`[2026-12]`** Shipped **Native Standard `vLLM` Full-Duplex (`profile=vllm_mysky`)**: run `MySky-9B-v2` full-duplex directly on standard `vllm serve` on a single GPU (with KV prefix caching, batch eviction, and instant HTTP stream cancellation), no longer requiring `vLLM-Omni`, AURA, or custom server patches (upstream `vllm-project/vllm` Recipe PR in progress).
 - **`[2026-12]`** Shipped **Act-While-Speaking** speculative execution: MySky acts on streaming on-device ASR partials **before you finish speaking** (**+3.92 s** head start on mid-task barge-in, **+1.91 s** from idle, **0 duplicate clicks**).
 - **`[2026-12]`** Released merged full weights for **[`MySky-9B-v2`](https://huggingface.co/syding9/MySky-9B-v2)** (upgraded Chinese GUI grounding, zero-`<think>` low-latency execution, and stronger multi-step autonomy) alongside **[`MySky-9B-v1`](https://huggingface.co/syding9/MySky-9B-v1)** in the [Hugging Face MySky Collection](https://huggingface.co/collections/syding9/mysky-6b2a9ead38ca2fa26bff670f).
 - **`[2026-12]`** Open-sourced the MySky Electron desktop client, persistent WebSocket gateway (`mysky.v1`), on-device local ASR (`FireRedASR2-CTC`), and local `SafetyGuard` under MIT.
@@ -184,7 +184,7 @@ Most open desktop agents wrap stateless cloud APIs with polling loops and extern
 </p>
 
 - **01 · Local Input**: Changed-frame vision capture (`Quartz` / `X11`) paired with default on-device FireRedASR2-CTC INT8 (`voice_channel=local`) and 5-layer anti-noise gating (`src/mysky/audio/pipeline.py`).
-- **02 · Local 9B Model**: Native stock `vllm serve` HTTP/SSE full-duplex planner (`src/mysky/duplex/vllm_duplex.py`, default `profile=vllm_mysky`) with KV prefix caching, batch image/AX eviction, native `<|silent|>` / `<|respond|>` gating, and immediate HTTP stream abort on barge-in (legacy `vLLM-Omni` / AURA WebSocket profiles remain supported in `src/mysky/duplex/realtime_adapter.py`).
+- **02 · Local 9B Model**: Native `vllm serve` HTTP/SSE full-duplex planner (`src/mysky/duplex/vllm_duplex.py`, default `profile=vllm_mysky`) with KV prefix caching, batch image/AX eviction, native `<|silent|>` / `<|respond|>` gating, and instant HTTP stream cancellation on barge-in.
 - **03 · Guarded Action**: Deterministic local `SafetyGuard` (`src/mysky/safety.py`) verifies every `skydive_17` action before OS execution. On macOS, the independent emerald cursor activates supported Accessibility (`AXPress`) controls inside the verified foreground window without moving your macOS pointer, failing closed on secure/password fields and protected windows.
 
 Deep dive: [Architecture Overview](docs/ARCHITECTURE.md) · [Full-Duplex Wire Protocol](docs/FULL_DUPLEX.md)
@@ -203,12 +203,12 @@ mysky setup-voice                       # download on-device FireRedASR2-CTC + S
 cp .env.example .env
 ```
 
-### 2. Serve `MySky-9B-v2` on Stock `vLLM` (Single 24 GB RTX 3090 / 4090)
+### 2. Serve `MySky-9B-v2` with Standard `vLLM` (Single GPU)
 
-MySky runs full-duplex natively on unmodified stock `vllm serve` (`profile=vllm_mysky`, zero `vLLM-Omni`, zero backend patches). Pick **Online FP8** (recommended, ~16.5 GiB VRAM, Marlin W8A16 with CUDA graphs) or **Pure BF16** (~21.3 GiB VRAM):
+MySky natively runs full-duplex on standard `vllm serve` (`profile=vllm_mysky`). Pick **Online FP8** (recommended, ~16.5 GiB VRAM, Marlin W8A16 with CUDA graphs) or **Standard BF16** (~21.3 GiB VRAM):
 
 ```bash
-# Option A (Recommended, ~16.5 GiB VRAM on RTX 3090 / 4090 24 GB): Online FP8 Marlin W8A16
+# Option A (Recommended, ~16.5 GiB VRAM): Online FP8 Marlin W8A16
 vllm serve syding9/MySky-9B-v2 \
   --dtype bfloat16 \
   --quantization fp8_per_tensor \
@@ -221,10 +221,9 @@ vllm serve syding9/MySky-9B-v2 \
   --served-model-name syding9/MySky-9B-v2 \
   --port 8001
 
-# Option B (~21.3 GiB VRAM on 24 GB GPU): Pure BF16 (eager mode)
+# Option B (~21.3 GiB VRAM): Standard BF16 (add --enforce-eager on tighter 24 GB GPUs)
 vllm serve syding9/MySky-9B-v2 \
   --dtype bfloat16 \
-  --enforce-eager \
   --enable-prefix-caching \
   --max-model-len 12288 \
   --max-num-seqs 2 \
@@ -235,7 +234,7 @@ vllm serve syding9/MySky-9B-v2 \
   --port 8001
 ```
 
-Then point `mysky gateway` (port `8000`) at your stock `vLLM` server (port `8001`):
+Then point `mysky gateway` (port `8000`) at your `vLLM` server (port `8001`):
 
 ```bash
 # Terminal 1: start local gateway (default provider=duplex, profile=vllm_mysky)
@@ -268,7 +267,7 @@ cd desktop && npm install && MYSKY_VIRTUAL=1 npm start
 </details>
 
 <details>
-<summary><strong>Optional: Legacy Realtime WebSocket Backend (<code>aura_silent</code> / <code>minicpm_tdm</code>)</strong></summary>
+<summary><strong>Optional: Realtime WebSocket Backend (<code>aura_silent</code> / <code>minicpm_tdm</code>)</strong></summary>
 
 ```bash
 export MYSKY_MODEL_PROVIDER=duplex

@@ -35,10 +35,10 @@
   <rect x="450" y="106" width="124" height="22" rx="6" fill="#10b981"/>
   <text x="512" y="121" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="700" fill="#ffffff">02 · 9B MODEL</text>
   <text x="450" y="152" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#f8fafc">Persistent Full-Duplex Server</text>
-  <text x="450" y="178" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#cbd5e1">Self-hosted MySky-9B via vLLM-Omni WS</text>
-  <text x="450" y="200" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#cbd5e1">Warm KV cache + native &lt;|silent|&gt; gating</text>
-  <text x="450" y="222" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#cbd5e1">In-flight response.cancel &amp; revision fence</text>
-  <text x="450" y="248" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#6ee7b7">duplex/realtime_adapter.py · skydive_dsl.py</text>
+  <text x="450" y="178" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#cbd5e1">Self-hosted MySky-9B via vllm serve</text>
+  <text x="450" y="200" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#cbd5e1">Warm KV prefix cache + &lt;|silent|&gt; gating</text>
+  <text x="450" y="222" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#cbd5e1">Batch eviction + instant stream cancel</text>
+  <text x="450" y="248" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#6ee7b7">duplex/vllm_duplex.py · skydive_dsl.py</text>
 
   <!-- Connector 2 -> 3 -->
   <line x1="770" y1="158" x2="820" y2="158" stroke="#34d399" stroke-width="2.2"/>
