@@ -9,6 +9,7 @@ import re
 import shutil
 import sys
 import time
+from collections.abc import Callable
 from typing import Any, Literal
 
 from PIL import Image
@@ -47,6 +48,17 @@ _MOUSEEVENTF_WHEEL = 0x0800
 _MOUSEEVENTF_HWHEEL = 0x01000
 _MOUSEEVENTF_VIRTUALDESK = 0x4000
 _MOUSEEVENTF_ABSOLUTE = 0x8000
+_WM_KEYDOWN = 0x0100
+_WM_KEYUP = 0x0101
+_WM_CHAR = 0x0102
+_WM_MOUSEWHEEL = 0x020A
+_WM_MOUSEHWHEEL = 0x020E
+_CWP_SKIPINVISIBLE = 0x0001
+_CWP_SKIPDISABLED = 0x0002
+_CWP_SKIPTRANSPARENT = 0x0004
+_GA_ROOT = 2
+_GWL_STYLE = -16
+_ES_PASSWORD = 0x0020
 _WHEEL_DELTA = 120
 
 _KEYEVENTF_EXTENDEDKEY = 0x0001
@@ -184,9 +196,9 @@ _WINDOWS_APP_ALIASES: dict[str, tuple[str, ...]] = {
     "系统设置": ("ms-settings:",),
     "edge": ("msedge.exe",),
     "microsoft edge": ("msedge.exe",),
-    "safari": ("msedge.exe", "chrome.exe"),
-    "browser": ("msedge.exe", "chrome.exe"),
-    "浏览器": ("msedge.exe", "chrome.exe"),
+    "safari": ("__default_browser__", "chrome.exe", "msedge.exe"),
+    "browser": ("__default_browser__", "chrome.exe", "msedge.exe"),
+    "浏览器": ("__default_browser__", "chrome.exe", "msedge.exe"),
     "chrome": ("chrome.exe",),
     "google chrome": ("chrome.exe",),
     "谷歌浏览器": ("chrome.exe",),
@@ -199,6 +211,10 @@ _WINDOWS_APP_ALIASES: dict[str, tuple[str, ...]] = {
     "飞书": ("Feishu.exe",),
     "lark": ("Lark.exe",),
     "qq": ("QQ.exe",),
+    "douyin": ("douyin.exe",),
+    "抖音": ("douyin.exe",),
+    "dingtalk": ("DingTalk.exe",),
+    "钉钉": ("DingTalk.exe",),
     "vscode": ("Code.exe",),
     "vs code": ("Code.exe",),
     "visual studio code": ("Code.exe",),
@@ -214,6 +230,149 @@ _WINDOWS_APP_ALIASES: dict[str, tuple[str, ...]] = {
     "microsoft powerpoint": ("POWERPNT.EXE",),
 }
 
+# Bilingual Start Menu shortcut names for apps whose `.lnk` uses localized Chinese/English stems.
+_WINDOWS_SHORTCUT_ALIASES: dict[str, tuple[str, ...]] = {
+    "wechat": ("微信", "wechat", "weixin"),
+    "weixin": ("微信", "wechat", "weixin"),
+    "微信": ("微信", "wechat", "weixin"),
+    "feishu": ("飞书", "feishu", "lark"),
+    "lark": ("飞书", "lark", "feishu"),
+    "飞书": ("飞书", "feishu", "lark"),
+    "douyin": ("抖音", "douyin"),
+    "抖音": ("抖音", "douyin"),
+    "dingtalk": ("钉钉", "dingtalk"),
+    "钉钉": ("钉钉", "dingtalk"),
+    "netease music": ("网易云音乐", "cloudmusic"),
+    "cloudmusic": ("网易云音乐", "cloudmusic"),
+    "网易云音乐": ("网易云音乐", "cloudmusic"),
+    "vscode": ("visual studio code",),
+    "vs code": ("visual studio code",),
+}
+
+_WINDOWS_SYMBOLIC_LABEL_MAP: dict[str, tuple[tuple[frozenset[str], ...], tuple[str, ...]]] = {
+    "spotlight": ((frozenset({"cmd", "s"}), frozenset({"cmd", "space"})), ("cmd", "s")),
+    "spotlight_window": (
+        (frozenset({"cmd", "e"}), frozenset({"cmd", "alt", "space"})),
+        ("cmd", "e"),
+    ),
+    "space_left": (
+        (frozenset({"cmd", "ctrl", "left"}), frozenset({"ctrl", "left"})),
+        ("cmd", "ctrl", "left"),
+    ),
+    "space_right": (
+        (frozenset({"cmd", "ctrl", "right"}), frozenset({"ctrl", "right"})),
+        ("cmd", "ctrl", "right"),
+    ),
+    "mission_control": ((frozenset({"cmd", "tab"}), frozenset({"ctrl", "up"})), ("cmd", "tab")),
+    "show_desktop": ((frozenset({"cmd", "d"}), frozenset({"f11"})), ("cmd", "d")),
+    "application_windows": (
+        (frozenset({"alt", "tab"}), frozenset({"ctrl", "down"})),
+        ("alt", "tab"),
+    ),
+    "next_input_source": (
+        (frozenset({"cmd", "space"}), frozenset({"ctrl", "space"})),
+        ("cmd", "space"),
+    ),
+    "previous_input_source": (
+        (frozenset({"cmd", "shift", "space"}), frozenset({"ctrl", "alt", "space"})),
+        ("cmd", "shift", "space"),
+    ),
+    "screenshot": (
+        (frozenset({"printscreen"}), frozenset({"cmd", "shift", "3"})),
+        ("printscreen",),
+    ),
+    "screenshot_to_clipboard": (
+        (frozenset({"printscreen"}), frozenset({"cmd", "ctrl", "shift", "3"})),
+        ("printscreen",),
+    ),
+    "screenshot_region": (
+        (frozenset({"cmd", "shift", "s"}), frozenset({"cmd", "shift", "4"})),
+        ("cmd", "shift", "s"),
+    ),
+    "screenshot_region_to_clipboard": (
+        (frozenset({"cmd", "shift", "s"}), frozenset({"cmd", "ctrl", "shift", "4"})),
+        ("cmd", "shift", "s"),
+    ),
+    "focus_menu_bar": ((frozenset({"f10"}), frozenset({"ctrl", "f2"})), ("f10",)),
+    "focus_next_window": ((frozenset({"alt", "tab"}), frozenset({"cmd", "`"})), ("alt", "tab")),
+    "character_viewer": (
+        (frozenset({"cmd", "."}), frozenset({"ctrl", "cmd", "space"})),
+        ("cmd", "."),
+    ),
+    "zoom_in": ((frozenset({"ctrl", "plus"}), frozenset({"cmd", "plus"})), ("ctrl", "plus")),
+    "zoom_out": ((frozenset({"ctrl", "minus"}), frozenset({"cmd", "minus"})), ("ctrl", "minus")),
+    "launchpad": ((frozenset({"cmd"}), frozenset({"f4"})), ("cmd",)),
+}
+
+_WINDOWS_UNSUPPORTED_SYMBOLIC_LABELS: frozenset[str] = frozenset(
+    {
+        "focus_dock",
+        "focus_toolbar",
+        "focus_next_control",
+        "focus_status_menus",
+        "focus_floating_windows",
+        "focus_drawer",
+        "toggle_dock_autohide",
+        "look_up_word",
+        "toggle_zoom",
+        "toggle_zoom_smoothing",
+        "invert_screen",
+        "toggle_voice_over",
+        "show_accessibility_controls",
+        "toggle_contrast_increase",
+        "toggle_contrast_decrease",
+    }
+)
+
+_WINDOWS_PRESERVED_WIN_COMBOS: frozenset[frozenset[str]] = frozenset(
+    {
+        frozenset({"cmd"}),
+        frozenset({"cmd", "e"}),
+        frozenset({"cmd", "d"}),
+        frozenset({"cmd", "shift", "s"}),
+        frozenset({"cmd", "."}),
+        frozenset({"cmd", "ctrl", "left"}),
+        frozenset({"cmd", "ctrl", "right"}),
+    }
+)
+
+_MACOS_APP_CTRL_KEYS: frozenset[str] = frozenset(
+    {
+        "t",
+        "l",
+        "a",
+        "c",
+        "v",
+        "x",
+        "z",
+        "y",
+        "f",
+        "w",
+        "n",
+        "p",
+        "o",
+        "s",
+        "k",
+        "b",
+        "h",
+        "plus",
+        "minus",
+        "=",
+        "[",
+        "]",
+        "0",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "9",
+    }
+)
+
 
 class _POINT(ctypes.Structure):
     _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
@@ -225,6 +384,20 @@ class _RECT(ctypes.Structure):
         ("top", ctypes.c_long),
         ("right", ctypes.c_long),
         ("bottom", ctypes.c_long),
+    ]
+
+
+class _GUITHREADINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_ulong),
+        ("flags", ctypes.c_ulong),
+        ("hwndActive", ctypes.c_void_p),
+        ("hwndFocus", ctypes.c_void_p),
+        ("hwndCapture", ctypes.c_void_p),
+        ("hwndMenuOwner", ctypes.c_void_p),
+        ("hwndMoveSize", ctypes.c_void_p),
+        ("hwndCaret", ctypes.c_void_p),
+        ("rcCaret", _RECT),
     ]
 
 
@@ -881,6 +1054,69 @@ def win32_mouse_scroll(dx: int, dy: int) -> None:
     _send_inputs(events)
 
 
+def _resolve_child_hwnd_at_screen_point(root_hwnd: int, px: int, py: int) -> int:
+    """Walk visible child HWNDs inside `root_hwnd` containing screen point `(px, py)`."""
+    if not root_hwnd or not win32_is_available():
+        return root_hwnd
+    user32 = _windll().user32
+    user32.ScreenToClient.argtypes = [ctypes.c_void_p, ctypes.POINTER(_POINT)]
+    user32.ScreenToClient.restype = ctypes.c_int
+    user32.ChildWindowFromPointEx.argtypes = [ctypes.c_void_p, _POINT, ctypes.c_uint32]
+    user32.ChildWindowFromPointEx.restype = ctypes.c_void_p
+    flags = _CWP_SKIPINVISIBLE | _CWP_SKIPDISABLED | _CWP_SKIPTRANSPARENT
+    cur = int(root_hwnd)
+    for _ in range(16):
+        pt = _POINT(int(px), int(py))
+        if not user32.ScreenToClient(ctypes.c_void_p(cur), ctypes.byref(pt)):
+            break
+        child = user32.ChildWindowFromPointEx(ctypes.c_void_p(cur), pt, flags)
+        child_int = int(child or 0)
+        if not child_int or child_int == cur:
+            break
+        cur = child_int
+    return cur
+
+
+def win32_scroll_window_at_point(hwnd: int, px: int, py: int, dx: int, dy: int) -> bool:
+    """Post `WM_MOUSEWHEEL`/`WM_MOUSEHWHEEL` directly to `hwnd` at `(px, py)` without moving cursor."""
+    if not hwnd or not win32_is_available():
+        return False
+    if not (-32768 <= int(px) <= 32767 and -32768 <= int(py) <= 32767):
+        return False
+    ensure_win32_dpi_awareness()
+    _configure_win32_window_signatures()
+    user32 = _windll().user32
+    if not user32.IsWindowVisible(ctypes.c_void_p(hwnd)):
+        return False
+    user32.PostMessageW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_size_t,
+        ctypes.c_ssize_t,
+    ]
+    user32.PostMessageW.restype = ctypes.c_int
+    target_hwnd = _resolve_child_hwnd_at_screen_point(int(hwnd), int(px), int(py))
+    root_pid = ctypes.c_ulong(0)
+    tgt_pid = ctypes.c_ulong(0)
+    user32.GetWindowThreadProcessId(ctypes.c_void_p(hwnd), ctypes.byref(root_pid))
+    user32.GetWindowThreadProcessId(ctypes.c_void_p(target_hwnd), ctypes.byref(tgt_pid))
+    if root_pid.value == 0 or tgt_pid.value != root_pid.value:
+        return False
+    lparam = ((int(py) & 0xFFFF) << 16) | (int(px) & 0xFFFF)
+    ok = True
+    if dy != 0:
+        wparam_v = ((int(dy) * _WHEEL_DELTA) & 0xFFFF) << 16
+        ok = ok and bool(
+            user32.PostMessageW(ctypes.c_void_p(target_hwnd), _WM_MOUSEWHEEL, wparam_v, lparam)
+        )
+    if dx != 0:
+        wparam_h = ((int(dx) * _WHEEL_DELTA) & 0xFFFF) << 16
+        ok = ok and bool(
+            user32.PostMessageW(ctypes.c_void_p(target_hwnd), _WM_MOUSEHWHEEL, wparam_h, lparam)
+        )
+    return ok
+
+
 def _make_vk_input(vk: int, *, down: bool) -> _INPUT:
     user32 = _windll().user32
     scan = int(user32.MapVirtualKeyW(int(vk), 0)) & 0xFFFF
@@ -954,8 +1190,161 @@ def win32_type_char(ch: str) -> None:
     _send_inputs(_char_to_key_inputs(ch))
 
 
-def win32_type_text(text: str) -> None:
-    """Inject an entire UTF-8 string in bounded atomic SendInput batches."""
+def _win32_focused_hwnd_for_foreground(*, expected_hwnd: int | None = None) -> tuple[int, int, int]:
+    """Return `(fg_hwnd, fg_tid, focus_hwnd)` for the verified, writable, non-password focus."""
+    ensure_win32_dpi_awareness()
+    _configure_win32_window_signatures()
+    user32 = _windll().user32
+    user32.GetGUIThreadInfo.argtypes = [ctypes.c_ulong, ctypes.POINTER(_GUITHREADINFO)]
+    user32.GetGUIThreadInfo.restype = ctypes.c_int
+    user32.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+    user32.GetAncestor.restype = ctypes.c_void_p
+    user32.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    user32.GetWindowLongW.restype = ctypes.c_long
+
+    fg_hwnd = int(user32.GetForegroundWindow() or 0)
+    if not fg_hwnd or not user32.IsWindowVisible(ctypes.c_void_p(fg_hwnd)):
+        raise RuntimeError("No visible foreground window for Win32 text input")
+    if expected_hwnd is not None and expected_hwnd > 0 and fg_hwnd != int(expected_hwnd):
+        raise RuntimeError("Foreground window does not match expected target for Win32 text input")
+    fg_pid = ctypes.c_ulong(0)
+    fg_tid = int(user32.GetWindowThreadProcessId(ctypes.c_void_p(fg_hwnd), ctypes.byref(fg_pid)))
+    if not fg_tid or fg_pid.value == 0:
+        raise RuntimeError("Unable to resolve foreground thread for Win32 text input")
+
+    gui = _GUITHREADINFO()
+    gui.cbSize = ctypes.sizeof(_GUITHREADINFO)
+    if not user32.GetGUIThreadInfo(fg_tid, ctypes.byref(gui)):
+        raise RuntimeError("GetGUIThreadInfo failed for foreground window")
+    focus_hwnd = int(gui.hwndFocus or 0)
+    if not focus_hwnd:
+        raise RuntimeError("No focused Win32 control for text input")
+
+    focus_pid = ctypes.c_ulong(0)
+    user32.GetWindowThreadProcessId(ctypes.c_void_p(focus_hwnd), ctypes.byref(focus_pid))
+    root_hwnd = int(user32.GetAncestor(ctypes.c_void_p(focus_hwnd), _GA_ROOT) or 0)
+    if root_hwnd != fg_hwnd:
+        raise RuntimeError("Focused Win32 control does not belong to foreground window")
+    if focus_pid.value != fg_pid.value:
+        fg_exe = _query_process_exe_name(int(fg_pid.value)).lower()
+        hosted = (
+            _resolve_uwp_hosted_process(fg_hwnd, int(fg_pid.value))
+            if fg_exe in _UWP_HOST_EXES
+            else None
+        )
+        if hosted is None or focus_pid.value != hosted[0]:
+            raise RuntimeError("Focused Win32 control process does not match foreground window")
+
+    cbuf = ctypes.create_unicode_buffer(64)
+    ccopied = int(user32.GetClassNameW(ctypes.c_void_p(focus_hwnd), cbuf, 64))
+    cls_low = cbuf.value.strip().lower() if ccopied > 0 else ""
+    if cls_low == "edit" and (
+        int(user32.GetWindowLongW(ctypes.c_void_p(focus_hwnd), _GWL_STYLE)) & _ES_PASSWORD
+    ):
+        raise RuntimeError("Refused Win32 text input on password edit control")
+
+    from .win32_uia import check_win32_focused_text_target
+
+    uia_ok, uia_reason = check_win32_focused_text_target(expected_hwnd=fg_hwnd)
+    if not uia_ok:
+        raise RuntimeError(uia_reason)
+    return fg_hwnd, fg_tid, focus_hwnd
+
+
+def win32_validate_text_input_target(
+    *, expected_hwnd: int | None = None
+) -> tuple[int, int, int] | None:
+    """Validate active Win32 keyboard focus before any destructive replace or typing."""
+    if not win32_is_available():
+        return None
+    return _win32_focused_hwnd_for_foreground(expected_hwnd=expected_hwnd)
+
+
+def _win32_post_targeted_vk(focus_hwnd: int, vk: int) -> None:
+    user32 = _windll().user32
+    scan = int(user32.MapVirtualKeyW(int(vk), 0)) & 0xFF
+    lp_down = 1 | (scan << 16)
+    lp_up = 1 | (scan << 16) | (1 << 30) | (1 << 31)
+    if not user32.PostMessageW(ctypes.c_void_p(focus_hwnd), _WM_KEYDOWN, int(vk), lp_down):
+        raise RuntimeError("PostMessageW(WM_KEYDOWN) failed for focused Win32 control")
+    if not user32.PostMessageW(ctypes.c_void_p(focus_hwnd), _WM_KEYUP, int(vk), lp_up):
+        raise RuntimeError("PostMessageW(WM_KEYUP) failed for focused Win32 control")
+
+
+def _win32_post_text_wm_char(
+    fg_hwnd: int,
+    fg_tid: int,
+    focus_hwnd: int,
+    text: str,
+    *,
+    recheck: Callable[[], None] | None = None,
+) -> None:
+    """Deliver UTF-8 text via targeted `WM_CHAR`/key messages with per-char focus checks."""
+    user32 = _windll().user32
+    user32.PostMessageW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_size_t,
+        ctypes.c_ssize_t,
+    ]
+    user32.PostMessageW.restype = ctypes.c_int
+
+    def _assert_focus() -> None:
+        if int(user32.GetForegroundWindow() or 0) != fg_hwnd:
+            raise RuntimeError("Foreground window changed during Win32 text input")
+        gui = _GUITHREADINFO()
+        gui.cbSize = ctypes.sizeof(_GUITHREADINFO)
+        if (
+            not user32.GetGUIThreadInfo(fg_tid, ctypes.byref(gui))
+            or int(gui.hwndFocus or 0) != focus_hwnd
+        ):
+            raise RuntimeError("Focused Win32 control changed during Win32 text input")
+        if recheck is not None:
+            recheck()
+
+    for idx, ch in enumerate(text):
+        if idx > 0:
+            _assert_focus()
+        if ch == "\r":
+            continue
+        if ch == "\n":
+            time.sleep(0.025)
+            _assert_focus()
+            _win32_post_targeted_vk(focus_hwnd, _VK_RETURN)
+            time.sleep(0.025)
+            continue
+        if ch == "\t":
+            time.sleep(0.025)
+            _assert_focus()
+            _win32_post_targeted_vk(focus_hwnd, _VK_TAB)
+            time.sleep(0.05)
+            if idx + 1 < len(text):
+                fg_hwnd, fg_tid, focus_hwnd = _win32_focused_hwnd_for_foreground(
+                    expected_hwnd=fg_hwnd
+                )
+            continue
+        raw = ch.encode("utf-16-le")
+        for offset in range(0, len(raw), 2):
+            unit = int.from_bytes(raw[offset : offset + 2], "little")
+            if not user32.PostMessageW(ctypes.c_void_p(focus_hwnd), _WM_CHAR, unit, 1):
+                raise RuntimeError("PostMessageW(WM_CHAR) failed for focused Win32 control")
+
+
+def win32_type_text(
+    text: str,
+    *,
+    expected_hwnd: int | None = None,
+    recheck: Callable[[], None] | None = None,
+) -> None:
+    """Inject a UTF-8 string cleanly (targeted `WM_CHAR` on Win32 to bypass Chinese IME mangling)."""
+    if not text:
+        return
+    if win32_is_available():
+        fg_hwnd, fg_tid, focus_hwnd = _win32_focused_hwnd_for_foreground(
+            expected_hwnd=expected_hwnd
+        )
+        _win32_post_text_wm_char(fg_hwnd, fg_tid, focus_hwnd, text, recheck=recheck)
+        return
     batch: list[_INPUT] = []
     for ch in text:
         batch.extend(_char_to_key_inputs(ch))
@@ -982,6 +1371,61 @@ def resolve_win32_vk(key: str) -> int:
             if vk_scan != -1 and (vk_scan & 0xFF) != 0xFF:
                 return vk_scan & 0xFF
     raise ValueError(f"Unsupported Windows hotkey token: {key!r}")
+
+
+def normalize_windows_hotkey(
+    canonical_keys: tuple[str, ...], *, label: str = ""
+) -> tuple[str, ...]:
+    """Safely normalize Windows hotkeys (paired symbolic labels + macOS-biased app shortcuts).
+
+    - Rejects unsupported macOS-only symbols (e.g. `look_up_word` / `ctrl+cmd+d` which creates a
+      new Windows virtual desktop), mismatched `(label, keys)` pairs, ambiguous unlabelled
+      `cmd+r`, and any final `Win+L` (`cmd+l`) lock-screen shortcut.
+    - Translates both old-gateway macOS symbolic bindings (`spotlight`+`cmd+space`,
+      `screenshot_region`+`cmd+shift+4`, `show_desktop`+`f11`) and PR #9 Windows bindings.
+    - Preserves native Windows combos (`Win+E`, `Win+D`, `Win+Shift+S`, `Win+.`) while remapping
+      whitelisted macOS app shortcuts (`cmd+t/l/a/c/v/x/z/y/f/w/n/p/o/s/k/...`) to `ctrl+*`.
+    """
+    if not canonical_keys:
+        return canonical_keys
+    key_set = frozenset(canonical_keys)
+    clean_label = (label or "").strip().lower()
+
+    if clean_label in _WINDOWS_UNSUPPORTED_SYMBOLIC_LABELS:
+        raise ValueError(f"Unsupported Windows symbolic hotkey: {clean_label!r}")
+    if clean_label in _WINDOWS_SYMBOLIC_LABEL_MAP:
+        accepted_sets, resolved = _WINDOWS_SYMBOLIC_LABEL_MAP[clean_label]
+        if key_set not in accepted_sets:
+            raise ValueError(
+                f"Mismatched Windows symbolic hotkey {clean_label!r}: {canonical_keys!r}"
+            )
+        return resolved
+
+    if key_set == frozenset({"ctrl", "cmd", "d"}):
+        raise ValueError("Refused Ctrl+Win+D (creates new Windows virtual desktop)")
+
+    if "cmd" not in key_set:
+        return canonical_keys
+
+    if key_set in _WINDOWS_PRESERVED_WIN_COMBOS:
+        return canonical_keys
+    if key_set == frozenset({"cmd", "space"}):
+        return ("cmd", "s")
+    if key_set == frozenset({"cmd", "tab"}):
+        return ("alt", "tab")
+    if key_set == frozenset({"cmd", "shift", "tab"}):
+        return ("alt", "shift", "tab")
+    if key_set == frozenset({"cmd", "r"}):
+        raise ValueError("Ambiguous unlabelled Windows shortcut cmd+r (use ctrl+r or f5)")
+
+    if "ctrl" not in key_set:
+        non_mods = [k for k in canonical_keys if k not in {"cmd", "shift", "alt"}]
+        if len(non_mods) == 1 and non_mods[0] in _MACOS_APP_CTRL_KEYS:
+            return tuple("ctrl" if k == "cmd" else k for k in canonical_keys)
+
+    if key_set == frozenset({"cmd", "l"}):
+        raise ValueError("Refused Win+L lock-screen shortcut")
+    return canonical_keys
 
 
 def win32_send_hotkey(canonical_keys: tuple[str, ...]) -> str:
@@ -1042,7 +1486,40 @@ def _iter_start_menu_shortcuts() -> list[tuple[str, str]]:
     return shortcuts
 
 
+def _resolve_windows_default_browser_exe() -> str | None:
+    """Look up the user's configured default HTTPS browser executable from HKCU UserChoice."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import winreg
+    except Exception:
+        return None
+    prog_id = ""
+    try:
+        key_path = r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path) as key:
+            val, _ = winreg.QueryValueEx(key, "ProgId")
+            if isinstance(val, str):
+                prog_id = val.strip()
+    except OSError:
+        return None
+    if not prog_id:
+        return None
+    low = prog_id.lower()
+    if "chrome" in low:
+        return _resolve_candidate_executable("chrome.exe")
+    if "edge" in low:
+        return _resolve_candidate_executable("msedge.exe")
+    if "firefox" in low:
+        return _resolve_candidate_executable("firefox.exe")
+    if "brave" in low:
+        return _resolve_candidate_executable("brave.exe")
+    return None
+
+
 def _resolve_candidate_executable(candidate: str) -> str | None:
+    if candidate == "__default_browser__":
+        return _resolve_windows_default_browser_exe()
     if candidate.endswith(":"):
         return candidate
     found = shutil.which(candidate)
@@ -1092,9 +1569,12 @@ def resolve_windows_open_target(raw_target: str) -> str | None:
         return direct
 
     shortcuts = _iter_start_menu_shortcuts()
-    for stem, full_lnk in shortcuts:
-        if stem.casefold() == q_low:
-            return full_lnk
+    alias_stems = _WINDOWS_SHORTCUT_ALIASES.get(q_low, (q_low,))
+    for want in alias_stems:
+        w_low = want.casefold()
+        for stem, full_lnk in shortcuts:
+            if stem.casefold() == w_low:
+                return full_lnk
 
     query_tokens = [tok.casefold() for tok in _APP_TOKEN_RE.findall(query)]
     if query_tokens:
@@ -1120,7 +1600,23 @@ _SHELL_IGNORE_CLASSES: frozenset[str] = frozenset(
     {"progman", "workerw", "shell_traywnd", "shell_secondarytraywnd"}
 )
 _SHELL_IGNORE_TITLES: frozenset[str] = frozenset(
-    {"program manager", "windows input experience", "microsoft text input application"}
+    {
+        "program manager",
+        "windows input experience",
+        "windows 输入体验",
+        "microsoft text input application",
+        "mysky hud",
+        "mysky visual overlay",
+        "mysky trace",
+        "nvidia geforce overlay",
+    }
+)
+_SHELL_IGNORE_EXES: frozenset[str] = frozenset(
+    {
+        "textinputhost.exe",
+        "metasequoiaimeserver.exe",
+        "nvidia overlay.exe",
+    }
 )
 
 
@@ -1153,6 +1649,8 @@ def _list_visible_titled_windows() -> dict[int, tuple[str, str]]:
             user32.GetWindowThreadProcessId(ctypes.c_void_p(hwnd), ctypes.byref(pid))
             pid_int = int(pid.value)
             exe_name = _query_process_exe_name(pid_int) if pid_int > 0 else ""
+            if exe_name.lower() in _SHELL_IGNORE_EXES:
+                return 1
             if exe_name.lower() in _UWP_HOST_EXES:
                 hosted = _resolve_uwp_hosted_process(int(hwnd), pid_int)
                 if hosted is not None:
@@ -1184,17 +1682,19 @@ def _force_foreground_hwnd(hwnd: int) -> bool:
         fg_tid = int(user32.GetWindowThreadProcessId(ctypes.c_void_p(fg), None)) if fg else 0
         tgt_tid = int(user32.GetWindowThreadProcessId(h, None))
         cur_tid = int(kernel32.GetCurrentThreadId())
-        if fg_tid and fg_tid != cur_tid:
-            user32.AttachThreadInput(cur_tid, fg_tid, 1)
-        if tgt_tid and tgt_tid != cur_tid:
-            user32.AttachThreadInput(cur_tid, tgt_tid, 1)
+        attached_fg = bool(
+            fg_tid and fg_tid != cur_tid and user32.AttachThreadInput(cur_tid, fg_tid, 1)
+        )
+        attached_tgt = bool(
+            tgt_tid and tgt_tid != cur_tid and user32.AttachThreadInput(cur_tid, tgt_tid, 1)
+        )
         try:
             user32.BringWindowToTop(h)
             user32.SetForegroundWindow(h)
         finally:
-            if tgt_tid and tgt_tid != cur_tid:
+            if attached_tgt:
                 user32.AttachThreadInput(cur_tid, tgt_tid, 0)
-            if fg_tid and fg_tid != cur_tid:
+            if attached_fg:
                 user32.AttachThreadInput(cur_tid, fg_tid, 0)
         return int(user32.GetForegroundWindow() or 0) == int(hwnd)
     except Exception:
@@ -1228,7 +1728,8 @@ def win32_open_target(target: str, *, wait_focus_s: float = 1.8) -> None:
     startfile = getattr(os, "startfile", None)
     if not callable(startfile):
         raise RuntimeError("os.startfile is unavailable on this platform")
-    is_uri = target.strip().lower().startswith(("http://", "https://", "ms-settings:"))
+    low_t = target.strip().lower()
+    is_uri = low_t.startswith(("http://", "https://")) or low_t == "ms-settings:"
     can_focus = (not is_uri) and win32_is_available() and wait_focus_s > 0.0
     before = _list_visible_titled_windows() if can_focus else {}
     startfile(target)
@@ -1241,19 +1742,16 @@ def win32_open_target(target: str, *, wait_focus_s: float = 1.8) -> None:
         time.sleep(0.06)
         after = _list_visible_titled_windows()
         for hwnd, (title_low, exe_low) in after.items():
-            if hwnd not in before and (
-                not keywords or any(k in title_low or k in exe_low for k in keywords)
+            if (
+                hwnd not in before
+                and (not keywords or any(k in title_low or k in exe_low for k in keywords))
+                and _force_foreground_hwnd(hwnd)
             ):
-                _force_foreground_hwnd(hwnd)
-                return
-        # Any brand-new titled window (e.g. launcher redirected to UWP host) after initial wait
-        for hwnd in after:
-            if hwnd not in before:
-                _force_foreground_hwnd(hwnd)
                 return
         # Single-instance apps may reuse an existing window without spawning a new hwnd
         if keywords and time.monotonic() >= fallback_after:
             for hwnd, (title_low, exe_low) in after.items():
-                if any(k in title_low or k in exe_low for k in keywords):
-                    _force_foreground_hwnd(hwnd)
+                if any(k in title_low or k in exe_low for k in keywords) and _force_foreground_hwnd(
+                    hwnd
+                ):
                     return

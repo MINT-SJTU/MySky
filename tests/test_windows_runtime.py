@@ -889,6 +889,475 @@ def test_windows_uia_independent_green_cursor_patterns_security_and_runtime(
     monkeypatch.delenv("MYSKY_WINDOWS_INDEPENDENT_CURSOR", raising=False)
 
 
+def test_windows_hotkey_normalization_scroll_uia_explorer_and_dxgi_reset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import mysky.runtime.desktop as desk_mod
+    import mysky.runtime.win32_uia as uia_mod
+    from mysky.runtime.win32_backend import normalize_windows_hotkey
+    from mysky.runtime.win32_dxgi import DxgiDesktopDuplicator
+    from mysky.runtime.win32_uia import (
+        UIA_EDIT,
+        UIA_LIST_ITEM,
+        UIA_WINDOW,
+        UIABoolStatus,
+        UIAElementAttrStatus,
+        UIAStrStatus,
+        activate_win32_uia_at_point_from_provider,
+    )
+    from mysky.skydive_dsl import _map_symbolic_hotkey
+
+    # 1. Hotkey normalization: macOS shortcuts -> ctrl+*, native Win+* preserved, hazards rejected.
+    assert normalize_windows_hotkey(("cmd", "t")) == ("ctrl", "t")
+    assert normalize_windows_hotkey(("cmd", "l")) == ("ctrl", "l")
+    assert normalize_windows_hotkey(("cmd", "c")) == ("ctrl", "c")
+    assert normalize_windows_hotkey(("cmd", "tab")) == ("alt", "tab")
+    assert normalize_windows_hotkey(("shift", "cmd", "tab")) == ("alt", "shift", "tab")
+    assert normalize_windows_hotkey(("cmd", "space")) == ("cmd", "s")
+    assert normalize_windows_hotkey(("cmd", "e")) == ("cmd", "e")
+    assert normalize_windows_hotkey(("cmd", "d")) == ("cmd", "d")
+    assert normalize_windows_hotkey(("cmd", "shift", "s")) == ("cmd", "shift", "s")
+    assert normalize_windows_hotkey(("cmd",)) == ("cmd",)
+    assert normalize_windows_hotkey(("enter",), label="Send") == ("enter",)
+    # Old-gateway macOS symbolic labels translate cleanly to Windows equivalents.
+    assert normalize_windows_hotkey(("cmd", "space"), label="spotlight") == ("cmd", "s")
+    assert normalize_windows_hotkey(("cmd", "shift", "4"), label="screenshot_region") == (
+        "cmd",
+        "shift",
+        "s",
+    )
+    assert normalize_windows_hotkey(("f11",), label="show_desktop") == ("cmd", "d")
+    assert _map_symbolic_hotkey("look_up_word", "windows") is None
+    assert _map_symbolic_hotkey("focus_menu_bar", "windows") == ("f10",)
+    for bad_keys, bad_lbl in (
+        (("cmd", "l"), "spotlight"),
+        (("ctrl", "cmd", "d"), ""),
+        (("ctrl", "cmd", "d"), "look_up_word"),
+        (("cmd", "r"), ""),
+    ):
+        with pytest.raises(ValueError):
+            normalize_windows_hotkey(bad_keys, label=bad_lbl)
+
+    # 2. Independent Windows SCROLL never moves physical pointer and updates green cursor norm.
+    moved: list[tuple[int, int]] = []
+    scrolled: list[tuple[int, int, int, int, int]] = []
+    monkeypatch.setattr(desk_mod, "win32_move_cursor", lambda x, y: moved.append((x, y)))
+    monkeypatch.setattr(
+        desk_mod,
+        "win32_scroll_window_at_point",
+        lambda hwnd, px, py, dx, dy: (scrolled.append((hwnd, px, py, dx, dy)), True)[1],
+    )
+    rt = LocalDesktopRuntime()
+    rt.system = "windows"
+    rt.screen_bounds = lambda: (0, 0, 1920, 1080)  # type: ignore[method-assign]
+    fg_win = WindowInfo(
+        title="Chrome",
+        app_name="chrome",
+        bundle_id="chrome.exe",
+        window_id="win32:1234:5000",
+        bounds=(0, 0, 1920, 1080),
+    )
+    scroll_act = DesktopAction(kind=ActionKind.SCROLL, delta_x=0, delta_y=-3)
+    assert rt.uses_independent_cursor(scroll_act) is True
+    assert rt.expected_pointer_after(scroll_act) is None
+    with rt.pin_action_prep({"_expected_window": fg_win}):
+        r_scr = rt.dispatch(scroll_act, "s1")
+    assert r_scr.ok is True
+    assert moved == []
+    assert scrolled == [(5000, 960, 540, 0, -3)]
+    assert rt.green_cursor_position() == (960, 540)
+    assert rt.green_cursor_norm() == NormCoord(500, 500)
+
+    # 3. Explorer UIProperty child Edit ascends to parent ListItem (selection_item) cleanly.
+    class _ExplorerFakeUIA:
+        def __init__(self) -> None:
+            self.invoked: list[tuple[str, str]] = []
+            self.acquired: list[str] = []
+            self.released: list[str] = []
+            self._nodes = {
+                "win": {
+                    "type": UIA_WINDOW,
+                    "pid": 42,
+                    "hwnd": 700,
+                    "name": "Files",
+                    "cls": "CabinetWClass",
+                    "rect": (0.0, 0.0, 1000.0, 800.0),
+                    "pats": (),
+                    "parent": None,
+                },
+                "row": {
+                    "type": UIA_LIST_ITEM,
+                    "pid": 42,
+                    "hwnd": 700,
+                    "name": "report.pdf",
+                    "cls": "UIItem",
+                    "rect": (20.0, 100.0, 400.0, 28.0),
+                    "pats": ("selection_item",),
+                    "parent": "win",
+                },
+                "cell": {
+                    "type": UIA_EDIT,
+                    "pid": 42,
+                    "hwnd": 700,
+                    "name": "Name",
+                    "cls": "UIProperty",
+                    "rect": (24.0, 102.0, 200.0, 24.0),
+                    "pats": (),
+                    "parent": "row",
+                },
+            }
+
+        def is_available(self) -> bool:
+            return True
+
+        def element_from_point(self, x: int, y: int) -> tuple[int, Any | None]:
+            self.acquired.append("cell")
+            return (0, "cell")
+
+        def element_from_handle(self, hwnd: int) -> tuple[int, Any | None]:
+            self.acquired.append("win")
+            return (0, "win")
+
+        def first_child(self, elem: Any) -> Any | None:
+            if elem == "win":
+                self.acquired.append("c0")
+                return "c0"
+            return None
+
+        def next_sibling(self, elem: Any) -> Any | None:
+            if isinstance(elem, str) and elem.startswith("c"):
+                nxt = f"c{int(elem[1:]) + 1}"
+                self.acquired.append(nxt)
+                return nxt
+            return None
+
+        def parent_status(self, elem: Any) -> UIAElementAttrStatus:
+            p = self._nodes[elem]["parent"]
+            if p is not None:
+                self.acquired.append(p)
+            return UIAElementAttrStatus(value=p)
+
+        def is_same(self, a: Any, b: Any) -> bool:
+            return a == b
+
+        def control_type(self, elem: Any) -> int | None:
+            return int(self._nodes[elem]["type"])
+
+        def process_id(self, elem: Any) -> int | None:
+            return int(self._nodes[elem]["pid"])
+
+        def native_window_handle(self, elem: Any) -> int:
+            return int(self._nodes[elem]["hwnd"])
+
+        def root_window_handle(self, hwnd: int) -> int:
+            return hwnd
+
+        def owner_window_handle(self, hwnd: int) -> int:
+            return 0
+
+        def name_status(self, elem: Any) -> UIAStrStatus:
+            return UIAStrStatus(value=str(self._nodes[elem]["name"]))
+
+        def class_name(self, elem: Any) -> str:
+            return str(self._nodes[elem]["cls"])
+
+        def aria_role(self, elem: Any) -> str:
+            return ""
+
+        def is_password_status(self, elem: Any) -> UIABoolStatus:
+            return UIABoolStatus(value=False)
+
+        def is_enabled_status(self, elem: Any) -> UIABoolStatus:
+            return UIABoolStatus(value=True)
+
+        def is_offscreen(self, elem: Any) -> bool:
+            return False
+
+        def is_keyboard_focusable(self, elem: Any) -> bool:
+            return elem == "cell"
+
+        def bounding_rect(self, elem: Any) -> tuple[float, float, float, float] | None:
+            if elem not in self._nodes:
+                return (900.0, 900.0, 10.0, 10.0)
+            return self._nodes[elem]["rect"]
+
+        def available_patterns(self, elem: Any) -> tuple[str, ...]:
+            return self._nodes[elem]["pats"]
+
+        def invoke_pattern(self, elem: Any, pattern: str) -> int:
+            self.invoked.append((elem, pattern))
+            return 0
+
+        def release(self, elem: Any) -> None:
+            self.released.append(elem)
+
+    fake_uia = _ExplorerFakeUIA()
+    res_exp = activate_win32_uia_at_point_from_provider(
+        fake_uia,
+        pid=42,
+        x_px=100,
+        y_px=112,
+        screen_bounds=(0, 0, 1000, 800),
+        expected_hwnd=700,
+        expected_window_title="Files",
+    )
+    assert res_exp.ok is True
+    assert res_exp.pattern_used == "selection_item"
+    assert fake_uia.invoked == [("row", "selection_item")]
+    assert len(fake_uia.acquired) == len(fake_uia.released)
+
+    # 4. _hit_test_within_expected_hwnd releases every acquired child even when hitting visited cap.
+    monkeypatch.setattr(uia_mod, "_MAX_SUBTREE_HIT_VISITED", 3)
+    fake_cap = _ExplorerFakeUIA()
+    act_cap = uia_mod._Win32UIAPointActivator(
+        fake_cap,
+        pid=42,
+        x_px=100,
+        y_px=112,
+        screen_bounds=(0, 0, 1000, 800),
+        expected_hwnd=700,
+    )
+    owned_cap: list[Any] = []
+    act_cap._hit_test_within_expected_hwnd(owned_cap)
+    for h in owned_cap:
+        fake_cap.release(h)
+    assert len(fake_cap.acquired) == len(fake_cap.released)
+
+    # 5. DXGI _close_locked clears cached frame and digest/JPEG epochs.
+    dup = DxgiDesktopDuplicator(monitor_index=1)
+    dup._last_full_image = object()  # type: ignore[assignment]
+    dup._last_encode_image = object()  # type: ignore[assignment]
+    dup._cached_digest_epoch = 7
+    dup._cached_digest = "abc"
+    dup._cached_jpeg_epoch = 7
+    dup._cached_jpeg = b"jpeg"
+    dup._close_locked()
+    assert dup._last_full_image is None
+    assert dup._last_encode_image is None
+    assert dup._cached_digest_epoch == -1 and dup._cached_digest == ""
+    assert dup._cached_jpeg_epoch == -1 and dup._cached_jpeg == b""
+
+    # 6. win32_type_text routes through targeted WM_CHAR on Win32 (immune to Chinese IME).
+    import mysky.runtime.win32_backend as wb_mod
+
+    posted_wm_char: list[tuple[int, int, int, str]] = []
+    monkeypatch.setattr(wb_mod, "win32_is_available", lambda: True)
+    monkeypatch.setattr(
+        wb_mod,
+        "_win32_focused_hwnd_for_foreground",
+        lambda *, expected_hwnd=None: (expected_hwnd or 5000, 77, 5001),
+    )
+    monkeypatch.setattr(
+        wb_mod,
+        "_win32_post_text_wm_char",
+        lambda fg, tid, foc, txt, *, recheck=None: posted_wm_char.append((fg, tid, foc, txt)),
+    )
+    wb_mod.win32_type_text("https://www.xiaohongshu.com 中文🙂", expected_hwnd=5000)
+    assert posted_wm_char == [(5000, 77, 5001, "https://www.xiaohongshu.com 中文🙂")]
+
+
+def test_windows_text_input_ownership_password_replace_and_mid_focus_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    import mysky.runtime.desktop as desk_mod
+    import mysky.runtime.win32_backend as wb_mod
+    import mysky.runtime.win32_uia as uia_mod
+
+    # 1. _win32_focused_hwnd_for_foreground: strict root HWND + UWP-aware PID + UIA password guard.
+    state: dict[str, Any] = {
+        "fg": 1000,
+        "fg_pid": 400,
+        "fg_tid": 401,
+        "focus": 1001,
+        "focus_pid": 400,
+        "root": 1000,
+        "cls": "Chrome_WidgetWin_1",
+        "style": 0,
+        "fg_exe": "chrome.exe",
+        "uwp_hosted": None,
+        "uia_ok": (True, "ok"),
+        "posted": [],
+        "send_inputs": [],
+    }
+
+    class _FakeFn:
+        def __init__(self, fn: Any) -> None:
+            self._fn = fn
+            self.argtypes: Any = None
+            self.restype: Any = None
+
+        def __call__(self, *args: Any) -> Any:
+            return self._fn(*args)
+
+    def _ptr_val(arg: Any) -> int:
+        if isinstance(arg, int):
+            return arg
+        return int(getattr(arg, "value", 0) or 0)
+
+    def _get_wtpi(hwnd_arg: Any, pid_ptr: Any) -> int:
+        h = _ptr_val(hwnd_arg)
+        pid_val = state["fg_pid"] if h == state["fg"] else state["focus_pid"]
+        if pid_ptr is not None:
+            ctypes.cast(pid_ptr, ctypes.POINTER(ctypes.c_ulong)).contents.value = pid_val
+        return int(state["fg_tid"])
+
+    def _get_gui(_tid: int, gui_ptr: Any) -> int:
+        ctypes.cast(gui_ptr, ctypes.POINTER(wb_mod._GUITHREADINFO)).contents.hwndFocus = state[
+            "focus"
+        ]
+        return 1
+
+    def _get_cls(_hwnd: Any, buf: Any, _n: int) -> int:
+        buf.value = state["cls"]
+        return len(state["cls"])
+
+    def _post_msg(hwnd_arg: Any, msg: int, wp: int, lp: int) -> int:
+        state["posted"].append((_ptr_val(hwnd_arg), msg, wp, lp))
+        return 1
+
+    fake_user32 = SimpleNamespace(
+        GetForegroundWindow=_FakeFn(lambda: state["fg"]),
+        IsWindowVisible=_FakeFn(lambda _h: 1),
+        GetWindowThreadProcessId=_FakeFn(_get_wtpi),
+        GetGUIThreadInfo=_FakeFn(_get_gui),
+        GetAncestor=_FakeFn(lambda _h, _f: state["root"]),
+        GetClassNameW=_FakeFn(_get_cls),
+        GetWindowLongW=_FakeFn(lambda _h, _idx: state["style"]),
+        MapVirtualKeyW=_FakeFn(lambda vk, _m: 0x1C if vk == 0x0D else 0x0F),
+        PostMessageW=_FakeFn(_post_msg),
+    )
+    monkeypatch.setattr(wb_mod, "ensure_win32_dpi_awareness", lambda: None)
+    monkeypatch.setattr(wb_mod, "_configure_win32_window_signatures", lambda: None)
+    monkeypatch.setattr(wb_mod, "_windll", lambda: SimpleNamespace(user32=fake_user32))
+    monkeypatch.setattr(wb_mod, "win32_is_available", lambda: True)
+    monkeypatch.setattr(wb_mod, "_query_process_exe_name", lambda _pid: state["fg_exe"])
+    monkeypatch.setattr(wb_mod, "_resolve_uwp_hosted_process", lambda _h, _p: state["uwp_hosted"])
+    monkeypatch.setattr(
+        uia_mod, "check_win32_focused_text_target", lambda *, expected_hwnd: state["uia_ok"]
+    )
+    monkeypatch.setattr(wb_mod, "_send_inputs", lambda evs: state["send_inputs"].append(evs))
+    monkeypatch.setattr(wb_mod.time, "sleep", lambda _s: None)
+
+    # 1a. Normal Chrome window passes.
+    assert wb_mod._win32_focused_hwnd_for_foreground(expected_hwnd=1000) == (1000, 401, 1001)
+
+    # 1b. Expected HWND mismatch is rejected.
+    with pytest.raises(RuntimeError, match="expected target"):
+        wb_mod._win32_focused_hwnd_for_foreground(expected_hwnd=9999)
+
+    # 1c. Same PID but different root HWND (another window of same process!) MUST be rejected.
+    state["root"] = 2000
+    with pytest.raises(RuntimeError, match="does not belong"):
+        wb_mod._win32_focused_hwnd_for_foreground(expected_hwnd=1000)
+    state["root"] = 1000
+
+    # 1d. Different PID in non-UWP window MUST be rejected.
+    state["focus_pid"] = 500
+    with pytest.raises(RuntimeError, match="process does not match"):
+        wb_mod._win32_focused_hwnd_for_foreground(expected_hwnd=1000)
+
+    # 1e. UWP hosted process (ApplicationFrameHost.exe -> CalculatorApp.exe) with same root passes.
+    state["fg_exe"] = "ApplicationFrameHost.exe"
+    state["uwp_hosted"] = (500, "CalculatorApp.exe")
+    assert wb_mod._win32_focused_hwnd_for_foreground(expected_hwnd=1000) == (1000, 401, 1001)
+    state["fg_exe"] = "chrome.exe"
+    state["focus_pid"] = 400
+    state["uwp_hosted"] = None
+
+    # 1f. Chrome UIA password field is rejected even when Win32 class is not native Edit.
+    state["uia_ok"] = (False, "Refused Win32 text input on secure password field")
+    with pytest.raises(RuntimeError, match="secure password field"):
+        wb_mod._win32_focused_hwnd_for_foreground(expected_hwnd=1000)
+
+    # 2. desktop.py replace=True MUST validate BEFORE select_all/backspace (never delete-then-reject).
+    rt = LocalDesktopRuntime()
+    rt.system = "windows"
+    rep_calls: list[str] = []
+    monkeypatch.setattr(desk_mod, "win32_select_all", lambda: rep_calls.append("select_all"))
+    monkeypatch.setattr(desk_mod, "win32_tap_backspace", lambda: rep_calls.append("backspace"))
+    monkeypatch.setattr(rt, "_sleep_dispatch_settle", lambda _s: True)
+    fg_win = WindowInfo(
+        title="Login - Chrome",
+        app_name="chrome",
+        bundle_id="chrome.exe",
+        window_id="win32:400:1000",
+        bounds=(0, 0, 1920, 1080),
+    )
+    with (
+        rt.pin_action_prep({"_expected_window": fg_win}),
+        pytest.raises(DispatchAborted, match="secure password field"),
+    ):
+        rt.dispatch(DesktopAction(kind=ActionKind.TYPE_TEXT, text="secret", replace=True), "pw-rep")
+    assert rep_calls == []  # ZERO select_all or backspace executed!
+
+    # 3. Targeted PostMessageW for \n and \t (ZERO SendInput!) + post-Tab password re-check stops typing.
+    state["uia_ok"] = (True, "ok")
+    state["posted"].clear()
+    state["send_inputs"].clear()
+    wb_mod.win32_type_text("A\nB", expected_hwnd=1000)
+    assert state["send_inputs"] == []
+    msgs = [(m, wp) for _h, m, wp, _lp in state["posted"]]
+    assert msgs == [
+        (wb_mod._WM_CHAR, ord("A")),
+        (wb_mod._WM_KEYDOWN, wb_mod._VK_RETURN),
+        (wb_mod._WM_KEYUP, wb_mod._VK_RETURN),
+        (wb_mod._WM_CHAR, ord("B")),
+    ]
+
+    # Tab shifts focus into password field -> next char MUST be blocked!
+    state["posted"].clear()
+    tab_checks = {"n": 0}
+
+    def _uia_password_after_tab(*, expected_hwnd: int) -> tuple[bool, str]:
+        tab_checks["n"] += 1
+        if tab_checks["n"] >= 2:
+            return (False, "Refused Win32 text input on secure password field")
+        return (True, "ok")
+
+    monkeypatch.setattr(uia_mod, "check_win32_focused_text_target", _uia_password_after_tab)
+    with pytest.raises(RuntimeError, match="secure password field"):
+        wb_mod.win32_type_text("u\tp", expected_hwnd=1000)
+    assert state["send_inputs"] == []
+    assert [wp for _h, m, wp, _lp in state["posted"] if m == wb_mod._WM_CHAR] == [ord("u")]
+
+    # 4. Mid-text focus drift stops immediately on the very next character (not after 32 chars).
+    state["posted"].clear()
+    monkeypatch.setattr(
+        uia_mod, "check_win32_focused_text_target", lambda *, expected_hwnd: (True, "ok")
+    )
+
+    def _drift_after_first_char(hwnd_arg: Any, msg: int, wp: int, lp: int) -> int:
+        state["posted"].append((_ptr_val(hwnd_arg), msg, wp, lp))
+        state["focus"] = 9999  # focus changes immediately after char 0
+        return 1
+
+    fake_user32.PostMessageW = _FakeFn(_drift_after_first_char)
+    with pytest.raises(RuntimeError, match="Focused Win32 control changed"):
+        wb_mod.win32_type_text("abcd", expected_hwnd=1000)
+    assert len(state["posted"]) == 1
+
+    # 5. win32_open_target retries if _force_foreground_hwnd returns False on first attempt.
+    fg_attempts: list[int] = []
+    snapshots = iter(
+        [
+            {100: ("old", "old.exe")},
+            {100: ("old", "old.exe"), 200: ("notepad", "notepad.exe")},
+            {100: ("old", "old.exe"), 200: ("notepad", "notepad.exe")},
+        ]
+    )
+    monkeypatch.setattr(wb_mod, "_list_visible_titled_windows", lambda: next(snapshots))
+    monkeypatch.setattr(
+        wb_mod,
+        "_force_foreground_hwnd",
+        lambda h: (fg_attempts.append(h), len(fg_attempts) >= 2)[1],
+    )
+    monkeypatch.setattr(os, "startfile", lambda _t: None, raising=False)
+    wb_mod.win32_open_target("notepad.exe", wait_focus_s=1.0)
+    assert fg_attempts == [200, 200]
+
+
 def _is_interactive_windows_desktop() -> bool:
     if sys.platform != "win32":
         return False

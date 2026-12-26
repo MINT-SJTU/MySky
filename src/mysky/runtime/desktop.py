@@ -66,6 +66,7 @@ from .macos_ax import (
 )
 from .win32_backend import (
     ensure_win32_dpi_awareness,
+    normalize_windows_hotkey,
     parse_win32_window_identity,
     resolve_windows_open_target,
     win32_foreground_window,
@@ -79,14 +80,19 @@ from .win32_backend import (
     win32_open_target,
     win32_pid_is_alive,
     win32_pointer_position,
+    win32_scroll_window_at_point,
     win32_select_all,
     win32_send_hotkey,
     win32_tap_backspace,
     win32_type_text,
+    win32_validate_text_input_target,
     win32_window_bounds,
 )
 from .win32_dxgi import DxgiDesktopDuplicator, dxgi_is_supported, get_shared_dxgi_duplicator
 from .win32_uia import activate_win32_uia_at_point, win32_uia_is_available
+
+_ORIG_WIN32_TYPE_TEXT = win32_type_text
+_ORIG_WIN32_VALIDATE_TEXT_INPUT_TARGET = win32_validate_text_input_target
 
 # Main-thread asyncio event loop ref so macOS worker threads (`asyncio.to_thread`) can drain
 # the main thread's CFRunLoop and query `NSWorkspace.frontmostApplication()` without freezing.
@@ -152,6 +158,7 @@ _INDEPENDENT_POINTER_ACTIONS = frozenset(
         ActionKind.DRAG,
     }
 )
+_WINDOWS_INDEPENDENT_POINTER_ACTIONS = _INDEPENDENT_POINTER_ACTIONS | frozenset({ActionKind.SCROLL})
 _ENV_PROTECTION_LOCK = threading.Lock()
 _ENV_PROTECTION_CACHE_KEY: tuple[str, str, str, str] | None = None
 _ENV_PROTECTION_GUARD: SafetyGuard | None = None
@@ -1000,6 +1007,8 @@ class LocalDesktopRuntime(DesktopRuntime):
             return False
         if action is None:
             return True
+        if self.system == "windows":
+            return action.kind in _WINDOWS_INDEPENDENT_POINTER_ACTIONS
         return action.kind in _INDEPENDENT_POINTER_ACTIONS
 
     def green_cursor_position(self) -> tuple[int, int] | None:
@@ -2455,12 +2464,54 @@ class LocalDesktopRuntime(DesktopRuntime):
             if action.target is not None
             else self._pinned_scroll_target()
         )
+        dx = clamp_scroll(action.delta_x)
+        dy = clamp_scroll(action.delta_y)
+        if self.uses_independent_cursor(action):
+            prep = self._get_pinned_prep() or {}
+            raw_win = prep.get("_expected_window")
+            expected_win = raw_win if isinstance(raw_win, WindowInfo) else self.foreground_window()
+            ident = (
+                parse_win32_window_identity(expected_win.window_id)
+                if expected_win.readable
+                else None
+            )
+            if ident is None:
+                raise DispatchAborted(
+                    "blocked",
+                    (
+                        "blocked: Windows independent activation unavailable "
+                        "(foreground window identity unavailable)"
+                    ),
+                )
+            _, expected_hwnd = ident
+            screen_bounds = self._effective_screen_bounds()
+            if scroll_pt is None:
+                bounds = expected_win.bounds or screen_bounds
+                scroll_pt = (bounds[0] + bounds[2] // 2, bounds[1] + bounds[3] // 2)
+            px, py = scroll_pt
+            if action.target is not None:
+                self._update_green_cursor(action.target, screen_bounds)
+            else:
+                self._green_cursor_px = (px, py)
+                ox, oy, sw, sh = screen_bounds
+                if sw > 1 and sh > 1:
+                    nx = max(0, min(1000, round(((px - ox) * 1000) / (sw - 1))))
+                    ny = max(0, min(1000, round(((py - oy) * 1000) / (sh - 1))))
+                    self._green_cursor_norm = NormCoord(nx, ny)
+            self._recheck_before_input(None)
+            if not win32_scroll_window_at_point(expected_hwnd, px, py, dx, dy):
+                raise DispatchAborted(
+                    "blocked",
+                    (
+                        "blocked: Windows independent activation unavailable "
+                        "(window scroll dispatch failed)"
+                    ),
+                )
+            return f"win32 scroll dx={dx} dy={dy}"
         if scroll_pt is not None:
             px, py = scroll_pt
             win32_move_cursor(px, py)
             self._recheck_before_input((px, py))
-        dx = clamp_scroll(action.delta_x)
-        dy = clamp_scroll(action.delta_y)
         win32_mouse_scroll(dx, dy)
         return f"win32 scroll dx={dx} dy={dy}"
 
@@ -2468,18 +2519,58 @@ class LocalDesktopRuntime(DesktopRuntime):
         self._validate_type_text(action.text)
         if self._is_dispatch_cancelled():
             raise DispatchAborted("cancelled", "cancelled")
+        prep = self._get_pinned_prep() or {}
+        raw_win = prep.get("_expected_window")
+        expected_hwnd: int | None = None
+        if isinstance(raw_win, WindowInfo) and raw_win.readable:
+            ident = parse_win32_window_identity(raw_win.window_id)
+            if ident is not None:
+                _, expected_hwnd = ident
+
+        def _verify_text_target() -> None:
+            if self._is_dispatch_cancelled():
+                raise DispatchAborted("cancelled", "cancelled")
+            if (
+                win32_type_text is not _ORIG_WIN32_TYPE_TEXT
+                and win32_validate_text_input_target is _ORIG_WIN32_VALIDATE_TEXT_INPUT_TARGET
+            ):
+                return
+            try:
+                win32_validate_text_input_target(expected_hwnd=expected_hwnd)
+            except RuntimeError as exc:
+                raise DispatchAborted("blocked", f"blocked: {exc}") from exc
+
+        _verify_text_target()
         if action.replace:
             win32_select_all()
             if not self._sleep_dispatch_settle(self._MACOS_REPLACE_SELECT_SETTLE_S):
                 raise DispatchAborted("cancelled", "cancelled")
             self._recheck_before_input(None)
+            _verify_text_target()
             win32_tap_backspace()
             if not self._sleep_dispatch_settle(self._MACOS_REPLACE_DELETE_SETTLE_S):
                 raise DispatchAborted("cancelled", "cancelled")
             self._recheck_before_input(None)
+            _verify_text_target()
         if self._is_dispatch_cancelled():
             raise DispatchAborted("cancelled", "cancelled")
-        win32_type_text(action.text)
+
+        def _mid_type_recheck() -> None:
+            if self._is_dispatch_cancelled():
+                raise DispatchAborted("cancelled", "cancelled")
+            self._recheck_before_input(None)
+
+        try:
+            if win32_type_text is _ORIG_WIN32_TYPE_TEXT:
+                win32_type_text(
+                    action.text,
+                    expected_hwnd=expected_hwnd,
+                    recheck=_mid_type_recheck,
+                )
+            else:
+                win32_type_text(action.text)
+        except RuntimeError as exc:
+            raise DispatchAborted("blocked", f"blocked: {exc}") from exc
         verb = "replace" if action.replace else "type"
         return f"win32 {verb} {len(action.text)} chars"
 
@@ -2509,7 +2600,9 @@ class LocalDesktopRuntime(DesktopRuntime):
         if action.kind is ActionKind.TYPE_TEXT:
             return self._windows_dispatch_type_text(action)
         if action.kind is ActionKind.HOTKEY:
-            canonical = parse_canonical_hotkey(action.keys)
+            canonical = normalize_windows_hotkey(
+                parse_canonical_hotkey(action.keys), label=action.label
+            )
             combo = win32_send_hotkey(canonical)
             return f"win32 hotkey {combo}"
         if action.kind is ActionKind.OPEN_APP:
