@@ -13,6 +13,8 @@ from ..config import ModelSettings
 from ..protocol import (
     DEFAULT_AX_TREE_HEADER,
     ProtocolError,
+    format_platform_os_label,
+    format_target_os_line,
     parse_action_payload,
     sanitize_ax_tree_for_prompt,
 )
@@ -88,7 +90,10 @@ class OpenAICompatPlanner(VisionPlanner):
             f"Foreground window: {ctx.frame.window_title or 'unknown'}",
         ]
         if ctx.platform_os:
-            user_lines.append(f"Target OS: {ctx.platform_os}")
+            if format_platform_os_label(ctx.platform_os) in {"Windows", "Linux"}:
+                user_lines.append(format_target_os_line(ctx.platform_os))
+            else:
+                user_lines.append(f"Target OS: {ctx.platform_os}")
         steering = ctx.steering_text.strip()
         if steering:
             user_lines.append(f"Live user steering: {steering}")

@@ -15,6 +15,7 @@ from ..protocol import (
     NormCoord,
     ProtocolError,
     format_platform_os_label,
+    format_target_os_line,
     parse_action_payload,
     sanitize_ax_tree_for_prompt,
 )
@@ -23,9 +24,9 @@ from ..providers.openai_compat import SYSTEM_PROMPT
 from ..skydive_dsl import (
     SKYDIVE_17_SYSTEM_PROMPT,
     SKYDIVE_AX_TREE_HEADER,
-    UNCHANGED_ACTION_WARNING,
     build_skydive_user_prompt,
     format_history_entry_skydive,
+    format_unchanged_action_warning,
     last_mutating_action_unchanged,
     parse_skydive_to_desktop_action,
 )
@@ -49,12 +50,7 @@ def _format_duplex_ax_tree(ax_tree: str, *, skydive_17: bool) -> str:
 
 
 def _format_target_os_line(platform_os: str) -> str:
-    label = format_platform_os_label(platform_os)
-    if not label:
-        return ""
-    if label == "macOS":
-        return "Target OS: macOS (use `cmd`, never `ctrl`, for shortcuts)"
-    return f"Target OS: {label}"
+    return format_target_os_line(platform_os)
 
 
 def _has_succeeded_mutating_history(history: tuple[dict[str, Any], ...]) -> bool:
@@ -171,11 +167,21 @@ def format_duplex_user_turn(
                 "window or use open_app) instead of repeating wait."
             )
         elif not _has_succeeded_mutating_history(ctx.history):
+            os_label = format_platform_os_label(ctx.platform_os)
+            if os_label == "Windows":
+                app_hint = (
+                    "Windows app name such as Notepad/Calculator/Chrome/Edge/Explorer "
+                    "or https://... URL"
+                )
+            elif os_label == "Linux":
+                app_hint = "desktop app name or https://... URL"
+            else:
+                app_hint = "canonical macOS app name or https://... URL"
             lines.append(
                 "Action required: no mutating action has succeeded yet for this explicit user "
                 "goal. Do NOT output <|silent|>. Verify Foreground window before sending "
-                "shortcuts (visible != focused); use open_app (canonical macOS app name or "
-                "https://... URL) or click the visible target window to launch/focus it first."
+                f"shortcuts (visible != focused); use open_app ({app_hint}) or click the "
+                "visible target window to launch/focus it first."
             )
         else:
             lines.append(
@@ -234,7 +240,7 @@ def format_duplex_delta_turn(
     )
     if not steering and unchanged_last:
         if skydive_17:
-            lines.append(UNCHANGED_ACTION_WARNING)
+            lines.append(format_unchanged_action_warning(ctx.platform_os))
         else:
             lines.append(
                 "Warning: the last action produced NO screen or foreground window change. "
