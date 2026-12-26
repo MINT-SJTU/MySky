@@ -507,39 +507,43 @@ export function humanizeNoticeText(
   if (/^blocked:\s*macOS Quartz Unicode input unavailable\b/i.test(text)) {
     return "当前环境不支持 macOS 原生文字输入，已暂停本次操作。";
   }
-  if (/^blocked:\s*macOS independent activation refused on secure text field\b/i.test(text)) {
+  if (
+    /^blocked:\s*(?:macOS|Windows) independent activation refused on secure text field\b/i.test(
+      text,
+    )
+  ) {
     return "目标是密码输入框，已拒绝独立点击并暂停。";
   }
   if (
-    /^blocked:\s*macOS independent activation unavailable\s*\(Accessibility permission not granted\)/i.test(
+    /^blocked:\s*(?:macOS|Windows) independent activation unavailable\s*\(Accessibility permission not granted\)/i.test(
       text,
     )
   ) {
     return "缺少辅助功能权限，已暂停（未移动系统鼠标）。";
   }
   if (
-    /^blocked:\s*macOS independent activation unavailable\s*\(Accessibility API unavailable\)/i.test(
+    /^blocked:\s*(?:macOS|Windows) independent activation unavailable\s*\(Accessibility API unavailable\)/i.test(
       text,
     )
   ) {
     return "辅助功能接口不可用，已暂停（未移动系统鼠标）。";
   }
   if (
-    /^blocked:\s*macOS independent activation unavailable\s*\(target control is disabled\)/i.test(
+    /^blocked:\s*(?:macOS|Windows) independent activation unavailable\s*\(target control is disabled\)/i.test(
       text,
     )
   ) {
     return "目标控件当前不可用（已禁用），已暂停。";
   }
   if (
-    /^blocked:\s*macOS independent activation unavailable\s*\((?:no accessibility element at target|no clickable accessibility control at target)\)/i.test(
+    /^blocked:\s*(?:macOS|Windows) independent activation unavailable\s*\((?:no accessibility element at target|no clickable accessibility control at target)\)/i.test(
       text,
     )
   ) {
     return "目标处无可独立点击的控件，已暂停（未移动系统鼠标）。";
   }
   if (
-    /^blocked:\s*macOS independent activation unavailable\s*\((?:target outside verified foreground window|foreground window unreadable|foreground window identity unavailable)\)/i.test(
+    /^blocked:\s*(?:macOS|Windows) independent activation unavailable\s*\((?:target outside verified foreground window|foreground window unreadable|foreground window identity unavailable)\)/i.test(
       text,
     )
   ) {
@@ -550,15 +554,20 @@ export function humanizeNoticeText(
   ) {
     return "目标控件不支持独立激活（AXPress 失败），已暂停。";
   }
+  if (
+    /^blocked:\s*Windows independent activation unavailable\s*\(UIA activation failed/i.test(text)
+  ) {
+    return "目标控件不支持独立激活（UIA 激活失败），已暂停。";
+  }
   const indepActionMatch = text.match(
-    /^blocked:\s*macOS independent activation unavailable\s*\((double_click|right_click|drag)\s+requires moving the macOS pointer\)/i,
+    /^blocked:\s*(?:macOS|Windows) independent activation unavailable\s*\((double_click|right_click|drag)\s+requires moving the (?:macOS|Windows) pointer\)/i,
   );
   if (indepActionMatch) {
     const kind = indepActionMatch[1].toLowerCase();
     const verb = kind === "double_click" ? "双击" : kind === "right_click" ? "右键" : "拖拽";
     return `${verb}暂不支持独立绿光标激活，已暂停（未移动系统鼠标）。`;
   }
-  if (/^blocked:\s*macOS independent activation\b/i.test(text)) {
+  if (/^blocked:\s*(?:macOS|Windows) independent activation\b/i.test(text)) {
     return "当前目标无法独立激活，已暂停（未移动系统鼠标）。";
   }
   if (/^blocked:\s*(?:display bounds query failed|action preparation failed|macOS\b)/i.test(text)) {

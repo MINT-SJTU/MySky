@@ -25,6 +25,11 @@ from .macos_hotkey import (
     Win32SingleModifierAdapter,
 )
 from .virtual import VirtualButton, VirtualDesktopRuntime
+from .win32_uia import (
+    Win32UIAActivationResult,
+    activate_win32_uia_at_point,
+    win32_uia_is_available,
+)
 
 __all__ = [
     "PRIMARY_MODIFIER_MASKS",
@@ -43,8 +48,10 @@ __all__ = [
     "VirtualButton",
     "VirtualDesktopRuntime",
     "Win32SingleModifierAdapter",
+    "Win32UIAActivationResult",
     "WindowInfo",
     "activate_macos_ax_at_point",
+    "activate_win32_uia_at_point",
     "doctor_checks",
     "extract_macos_ax_tree",
     "macos_ax_is_trusted",
@@ -52,4 +59,5 @@ __all__ = [
     "parse_macos_window_identity",
     "register_macos_main_loop",
     "warm_macos_ax_for_pid",
+    "win32_uia_is_available",
 ]

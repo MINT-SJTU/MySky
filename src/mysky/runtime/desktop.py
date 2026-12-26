@@ -66,6 +66,7 @@ from .macos_ax import (
 )
 from .win32_backend import (
     ensure_win32_dpi_awareness,
+    parse_win32_window_identity,
     resolve_windows_open_target,
     win32_foreground_window,
     win32_grab_screen,
@@ -85,6 +86,7 @@ from .win32_backend import (
     win32_window_bounds,
 )
 from .win32_dxgi import DxgiDesktopDuplicator, dxgi_is_supported, get_shared_dxgi_duplicator
+from .win32_uia import activate_win32_uia_at_point, win32_uia_is_available
 
 # Main-thread asyncio event loop ref so macOS worker threads (`asyncio.to_thread`) can drain
 # the main thread's CFRunLoop and query `NSWorkspace.frontmostApplication()` without freezing.
@@ -846,6 +848,7 @@ def doctor_checks() -> dict[str, Any]:
     elif system == "windows":
         checks["win32_available"] = win32_is_available()
         checks["dxgi_available"] = dxgi_is_supported()
+        checks["uia_available"] = win32_uia_is_available()
         checks["dpi_aware"] = ensure_win32_dpi_awareness()
         win_mode = os.environ.get("MYSKY_WINDOWS_CAPTURE_BACKEND", "auto").strip().lower()
         if win_mode == "gdi":
@@ -858,6 +861,10 @@ def doctor_checks() -> dict[str, Any]:
             checks["windows_capture_backend"] = "mss" if checks["mss_installed"] else "win32_gdi"
         if not checks["win32_available"]:
             warnings.append("Win32 user32/kernel32 ctypes bindings unavailable")
+        if checks["win32_available"] and not checks["uia_available"]:
+            warnings.append(
+                "Windows UI Automation COM unavailable; independent green-cursor clicking will pause"
+            )
     checks["warnings"] = warnings
     return checks
 
@@ -930,6 +937,7 @@ class LocalDesktopRuntime(DesktopRuntime):
         self._macos_quartz_exclude_warned = False
         self._capture_exclusions_provider = capture_exclusions_provider
         self._env_exclude_pid = _parse_positive_int_env("MYSKY_CAPTURE_EXCLUDE_PID")
+        self._env_shell_pid = _parse_positive_int_env("MYSKY_SHELL_PID")
         self._independent_cursor_override = independent_cursor
         self._green_cursor_px: tuple[int, int] | None = None
         self._green_cursor_norm: NormCoord | None = None
@@ -967,12 +975,25 @@ class LocalDesktopRuntime(DesktopRuntime):
         return type(self).foreground_window is LocalDesktopRuntime.foreground_window
 
     def _independent_cursor_enabled(self) -> bool:
-        if self.system != "darwin":
-            return False
-        if self._independent_cursor_override is not None:
-            return self._independent_cursor_override
-        raw = os.environ.get("MYSKY_MACOS_INDEPENDENT_CURSOR", "").strip().lower()
-        return raw not in {"0", "false", "no", "off"}
+        if self.system == "darwin":
+            if self._independent_cursor_override is not None:
+                return self._independent_cursor_override
+            raw = os.environ.get("MYSKY_MACOS_INDEPENDENT_CURSOR", "").strip().lower()
+            return raw not in {"0", "false", "no", "off"}
+        if self.system == "windows":
+            if self._independent_cursor_override is not None:
+                return self._independent_cursor_override
+            raw = (
+                (
+                    os.environ.get("MYSKY_WINDOWS_INDEPENDENT_CURSOR")
+                    or os.environ.get("MYSKY_INDEPENDENT_CURSOR")
+                    or ""
+                )
+                .strip()
+                .lower()
+            )
+            return raw not in {"0", "false", "no", "off"}
+        return False
 
     def uses_independent_cursor(self, action: DesktopAction | None = None) -> bool:
         if not self._independent_cursor_enabled():
@@ -1052,7 +1073,7 @@ class LocalDesktopRuntime(DesktopRuntime):
         is_protected_bundle_id: Callable[[str], bool] | None = None,
     ) -> None:
         """Best-effort lightweight AX warm-up for non-protected macOS apps."""
-        if not self._independent_cursor_enabled():
+        if self.system != "darwin" or not self._independent_cursor_enabled():
             return
         if win is None or not win.readable or not win.window_id:
             return
@@ -2293,9 +2314,95 @@ class LocalDesktopRuntime(DesktopRuntime):
             return f"x11 open {action.text}"
         raise RuntimeError(f"Unhandled Linux action: {action.kind.value}")
 
-    def _windows_dispatch_pointer(self, action: DesktopAction) -> str:
+    def _windows_dispatch_independent_pointer(self, action: DesktopAction) -> str:
+        """Move or activate via Windows UI Automation without moving the Windows physical pointer."""
         assert action.target is not None
-        px, py = self._to_screen(action.target)
+        bounds = self._effective_screen_bounds()
+        px, py = self._update_green_cursor(action.target, bounds)
+        if action.kind is ActionKind.MOVE:
+            return f"win32 move ({px}, {py})"
+        if action.kind in {ActionKind.DOUBLE_CLICK, ActionKind.RIGHT_CLICK}:
+            raise DispatchAborted(
+                "blocked",
+                (
+                    "blocked: Windows independent activation unavailable "
+                    f"({action.kind.value} requires moving the Windows pointer)"
+                ),
+            )
+
+        prep = self._get_pinned_prep() or {}
+        raw_win = prep.get("_expected_window")
+        raw_prot_title = prep.get("_is_protected_title")
+        is_protected_title: Callable[[str], bool] | None = (
+            raw_prot_title if callable(raw_prot_title) else self._configured_protected_title
+        )
+        raw_prot_bid = prep.get("_is_protected_bundle_id")
+        is_protected_bundle_id: Callable[[str], bool] | None = (
+            raw_prot_bid if callable(raw_prot_bid) else self._configured_protected_bundle_id
+        )
+        expected_win = raw_win if isinstance(raw_win, WindowInfo) else self.foreground_window()
+
+        if (
+            is_protected_bundle_id is not None
+            and expected_win.bundle_id
+            and is_protected_bundle_id(expected_win.bundle_id)
+        ):
+            raise DispatchAborted("blocked", "blocked: protected foreground window")
+        if is_protected_title is not None and any(
+            cand and is_protected_title(cand)
+            for cand in (expected_win.app_name, expected_win.owner_name, expected_win.title)
+        ):
+            raise DispatchAborted("blocked", "blocked: protected foreground window")
+        if not expected_win.readable:
+            raise DispatchAborted(
+                "blocked",
+                (
+                    "blocked: Windows independent activation unavailable "
+                    "(foreground window unreadable)"
+                ),
+            )
+        ident = parse_win32_window_identity(expected_win.window_id)
+        if ident is None:
+            raise DispatchAborted(
+                "blocked",
+                (
+                    "blocked: Windows independent activation unavailable "
+                    "(foreground window identity unavailable)"
+                ),
+            )
+        pid, expected_hwnd = ident
+        _, excl_pids = self._active_macos_capture_exclusions()
+        own_pids = {os.getpid()}
+        if self._env_shell_pid is not None:
+            own_pids.add(self._env_shell_pid)
+        excluded_pids = frozenset(excl_pids) | frozenset(own_pids)
+        res = activate_win32_uia_at_point(
+            pid=pid,
+            x_px=px,
+            y_px=py,
+            screen_bounds=bounds,
+            expected_hwnd=expected_hwnd,
+            expected_window_title=expected_win.title,
+            excluded_pids=excluded_pids,
+            is_protected_title=is_protected_title,
+            is_cancelled=self._is_dispatch_cancelled,
+            before_press=lambda: self._recheck_before_input(None),
+        )
+        if res.ok:
+            return f"win32 click ({px}, {py})"
+        if res.reason_code == "cancelled":
+            raise DispatchAborted("cancelled", "cancelled")
+        raise DispatchAborted(
+            "blocked",
+            res.detail or "blocked: Windows independent activation unavailable",
+        )
+
+    def _windows_dispatch_pointer(self, action: DesktopAction) -> str:
+        if self.uses_independent_cursor(action):
+            return self._windows_dispatch_independent_pointer(action)
+
+        assert action.target is not None
+        px, py = self._update_green_cursor(action.target)
         win32_move_cursor(px, py)
         if action.kind is not ActionKind.MOVE:
             self._recheck_before_input((px, py))
@@ -2312,8 +2419,17 @@ class LocalDesktopRuntime(DesktopRuntime):
     def _windows_dispatch_drag(self, action: DesktopAction) -> str:
         assert action.target is not None and action.end_target is not None
         bounds = self._effective_screen_bounds()
+        if self.uses_independent_cursor(action):
+            self._update_green_cursor(action.target, bounds)
+            raise DispatchAborted(
+                "blocked",
+                (
+                    "blocked: Windows independent activation unavailable "
+                    "(drag requires moving the Windows pointer)"
+                ),
+            )
         sx, sy = self._to_screen(action.target, bounds)
-        ex, ey = self._to_screen(action.end_target, bounds)
+        ex, ey = self._update_green_cursor(action.end_target, bounds)
         win32_move_cursor(sx, sy)
         self._recheck_before_input((sx, sy))
         win32_mouse_button("left", down=True)
