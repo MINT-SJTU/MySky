@@ -1249,6 +1249,189 @@ def activate_win32_uia_at_point(
         return _fail("uia_error", f"{_UNAVAIL} ({type(exc).__name__})")
 
 
+def _is_win32_chrome_host(ct: int | None, cls_low: str) -> bool:
+    return ct in (UIA_PANE, UIA_WINDOW) and cls_low.startswith("chrome_widgetwin")
+
+
+def _validate_uia_text_element(
+    provider: Any,
+    elem: Any,
+    *,
+    expected_hwnd: int,
+    ctype: int | None = None,
+    cls_low: str | None = None,
+) -> tuple[bool, str]:
+    """Validate that a UIA element is an enabled, non-password text control in `expected_hwnd`."""
+    if elem is None:
+        return (False, "Refused Win32 text input: focused UIA control unavailable")
+    if ctype is None:
+        ctype = provider.control_type(elem)
+    if cls_low is None:
+        cls_low = provider.class_name(elem).strip().lower()
+    if _is_win32_chrome_host(ctype, cls_low):
+        return (
+            False,
+            "Refused Win32 text input: browser focused control not exposed via UIA",
+        )
+    if ctype is None or ctype not in _TEXT_INPUT_TYPES:
+        return (False, "Refused Win32 text input on non-text control")
+    pw_st = provider.is_password_status(elem)
+    if pw_st.value is True or pw_st.failed:
+        return (False, "Refused Win32 text input on secure password field")
+    en_st = provider.is_enabled_status(elem)
+    if en_st.failed or en_st.value is not True:
+        return (False, "Refused Win32 text input on disabled control")
+    elem_hwnd = provider.native_window_handle(elem)
+    if elem_hwnd > 0 and (provider.root_window_handle(elem_hwnd) or elem_hwnd) != expected_hwnd:
+        return (False, "Focused UIA element does not belong to foreground window")
+    return (True, "ok")
+
+
+def _acquire_uia_focused_element(
+    provider: Any,
+    *,
+    expected_hwnd: int,
+    wake_budget_s: float,
+) -> tuple[Any | None, int | None, str]:
+    """Fetch the focused UIA element, waking lazy Chromium/Electron trees when needed."""
+    _, elem = provider.focused_element()
+    ctype = provider.control_type(elem) if elem is not None else None
+    cls_low = provider.class_name(elem).strip().lower() if elem is not None else ""
+    if (elem is None or _is_win32_chrome_host(ctype, cls_low)) and wake_budget_s > 0.0:
+        _, wake_el = provider.element_from_handle(expected_hwnd)
+        if wake_el is not None:
+            provider.release(wake_el)
+        deadline = time.monotonic() + wake_budget_s
+        while time.monotonic() < deadline:
+            time.sleep(0.02)
+            _, next_el = provider.focused_element()
+            if next_el is None:
+                continue
+            if elem is not None:
+                provider.release(elem)
+            elem = next_el
+            ctype = provider.control_type(elem)
+            cls_low = provider.class_name(elem).strip().lower()
+            if not _is_win32_chrome_host(ctype, cls_low):
+                break
+    return elem, ctype, cls_low
+
+
+class Win32FocusedTextGuard:
+    """Pins a verified UIA text control across replace/type steps (including shared-HWND DOM)."""
+
+    def __init__(
+        self,
+        *,
+        expected_hwnd: int,
+        timeout_ms: int = 250,
+        wake_budget_s: float = 0.14,
+    ) -> None:
+        self._expected_hwnd = int(expected_hwnd)
+        self._timeout_ms = int(timeout_ms)
+        self._wake_budget_s = float(wake_budget_s)
+        self._provider: Any | None = None
+        self._pinned_elem: Any | None = None
+
+    def __enter__(self) -> Win32FocusedTextGuard:
+        if sys.platform != "win32" or not win32_is_available() or self._expected_hwnd <= 0:
+            return self
+        try:
+            prov = _Win32CTypesUIAProvider(
+                connection_timeout_ms=self._timeout_ms,
+                transaction_timeout_ms=max(self._timeout_ms, 400),
+            )
+            prov.__enter__()
+            self._provider = prov
+        except Exception as exc:
+            self._provider = None
+            raise RuntimeError(
+                "Refused Win32 text input: UI Automation focus check failed"
+            ) from exc
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self._release_pinned()
+        prov = self._provider
+        self._provider = None
+        if prov is not None:
+            with contextlib.suppress(Exception):
+                prov.__exit__(exc_type, exc, tb)
+
+    def _release_pinned(self) -> None:
+        elem = self._pinned_elem
+        self._pinned_elem = None
+        if elem is not None and self._provider is not None:
+            with contextlib.suppress(Exception):
+                self._provider.release(elem)
+
+    def acquire(self) -> tuple[bool, str]:
+        if sys.platform != "win32" or not win32_is_available() or self._expected_hwnd <= 0:
+            return (True, "uia_skipped")
+        prov = self._provider
+        if prov is None:
+            return (False, "Refused Win32 text input: UI Automation focus check failed")
+        self._release_pinned()
+        try:
+            if not prov.is_available():
+                return (False, "Refused Win32 text input: UI Automation unavailable")
+            elem, ctype, cls_low = _acquire_uia_focused_element(
+                prov,
+                expected_hwnd=self._expected_hwnd,
+                wake_budget_s=self._wake_budget_s,
+            )
+            ok, reason = _validate_uia_text_element(
+                prov,
+                elem,
+                expected_hwnd=self._expected_hwnd,
+                ctype=ctype,
+                cls_low=cls_low,
+            )
+            if not ok:
+                if elem is not None:
+                    prov.release(elem)
+                return (False, reason)
+            self._pinned_elem = elem
+            return (True, "ok")
+        except Exception:
+            self._release_pinned()
+            return (False, "Refused Win32 text input: UI Automation focus check failed")
+
+    def verify_same(self) -> tuple[bool, str]:
+        if sys.platform != "win32" or not win32_is_available() or self._expected_hwnd <= 0:
+            return (True, "uia_skipped")
+        prov = self._provider
+        if prov is None or self._pinned_elem is None:
+            return (False, "Refused Win32 text input: UI Automation focus check failed")
+        cur_elem: Any | None = None
+        try:
+            if not prov.is_available():
+                return (False, "Refused Win32 text input: UI Automation unavailable")
+            _, cur_elem = prov.focused_element()
+            ok, reason = _validate_uia_text_element(
+                prov,
+                cur_elem,
+                expected_hwnd=self._expected_hwnd,
+            )
+            if not ok:
+                return (False, reason)
+            is_same_fn = getattr(prov, "is_same", None)
+            same = (
+                bool(is_same_fn(self._pinned_elem, cur_elem))
+                if callable(is_same_fn)
+                else cur_elem == self._pinned_elem
+            )
+            if not same:
+                return (False, "Focused UIA text control changed during Win32 text input")
+            return (True, "ok")
+        except Exception:
+            return (False, "Refused Win32 text input: UI Automation focus check failed")
+        finally:
+            if cur_elem is not None:
+                with contextlib.suppress(Exception):
+                    prov.release(cur_elem)
+
+
 def check_win32_focused_text_target(
     *,
     expected_hwnd: int,
@@ -1258,61 +1441,12 @@ def check_win32_focused_text_target(
     """Verify via UIA `GetFocusedElement` that the focused control is writable and not a password."""
     if sys.platform != "win32" or not win32_is_available() or expected_hwnd <= 0:
         return (True, "uia_skipped")
-
-    def _is_chrome_host(ct: int | None, cls_low: str) -> bool:
-        return ct in (UIA_PANE, UIA_WINDOW) and cls_low.startswith("chrome_widgetwin")
-
     try:
-        with _Win32CTypesUIAProvider(
-            connection_timeout_ms=timeout_ms,
-            transaction_timeout_ms=max(timeout_ms, 400),
-        ) as provider:
-            if not provider.is_available():
-                return (False, "Refused Win32 text input: UI Automation unavailable")
-            _, elem = provider.focused_element()
-            try:
-                ctype = provider.control_type(elem) if elem is not None else None
-                cls_low = provider.class_name(elem).strip().lower() if elem is not None else ""
-                # Wake lazy Chromium/Electron UIA trees so <input type="password"> is visible on cold focus.
-                if (elem is None or _is_chrome_host(ctype, cls_low)) and wake_budget_s > 0.0:
-                    _, wake_el = provider.element_from_handle(expected_hwnd)
-                    if wake_el is not None:
-                        provider.release(wake_el)
-                    deadline = time.monotonic() + wake_budget_s
-                    while time.monotonic() < deadline:
-                        time.sleep(0.02)
-                        _, next_el = provider.focused_element()
-                        if next_el is None:
-                            continue
-                        if elem is not None:
-                            provider.release(elem)
-                        elem = next_el
-                        ctype = provider.control_type(elem)
-                        cls_low = provider.class_name(elem).strip().lower()
-                        if not _is_chrome_host(ctype, cls_low):
-                            break
-                if elem is None:
-                    return (False, "Refused Win32 text input: focused UIA control unavailable")
-                if _is_chrome_host(ctype, cls_low):
-                    return (
-                        False,
-                        "Refused Win32 text input: browser focused control not exposed via UIA",
-                    )
-                pw_st = provider.is_password_status(elem)
-                if pw_st.value is True or pw_st.failed:
-                    return (False, "Refused Win32 text input on secure password field")
-                en_st = provider.is_enabled_status(elem)
-                if en_st.value is False:
-                    return (False, "Refused Win32 text input on disabled control")
-                elem_hwnd = provider.native_window_handle(elem)
-                if (
-                    elem_hwnd > 0
-                    and (provider.root_window_handle(elem_hwnd) or elem_hwnd) != expected_hwnd
-                ):
-                    return (False, "Focused UIA element does not belong to foreground window")
-                return (True, "ok")
-            finally:
-                if elem is not None:
-                    provider.release(elem)
+        with Win32FocusedTextGuard(
+            expected_hwnd=expected_hwnd,
+            timeout_ms=timeout_ms,
+            wake_budget_s=wake_budget_s,
+        ) as guard:
+            return guard.acquire()
     except Exception:
         return (False, "Refused Win32 text input: UI Automation focus check failed")

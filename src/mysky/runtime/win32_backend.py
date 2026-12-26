@@ -738,47 +738,69 @@ _UWP_HOST_EXES: frozenset[str] = frozenset({"applicationframehost.exe"})
 
 
 def _resolve_uwp_hosted_process(hwnd: int, host_pid: int) -> tuple[int, str] | None:
-    """Resolve the true hosted UWP app `(pid, exe_name)` inside an `ApplicationFrameHost` window.
+    """Resolve the unique hosted UWP app `(pid, exe_name)` inside an `ApplicationFrameHost`.
 
-    Windows 10/11 UWP apps (including System Settings -> `SystemSettings.exe` and Calculator ->
-    `CalculatorApp.exe`) run their top-level frame under `ApplicationFrameHost.exe` while the
-    actual UWP process owns a child `Windows.UI.Core.CoreWindow`. Resolving the hosted child
-    ensures protected-window matching (`systemsettings.exe`) works reliably across locales.
+    Inspects every child HWND by class name (caching process-name queries by PID rather than
+    deduplicating HWNDs by PID) so enumeration order never hides a `Windows.UI.Core.CoreWindow`
+    behind a non-core child window. Fails closed (`None`) whenever a `CoreWindow`'s process
+    cannot be identified or multiple ambiguous candidate processes exist.
     """
     if not hwnd or host_pid <= 0 or not win32_is_available():
         return None
     _configure_win32_window_signatures()
     user32 = _windll().user32
-    preferred: list[tuple[int, str]] = []
-    fallback: list[tuple[int, str]] = []
-    seen_pids: set[int] = {int(host_pid)}
+    host_pid_int = int(host_pid)
+    exe_cache: dict[int, str] = {}
+    core_procs: dict[tuple[int, str], tuple[int, str]] = {}
+    other_procs: dict[tuple[int, str], tuple[int, str]] = {}
+    unverified_core = False
+    unverified_other = False
+    enum_failed = False
     enum_cb_t = _CTYPES_ANY.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_ssize_t)
 
     def _child_cb(child_hwnd: Any, _lp: int) -> int:
+        nonlocal unverified_core, unverified_other, enum_failed
         try:
             if not child_hwnd:
                 return 1
-            _, cpid_int = _hwnd_tid_pid(user32, int(child_hwnd))
-            if cpid_int <= 0 or cpid_int in seen_pids:
+            child_int = int(child_hwnd)
+            _, cpid_int = _hwnd_tid_pid(user32, child_int)
+            if cpid_int <= 0 or cpid_int == host_pid_int:
                 return 1
-            seen_pids.add(cpid_int)
-            child_exe = _query_process_exe_name(cpid_int)
-            if not child_exe or child_exe.lower() in _UWP_HOST_EXES:
-                return 1
-            if _hwnd_class(user32, int(child_hwnd), 128) == "Windows.UI.Core.CoreWindow":
-                preferred.append((cpid_int, child_exe))
-                return 0  # stop early once exact CoreWindow host is found
-            fallback.append((cpid_int, child_exe))
+            cls = _hwnd_class(user32, child_int, 128)
+            child_exe = exe_cache.get(cpid_int)
+            if child_exe is None:
+                child_exe = _query_process_exe_name(cpid_int)
+                exe_cache[cpid_int] = child_exe
+            exe_low = child_exe.lower() if child_exe else ""
+            if cls == "Windows.UI.Core.CoreWindow":
+                if not child_exe or exe_low in _UWP_HOST_EXES:
+                    unverified_core = True
+                else:
+                    core_procs[(cpid_int, exe_low)] = (cpid_int, child_exe)
+            else:
+                if not child_exe:
+                    unverified_other = True
+                elif exe_low not in _UWP_HOST_EXES:
+                    other_procs[(cpid_int, exe_low)] = (cpid_int, child_exe)
         except Exception:
-            pass
+            enum_failed = True
         return 1
 
-    with contextlib.suppress(Exception):
+    try:
         user32.EnumChildWindows(ctypes.c_void_p(hwnd), enum_cb_t(_child_cb), 0)
-    if preferred:
-        return preferred[0]
-    if fallback:
-        return fallback[0]
+    except Exception:
+        return None
+    if enum_failed or unverified_core:
+        return None
+    if core_procs:
+        if len(core_procs) == 1:
+            return next(iter(core_procs.values()))
+        return None
+    if unverified_other:
+        return None
+    if len(other_procs) == 1:
+        return next(iter(other_procs.values()))
     return None
 
 
@@ -1059,7 +1081,12 @@ def win32_tap_backspace() -> None:
     _send_inputs([_make_vk_input(_VK_BACK, down=True), _make_vk_input(_VK_BACK, down=False)])
 
 
-def _win32_focused_hwnd_for_foreground(*, expected_hwnd: int | None = None) -> tuple[int, int, int]:
+def _win32_focused_hwnd_for_foreground(
+    *,
+    expected_hwnd: int | None = None,
+    expected_focus_hwnd: int | None = None,
+    skip_uia: bool = False,
+) -> tuple[int, int, int]:
     """Return `(fg_hwnd, fg_tid, focus_hwnd)` for the verified, writable, non-password focus."""
     ensure_win32_dpi_awareness()
     _configure_win32_window_signatures()
@@ -1080,6 +1107,12 @@ def _win32_focused_hwnd_for_foreground(*, expected_hwnd: int | None = None) -> t
     focus_hwnd = int(gui.hwndFocus or 0)
     if not focus_hwnd:
         raise RuntimeError("No focused Win32 control for text input")
+    if (
+        expected_focus_hwnd is not None
+        and expected_focus_hwnd > 0
+        and focus_hwnd != int(expected_focus_hwnd)
+    ):
+        raise RuntimeError("Focused Win32 control changed before Win32 text input")
 
     _, focus_pid = _hwnd_tid_pid(user32, focus_hwnd)
     root_hwnd = int(user32.GetAncestor(ctypes.c_void_p(focus_hwnd), _GA_ROOT) or 0)
@@ -1096,21 +1129,29 @@ def _win32_focused_hwnd_for_foreground(*, expected_hwnd: int | None = None) -> t
     ):
         raise RuntimeError("Refused Win32 text input on password edit control")
 
-    from .win32_uia import check_win32_focused_text_target
+    if not skip_uia:
+        from .win32_uia import check_win32_focused_text_target
 
-    uia_ok, uia_reason = check_win32_focused_text_target(expected_hwnd=fg_hwnd)
-    if not uia_ok:
-        raise RuntimeError(uia_reason)
+        uia_ok, uia_reason = check_win32_focused_text_target(expected_hwnd=fg_hwnd)
+        if not uia_ok:
+            raise RuntimeError(uia_reason)
     return fg_hwnd, fg_tid, focus_hwnd
 
 
 def win32_validate_text_input_target(
-    *, expected_hwnd: int | None = None
+    *,
+    expected_hwnd: int | None = None,
+    expected_focus_hwnd: int | None = None,
+    skip_uia: bool = False,
 ) -> tuple[int, int, int] | None:
     """Validate active Win32 keyboard focus before any destructive replace or typing."""
     if not win32_is_available():
         return None
-    return _win32_focused_hwnd_for_foreground(expected_hwnd=expected_hwnd)
+    return _win32_focused_hwnd_for_foreground(
+        expected_hwnd=expected_hwnd,
+        expected_focus_hwnd=expected_focus_hwnd,
+        skip_uia=skip_uia,
+    )
 
 
 def _win32_post_targeted_vk(focus_hwnd: int, vk: int) -> None:
@@ -1131,6 +1172,7 @@ def _win32_post_text_wm_char(
     text: str,
     *,
     recheck: Callable[[], None] | None = None,
+    on_tab_focus_change: Callable[[], None] | None = None,
 ) -> None:
     """Deliver UTF-8 text via targeted `WM_CHAR`/key messages with per-char focus checks."""
     user32 = _windll().user32
@@ -1159,8 +1201,11 @@ def _win32_post_text_wm_char(
             time.sleep(0.025 if ch == "\n" else 0.05)
             if ch == "\t" and idx + 1 < len(text):
                 fg_hwnd, fg_tid, focus_hwnd = _win32_focused_hwnd_for_foreground(
-                    expected_hwnd=fg_hwnd
+                    expected_hwnd=fg_hwnd,
+                    skip_uia=on_tab_focus_change is not None,
                 )
+                if on_tab_focus_change is not None:
+                    on_tab_focus_change()
             continue
         raw = ch.encode("utf-16-le")
         for offset in range(0, len(raw), 2):
@@ -1173,15 +1218,37 @@ def win32_type_text(
     text: str,
     *,
     expected_hwnd: int | None = None,
+    expected_focus_hwnd: int | None = None,
     recheck: Callable[[], None] | None = None,
+    on_tab_focus_change: Callable[[], None] | None = None,
+    skip_initial_uia: bool = False,
 ) -> None:
     """Inject a UTF-8 string cleanly (targeted `WM_CHAR` on Win32 to bypass Chinese IME mangling)."""
     if not text:
         return
     if not win32_is_available():
         raise RuntimeError("Win32 text input unavailable on this platform")
-    fg_hwnd, fg_tid, focus_hwnd = _win32_focused_hwnd_for_foreground(expected_hwnd=expected_hwnd)
-    _win32_post_text_wm_char(fg_hwnd, fg_tid, focus_hwnd, text, recheck=recheck)
+    if expected_focus_hwnd is not None or skip_initial_uia:
+        fg_hwnd, fg_tid, focus_hwnd = _win32_focused_hwnd_for_foreground(
+            expected_hwnd=expected_hwnd,
+            expected_focus_hwnd=expected_focus_hwnd,
+            skip_uia=skip_initial_uia,
+        )
+    else:
+        fg_hwnd, fg_tid, focus_hwnd = _win32_focused_hwnd_for_foreground(
+            expected_hwnd=expected_hwnd
+        )
+    if on_tab_focus_change is not None:
+        _win32_post_text_wm_char(
+            fg_hwnd,
+            fg_tid,
+            focus_hwnd,
+            text,
+            recheck=recheck,
+            on_tab_focus_change=on_tab_focus_change,
+        )
+    else:
+        _win32_post_text_wm_char(fg_hwnd, fg_tid, focus_hwnd, text, recheck=recheck)
 
 
 def resolve_win32_vk(key: str) -> int:
