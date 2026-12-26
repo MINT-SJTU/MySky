@@ -197,6 +197,18 @@ class _FakeGitHubServer:
         self._thread.join(timeout=3.0)
 
 
+def _write_exec_py_stub(directory: pathlib.Path, stem: str, py_body: str) -> pathlib.Path:
+    """Write a cross-platform executable stub invoking `sys.executable` (POSIX shebang / Win32 .cmd)."""
+    script_path = directory / f"{stem}.py"
+    script_path.write_text(f"#!{sys.executable}\n{py_body}", encoding="utf-8")
+    if sys.platform == "win32":
+        wrapper = directory / f"{stem}.cmd"
+        wrapper.write_text(f'@"{sys.executable}" "{script_path}" %*\r\n', encoding="utf-8")
+        return wrapper
+    os.chmod(script_path, 0o755)
+    return script_path
+
+
 def _write_fake_npm(
     tmp_path: pathlib.Path,
     *,
@@ -204,9 +216,9 @@ def _write_fake_npm(
 ) -> tuple[pathlib.Path, pathlib.Path]:
     """Create a real executable stub `npm` script that records invocations to a log file."""
     log_path = tmp_path / "npm_calls.jsonl"
-    script_path = tmp_path / "fake_npm.py"
-    script_path.write_text(
-        f"#!{sys.executable}\n"
+    exe_path = _write_exec_py_stub(
+        tmp_path,
+        "fake_npm",
         "import json, os, pathlib, sys\n"
         f"log_path = pathlib.Path({str(log_path)!r})\n"
         "args = sys.argv[1:]\n"
@@ -222,10 +234,8 @@ def _write_fake_npm(
         "    sys.stderr.write('simulated build failure\\n')\n"
         "    sys.exit(1)\n"
         "sys.exit(0)\n",
-        encoding="utf-8",
     )
-    os.chmod(script_path, 0o755)
-    return script_path, log_path
+    return exe_path, log_path
 
 
 def test_version_resolution_git_build_info_and_fallback(tmp_path: pathlib.Path) -> None:
@@ -373,8 +383,9 @@ async def test_check_release_no_404_main_fallback_redirects_and_persistence(
 
         state_file = state_dir / UPDATE_STATE_FILENAME
         assert state_file.is_file()
-        assert stat.S_IMODE(state_dir.stat().st_mode) == 0o700
-        assert stat.S_IMODE(state_file.stat().st_mode) == 0o600
+        if sys.platform != "win32":
+            assert stat.S_IMODE(state_dir.stat().st_mode) == 0o700
+            assert stat.S_IMODE(state_file.stat().st_mode) == 0o600
 
         # Reload into a new manager preserves persisted snapshot.
         mgr_reloaded = UpdateManager(
@@ -1280,9 +1291,13 @@ def test_resolve_npm_command_falls_back_to_user_local_bin(
     fake_home = tmp_path / "fake_home"
     local_bin = fake_home / ".local" / "bin"
     local_bin.mkdir(parents=True)
-    fake_npm = local_bin / "npm"
-    fake_npm.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    fake_npm.chmod(0o755)
+    fake_npm = local_bin / ("npm.cmd" if sys.platform == "win32" else "npm")
+    fake_npm.write_text(
+        "@exit /b 0\r\n" if sys.platform == "win32" else "#!/bin/sh\nexit 0\n",
+        encoding="utf-8",
+    )
+    if sys.platform != "win32":
+        fake_npm.chmod(0o755)
 
     monkeypatch.setattr(pathlib.Path, "home", classmethod(lambda cls: fake_home))
     mgr = UpdateManager(UpdateSettings(), repo_root=tmp_path)
@@ -1342,14 +1357,18 @@ async def test_local_path_collision_and_concurrent_edit_protection(
 
     started = edit_dir / "npm_started"
     proceed = edit_dir / "npm_proceed"
-    pause_npm = edit_dir / "pause_npm.sh"
-    pause_npm.write_text(
-        f"#!/bin/sh\nset -eu\ntouch '{started}'\n"
-        f"for i in $(seq 1 200); do test -f '{proceed}' && break; sleep 0.02; done\n"
-        "exit 0\n",
-        encoding="utf-8",
+    pause_npm = _write_exec_py_stub(
+        edit_dir,
+        "pause_npm",
+        "import pathlib, sys, time\n"
+        f"pathlib.Path({str(started)!r}).touch()\n"
+        f"proceed = pathlib.Path({str(proceed)!r})\n"
+        "for _ in range(200):\n"
+        "    if proceed.exists():\n"
+        "        break\n"
+        "    time.sleep(0.02)\n"
+        "sys.exit(0)\n",
     )
-    pause_npm.chmod(0o755)
 
     mgr_edit = UpdateManager(
         UpdateSettings(channel="main"),
@@ -1478,14 +1497,18 @@ async def test_cross_process_lock_and_bidirectional_task_update_mutex(
 
     started = d1 / "started"
     proceed = d1 / "proceed"
-    npm = d1 / "npm.sh"
-    npm.write_text(
-        f"#!/bin/sh\nset -eu\ntouch '{started}'\n"
-        f"for i in $(seq 1 200); do test -f '{proceed}' && break; sleep 0.02; done\n"
-        "exit 0\n",
-        encoding="utf-8",
+    npm = _write_exec_py_stub(
+        d1,
+        "npm_pause",
+        "import pathlib, sys, time\n"
+        f"pathlib.Path({str(started)!r}).touch()\n"
+        f"proceed = pathlib.Path({str(proceed)!r})\n"
+        "for _ in range(200):\n"
+        "    if proceed.exists():\n"
+        "        break\n"
+        "    time.sleep(0.02)\n"
+        "sys.exit(0)\n",
     )
-    npm.chmod(0o755)
 
     m1 = UpdateManager(
         UpdateSettings(channel="main"),
@@ -1887,9 +1910,7 @@ async def test_rev3_swap_rollback_ownership_output_validation_and_shallow_branch
     _git(pusher, "commit", "-m", "v2")
     _git(pusher, "push", "origin", "main")
 
-    noop_npm = d_out / "noop_npm.sh"
-    noop_npm.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    noop_npm.chmod(0o755)
+    noop_npm = _write_exec_py_stub(d_out, "noop_npm", "import sys\nsys.exit(0)\n")
     mgr_out = UpdateManager(
         UpdateSettings(channel="main"),
         state_dir=d_out / "state",
@@ -1922,11 +1943,15 @@ async def test_rev3_swap_rollback_ownership_output_validation_and_shallow_branch
         _git(p, "commit", "-m", "v2")
         _git(p, "push", "origin", "main")
 
-        good_npm = d_sw / "good_npm.sh"
-        good_npm.write_text(
-            "#!/bin/sh\nmkdir -p dist && printf new > dist/hud.html\n", encoding="utf-8"
+        good_npm = _write_exec_py_stub(
+            d_sw,
+            "good_npm",
+            "import pathlib, sys\n"
+            "d = pathlib.Path('dist')\n"
+            "d.mkdir(parents=True, exist_ok=True)\n"
+            "(d / 'hud.html').write_text('new', encoding='utf-8')\n"
+            "sys.exit(0)\n",
         )
-        good_npm.chmod(0o755)
         real_replace = os.replace
         user_sha_box: list[str] = []
 
@@ -2230,3 +2255,91 @@ def test_rev4_external_check_invalidates_stale_target_and_cancelled_stale_syncs_
     with mgr_e._apply_repo_lock() as free:
         assert free is True
     asyncio.run(hub.close())
+
+
+def test_real_subprocess_cross_process_repo_lock_and_junction_safety(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify OS-level shared/exclusive cross-process locking (flock / Win32 LockFileEx) and safe node_modules link cleanup."""
+    _bare, pusher, local, _sha1 = _setup_origin_and_clone(
+        tmp_path / "xproc_os",
+        initial_files={
+            ".gitignore": "desktop/node_modules/\ndesktop/dist/\n",
+            "desktop/page": "v1\n",
+        },
+    )
+    live_nm = local / "desktop" / "node_modules"
+    sentinel_pkg = live_nm / "keep-pkg"
+    sentinel_pkg.mkdir(parents=True, exist_ok=True)
+    sentinel_file = sentinel_pkg / "index.js"
+    sentinel_file.write_text("module.exports = 'alive';\n", encoding="utf-8")
+
+    # 1. Real subprocess holding shared task lock blocks exclusive apply lock in parent, then releases cleanly.
+    ready_file = tmp_path / "lock_ready"
+    release_file = tmp_path / "lock_release"
+    helper_code = (
+        "import pathlib, time\n"
+        "from mysky.config import UpdateSettings\n"
+        "from mysky.updater import UpdateManager\n"
+        f"mgr = UpdateManager(UpdateSettings(channel='main'), state_dir=pathlib.Path({str(tmp_path / 'st_child')!r}), repo_root=pathlib.Path({str(local)!r}))\n"
+        "assert mgr.acquire_task_lock() is True\n"
+        f"pathlib.Path({str(ready_file)!r}).touch()\n"
+        f"rel = pathlib.Path({str(release_file)!r})\n"
+        "for _ in range(400):\n"
+        "    if rel.exists():\n"
+        "        break\n"
+        "    time.sleep(0.02)\n"
+        "mgr.release_task_lock()\n"
+    )
+    proc = subprocess.Popen([sys.executable, "-c", helper_code])
+    try:
+        for _ in range(300):
+            if ready_file.exists() or proc.poll() is not None:
+                break
+            time.sleep(0.02)
+        assert ready_file.exists()
+        mgr_parent = UpdateManager(
+            UpdateSettings(channel="main"),
+            state_dir=tmp_path / "st_parent",
+            repo_root=local,
+        )
+        # Another shared task lock succeeds concurrently; exclusive apply lock MUST fail.
+        assert mgr_parent.acquire_task_lock() is True
+        mgr_parent.release_task_lock()
+        with mgr_parent._apply_repo_lock() as acquired:
+            assert acquired is False
+        release_file.touch()
+        assert proc.wait(timeout=10.0) == 0
+        with mgr_parent._apply_repo_lock() as acquired_after:
+            assert acquired_after is True
+    finally:
+        release_file.touch()
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=5.0)
+
+    # 2. Staged desktop build via symlink / Win32 NTFS junction leaves live `node_modules` intact.
+    (pusher / "desktop" / "page").write_text("v2\n", encoding="utf-8")
+    _git(pusher, "add", "desktop/page")
+    _git(pusher, "commit", "-m", "v2")
+    _git(pusher, "push", "origin", "main")
+    good_npm = _write_exec_py_stub(
+        tmp_path,
+        "verify_nm_npm",
+        "import pathlib, sys\n"
+        "assert pathlib.Path('node_modules/keep-pkg/index.js').is_file()\n"
+        "d = pathlib.Path('dist')\n"
+        "d.mkdir(parents=True, exist_ok=True)\n"
+        "(d / 'hud.html').write_text('built', encoding='utf-8')\n"
+        "sys.exit(0)\n",
+    )
+    mgr_build = UpdateManager(
+        UpdateSettings(channel="main"),
+        state_dir=tmp_path / "st_build",
+        repo_root=local,
+        npm_executable=str(good_npm),
+    )
+    res = asyncio.run(mgr_build.apply_update())
+    assert res.state == "restart_required"
+    assert sentinel_file.is_file()
+    assert sentinel_file.read_text(encoding="utf-8") == "module.exports = 'alive';\n"

@@ -2,22 +2,33 @@
 
 from __future__ import annotations
 
+import ctypes
+import os
 import sys
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
 from mysky.config import SafetySettings
 from mysky.protocol import ActionKind, DesktopAction, NormCoord
-from mysky.runtime import LocalDesktopRuntime
-from mysky.runtime.base import WindowInfo
+from mysky.runtime import (
+    LocalDesktopRuntime,
+    MacOSModifierHotkeyMonitor,
+    SingleModifierTapDetector,
+    Win32SingleModifierAdapter,
+)
+from mysky.runtime.base import DispatchAborted, WindowInfo
 from mysky.runtime.desktop import doctor_checks
 from mysky.runtime.win32_backend import (
+    _target_stem_keywords,
     parse_win32_window_identity,
     resolve_win32_vk,
     resolve_windows_open_target,
+    win32_foreground_window,
     win32_grab_screen,
     win32_monitor_bounds,
+    win32_pid_is_alive,
 )
 from mysky.safety import SafetyGuard
 from mysky.skydive_dsl import parse_skydive_to_desktop_action
@@ -213,6 +224,186 @@ def test_windows_dispatch_pointer_drag_scroll_type_hotkey_and_open_app(
     assert not r_bad.ok and "app_not_found" in r_bad.detail
 
 
+def test_windows_uwp_application_frame_host_resolves_system_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import mysky.runtime.win32_backend as wb
+
+    class _FakeUser32:
+        def GetForegroundWindow(self) -> int:
+            return 0x1234
+
+        def IsWindowVisible(self, _hwnd: Any) -> int:
+            return 1
+
+        def GetWindowThreadProcessId(self, _hwnd: Any, pid_ptr: Any) -> int:
+            pid_ptr._obj.value = 4100
+            return 100
+
+        def GetWindowTextLengthW(self, _hwnd: Any) -> int:
+            return len("设置")
+
+        def GetWindowTextW(self, _hwnd: Any, buf: Any, _size: int) -> int:
+            buf.value = "设置"
+            return len("设置")
+
+        def GetClassNameW(self, _hwnd: Any, buf: Any, _size: int) -> int:
+            buf.value = "ApplicationFrameWindow"
+            return len("ApplicationFrameWindow")
+
+        def GetWindowRect(self, _hwnd: Any, rect_ptr: Any) -> int:
+            r = rect_ptr._obj
+            r.left, r.top, r.right, r.bottom = 100, 100, 1100, 800
+            return 1
+
+    class _FakeWindll:
+        user32 = _FakeUser32()
+
+    monkeypatch.setattr(wb, "win32_is_available", lambda: True)
+    monkeypatch.setattr(wb, "ensure_win32_dpi_awareness", lambda: True)
+    monkeypatch.setattr(wb, "_configure_win32_window_signatures", lambda: None)
+    monkeypatch.setattr(wb, "_windll", lambda: _FakeWindll())
+    monkeypatch.setattr(wb, "_query_process_exe_name", lambda pid: "ApplicationFrameHost.exe")
+    monkeypatch.setattr(
+        wb,
+        "_resolve_uwp_hosted_process",
+        lambda hwnd, host_pid: (
+            (8200, "SystemSettings.exe") if hwnd == 0x1234 and host_pid == 4100 else None
+        ),
+    )
+
+    win = win32_foreground_window()
+    assert win.readable is True
+    assert win.app_name == "SystemSettings"
+    assert win.bundle_id == "systemsettings.exe"
+    assert win.window_id == "win32:8200:4660"
+    guard = SafetyGuard(SafetySettings())
+    assert guard.is_protected_bundle_id(win.bundle_id) is True
+
+
+def test_windows_replace_type_text_rechecks_between_steps_and_aliases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import mysky.runtime.desktop as desk_mod
+
+    rt = LocalDesktopRuntime()
+    rt.system = "windows"
+    calls: list[str] = []
+
+    monkeypatch.setattr(desk_mod, "win32_select_all", lambda: calls.append("select_all"))
+    monkeypatch.setattr(desk_mod, "win32_tap_backspace", lambda: calls.append("backspace"))
+    monkeypatch.setattr(desk_mod, "win32_type_text", lambda text: calls.append(f"type:{text}"))
+    monkeypatch.setattr(rt, "_sleep_dispatch_settle", lambda _s: True)
+
+    recheck_count = 0
+
+    def _recheck_and_block(_pt: Any) -> None:
+        nonlocal recheck_count
+        recheck_count += 1
+        calls.append(f"recheck:{recheck_count}")
+        if recheck_count == 1:
+            raise DispatchAborted("blocked", "protected window appeared")
+
+    monkeypatch.setattr(rt, "_recheck_before_input", _recheck_and_block)
+    res = rt.dispatch(DesktopAction(kind=ActionKind.TYPE_TEXT, text="hello", replace=True), "t-rep")
+    assert res.ok is False and res.blocked is True
+    assert calls == ["select_all", "recheck:1"]
+
+    assert "calculatorapp" in _target_stem_keywords("calc.exe")
+    assert "微信" in _target_stem_keywords("WeChat.exe")
+    assert "飞书" in _target_stem_keywords("Feishu.exe")
+    assert "visual studio code" in _target_stem_keywords("Code.exe")
+
+
+def test_win32_single_modifier_adapter_and_monitor_fn_rejection() -> None:
+    det = SingleModifierTapDetector("RightOption", max_tap_s=0.65, debounce_s=0.22)
+    adapter = Win32SingleModifierAdapter(det)
+
+    # Clean solo RightAlt (VK_RMENU = 0xA5) tap triggers on release.
+    assert adapter.handle_key_event(0xA5, is_down=True, is_injected=False, now=1.0) is False
+    # Key auto-repeat while held does not reset press timestamp.
+    assert adapter.handle_key_event(0xA5, is_down=True, is_injected=False, now=1.05) is False
+    assert adapter.handle_key_event(0xA5, is_down=False, is_injected=False, now=1.15) is True
+
+    # Injected SendInput modifier events must never trigger the voice hotkey.
+    assert adapter.handle_key_event(0xA5, is_down=True, is_injected=True, now=2.0) is False
+    assert adapter.handle_key_event(0xA5, is_down=False, is_injected=True, now=2.05) is False
+
+    # Combo RightAlt + C cancels armed tap.
+    assert adapter.handle_key_event(0xA5, is_down=True, is_injected=False, now=3.0) is False
+    assert adapter.handle_key_event(ord("C"), is_down=True, is_injected=False, now=3.05) is False
+    assert adapter.handle_key_event(0xA5, is_down=False, is_injected=False, now=3.10) is False
+
+    # RightAlt + mouse click cancels armed tap.
+    assert adapter.handle_key_event(0xA5, is_down=True, is_injected=False, now=4.0) is False
+    adapter.handle_mouse_button_down(is_injected=False)
+    assert adapter.handle_key_event(0xA5, is_down=False, is_injected=False, now=4.10) is False
+
+    # Long hold (> max_tap_s) even with key repeats does not trigger.
+    assert adapter.handle_key_event(0xA5, is_down=True, is_injected=False, now=5.0) is False
+    assert adapter.handle_key_event(0xA5, is_down=True, is_injected=False, now=5.6) is False
+    assert adapter.handle_key_event(0xA5, is_down=False, is_injected=False, now=5.8) is False
+
+    # CapsLock toggle fires once on press, ignores repeats and Ctrl+CapsLock.
+    caps_adapter = Win32SingleModifierAdapter(SingleModifierTapDetector("CapsLock"))
+    assert caps_adapter.handle_key_event(0x14, is_down=True, is_injected=False, now=1.0) is True
+    assert caps_adapter.handle_key_event(0x14, is_down=True, is_injected=False, now=1.05) is False
+    assert caps_adapter.handle_key_event(0x14, is_down=False, is_injected=False, now=1.10) is False
+    assert caps_adapter.handle_key_event(0xA2, is_down=True, is_injected=False, now=2.0) is False
+    assert caps_adapter.handle_key_event(0x14, is_down=True, is_injected=False, now=2.05) is False
+    assert caps_adapter.handle_key_event(0x14, is_down=False, is_injected=False, now=2.10) is False
+    assert caps_adapter.handle_key_event(0xA2, is_down=False, is_injected=False, now=2.15) is False
+
+    # Fn has no Win32 virtual key and reports a clear error on win32.
+    with patch("mysky.runtime.macos_hotkey.sys.platform", "win32"):
+        mon = MacOSModifierHotkeyMonitor(on_trigger=lambda: None, enable_os_tap=True)
+        st = mon.configure(enabled=True, key="Fn")
+        assert st["ok"] is False and st["active"] is False and "Fn" in st["error"]
+        mon.stop()
+
+
+def _is_interactive_windows_desktop() -> bool:
+    if sys.platform != "win32":
+        return False
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return False
+    u32 = windll.user32
+    k32 = windll.kernel32
+    u32.OpenInputDesktop.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+    u32.OpenInputDesktop.restype = ctypes.c_void_p
+    u32.CloseDesktop.argtypes = [ctypes.c_void_p]
+    u32.GetThreadDesktop.argtypes = [ctypes.c_ulong]
+    u32.GetThreadDesktop.restype = ctypes.c_void_p
+    u32.GetUserObjectInformationW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.POINTER(ctypes.c_ulong),
+    ]
+    u32.GetUserObjectInformationW.restype = ctypes.c_int
+
+    def _desk_name(handle: int) -> str:
+        buf = ctypes.create_unicode_buffer(256)
+        needed = ctypes.c_ulong(0)
+        ok = u32.GetUserObjectInformationW(
+            ctypes.c_void_p(handle), 2, buf, ctypes.sizeof(buf), ctypes.byref(needed)
+        )
+        return buf.value.strip() if ok else ""
+
+    h_in = u32.OpenInputDesktop(0, 0, 0x0001)
+    if not h_in:
+        return False
+    try:
+        in_name = _desk_name(int(h_in))
+    finally:
+        u32.CloseDesktop(ctypes.c_void_p(h_in))
+    h_cur = u32.GetThreadDesktop(int(k32.GetCurrentThreadId()))
+    cur_name = _desk_name(int(h_cur)) if h_cur else ""
+    return bool(in_name and cur_name and in_name.lower() == cur_name.lower())
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Live Win32 API checks require Windows")
 def test_live_win32_screen_capture_foreground_and_app_aliases() -> None:
     rep = doctor_checks()
@@ -221,11 +412,30 @@ def test_live_win32_screen_capture_foreground_and_app_aliases() -> None:
     assert rep["dxgi_available"] is True
     assert rep["windows_capture_backend"] == "dxgi"
     assert rep["dpi_aware"] is True
+    assert win32_pid_is_alive(os.getpid()) is True
 
     bounds = win32_monitor_bounds(1)
     assert bounds is not None
     ox, oy, w, h = bounds
     assert w >= 640 and h >= 480
+
+    for alias in ("Calculator", "计算器", "Notepad", "记事本", "Explorer", "Settings"):
+        assert resolve_windows_open_target(alias) is not None, alias
+
+    # Live Win32 single-modifier hook starts, suspends, switches keys, and stops cleanly.
+    mon = MacOSModifierHotkeyMonitor(on_trigger=lambda: None, enable_os_tap=True)
+    try:
+        st_alt = mon.configure(enabled=True, key="RightOption")
+        assert st_alt["ok"] is True and st_alt["active"] is True
+        st_ctrl = mon.configure(enabled=True, key="RightControl")
+        assert st_ctrl["ok"] is True and st_ctrl["accelerator"] == "RightControl"
+        st_susp = mon.set_suspended(True)
+        assert st_susp["suspended"] is True and st_susp["active"] is False
+    finally:
+        mon.stop()
+
+    if not _is_interactive_windows_desktop():
+        pytest.skip("Non-interactive or locked Windows desktop cannot capture screen via GDI/DXGI")
 
     # Direct Win32 GDI BitBlt fallback matches physical monitor dimensions.
     gdi_img = win32_grab_screen((ox, oy, min(320, w), min(240, h)))
@@ -246,6 +456,3 @@ def test_live_win32_screen_capture_foreground_and_app_aliases() -> None:
     frame2 = rt2.capture_frame(2)
     assert frame2.width == w and frame2.height == h
     assert len(frame2.jpeg_bytes) > 20_000
-
-    for alias in ("Calculator", "计算器", "Notepad", "记事本", "Explorer", "Settings"):
-        assert resolve_windows_open_target(alias) is not None, alias

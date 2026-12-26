@@ -2970,35 +2970,51 @@ def test_qwen3_asr_strict_safetensors_symlink_variant_and_atomic_install(
     assert asr_mod._inspect_qwen3_asr_dir(wrong_key, model="qwen3_asr_06b")[0] is False
 
     # 3. Symlink containment: all escaping file symlinks AND root directory symlinks are rejected.
-    for escaped in (
-        "config.json",
-        "vocab.json",
-        "model.safetensors.index.json",
-        "model.safetensors",
-    ):
-        sym_case = _make_qwen3_dir(
-            tmp_path / f"esc_{escaped}",
+    can_symlink = True
+    probe_target = tmp_path / "_symlink_probe_target"
+    probe_link = tmp_path / "_symlink_probe_link"
+    probe_target.write_text("ok", encoding="utf-8")
+    try:
+        probe_link.symlink_to(probe_target)
+    except OSError as exc:
+        if sys.platform == "win32" and getattr(exc, "winerror", None) == 1314:
+            can_symlink = False
+        else:
+            raise
+    finally:
+        probe_link.unlink(missing_ok=True)
+        probe_target.unlink(missing_ok=True)
+
+    if can_symlink:
+        for escaped in (
+            "config.json",
+            "vocab.json",
+            "model.safetensors.index.json",
+            "model.safetensors",
+        ):
+            sym_case = _make_qwen3_dir(
+                tmp_path / f"esc_{escaped}",
+                cfg=cfg_06,
+                shards={"model.safetensors": shard_a},
+                weight_map={"a": "model.safetensors"},
+            )
+            outside = tmp_path / f"outside_{escaped}"
+            (sym_case / escaped).rename(outside)
+            (sym_case / escaped).symlink_to(outside)
+            assert asr_mod._inspect_qwen3_asr_dir(sym_case, model="qwen3_asr_06b")[0] is False
+
+        real_dir = _make_qwen3_dir(
+            tmp_path / "real_06b_dir",
             cfg=cfg_06,
             shards={"model.safetensors": shard_a},
             weight_map={"a": "model.safetensors"},
         )
-        outside = tmp_path / f"outside_{escaped}"
-        (sym_case / escaped).rename(outside)
-        (sym_case / escaped).symlink_to(outside)
-        assert asr_mod._inspect_qwen3_asr_dir(sym_case, model="qwen3_asr_06b")[0] is False
-
-    real_dir = _make_qwen3_dir(
-        tmp_path / "real_06b_dir",
-        cfg=cfg_06,
-        shards={"model.safetensors": shard_a},
-        weight_map={"a": "model.safetensors"},
-    )
-    symlink_cache = tmp_path / "symlink_cache"
-    symlink_cache.mkdir()
-    dir_symlink = symlink_cache / QWEN3_ASR_06B_DIR_NAME
-    dir_symlink.symlink_to(real_dir)
-    assert asr_mod._inspect_qwen3_asr_dir(dir_symlink, model="qwen3_asr_06b")[0] is False
-    assert resolve_local_qwen3_asr_dir(str(symlink_cache), model="qwen3_asr_06b") is None
+        symlink_cache = tmp_path / "symlink_cache"
+        symlink_cache.mkdir()
+        dir_symlink = symlink_cache / QWEN3_ASR_06B_DIR_NAME
+        dir_symlink.symlink_to(real_dir)
+        assert asr_mod._inspect_qwen3_asr_dir(dir_symlink, model="qwen3_asr_06b")[0] is False
+        assert resolve_local_qwen3_asr_dir(str(symlink_cache), model="qwen3_asr_06b") is None
 
     # 4. Variant identity check when MYSKY_LOCAL_ASR_MODEL_DIR points directly to one variant.
     dir_06 = _make_qwen3_dir(
@@ -3122,7 +3138,7 @@ def test_qwen3_asr_strict_safetensors_symlink_variant_and_atomic_install(
 
         return _dl
 
-    for kind in ("file", "symlink"):
+    for kind in ("file", "symlink") if can_symlink else ("file",):
         dest_root = tmp_path / f"nondir_{kind}"
         dest_root.mkdir()
         target_slot = dest_root / QWEN3_ASR_06B_DIR_NAME
@@ -3210,7 +3226,9 @@ def test_qwen3_asr_strict_safetensors_symlink_variant_and_atomic_install(
 
     # 7. Extra visible *.safetensors files (truncated, symlink, duplicate key) must fail
     #    inspection, invalidate the fingerprint, and be repaired by ordinary force=False install.
-    for extra_kind in ("truncated", "extra_link", "duplicate"):
+    for extra_kind in (
+        ("truncated", "extra_link", "duplicate") if can_symlink else ("truncated", "duplicate")
+    ):
         extra_root = tmp_path / f"extra_{extra_kind}"
         extra_target = extra_root / QWEN3_ASR_06B_DIR_NAME
         _make_qwen3_dir(

@@ -6,6 +6,7 @@ import importlib.util
 import json
 import pathlib
 import re
+import sys
 from types import ModuleType
 
 import pytest
@@ -170,9 +171,17 @@ def test_selective_fp4_directory_shard_and_continuity_validation_fail_closed(
         mod._validate_export_dirs(str(src), str(tmp_path), mode="mixed")
 
     alias_dst = tmp_path / "alias_dst"
-    alias_dst.symlink_to(src, target_is_directory=True)
-    with pytest.raises(ValueError, match="symlink"):
-        mod._validate_export_dirs(str(src), str(alias_dst), mode="mixed")
+    can_symlink = True
+    try:
+        alias_dst.symlink_to(src, target_is_directory=True)
+    except OSError as exc:
+        if sys.platform == "win32" and getattr(exc, "winerror", None) == 1314:
+            can_symlink = False
+        else:
+            raise
+    if can_symlink:
+        with pytest.raises(ValueError, match="symlink"):
+            mod._validate_export_dirs(str(src), str(alias_dst), mode="mixed")
 
     (src / "config.json").write_text(
         json.dumps({"model_type": "qwen3_5", "quantization_config": {"quant_method": "fp8"}}),
@@ -184,11 +193,12 @@ def test_selective_fp4_directory_shard_and_continuity_validation_fail_closed(
     (src / "config.json").write_text(json.dumps({"model_type": "qwen3_5"}), encoding="utf-8")
 
     # Dangling symlink shard fails closed instead of being silently ignored
-    dangling = src / "model-00001-of-00002.safetensors"
-    dangling.symlink_to(src / "missing_target.safetensors")
-    with pytest.raises(ValueError, match=r"broken symlink|not a regular file"):
-        mod._validate_export_dirs(str(src), str(dst), mode="mixed")
-    dangling.unlink()
+    if can_symlink:
+        dangling = src / "model-00001-of-00002.safetensors"
+        dangling.symlink_to(src / "missing_target.safetensors")
+        with pytest.raises(ValueError, match=r"broken symlink|not a regular file"):
+            mod._validate_export_dirs(str(src), str(dst), mode="mixed")
+        dangling.unlink()
 
     # Incomplete unindexed shard series fails closed
     (src / "model-00001-of-00002.safetensors").write_bytes(b"placeholder")
