@@ -183,7 +183,7 @@
   </picture>
 </p>
 
-- **01 · 本地输入**：仅推变化帧的纯视觉抓屏（`Quartz` / `DXGI` / `X11`）+ 默认本机 FireRedASR2-CTC INT8 语音识别（`voice_channel=local`）与 5 层抗噪门控（`src/mysky/audio/pipeline.py`）。
+- **01 · 本地输入**：仅推变化帧的纯视觉抓屏（`Quartz` / `DXGI` / `X11`）+ 默认本机 Qwen3-ASR-0.6B 语音识别（`voice_channel=local`：Apple Silicon 走 MLX 8bit，Windows / Linux 走 `sherpa-onnx` INT8；可选 PyTorch CUDA 1.7B 或 FireRedASR2-CTC）与 5 层抗噪门控（`src/mysky/audio/pipeline.py`）。
 - **02 · 本地 9B 模型**：默认直连标准 `vllm serve` 的 HTTP/SSE 原生全双工规划器（`src/mysky/duplex/vllm_duplex.py`，默认 `profile=vllm_mysky`），具备热 KV 前缀缓存、图像/AX 批量淘汰、原生 `<|silent|>` / `<|respond|>` 门控与在途 HTTP 流毫秒级中断。
 - **03 · 安全执行**：确定性本地 `SafetyGuard`（`src/mysky/safety.py`）在真正触发系统键鼠前完成受保护窗口屏蔽、防死循环与高危确认；在 macOS 上支持翡翠绿独立光标通过辅助功能（`AXPress`）直接点击当前已校验前台窗口内的受支持控件而不移动系统鼠标，遇到密码输入框或受保护窗口时严格 fail-closed 暂停。
 
@@ -300,7 +300,7 @@ mysky gateway --host 127.0.0.1 --port 8000 --provider openai_compat
 
 | 触发方式 / 配置 | 默认态 | 本地行为 |
 | :--- | :--- | :--- |
-| `Cmd+Shift+Esc`（Linux `Ctrl+Shift+Esc` / Win `Alt+Shift+Esc`） | 始终生效 | 全局急停，立刻终止任务 |
+| `Cmd+Shift+Esc`（Linux `Ctrl+Shift+Esc` / Win `Alt+Shift+Esc`，不可用时回退 `Ctrl+Shift+Esc`） | 始终生效 | 全局急停，立刻终止任务 |
 | 单键语音开关（macOS 默认右 `⌥` / Windows 与 Linux 默认 `F5`） | 默认开启（可自定义） | 一键开启或关闭语音；macOS 与 Windows 均原生支持单修饰键 |
 | `Esc` | 始终生效 | 运行中立即停手，空闲时收起面板 |
 | `Y` / `N` | `supervised` | 删除与高危操作本地二次确认 |

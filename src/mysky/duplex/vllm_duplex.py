@@ -30,6 +30,7 @@ from ..protocol import (
     DesktopAction,
     FrameRecord,
     ProtocolError,
+    format_platform_os_label,
     sanitize_ax_tree_for_prompt,
 )
 from ..providers.base import PlannerError, PlannerResult, TurnContext, VisionPlanner
@@ -73,6 +74,7 @@ class _VllmHistoryTurn:
 @dataclass
 class _VllmSession:
     revision: int
+    platform_os_label: str = ""
     turns: list[_VllmHistoryTurn] = field(default_factory=list)
     turns_used: int = 0
     last_goal: str = ""
@@ -301,21 +303,32 @@ class VllmDuplexPlanner(VisionPlanner):
         *,
         revision: int,
         max_turns: int,
+        platform_os_label: str = "",
     ) -> bool:
-        return not sess.closed and sess.revision == revision and sess.turns_used < max_turns
+        return (
+            not sess.closed
+            and sess.revision == revision
+            and sess.turns_used < max_turns
+            and sess.platform_os_label == platform_os_label
+        )
 
-    def _get_or_create_session(self, session_id: str, revision: int) -> _VllmSession:
+    def _get_or_create_session(
+        self, session_id: str, revision: int, *, platform_os_label: str = ""
+    ) -> _VllmSession:
         existing = self._sessions.get(session_id)
         max_turns = max(1, self.settings.max_session_turns)
         if existing is not None and self._can_reuse_session(
-            existing, revision=revision, max_turns=max_turns
+            existing,
+            revision=revision,
+            max_turns=max_turns,
+            platform_os_label=platform_os_label,
         ):
             self._sessions.move_to_end(session_id)
             return existing
         if existing is not None:
             self._sessions.pop(session_id, None)
             self._terminate_session_sync(existing)
-        sess = _VllmSession(revision=revision)
+        sess = _VllmSession(revision=revision, platform_os_label=platform_os_label)
         self._sessions[session_id] = sess
         self._sessions.move_to_end(session_id)
         while len(self._sessions) > _MAX_SESSIONS:
@@ -344,7 +357,9 @@ class VllmDuplexPlanner(VisionPlanner):
         skydive_17 = self._uses_skydive_17()
         effective_goal = ctx.goal
         has_steering = bool(ctx.steering_text.strip())
-        ax_allowed = (not ctx.passive_frame) or has_steering
+        ax_allowed = ((not ctx.passive_frame) or has_steering) and format_platform_os_label(
+            ctx.platform_os
+        ) != "Windows"
         cleaned_ax = sanitize_ax_tree_for_prompt(ctx.frame.ax_tree) if ax_allowed else ""
         window_title = ctx.frame.window_title or ""
         ax_key = _ax_tree_state_key(window_title, cleaned_ax)
@@ -409,11 +424,14 @@ class VllmDuplexPlanner(VisionPlanner):
         evict_indices: set[int],
         current_user_text: str,
         current_image_b64: str,
+        platform_os: str = "",
     ) -> list[dict[str, Any]]:
         messages: list[dict[str, Any]] = [
             {
                 "role": "system",
-                "content": duplex_system_prompt(skydive_17=self._uses_skydive_17()),
+                "content": duplex_system_prompt(
+                    skydive_17=self._uses_skydive_17(), platform_os=platform_os
+                ),
             }
         ]
         for idx, turn in enumerate(turns):
@@ -863,6 +881,7 @@ class VllmDuplexPlanner(VisionPlanner):
                 evict_indices=evict_indices,
                 current_user_text=user_text,
                 current_image_b64=image_b64,
+                platform_os=turn_ctx.platform_os,
             )
             body = self._build_request_body(messages, force_respond=force_respond)
             outcome = await self._execute_stream_with_deadline(
@@ -931,16 +950,24 @@ class VllmDuplexPlanner(VisionPlanner):
             )
 
         max_turns = max(1, self.settings.max_session_turns)
+        os_label = format_platform_os_label(ctx.platform_os)
         while True:
             if self._closed:
                 raise PlannerError("Duplex planner is closed")
-            sess = self._get_or_create_session(ctx.session_id, ctx.revision)
+            sess = self._get_or_create_session(
+                ctx.session_id, ctx.revision, platform_os_label=os_label
+            )
             async with sess.lock:
                 if self._closed:
                     raise PlannerError("Duplex planner is closed")
                 if sess.closed or self._sessions.get(ctx.session_id) is not sess:
                     raise PlannerError("Duplex turn cancelled")
-                if not self._can_reuse_session(sess, revision=ctx.revision, max_turns=max_turns):
+                if not self._can_reuse_session(
+                    sess,
+                    revision=ctx.revision,
+                    max_turns=max_turns,
+                    platform_os_label=os_label,
+                ):
                     self._evict_session_sync(ctx.session_id)
                     continue
                 return await self._plan_with_retries(

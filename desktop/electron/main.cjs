@@ -695,6 +695,13 @@ async function bootstrapDaemon() {
     if (proc.stderr && process.stderr) proc.stderr.pipe(process.stderr);
   }
   shell.daemonChild = proc;
+  if (typeof proc.once === "function") {
+    proc.once("exit", () => {
+      if (shell.daemonChild === proc) {
+        shell.daemonChild = null;
+      }
+    });
+  }
 
   const health = await waitForDaemonReady(origin, token, expectedRuntime, proc, 12000);
   shell.daemonOrigin = origin;
@@ -1565,17 +1572,26 @@ function registerEmergencyShortcut() {
       shell.hud.webContents.send("hud:emergency-stop", "global_hotkey");
     }
   };
-  try {
-    let ok = globalShortcut.register(EMERGENCY_STOP_ACCELERATOR, triggerEmergencyStop);
-    if (!ok && process.platform === "win32") {
-      // On Windows, Ctrl+Shift+Esc is reserved by the OS for Task Manager.
-      ok = globalShortcut.register("Alt+Shift+Escape", triggerEmergencyStop);
+  const candidates =
+    process.platform === "win32"
+      ? ["Alt+Shift+Escape", EMERGENCY_STOP_ACCELERATOR]
+      : [EMERGENCY_STOP_ACCELERATOR];
+  let ok = false;
+  for (const accelerator of candidates) {
+    try {
+      if (globalShortcut.register(accelerator, triggerEmergencyStop)) {
+        ok = true;
+        break;
+      }
+    } catch (err) {
+      console.error(
+        `[MySky] Warning: error registering global emergency stop shortcut (${accelerator}):`,
+        err && err.message ? err.message : err,
+      );
     }
-    if (!ok) {
-      console.error("[MySky] Warning: failed to register global emergency stop shortcut");
-    }
-  } catch (_err) {
-    // Non-fatal in headless environments without a display manager
+  }
+  if (!ok) {
+    console.error("[MySky] Warning: failed to register global emergency stop shortcut");
   }
 }
 
@@ -2151,6 +2167,12 @@ function stopDaemonChild() {
   const child = shell.daemonChild;
   shell.daemonChild = null;
   if (!child || child.killed) return;
+  if (
+    (child.exitCode !== null && child.exitCode !== undefined) ||
+    (child.signalCode !== null && child.signalCode !== undefined)
+  ) {
+    return;
+  }
   if (
     process.platform === "win32" &&
     Number.isInteger(child.pid) &&

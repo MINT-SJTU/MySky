@@ -14,7 +14,7 @@ import secrets
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -34,6 +34,7 @@ from ..protocol import (
     FrameRecord,
     NormCoord,
     ProtocolError,
+    format_platform_os_label,
     now_ms,
     parse_strict_int,
     parse_wire_ax_tree,
@@ -495,7 +496,10 @@ async def _handle_stateless_plan(
         ax_tree = parse_wire_ax_tree(req.ax_tree, max_chars=state.settings.ax_tree.max_chars)
     except ProtocolError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    if not state.settings.ax_tree.gateway_accept:
+    if (
+        not state.settings.ax_tree.gateway_accept
+        or format_platform_os_label(req.platform_os) == "Windows"
+    ):
         ax_tree = ""
 
     frame = FrameRecord(
@@ -628,6 +632,8 @@ def _start_plan_task(
     frame = session.latest_frame
     if frame is None:
         return
+    if frame.ax_tree and format_platform_os_label(session.platform_os) == "Windows":
+        frame = replace(frame, ax_tree="")
     if not passive_frame:
         session.step += 1
     session.plan_seq += 1
@@ -760,6 +766,8 @@ def _start_partial_plan_task(
     frame = session.latest_frame
     if frame is None:
         return
+    if frame.ax_tree and format_platform_os_label(session.platform_os) == "Windows":
+        frame = replace(frame, ax_tree="")
     session.partial_plan_seq += 1
     partial_seq = session.partial_plan_seq
     ctx = TurnContext(
@@ -914,6 +922,8 @@ async def _handle_frame_push(
     if trigger == "active" and (session.active_plan_is_passive or session.dirty_passive_frame):
         await _cancel_active_plan(session, state.planner)
     _record_platform_os(session, msg)
+    if format_platform_os_label(session.platform_os) == "Windows":
+        ax_tree = ""
     session.latest_frame = FrameRecord(
         frame_seq=frame_seq,
         captured_ms=captured_ms,

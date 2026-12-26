@@ -183,7 +183,7 @@ Most open desktop agents wrap stateless cloud APIs with polling loops and extern
   </picture>
 </p>
 
-- **01 · Local Input**: Changed-frame vision capture (`Quartz` / `DXGI` / `X11`) paired with default on-device FireRedASR2-CTC INT8 (`voice_channel=local`) and 5-layer anti-noise gating (`src/mysky/audio/pipeline.py`).
+- **01 · Local Input**: Changed-frame vision capture (`Quartz` / `DXGI` / `X11`) paired with default on-device Qwen3-ASR-0.6B (`voice_channel=local`: Apple Silicon MLX 8bit, Windows/Linux `sherpa-onnx` INT8; optional PyTorch CUDA 1.7B or FireRedASR2-CTC) and 5-layer anti-noise gating (`src/mysky/audio/pipeline.py`).
 - **02 · Local 9B Model**: Native `vllm serve` HTTP/SSE full-duplex planner (`src/mysky/duplex/vllm_duplex.py`, default `profile=vllm_mysky`) with KV prefix caching, batch image/AX eviction, native `<|silent|>` / `<|respond|>` gating, and instant HTTP stream cancellation on barge-in.
 - **03 · Guarded Action**: Deterministic local `SafetyGuard` (`src/mysky/safety.py`) verifies every `skydive_17` action before OS execution. On macOS, the independent emerald cursor activates supported Accessibility (`AXPress`) controls inside the verified foreground window without moving your macOS pointer, failing closed on secure/password fields and protected windows.
 
@@ -300,7 +300,7 @@ mysky gateway --host 127.0.0.1 --port 8000 --provider openai_compat
 
 | Trigger / Setting | Default | Local Behavior |
 | :--- | :--- | :--- |
-| `Cmd+Shift+Esc` (`Ctrl+Shift+Esc` / Win `Alt+Shift+Esc`) | Always on | Global emergency kill switch |
+| `Cmd+Shift+Esc` (Linux `Ctrl+Shift+Esc` / Win `Alt+Shift+Esc`, fallback `Ctrl+Shift+Esc`) | Always on | Global emergency kill switch |
 | Single-key Voice Toggle (`Right Option` on macOS / `F5` on Windows & Linux) | On (customizable) | Toggle microphone; supports single modifiers natively on macOS and Windows |
 | `Esc` | Always on | Stop active run or collapse panel |
 | `Y` / `N` | `supervised` | Confirm or deny destructive actions locally |

@@ -88,7 +88,12 @@ from .win32_backend import (
     win32_validate_text_input_target,
     win32_window_bounds,
 )
-from .win32_dxgi import DxgiDesktopDuplicator, dxgi_is_supported, get_shared_dxgi_duplicator
+from .win32_dxgi import (
+    DxgiDesktopDuplicator,
+    close_shared_dxgi_duplicator,
+    dxgi_is_supported,
+    get_shared_dxgi_duplicator,
+)
 from .win32_uia import activate_win32_uia_at_point, win32_uia_is_available
 
 _ORIG_WIN32_TYPE_TEXT = win32_type_text
@@ -968,6 +973,7 @@ class LocalDesktopRuntime(DesktopRuntime):
             return self._win32_dxgi
 
     def _disable_win32_dxgi(self, exc: Exception) -> None:
+        dupl: DxgiDesktopDuplicator | None = None
         with self._win32_dxgi_lock:
             if not self._win32_dxgi_disabled:
                 self._win32_dxgi_disabled = True
@@ -975,7 +981,10 @@ class LocalDesktopRuntime(DesktopRuntime):
                     "Windows DXGI capture unavailable (%s); falling back to mss/GDI",
                     type(exc).__name__,
                 )
+            dupl = self._win32_dxgi
             self._win32_dxgi = None
+        if dupl is not None:
+            close_shared_dxgi_duplicator(self.monitor_index, target=dupl)
 
     def requires_stable_window_id(self) -> bool:
         """Require verifiable OS window IDs when using the real platform foreground query."""

@@ -10,7 +10,7 @@ import shutil
 import sys
 import time
 from collections.abc import Callable
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 from PIL import Image
 
@@ -273,11 +273,11 @@ _MACOS_APP_CTRL_KEYS: frozenset[str] = frozenset("tlacvxzfwnposkbh=0123456789[]"
 
 
 class _POINT(ctypes.Structure):
-    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+    _fields_: ClassVar[Any] = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
 
 class _RECT(ctypes.Structure):
-    _fields_ = [
+    _fields_: ClassVar[Any] = [
         ("left", ctypes.c_long),
         ("top", ctypes.c_long),
         ("right", ctypes.c_long),
@@ -286,7 +286,7 @@ class _RECT(ctypes.Structure):
 
 
 class _GUITHREADINFO(ctypes.Structure):
-    _fields_ = [
+    _fields_: ClassVar[Any] = [
         ("cbSize", ctypes.c_ulong),
         ("flags", ctypes.c_ulong),
         ("hwndActive", ctypes.c_void_p),
@@ -300,7 +300,7 @@ class _GUITHREADINFO(ctypes.Structure):
 
 
 class _MONITORINFO(ctypes.Structure):
-    _fields_ = [
+    _fields_: ClassVar[Any] = [
         ("cbSize", ctypes.c_ulong),
         ("rcMonitor", _RECT),
         ("rcWork", _RECT),
@@ -309,7 +309,7 @@ class _MONITORINFO(ctypes.Structure):
 
 
 class _BITMAPINFOHEADER(ctypes.Structure):
-    _fields_ = [
+    _fields_: ClassVar[Any] = [
         ("biSize", ctypes.c_ulong),
         ("biWidth", ctypes.c_long),
         ("biHeight", ctypes.c_long),
@@ -325,7 +325,7 @@ class _BITMAPINFOHEADER(ctypes.Structure):
 
 
 class _MOUSEINPUT(ctypes.Structure):
-    _fields_ = [
+    _fields_: ClassVar[Any] = [
         ("dx", ctypes.c_long),
         ("dy", ctypes.c_long),
         ("mouseData", ctypes.c_ulong),
@@ -336,7 +336,7 @@ class _MOUSEINPUT(ctypes.Structure):
 
 
 class _KEYBDINPUT(ctypes.Structure):
-    _fields_ = [
+    _fields_: ClassVar[Any] = [
         ("wVk", ctypes.c_ushort),
         ("wScan", ctypes.c_ushort),
         ("dwFlags", ctypes.c_ulong),
@@ -346,7 +346,7 @@ class _KEYBDINPUT(ctypes.Structure):
 
 
 class _HARDWAREINPUT(ctypes.Structure):
-    _fields_ = [
+    _fields_: ClassVar[Any] = [
         ("uMsg", ctypes.c_ulong),
         ("wParamL", ctypes.c_ushort),
         ("wParamH", ctypes.c_ushort),
@@ -354,7 +354,7 @@ class _HARDWAREINPUT(ctypes.Structure):
 
 
 class _INPUT_UNION(ctypes.Union):
-    _fields_ = [
+    _fields_: ClassVar[Any] = [
         ("mi", _MOUSEINPUT),
         ("ki", _KEYBDINPUT),
         ("hi", _HARDWAREINPUT),
@@ -362,7 +362,7 @@ class _INPUT_UNION(ctypes.Union):
 
 
 class _INPUT(ctypes.Structure):
-    _fields_ = [
+    _fields_: ClassVar[Any] = [
         ("type", ctypes.c_ulong),
         ("union", _INPUT_UNION),
     ]
@@ -377,6 +377,66 @@ def win32_is_available() -> bool:
 
 def _windll() -> Any:
     return _CTYPES_ANY.windll
+
+
+_WIN32_KERNEL32_ERR: Any = None
+_WIN32_USER32_ERR: Any = None
+
+
+def _is_real_windll(windll: Any) -> bool:
+    real = getattr(ctypes, "windll", None)
+    return real is not None and windll is real
+
+
+def _get_win32_kernel32() -> tuple[Any, bool]:
+    """Return `(kernel32, uses_last_error)` preferring `WinDLL(..., use_last_error=True)` on live Win32."""
+    global _WIN32_KERNEL32_ERR
+    windll = _windll()
+    if not _is_real_windll(windll):
+        return windll.kernel32, False
+    if _WIN32_KERNEL32_ERR is None:
+        windll_cls = getattr(ctypes, "WinDLL", None)
+        if windll_cls is None:
+            return windll.kernel32, False
+        k32 = windll_cls("kernel32", use_last_error=True)
+        vp, ci, cu = ctypes.c_void_p, ctypes.c_int, ctypes.c_ulong
+        with contextlib.suppress(Exception):
+            _set_sigs(
+                k32,
+                (
+                    ("OpenProcess", [cu, ci, cu], vp),
+                    ("GetExitCodeProcess", [vp, ctypes.POINTER(cu)], ci),
+                    ("CloseHandle", [vp], ci),
+                ),
+            )
+        _WIN32_KERNEL32_ERR = k32
+    return _WIN32_KERNEL32_ERR, True
+
+
+def _get_win32_user32() -> tuple[Any, bool]:
+    """Return `(user32, uses_last_error)` preferring `WinDLL(..., use_last_error=True)` on live Win32."""
+    global _WIN32_USER32_ERR
+    windll = _windll()
+    if not _is_real_windll(windll):
+        return windll.user32, False
+    if _WIN32_USER32_ERR is None:
+        windll_cls = getattr(ctypes, "WinDLL", None)
+        if windll_cls is None:
+            return windll.user32, False
+        u32 = windll_cls("user32", use_last_error=True)
+        with contextlib.suppress(Exception):
+            _set_sigs(
+                u32,
+                (
+                    (
+                        "SendInput",
+                        [ctypes.c_uint, ctypes.POINTER(_INPUT), ctypes.c_int],
+                        ctypes.c_uint,
+                    ),
+                ),
+            )
+        _WIN32_USER32_ERR = u32
+    return _WIN32_USER32_ERR, True
 
 
 _SIGNATURES_CONFIGURED = False
@@ -491,6 +551,7 @@ def ensure_win32_dpi_awareness() -> bool:
     windll = _windll()
     user32 = windll.user32
     shcore = getattr(windll, "shcore", None)
+    succeeded = False
     for call in (
         lambda: bool(
             getattr(user32, "SetProcessDpiAwarenessContext", lambda _c: 0)(ctypes.c_void_p(-4))
@@ -504,20 +565,24 @@ def ensure_win32_dpi_awareness() -> bool:
     ):
         with contextlib.suppress(Exception):
             if call():
+                succeeded = True
                 break
-    _DPI_INITIALIZED = True
-    return True
+    if succeeded:
+        _DPI_INITIALIZED = True
+        return True
+    return False
 
 
 def win32_pid_is_alive(pid: int) -> bool:
     if pid <= 0 or not win32_is_available():
         return False
     _configure_win32_window_signatures()
-    kernel32 = _windll().kernel32
+    kernel32, use_last_err = _get_win32_kernel32()
     handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, 0, int(pid))
     if not handle:
         # ERROR_ACCESS_DENIED (5) means the process exists at a higher integrity level.
-        return int(kernel32.GetLastError()) == 5
+        err = int(_CTYPES_ANY.get_last_error()) if use_last_err else int(kernel32.GetLastError())
+        return err == 5
     try:
         exit_code = ctypes.c_ulong(0)
         ok = kernel32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(exit_code))
@@ -770,18 +835,20 @@ def win32_foreground_window() -> WindowInfo:
             return WindowInfo(readable=False)
 
         title = _hwnd_title(user32, hwnd_int)
-        class_name = _hwnd_class(user32, hwnd_int)
 
         exe_name = _query_process_exe_name(pid_int)
+        if not exe_name:
+            return WindowInfo(readable=False)
         effective_pid = pid_int
         if exe_name.lower() in _UWP_HOST_EXES:
             hosted = _resolve_uwp_hosted_process(hwnd_int, pid_int)
-            if hosted is not None:
-                effective_pid, exe_name = hosted
-        exe_stem = os.path.splitext(exe_name)[0].strip() if exe_name else ""
-        app_name = exe_stem or class_name
-        if not app_name:
+            if hosted is None:
+                return WindowInfo(readable=False)
+            effective_pid, exe_name = hosted
+        exe_stem = os.path.splitext(exe_name)[0].strip()
+        if not exe_stem:
             return WindowInfo(readable=False)
+        app_name = exe_stem
 
         bounds: tuple[int, int, int, int] | None = None
         rect = _RECT()
@@ -821,12 +888,16 @@ def win32_pointer_position() -> tuple[int, int] | None:
 def _send_inputs(inputs: list[_INPUT]) -> None:
     if not inputs:
         return
-    user32 = _windll().user32
+    user32, use_last_err = _get_win32_user32()
     arr_type = _INPUT * len(inputs)
     arr = arr_type(*inputs)
     sent = int(user32.SendInput(len(inputs), arr, ctypes.sizeof(_INPUT)))
     if sent != len(inputs):
-        err = int(_windll().kernel32.GetLastError())
+        err = (
+            int(_CTYPES_ANY.get_last_error())
+            if use_last_err
+            else int(_windll().kernel32.GetLastError())
+        )
         raise RuntimeError(f"Win32 SendInput dispatched {sent}/{len(inputs)} events (err={err})")
 
 
@@ -934,8 +1005,17 @@ def win32_scroll_window_at_point(hwnd: int, px: int, py: int, dx: int, dy: int) 
     root_pid, tgt_pid = ctypes.c_ulong(0), ctypes.c_ulong(0)
     user32.GetWindowThreadProcessId(ctypes.c_void_p(hwnd), ctypes.byref(root_pid))
     user32.GetWindowThreadProcessId(ctypes.c_void_p(target_hwnd), ctypes.byref(tgt_pid))
-    if root_pid.value == 0 or tgt_pid.value != root_pid.value:
+    if root_pid.value == 0:
         return False
+    if tgt_pid.value != root_pid.value:
+        root_exe = _query_process_exe_name(int(root_pid.value)).lower()
+        hosted = (
+            _resolve_uwp_hosted_process(int(hwnd), int(root_pid.value))
+            if root_exe in _UWP_HOST_EXES
+            else None
+        )
+        if hosted is None or int(tgt_pid.value) != hosted[0]:
+            return False
     lparam = ((int(py) & 0xFFFF) << 16) | (int(px) & 0xFFFF)
     ok = True
     if dy != 0:
@@ -1142,6 +1222,8 @@ def normalize_windows_hotkey(
 
     if clean_label in _WINDOWS_UNSUPPORTED_SYMBOLIC_LABELS:
         raise ValueError(f"Unsupported Windows symbolic hotkey: {clean_label!r}")
+    if clean_label in {"lock", "lock_screen"}:
+        raise ValueError("Refused Win+L lock-screen shortcut")
     if clean_label in _WINDOWS_SYMBOLIC_LABEL_MAP:
         accepted_sets, resolved = _WINDOWS_SYMBOLIC_LABEL_MAP[clean_label]
         if key_set not in accepted_sets:
@@ -1172,8 +1254,6 @@ def normalize_windows_hotkey(
         if len(non_mods) == 1 and non_mods[0] in _MACOS_APP_CTRL_KEYS:
             return tuple("ctrl" if k == "cmd" else k for k in canonical_keys)
 
-    if key_set == frozenset({"cmd", "l"}):
-        raise ValueError("Refused Win+L lock-screen shortcut")
     return canonical_keys
 
 
@@ -1191,7 +1271,8 @@ def win32_send_hotkey(canonical_keys: tuple[str, ...]) -> str:
         _send_inputs([_make_vk_input(primary, down=True), _make_vk_input(primary, down=False)])
     finally:
         for mod_vk in reversed(pressed_mods):
-            _send_inputs([_make_vk_input(mod_vk, down=False)])
+            with contextlib.suppress(Exception):
+                _send_inputs([_make_vk_input(mod_vk, down=False)])
     return "+".join(canonical_keys)
 
 

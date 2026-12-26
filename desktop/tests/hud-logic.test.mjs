@@ -6680,7 +6680,7 @@ test("local ASR model normalization single source of truth and HUD model-only sw
   assert.equal(useHudVoiceSrc.includes("const toAsrModel"), false);
 });
 
-test("Windows stopDaemonChild terminates entire process tree via taskkill and cleans up safely", () => {
+test("Windows stopDaemonChild terminates entire process tree via taskkill and cleans up safely", async () => {
   const mainSrc = fs.readFileSync(
     path.resolve(import.meta.dirname, "../electron/main.cjs"),
     "utf8",
@@ -6693,4 +6693,127 @@ test("Windows stopDaemonChild terminates entire process tree via taskkill and cl
     mainSrc.includes("windowsHide: true"),
     "Windows daemon/taskkill spawn calls should hide console windows",
   );
+
+  const makeMockChild = ({ pid = 43210, killed = false, exitCode = null, signalCode = null } = {}) => {
+    const listeners = {};
+    const child = {
+      pid,
+      killed,
+      exitCode,
+      signalCode,
+      killCalls: [],
+      once(ev, fn) {
+        listeners[ev] = listeners[ev] || [];
+        listeners[ev].push(fn);
+      },
+      emit(ev, ...args) {
+        const list = listeners[ev] || [];
+        delete listeners[ev];
+        for (const fn of list) fn(...args);
+      },
+      kill(sig) {
+        child.killCalls.push(sig);
+      },
+    };
+    return child;
+  };
+
+  // 1. Live daemon child on win32 invokes taskkill /PID /T /F.
+  {
+    const taskkillCalls = [];
+    const child = makeMockChild({ pid: 43210 });
+    const { appEvents } = await bootMainShell({
+      platform: "win32",
+      env: { MYSKY_UI_HTTP: "" },
+      spawn: () => child,
+      spawnSync: (cmd, args, opts) => {
+        taskkillCalls.push([cmd, args, opts]);
+        return { status: 0 };
+      },
+    });
+    appEvents["before-quit"]?.();
+    assert.equal(taskkillCalls.length, 1);
+    assert.equal(taskkillCalls[0][0], "taskkill");
+    assert.deepEqual(Array.from(taskkillCalls[0][1]), ["/PID", "43210", "/T", "/F"]);
+    assert.equal(taskkillCalls[0][2].windowsHide, true);
+  }
+
+  // 2. Child that emitted "exit" clears shell.daemonChild so taskkill is NEVER invoked.
+  {
+    const taskkillCalls = [];
+    const child = makeMockChild({ pid: 43211 });
+    const { appEvents } = await bootMainShell({
+      platform: "win32",
+      env: { MYSKY_UI_HTTP: "" },
+      spawn: () => child,
+      spawnSync: (cmd, args) => {
+        taskkillCalls.push([cmd, args]);
+        return { status: 0 };
+      },
+    });
+    child.emit("exit", 0, null);
+    appEvents["before-quit"]?.();
+    assert.deepEqual(taskkillCalls, []);
+    assert.deepEqual(child.killCalls, []);
+  }
+
+  // 3. Child with non-null exitCode or signalCode bails out BEFORE taskkill.
+  for (const state of [
+    { exitCode: 0, signalCode: null },
+    { exitCode: null, signalCode: "SIGTERM" },
+  ]) {
+    const taskkillCalls = [];
+    const child = makeMockChild({ pid: 43212 });
+    const { appEvents } = await bootMainShell({
+      platform: "win32",
+      env: { MYSKY_UI_HTTP: "" },
+      spawn: () => child,
+      spawnSync: (cmd, args) => {
+        taskkillCalls.push([cmd, args]);
+        return { status: 0 };
+      },
+    });
+    child.exitCode = state.exitCode;
+    child.signalCode = state.signalCode;
+    appEvents["before-quit"]?.();
+    assert.deepEqual(taskkillCalls, []);
+    assert.deepEqual(child.killCalls, []);
+  }
+});
+
+test("Windows emergency stop shortcut prefers Alt+Shift+Escape and falls back with warning logs", async () => {
+  // 1. On win32, Alt+Shift+Escape is registered FIRST (avoiding Task Manager Ctrl+Shift+Esc).
+  const win1 = await bootMainShell({
+    platform: "win32",
+    registerShortcut: () => true,
+  });
+  const win1Regs = win1.shortcutOps.filter((op) => op[0] === "register").map((op) => op[1]);
+  assert.equal(win1Regs[0], "Alt+Shift+Escape");
+
+  // 2. If Alt+Shift+Escape throws on win32, warning is logged and fallback accelerator is tried.
+  const errLogs = [];
+  const win2 = await bootMainShell({
+    platform: "win32",
+    consoleError: (...args) => errLogs.push(args.join(" ")),
+    registerShortcut: (accel) => {
+      if (accel === "Alt+Shift+Escape") {
+        throw new Error("shortcut unavailable");
+      }
+      return true;
+    },
+  });
+  const win2Regs = win2.shortcutOps.filter((op) => op[0] === "register").map((op) => op[1]);
+  assert.equal(win2Regs[0], "CommandOrControl+Shift+Escape");
+  assert.ok(
+    errLogs.some((line) => line.includes("Alt+Shift+Escape") && line.includes("shortcut unavailable")),
+    "Expected caught globalShortcut.register exception to be logged",
+  );
+
+  // 3. On macOS, CommandOrControl+Shift+Escape remains the primary emergency shortcut.
+  const mac = await bootMainShell({
+    platform: "darwin",
+    registerShortcut: () => true,
+  });
+  const macRegs = mac.shortcutOps.filter((op) => op[0] === "register").map((op) => op[1]);
+  assert.equal(macRegs[0], "CommandOrControl+Shift+Escape");
 });

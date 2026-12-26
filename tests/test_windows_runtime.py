@@ -6,7 +6,7 @@ import ctypes
 import os
 import sys
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import patch
 
 import pytest
@@ -1274,6 +1274,729 @@ def test_windows_text_input_ownership_password_replace_and_mid_focus_guards(
     monkeypatch.setattr(os, "startfile", lambda _t: None, raising=False)
     wb_mod.win32_open_target("notepad.exe", wait_focus_s=1.0)
     assert fg_attempts == [200, 200]
+
+
+def test_windows_os_branched_system_prompts_and_ax_tree_suppression() -> None:
+    import asyncio
+    import base64
+    import hashlib
+    from dataclasses import replace
+
+    from mysky.config import AppSettings, AxTreeSettings, DuplexSettings, ModelSettings
+    from mysky.duplex import RealtimeDuplexPlanner, VllmDuplexPlanner
+    from mysky.duplex.realtime_adapter import _PersistentDuplexSession
+    from mysky.duplex.vllm_duplex import _VllmSession
+    from mysky.gateway.server import (
+        GatewayAppState,
+        SessionState,
+        StatelessPlanRequest,
+        _handle_frame_push,
+        _handle_stateless_plan,
+        _start_partial_plan_task,
+        _start_plan_task,
+    )
+    from mysky.protocol import DEFAULT_AX_TREE_HEADER
+    from mysky.providers.base import PlannerResult, TurnContext, VisionPlanner
+    from mysky.providers.openai_compat import (
+        AX_TREE_SYSTEM_ADDENDUM,
+        SYSTEM_PROMPT,
+        WINDOWS_SYSTEM_PROMPT,
+        OpenAICompatPlanner,
+        openai_compat_system_prompt,
+    )
+    from mysky.runtime.virtual import VirtualDesktopRuntime
+    from mysky.skydive_dsl import (
+        SKYDIVE_17_SYSTEM_PROMPT,
+        SKYDIVE_17_WINDOWS_SYSTEM_PROMPT,
+        SKYDIVE_AX_TREE_HEADER,
+        skydive_system_prompt,
+    )
+
+    # 1. Byte-lock check on macOS/default SKYDIVE_17_SYSTEM_PROMPT and SYSTEM_PROMPT selection.
+    assert (
+        hashlib.sha256(SKYDIVE_17_SYSTEM_PROMPT.encode("utf-8")).hexdigest()
+        == "5cb831af891f958d93f93a2361650c17a0df5cb36349d640f0488e7b026dee37"
+    )
+    assert len(SKYDIVE_17_SYSTEM_PROMPT) == 3577
+    assert len(SKYDIVE_17_SYSTEM_PROMPT.encode("utf-8")) == 3627
+    for default_os in ("", "darwin", "macOS", "linux"):
+        assert skydive_system_prompt(default_os) == SKYDIVE_17_SYSTEM_PROMPT
+        assert openai_compat_system_prompt(default_os) == SYSTEM_PROMPT
+    for win_os in ("windows", "win32", "Windows"):
+        assert skydive_system_prompt(win_os) == SKYDIVE_17_WINDOWS_SYSTEM_PROMPT
+        assert openai_compat_system_prompt(win_os) == WINDOWS_SYSTEM_PROMPT
+
+    # 2. Windows system prompts have zero macOS leakage and parseable Skydive-17 examples.
+    forbidden = (
+        "TextEdit",
+        "Safari",
+        "Finder",
+        "Spotlight",
+        "hold cmd",
+        '["cmd","l"]',
+        "macOS",
+        "darwin",
+        "Notes",
+    )
+    for prompt_text in (SKYDIVE_17_WINDOWS_SYSTEM_PROMPT, WINDOWS_SYSTEM_PROMPT):
+        for bad in forbidden:
+            assert bad not in prompt_text, f"Found forbidden token {bad!r} in Windows system prompt"
+    assert (
+        "{" not in SKYDIVE_17_WINDOWS_SYSTEM_PROMPT and "}" not in SKYDIVE_17_WINDOWS_SYSTEM_PROMPT
+    )
+    assert "hold ctrl\npress t\nrelease" in SKYDIVE_17_WINDOWS_SYSTEM_PROMPT
+    assert '["ctrl","l"]' in WINDOWS_SYSTEM_PROMPT
+    examples_section = SKYDIVE_17_WINDOWS_SYSTEM_PROMPT.split("Examples:\n", maxsplit=1)[1]
+    for block in examples_section.split("\n---\n"):
+        parsed_ex = parse_skydive_to_desktop_action(block, platform_os="windows")
+        assert parsed_ex is not None
+
+    # 3. OpenAICompatPlanner uses WINDOWS_SYSTEM_PROMPT and suppresses AX tree + addendum on Windows.
+    base_frame = VirtualDesktopRuntime().capture_frame(1)
+    ax_sample = "[Button 'Save' (500,500)]"
+    frame_with_ax = replace(base_frame, ax_tree=ax_sample)
+    oai = OpenAICompatPlanner(
+        ModelSettings(provider="openai_compat", base_url="http://127.0.0.1:8000/v1")
+    )
+    for win_os in ("windows", "win32"):
+        body_win = oai.build_request_body(
+            TurnContext("s-oai", 1, 1, "Open Notepad", frame_with_ax, platform_os=win_os)
+        )
+        assert body_win["messages"][0]["content"] == WINDOWS_SYSTEM_PROMPT
+        assert AX_TREE_SYSTEM_ADDENDUM not in body_win["messages"][0]["content"]
+        user_txt = body_win["messages"][1]["content"][0]["text"]
+        assert DEFAULT_AX_TREE_HEADER not in user_txt
+        assert ax_sample not in user_txt
+    body_mac = oai.build_request_body(
+        TurnContext("s-oai", 1, 1, "Open Notes", frame_with_ax, platform_os="darwin")
+    )
+    assert body_mac["messages"][0]["content"] == SYSTEM_PROMPT + AX_TREE_SYSTEM_ADDENDUM
+    assert ax_sample in body_mac["messages"][1]["content"][0]["text"]
+
+    # 4. VllmDuplexPlanner (skydive_17 & json): Windows prompt + AX suppression + OS session reset.
+    fmt_cases: tuple[tuple[Literal["skydive_17", "json"], str], ...] = (
+        ("skydive_17", SKYDIVE_17_WINDOWS_SYSTEM_PROMPT),
+        ("json", WINDOWS_SYSTEM_PROMPT),
+    )
+    for fmt, expected_sys in fmt_cases:
+        vllm = VllmDuplexPlanner(
+            DuplexSettings(
+                profile="vllm_mysky",
+                base_url="http://127.0.0.1:8001/v1",
+                action_format=fmt,
+            )
+        )
+        for win_os in ("windows", "win32"):
+            ctx_w = TurnContext("s-vllm", 1, 1, "Open Chrome", frame_with_ax, platform_os=win_os)
+            u_txt, _, ax_allowed, ax_key, _ = vllm._prepare_turn_prompt(
+                ctx_w, sess=None, evict_indices=set()
+            )
+            assert ax_allowed is False and ax_key == ""
+            assert ax_sample not in u_txt
+            assert SKYDIVE_AX_TREE_HEADER not in u_txt and DEFAULT_AX_TREE_HEADER not in u_txt
+            msgs = vllm._build_messages(
+                [],
+                evict_indices=set(),
+                current_user_text=u_txt,
+                current_image_b64="AAAA",
+                platform_os=win_os,
+            )
+            assert msgs[0]["content"] == expected_sys
+        sess = _VllmSession(revision=1, platform_os_label="macOS")
+        assert vllm._can_reuse_session(sess, revision=1, max_turns=8, platform_os_label="macOS")
+        assert not vllm._can_reuse_session(
+            sess, revision=1, max_turns=8, platform_os_label="Windows"
+        )
+        asyncio.run(vllm.close())
+
+    # 5. RealtimeDuplexPlanner (aura_silent & minicpm_tdm, skydive_17 & json): Windows prompts + AX + OS reset.
+    rt_profiles: tuple[Literal["aura_silent", "minicpm_tdm"], ...] = (
+        "aura_silent",
+        "minicpm_tdm",
+    )
+    for prof in rt_profiles:
+        for fmt, expected_sys in fmt_cases:
+            rt_plan = RealtimeDuplexPlanner(DuplexSettings(profile=prof, action_format=fmt))
+            for win_os in ("windows", "win32"):
+                upd = rt_plan._build_session_update(user_text="hi", platform_os=win_os)
+                assert upd["session"]["instructions"] == expected_sys
+                if prof == "aura_silent":
+                    assert upd["session"]["extra_body"]["aura_system_prompt"] == expected_sys
+                ctx_w = TurnContext("s-rt", 1, 1, "Open Edge", frame_with_ax, platform_os=win_os)
+                u_full = rt_plan._format_user_turn(ctx_w, "Open Edge")
+                u_delta = rt_plan._format_delta_turn(ctx_w, "Open Edge")
+                assert ax_sample not in u_full and ax_sample not in u_delta
+                assert SKYDIVE_AX_TREE_HEADER not in u_full and DEFAULT_AX_TREE_HEADER not in u_full
+            psess = _PersistentDuplexSession(ws=None, revision=1, platform_os_label="macOS")
+            assert rt_plan._can_reuse_session(
+                psess, revision=1, max_turns=8, platform_os_label="macOS"
+            )
+            assert not rt_plan._can_reuse_session(
+                psess, revision=1, max_turns=8, platform_os_label="Windows"
+            )
+
+    # 6. Gateway HTTP /v1/plan and WS frame.push / TurnContext suppress AX tree on Windows.
+    seen_contexts: list[TurnContext] = []
+
+    class _CapturePlanner(VisionPlanner):
+        async def plan(self, ctx: TurnContext) -> PlannerResult:
+            seen_contexts.append(ctx)
+            return PlannerResult(
+                action=DesktopAction(kind=ActionKind.WAIT, duration_ms=100),
+                latency_ms=1.0,
+                model="capture",
+                raw_text="sleep 100",
+            )
+
+    gw_settings = replace(AppSettings(), ax_tree=AxTreeSettings(enabled=True, gateway_accept=True))
+    gw_state = GatewayAppState(settings=gw_settings, planner=_CapturePlanner())
+    img_b64 = base64.b64encode(base_frame.jpeg_bytes).decode("ascii")
+
+    async def _exercise_gateway() -> None:
+        await _handle_stateless_plan(
+            gw_state,
+            StatelessPlanRequest(
+                goal="Open Notepad",
+                image_b64=img_b64,
+                platform_os="windows",
+                ax_tree=ax_sample,
+            ),
+            authorization=None,
+        )
+        await _handle_stateless_plan(
+            gw_state,
+            StatelessPlanRequest(
+                goal="Open Notes",
+                image_b64=img_b64,
+                platform_os="darwin",
+                ax_tree=ax_sample,
+            ),
+            authorization=None,
+        )
+
+        class _DummyWS:
+            def __init__(self) -> None:
+                self.sent: list[dict[str, Any]] = []
+
+            async def send_json(self, payload: dict[str, Any]) -> None:
+                self.sent.append(payload)
+
+        ws = _DummyWS()
+        sess = SessionState(session_id="ws-win-ax")
+        await _handle_frame_push(
+            ws,  # type: ignore[arg-type]
+            sess,
+            gw_state,
+            {
+                "type": "frame.push",
+                "image_b64": img_b64,
+                "platform_os": "win32",
+                "ax_tree": ax_sample,
+                "window_title": "Chrome",
+            },
+        )
+        assert sess.latest_frame is not None and sess.latest_frame.ax_tree == ""
+
+        # Even if a frame arrived before platform_os was set to Windows, TurnContext strips ax_tree.
+        sess.latest_frame = frame_with_ax
+        sess.goal = "Open Edge"
+        sess.platform_os = "windows"
+        _start_plan_task(ws, sess, gw_state, passive_frame=False)  # type: ignore[arg-type]
+        assert sess.active_plan_task is not None
+        await sess.active_plan_task
+        _start_partial_plan_task(
+            ws,  # type: ignore[arg-type]
+            sess,
+            gw_state,
+            client_seq=1,
+            utterance_id="u1",
+            partial_text="Open Edge",
+        )
+        assert sess.active_partial_task is not None
+        await sess.active_partial_task
+
+    asyncio.run(_exercise_gateway())
+    assert len(seen_contexts) == 4
+    assert seen_contexts[0].platform_os == "windows" and seen_contexts[0].frame.ax_tree == ""
+    assert seen_contexts[1].platform_os == "darwin" and seen_contexts[1].frame.ax_tree == ax_sample
+    assert seen_contexts[2].platform_os == "windows" and seen_contexts[2].frame.ax_tree == ""
+    assert seen_contexts[3].platform_os == "windows" and seen_contexts[3].frame.ax_tree == ""
+
+
+def test_windows_uia_focus_check_fails_closed_on_all_unverified_states(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    import mysky.runtime.desktop as desk_mod
+    import mysky.runtime.win32_backend as wb_mod
+    import mysky.runtime.win32_uia as uia_mod
+
+    monkeypatch.setattr(uia_mod.sys, "platform", "win32")
+    monkeypatch.setattr(uia_mod, "win32_is_available", lambda: True)
+    monkeypatch.setattr(uia_mod.time, "sleep", lambda _s: None)
+
+    mode: dict[str, Any] = {"kind": "ok"}
+
+    class _MockFocusedUIAProvider:
+        def __init__(self, **_kwargs: Any) -> None:
+            self.released = 0
+
+        def __enter__(self) -> _MockFocusedUIAProvider:
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+        def is_available(self) -> bool:
+            return mode["kind"] != "unavailable"
+
+        def focused_element(self) -> tuple[int, Any | None]:
+            k = mode["kind"]
+            if k == "timeout":
+                raise TimeoutError("UIA GetFocusedElement timed out")
+            if k == "missing":
+                return (0, None)
+            if k == "chrome_host":
+                return (
+                    0,
+                    _FakeUIANode(ctype=uia_mod.UIA_PANE, cls="Chrome_WidgetWin_1", hwnd=1000),
+                )
+            if k == "pw_failed":
+                return (
+                    0,
+                    _FakeUIANode(
+                        ctype=uia_mod.UIA_CUSTOM, cls="CustomHost", hwnd=1000, password_failed=True
+                    ),
+                )
+            if k == "disabled":
+                return (
+                    0,
+                    _FakeUIANode(ctype=uia_mod.UIA_EDIT, cls="Edit", hwnd=1000, enabled=False),
+                )
+            if k == "foreign_hwnd":
+                return (0, _FakeUIANode(ctype=uia_mod.UIA_EDIT, cls="Edit", hwnd=9999))
+            return (0, _FakeUIANode(ctype=uia_mod.UIA_EDIT, cls="Edit", hwnd=1000))
+
+        def element_from_handle(self, _hwnd: int) -> tuple[int, Any | None]:
+            return (0, None)
+
+        def control_type(self, el: Any) -> int | None:
+            return int(el.ctype)
+
+        def class_name(self, el: Any) -> str:
+            return str(el.cls)
+
+        def is_password_status(self, el: Any) -> Any:
+            return uia_mod.UIABoolStatus(value=el.is_password, failed=el.password_failed)
+
+        def is_enabled_status(self, el: Any) -> Any:
+            return uia_mod.UIABoolStatus(value=el.enabled, failed=False)
+
+        def native_window_handle(self, el: Any) -> int:
+            return int(el.hwnd)
+
+        def root_window_handle(self, hwnd: int) -> int:
+            return hwnd
+
+        def release(self, _el: Any) -> None:
+            self.released += 1
+
+    monkeypatch.setattr(uia_mod, "_Win32CTypesUIAProvider", _MockFocusedUIAProvider)
+
+    # Normal writable non-password control succeeds.
+    assert uia_mod.check_win32_focused_text_target(expected_hwnd=1000, wake_budget_s=0.0) == (
+        True,
+        "ok",
+    )
+
+    # Every unverified / unavailable / hostile UIA state fails closed.
+    for bad_kind in (
+        "unavailable",
+        "timeout",
+        "missing",
+        "chrome_host",
+        "pw_failed",
+        "disabled",
+        "foreign_hwnd",
+    ):
+        mode["kind"] = bad_kind
+        ok, reason = uia_mod.check_win32_focused_text_target(expected_hwnd=1000, wake_budget_s=0.01)
+        assert ok is False, f"Expected fail-closed for {bad_kind}, got ({ok}, {reason!r})"
+        assert reason
+
+    # End-to-end through LocalDesktopRuntime replace=True: ZERO select_all/backspace/WM_CHAR!
+    events: list[str] = []
+
+    def _get_wtpi(_h: Any, pid_ptr: Any) -> int:
+        if pid_ptr is not None:
+            ctypes.cast(pid_ptr, ctypes.POINTER(ctypes.c_ulong)).contents.value = 400
+        return 401
+
+    def _get_gui(_tid: int, gui_ptr: Any) -> int:
+        ctypes.cast(gui_ptr, ctypes.POINTER(wb_mod._GUITHREADINFO)).contents.hwndFocus = 1001
+        return 1
+
+    def _get_cls(_h: Any, buf: Any, _n: int) -> int:
+        buf.value = "Chrome_WidgetWin_1"
+        return len(buf.value)
+
+    fake_user32 = SimpleNamespace(
+        GetForegroundWindow=lambda: 1000,
+        IsWindowVisible=lambda _h: 1,
+        GetWindowThreadProcessId=_get_wtpi,
+        GetGUIThreadInfo=_get_gui,
+        GetAncestor=lambda _h, _f: 1000,
+        GetClassNameW=_get_cls,
+        GetWindowLongW=lambda _h, _idx: 0,
+        PostMessageW=lambda *_args: (events.append("wm_char"), 1)[1],
+    )
+    monkeypatch.setattr(wb_mod, "win32_is_available", lambda: True)
+    monkeypatch.setattr(wb_mod, "ensure_win32_dpi_awareness", lambda: True)
+    monkeypatch.setattr(wb_mod, "_configure_win32_window_signatures", lambda: None)
+    monkeypatch.setattr(wb_mod, "_windll", lambda: SimpleNamespace(user32=fake_user32))
+    monkeypatch.setattr(desk_mod, "win32_select_all", lambda: events.append("select_all"))
+    monkeypatch.setattr(desk_mod, "win32_tap_backspace", lambda: events.append("backspace"))
+
+    rt = LocalDesktopRuntime()
+    rt.system = "windows"
+    fg_win = WindowInfo(
+        title="Chrome",
+        app_name="chrome",
+        bundle_id="chrome.exe",
+        window_id="win32:400:1000",
+        bounds=(0, 0, 1920, 1080),
+    )
+    for bad_kind in ("unavailable", "timeout", "missing", "chrome_host"):
+        mode["kind"] = bad_kind
+        events.clear()
+        with (
+            rt.pin_action_prep({"_expected_window": fg_win}),
+            pytest.raises(DispatchAborted),
+        ):
+            rt.dispatch(DesktopAction(kind=ActionKind.TYPE_TEXT, text="secret", replace=True), "t")
+        assert events == [], f"Unexpected input events for {bad_kind}: {events}"
+
+
+def test_windows_foreground_window_fails_closed_on_unverified_exe_and_uwp_child(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import mysky.runtime.win32_backend as wb
+
+    class _FakeUser32:
+        def GetForegroundWindow(self) -> int:
+            return 0x1234
+
+        def IsWindowVisible(self, _hwnd: Any) -> int:
+            return 1
+
+        def GetWindowThreadProcessId(self, _hwnd: Any, pid_ptr: Any) -> int:
+            pid_ptr._obj.value = 4100
+            return 100
+
+        def GetWindowTextLengthW(self, _hwnd: Any) -> int:
+            return len("App")
+
+        def GetWindowTextW(self, _hwnd: Any, buf: Any, _size: int) -> int:
+            buf.value = "App"
+            return len("App")
+
+        def GetClassNameW(self, _hwnd: Any, buf: Any, _size: int) -> int:
+            buf.value = "ApplicationFrameWindow"
+            return len("ApplicationFrameWindow")
+
+        def GetWindowRect(self, _hwnd: Any, rect_ptr: Any) -> int:
+            r = rect_ptr._obj
+            r.left, r.top, r.right, r.bottom = 0, 0, 800, 600
+            return 1
+
+        def EnumChildWindows(self, _hwnd: Any, _cb: Any, _lp: int) -> int:
+            return 1
+
+    class _FakeWindll:
+        user32 = _FakeUser32()
+
+    monkeypatch.setattr(wb, "win32_is_available", lambda: True)
+    monkeypatch.setattr(wb, "ensure_win32_dpi_awareness", lambda: True)
+    monkeypatch.setattr(wb, "_configure_win32_window_signatures", lambda: None)
+    monkeypatch.setattr(wb, "_windll", lambda: _FakeWindll())
+
+    guard = SafetyGuard(SafetySettings())
+
+    # 1. UWP SystemSettings.exe -> readable and blocked as protected.
+    monkeypatch.setattr(wb, "_query_process_exe_name", lambda _pid: "ApplicationFrameHost.exe")
+    monkeypatch.setattr(
+        wb, "_resolve_uwp_hosted_process", lambda _h, _p: (8200, "SystemSettings.exe")
+    )
+    win_sys = win32_foreground_window()
+    assert win_sys.readable is True and win_sys.bundle_id == "systemsettings.exe"
+    assert guard.is_protected_bundle_id(win_sys.bundle_id) is True
+
+    # 2. UWP CalculatorApp.exe -> readable and not protected.
+    monkeypatch.setattr(
+        wb, "_resolve_uwp_hosted_process", lambda _h, _p: (8201, "CalculatorApp.exe")
+    )
+    win_calc = win32_foreground_window()
+    assert win_calc.readable is True and win_calc.app_name == "CalculatorApp"
+    assert win_calc.bundle_id == "calculatorapp.exe"
+    assert guard.is_protected_bundle_id(win_calc.bundle_id) is False
+
+    # 3. UWP child exe unreadable -> fail closed (readable=False).
+    monkeypatch.setattr(wb, "_resolve_uwp_hosted_process", lambda _h, _p: None)
+    assert win32_foreground_window().readable is False
+
+    # 4. UWP with no child windows (real _resolve_uwp_hosted_process) -> fail closed.
+    monkeypatch.undo()
+    monkeypatch.setattr(wb, "win32_is_available", lambda: True)
+    monkeypatch.setattr(wb, "ensure_win32_dpi_awareness", lambda: True)
+    monkeypatch.setattr(wb, "_configure_win32_window_signatures", lambda: None)
+    monkeypatch.setattr(wb, "_windll", lambda: _FakeWindll())
+    monkeypatch.setattr(wb, "_query_process_exe_name", lambda _pid: "ApplicationFrameHost.exe")
+
+    def _identity_cb(fn: Any) -> Any:
+        return fn
+
+    monkeypatch.setattr(wb._CTYPES_ANY, "WINFUNCTYPE", lambda *_a: _identity_cb, raising=False)
+    assert win32_foreground_window().readable is False
+
+    # 5. Host exe unreadable (e.g. elevated/protected process) -> fail closed (no class_name fallback!).
+    monkeypatch.setattr(wb, "_query_process_exe_name", lambda _pid: "")
+    assert win32_foreground_window().readable is False
+
+
+def test_windows_scroll_window_at_point_uwp_allowlist_and_foreign_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    import mysky.runtime.win32_backend as wb
+
+    posted: list[tuple[int, int, int, int]] = []
+    state: dict[str, Any] = {
+        "root_pid": 4100,
+        "child_hwnd": 1001,
+        "child_pid": 8201,
+        "root_exe": "ApplicationFrameHost.exe",
+        "uwp_hosted": (8201, "CalculatorApp.exe"),
+    }
+
+    def _ptr_val(arg: Any) -> int:
+        return arg if isinstance(arg, int) else int(getattr(arg, "value", 0) or 0)
+
+    def _get_wtpi(hwnd_arg: Any, pid_ptr: Any) -> int:
+        h = _ptr_val(hwnd_arg)
+        pid = state["root_pid"] if h == 1000 else state["child_pid"]
+        ctypes.cast(pid_ptr, ctypes.POINTER(ctypes.c_ulong)).contents.value = pid
+        return 1
+
+    fake_user32 = SimpleNamespace(
+        IsWindowVisible=lambda _h: 1,
+        GetWindowThreadProcessId=_get_wtpi,
+        PostMessageW=lambda h, m, wp, lp: (posted.append((_ptr_val(h), m, wp, lp)), 1)[1],
+    )
+    monkeypatch.setattr(wb, "win32_is_available", lambda: True)
+    monkeypatch.setattr(wb, "ensure_win32_dpi_awareness", lambda: True)
+    monkeypatch.setattr(wb, "_configure_win32_window_signatures", lambda: None)
+    monkeypatch.setattr(wb, "_windll", lambda: SimpleNamespace(user32=fake_user32))
+    monkeypatch.setattr(
+        wb, "_resolve_child_hwnd_at_screen_point", lambda _h, _x, _y: state["child_hwnd"]
+    )
+    monkeypatch.setattr(wb, "_query_process_exe_name", lambda _pid: state["root_exe"])
+    monkeypatch.setattr(wb, "_resolve_uwp_hosted_process", lambda _h, _p: state["uwp_hosted"])
+
+    # UWP ApplicationFrameHost + CoreWindow child owned by CalculatorApp.exe succeeds.
+    assert wb.win32_scroll_window_at_point(1000, 300, 400, 0, -3) is True
+    assert len(posted) == 1 and posted[0][0] == 1001 and posted[0][1] == wb._WM_MOUSEWHEEL
+
+    # Foreign PID inside ApplicationFrameHost is rejected.
+    posted.clear()
+    state["child_pid"] = 9999
+    assert wb.win32_scroll_window_at_point(1000, 300, 400, 0, -3) is False
+    assert posted == []
+
+    # Foreign PID inside non-UWP app is rejected.
+    state["root_exe"] = "chrome.exe"
+    state["uwp_hosted"] = None
+    assert wb.win32_scroll_window_at_point(1000, 300, 400, 0, -3) is False
+    assert posted == []
+
+
+def test_windows_dxgi_com_double_free_leak_and_shared_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    import mysky.runtime.win32_dxgi as dxgi_mod
+
+    # 1. _ensure_full_staging_locked clears pointer BEFORE CreateTexture2D (zero double-free UAF).
+    released: list[int] = []
+    monkeypatch.setattr(dxgi_mod, "_com_release", lambda ptr: released.append(ptr) if ptr else None)
+    dup = dxgi_mod.DxgiDesktopDuplicator(monitor_index=1)
+    dup._staging_full = 0x1111
+    dup._staging_full_spec = (640, 480, 87)
+    monkeypatch.setattr(
+        dup,
+        "_create_tex2d_locked",
+        lambda _desc: (_ for _ in ()).throw(RuntimeError("CreateTexture2D OOM")),
+    )
+    with pytest.raises(RuntimeError, match="OOM"):
+        dup._ensure_full_staging_locked(1920, 1080, 87)
+    assert dup._staging_full is None
+    assert dup._staging_full_spec == (0, 0, 0)
+    dup._close_locked()
+    assert released.count(0x1111) == 1
+
+    # 2. _init_session_locked releases dev_ptr & ctx_ptr if QueryInterface fails.
+    released.clear()
+
+    class _FakeFactoryFn:
+        argtypes: Any = None
+        restype: Any = None
+
+        def __call__(self, _iid: Any, out_ptr: Any) -> int:
+            out_ptr._obj.value = 0x5000
+            return 0
+
+    class _FakeCreateDevFn:
+        argtypes: Any = None
+        restype: Any = None
+
+        def __call__(self, *_args: Any) -> int:
+            _args[7]._obj.value = 0x2222  # dev
+            _args[9]._obj.value = 0x3333  # ctx
+            return 0
+
+    def _fake_vtable(obj_ptr: int, slot: int, *_args: Any) -> Any:
+        if obj_ptr == 0x5000 and slot == 12:  # EnumAdapters1
+
+            def _enum_adapters(_fac: Any, idx: Any, out_p: Any) -> int:
+                if int(idx.value) == 0:
+                    out_p._obj.value = 0x6000
+                    return 0
+                return dxgi_mod._DXGI_ERROR_NOT_FOUND
+
+            return _enum_adapters
+        if obj_ptr == 0x6000 and slot == 7:  # EnumOutputs
+
+            def _enum_outputs(_adp: Any, idx: int, out_p: Any) -> int:
+                if idx == 0:
+                    out_p._obj.value = 0x7000
+                    return 0
+                return dxgi_mod._DXGI_ERROR_NOT_FOUND
+
+            return _enum_outputs
+        if obj_ptr == 0x6000 and slot == 1:  # AddRef
+            return lambda _p: 2
+        if obj_ptr == 0x7000 and slot == 7:  # GetDesc
+
+            def _get_desc(_out: Any, desc_ptr: Any) -> int:
+                d = desc_ptr._obj
+                d.AttachedToDesktop = 1
+                d.Rotation = dxgi_mod._DXGI_MODE_ROTATION_IDENTITY
+                d.DesktopCoordinates.left = 0
+                d.DesktopCoordinates.top = 0
+                d.DesktopCoordinates.right = 1920
+                d.DesktopCoordinates.bottom = 1080
+                return 0
+
+            return _get_desc
+        raise AssertionError(f"Unexpected vtable call: obj=0x{obj_ptr:X} slot={slot}")
+
+    fake_windll = SimpleNamespace(
+        dxgi=SimpleNamespace(CreateDXGIFactory1=_FakeFactoryFn()),
+        d3d11=SimpleNamespace(D3D11CreateDevice=_FakeCreateDevFn()),
+    )
+    monkeypatch.setattr(dxgi_mod, "dxgi_is_supported", lambda: True)
+    monkeypatch.setattr(dxgi_mod, "ensure_win32_dpi_awareness", lambda: True)
+    monkeypatch.setattr(dxgi_mod, "_CTYPES_ANY", SimpleNamespace(windll=fake_windll))
+    monkeypatch.setattr(dxgi_mod, "_vtable_fn", _fake_vtable)
+    monkeypatch.setattr(
+        dxgi_mod,
+        "_com_query_interface",
+        lambda _p, _iid: (_ for _ in ()).throw(RuntimeError("QI failed")),
+    )
+
+    dup2 = dxgi_mod.DxgiDesktopDuplicator(monitor_index=1)
+    with pytest.raises(RuntimeError, match="QI failed"):
+        dup2._init_session_locked()
+    assert released.count(0x3333) == 1
+    assert released.count(0x2222) == 1
+    assert released.count(0x7000) == 1
+    assert released.count(0x6000) == 2
+    assert released.count(0x5000) == 1
+
+    # 3. _disable_win32_dxgi evicts and closes the shared DXGI duplicator immediately.
+    shared_dupl = dxgi_mod.get_shared_dxgi_duplicator(99)
+    closed_calls: list[str] = []
+    orig_close = shared_dupl.close
+    monkeypatch.setattr(
+        shared_dupl,
+        "close",
+        lambda: (closed_calls.append("closed"), orig_close())[1],
+    )
+    rt = LocalDesktopRuntime(monitor_index=99)
+    rt.system = "windows"
+    rt._win32_dxgi = shared_dupl
+    rt._disable_win32_dxgi(RuntimeError("Unsupported DXGI desktop format: 10"))
+    assert rt._win32_dxgi is None
+    assert rt._win32_dxgi_disabled is True
+    assert closed_calls == ["closed"]
+    assert 99 not in dxgi_mod._SHARED_DUPLICATORS
+
+
+def test_windows_dpi_awareness_all_fail_hotkey_lock_and_modifier_release(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    import mysky.runtime.win32_backend as wb
+
+    # 1. ensure_win32_dpi_awareness returns False without caching when all 3 setters fail.
+    monkeypatch.setattr(wb, "_DPI_INITIALIZED", False)
+    monkeypatch.setattr(wb, "win32_is_available", lambda: True)
+    dpi_succeed = {"ok": False}
+    fake_user32 = SimpleNamespace(
+        SetProcessDpiAwarenessContext=lambda _c: 1 if dpi_succeed["ok"] else 0,
+        SetProcessDPIAware=lambda: 0,
+    )
+    fake_shcore = SimpleNamespace(SetProcessDpiAwareness=lambda _v: -1)
+    monkeypatch.setattr(
+        wb, "_windll", lambda: SimpleNamespace(user32=fake_user32, shcore=fake_shcore)
+    )
+    assert wb.ensure_win32_dpi_awareness() is False
+    assert wb._DPI_INITIALIZED is False
+
+    dpi_succeed["ok"] = True
+    assert wb.ensure_win32_dpi_awareness() is True
+    assert wb._DPI_INITIALIZED is True
+
+    # 2. normalize_windows_hotkey rejects explicit lock labels while mapping unlabelled cmd+l.
+    assert wb.normalize_windows_hotkey(("cmd", "l")) == ("ctrl", "l")
+    for lock_label in ("lock", "lock_screen"):
+        with pytest.raises(ValueError, match="lock-screen"):
+            wb.normalize_windows_hotkey(("cmd", "l"), label=lock_label)
+
+    # 3. win32_send_hotkey releases all remaining held modifiers even if one key-up fails.
+    dispatched: list[tuple[int, bool]] = []
+    fail_first_keyup = {"armed": True}
+
+    monkeypatch.setattr(
+        wb,
+        "_make_vk_input",
+        lambda vk, *, down: (vk, down),
+    )
+
+    def _spy_send(events: list[Any]) -> None:
+        for vk, down in events:
+            dispatched.append((vk, down))
+            if not down and vk == wb._VK_SHIFT and fail_first_keyup["armed"]:
+                fail_first_keyup["armed"] = False
+                raise RuntimeError("injected SendInput failure on shift release")
+
+    monkeypatch.setattr(wb, "_send_inputs", _spy_send)
+    assert wb.win32_send_hotkey(("ctrl", "shift", "a")) == "ctrl+shift+a"
+    assert (wb._VK_SHIFT, False) in dispatched
+    assert (wb._VK_CONTROL, False) in dispatched
 
 
 def _is_interactive_windows_desktop() -> bool:

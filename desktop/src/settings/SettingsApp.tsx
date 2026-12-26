@@ -1153,7 +1153,7 @@ function SettingsEditor({
                 <span className="pref-copy">
                   <span className="pref-title">语音识别方式</span>
                   <span className="pref-desc">
-                    本机离线中英双语语音识别，默认使用 Qwen3-ASR-0.6B（MLX 8bit），保留小红书 FireRedASR2-CTC 作为按需下载备选且不占远端显卡
+                    本机离线中英双语语音识别，默认使用 Qwen3-ASR-0.6B（Apple Silicon 走 MLX 8bit，Windows / Linux 走 sherpa-onnx INT8），保留小红书 FireRedASR2-CTC 作为按需下载备选且不占远端显卡
                   </span>
                 </span>
                 <select
@@ -1435,7 +1435,7 @@ function SettingsEditor({
                 title="保护「系统设置」窗口"
                 desc={
                   draft.protect_sensitive_windows
-                    ? "默认开启；关闭后允许 MySky 自动操作 macOS / 系统设置（如系统偏好、权限与常规配置），同时仍默认保护 1Password、钥匙串等密码窗口"
+                    ? "默认开启；关闭后允许 MySky 自动操作 macOS / Windows 系统设置（如系统偏好、权限与常规配置），同时仍默认保护 1Password、钥匙串等密码窗口"
                     : "已随「敏感窗口强制保护」总开关一并关闭，重新开启总开关后可单独控制"
                 }
                 checked={draft.protect_system_settings}

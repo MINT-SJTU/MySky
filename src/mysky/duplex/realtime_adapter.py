@@ -20,6 +20,7 @@ from ..protocol import (
     FrameRecord,
     NormCoord,
     ProtocolError,
+    format_platform_os_label,
     sanitize_ax_tree_for_prompt,
 )
 from ..providers.base import PlannerError, PlannerResult, TurnContext, VisionPlanner
@@ -104,6 +105,7 @@ class _TurnReceiveState:
 class _PersistentDuplexSession:
     ws: Any
     revision: int
+    platform_os_label: str = ""
     turns_used: int = 0
     ax_tree_turns: int = 0
     last_goal: str = ""
@@ -287,8 +289,8 @@ class RealtimeDuplexPlanner(VisionPlanner):
         sid = (ctx.session_id or "").strip()
         return bool(self.settings.persistent_session and sid and sid != "stateless")
 
-    def _system_prompt(self) -> str:
-        return duplex_system_prompt(skydive_17=self._uses_skydive_17())
+    def _system_prompt(self, platform_os: str = "") -> str:
+        return duplex_system_prompt(skydive_17=self._uses_skydive_17(), platform_os=platform_os)
 
     def _build_session_update(
         self,
@@ -296,6 +298,7 @@ class RealtimeDuplexPlanner(VisionPlanner):
         user_text: str = "",
         force_respond: bool | None = None,
         incremental: bool = False,
+        platform_os: str = "",
     ) -> dict[str, Any]:
         effective_force_respond = (
             self.settings.force_respond if force_respond is None else bool(force_respond)
@@ -313,7 +316,7 @@ class RealtimeDuplexPlanner(VisionPlanner):
                         },
                     },
                 }
-            instructions = self._system_prompt()
+            instructions = self._system_prompt(platform_os)
             session: dict[str, Any] = {
                 "modalities": list(_SILENT_MODALITIES),
                 "instructions": instructions,
@@ -328,7 +331,7 @@ class RealtimeDuplexPlanner(VisionPlanner):
             }
             return {"type": "session.update", "session": session}
 
-        instructions = self._system_prompt()
+        instructions = self._system_prompt(platform_os)
         session = {
             "model": self.settings.model,
             "modalities": list(_SILENT_MODALITIES),
@@ -438,24 +441,31 @@ class RealtimeDuplexPlanner(VisionPlanner):
         *,
         revision: int,
         max_turns: int,
+        platform_os_label: str = "",
     ) -> bool:
         return (
             not sess.closed
             and sess.revision == revision
             and sess.turns_used < max_turns
             and sess.ax_tree_turns < _MAX_PERSISTENT_AX_TURNS
+            and sess.platform_os_label == platform_os_label
         )
 
     async def _get_or_create_session(
-        self, session_id: str, revision: int
+        self, session_id: str, revision: int, *, platform_os_label: str = ""
     ) -> _PersistentDuplexSession:
         existing = self._sessions.get(session_id)
         max_turns = max(1, self.settings.max_session_turns)
         if existing is not None and self._can_reuse_session(
-            existing, revision=revision, max_turns=max_turns
+            existing,
+            revision=revision,
+            max_turns=max_turns,
+            platform_os_label=platform_os_label,
         ):
             return existing
-        sess = _PersistentDuplexSession(ws=None, revision=revision)
+        sess = _PersistentDuplexSession(
+            ws=None, revision=revision, platform_os_label=platform_os_label
+        )
         pending = self._pending_video_rings.pop(session_id, None)
         if existing is None and pending is not None:
             pending_ring, pending_digest = pending
@@ -617,7 +627,9 @@ class RealtimeDuplexPlanner(VisionPlanner):
     ) -> str:
         is_aura = self.settings.profile == "aura_silent"
         has_steering = bool(ctx.steering_text.strip())
-        ax_allowed = (not ctx.passive_frame) or has_steering
+        ax_allowed = ((not ctx.passive_frame) or has_steering) and format_platform_os_label(
+            ctx.platform_os
+        ) != "Windows"
         cleaned_ax = sanitize_ax_tree_for_prompt(ctx.frame.ax_tree) if ax_allowed else ""
         window_title = ctx.frame.window_title or ""
         ax_key = _ax_tree_state_key(window_title, cleaned_ax)
@@ -663,6 +675,7 @@ class RealtimeDuplexPlanner(VisionPlanner):
                     user_text=user_text,
                     force_respond=effective_force_respond,
                     incremental=incremental and is_aura,
+                    platform_os=ctx.platform_os,
                 ),
             )
             await self._await_session_updated(ws, deadline=deadline, sess=sess)
@@ -722,12 +735,20 @@ class RealtimeDuplexPlanner(VisionPlanner):
     ) -> str:
         rebuilt = False
         max_turns = max(1, self.settings.max_session_turns)
+        os_label = format_platform_os_label(ctx.platform_os)
         while True:
-            sess = await self._get_or_create_session(ctx.session_id, ctx.revision)
+            sess = await self._get_or_create_session(
+                ctx.session_id, ctx.revision, platform_os_label=os_label
+            )
             async with sess.lock:
                 if sess.closed or self._sessions.get(ctx.session_id) is not sess:
                     continue
-                if not self._can_reuse_session(sess, revision=ctx.revision, max_turns=max_turns):
+                if not self._can_reuse_session(
+                    sess,
+                    revision=ctx.revision,
+                    max_turns=max_turns,
+                    platform_os_label=os_label,
+                ):
                     await self._evict_and_close(ctx.session_id, sess)
                     continue
                 ws = await self._ensure_session_ws(ctx.session_id, sess)

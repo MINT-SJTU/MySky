@@ -2343,3 +2343,64 @@ def test_real_subprocess_cross_process_repo_lock_and_junction_safety(
     assert res.state == "restart_required"
     assert sentinel_file.is_file()
     assert sentinel_file.read_text(encoding="utf-8") == "module.exports = 'alive';\n"
+
+
+def test_win32_junction_detection_py310_fallback_and_safe_unlink(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Python 3.10/3.11 Windows NTFS junction fallback never recurses into live node_modules."""
+    from types import SimpleNamespace
+
+    import mysky.updater as updater_mod
+
+    live_nm = tmp_path / "live_node_modules"
+    live_pkg = live_nm / "keep-pkg"
+    live_pkg.mkdir(parents=True, exist_ok=True)
+    sentinel_file = live_pkg / "index.js"
+    sentinel_file.write_text("module.exports = 'live';\n", encoding="utf-8")
+
+    staged_nm = tmp_path / "stage" / "node_modules"
+    staged_nm.mkdir(parents=True, exist_ok=True)
+    regular_dir = tmp_path / "stage" / "regular_dir"
+    regular_dir.mkdir(parents=True, exist_ok=True)
+    missing_path = tmp_path / "stage" / "missing"
+
+    monkeypatch.delattr(os.path, "isjunction", raising=False)
+    monkeypatch.setattr(updater_mod.sys, "platform", "win32")
+
+    real_lstat = os.lstat
+
+    def _fake_lstat(p: Any) -> Any:
+        pp = pathlib.Path(p)
+        if pp == staged_nm:
+            return SimpleNamespace(st_reparse_tag=0xA0000003)
+        if pp == regular_dir:
+            return SimpleNamespace(st_reparse_tag=0)
+        return real_lstat(p)
+
+    monkeypatch.setattr(updater_mod.os, "lstat", _fake_lstat)
+
+    assert updater_mod._is_win32_junction(staged_nm) is True
+    assert updater_mod._is_win32_junction(regular_dir) is False
+    assert updater_mod._is_win32_junction(missing_path) is False
+
+    rmdir_calls: list[pathlib.Path] = []
+    real_rmdir = os.rmdir
+
+    def _spy_rmdir(p: Any) -> None:
+        rmdir_calls.append(pathlib.Path(p))
+        real_rmdir(p)
+
+    def _forbid_rmtree(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("shutil.rmtree must never be called on a Windows NTFS junction")
+
+    monkeypatch.setattr(updater_mod.os, "rmdir", _spy_rmdir)
+    monkeypatch.setattr(updater_mod.shutil, "rmtree", _forbid_rmtree)
+
+    updater_mod._unlink_staged_node_modules(staged_nm)
+
+    assert rmdir_calls == [staged_nm]
+    assert not staged_nm.exists()
+    assert sentinel_file.is_file()
+    assert sentinel_file.read_text(encoding="utf-8") == "module.exports = 'live';\n"
