@@ -20,15 +20,15 @@ from ..protocol import (
     sanitize_ax_tree_for_prompt,
 )
 from ..providers.base import TurnContext
-from ..providers.openai_compat import SYSTEM_PROMPT
+from ..providers.openai_compat import openai_compat_system_prompt
 from ..skydive_dsl import (
-    SKYDIVE_17_SYSTEM_PROMPT,
     SKYDIVE_AX_TREE_HEADER,
     build_skydive_user_prompt,
     format_history_entry_skydive,
     format_unchanged_action_warning,
     last_mutating_action_unchanged,
     parse_skydive_to_desktop_action,
+    skydive_system_prompt,
 )
 
 _NON_MUTATING_RECEIPT_KINDS: frozenset[str] = frozenset({"wait", "annotate", "noop", "done", "ask"})
@@ -72,11 +72,11 @@ def _has_succeeded_mutating_history(history: tuple[dict[str, Any], ...]) -> bool
     return False
 
 
-def duplex_system_prompt(*, skydive_17: bool) -> str:
-    """Return the exact system prompt for the active duplex action format."""
+def duplex_system_prompt(*, skydive_17: bool, platform_os: str = "") -> str:
+    """Return the exact OS-appropriate system prompt for the active duplex action format."""
     if skydive_17:
-        return SKYDIVE_17_SYSTEM_PROMPT
-    return SYSTEM_PROMPT
+        return skydive_system_prompt(platform_os)
+    return openai_compat_system_prompt(platform_os)
 
 
 def format_duplex_user_turn(
@@ -87,7 +87,8 @@ def format_duplex_user_turn(
     omit_ax_tree: bool = False,
 ) -> str:
     """Format the full Turn-1 (or ephemeral) user prompt for a full-duplex planner."""
-    ax_source = "" if omit_ax_tree else ctx.frame.ax_tree
+    suppress_ax = omit_ax_tree or format_platform_os_label(ctx.platform_os) == "Windows"
+    ax_source = "" if suppress_ax else ctx.frame.ax_tree
     if skydive_17:
         return build_skydive_user_prompt(
             goal=effective_goal,
@@ -114,7 +115,7 @@ def format_duplex_user_turn(
             lines.append(os_line)
         if ctx.extra_instructions:
             lines.append(f"Constraints: {ctx.extra_instructions}")
-        if not omit_ax_tree:
+        if not suppress_ax:
             ax_block = _format_duplex_ax_tree(ax_source, skydive_17=False)
             if ax_block:
                 lines.append(ax_block)
@@ -145,7 +146,7 @@ def format_duplex_user_turn(
         lines.append(f"[Live user steering]: {steering}")
     if ctx.extra_instructions:
         lines.append(f"Constraints: {ctx.extra_instructions}")
-    if not is_passive_only and not omit_ax_tree:
+    if not is_passive_only and not suppress_ax:
         ax_block = _format_duplex_ax_tree(ax_source, skydive_17=False)
         if ax_block:
             lines.append(ax_block)
@@ -223,7 +224,8 @@ def format_duplex_delta_turn(
         )
     if ctx.extra_instructions:
         lines.append(f"Constraints: {ctx.extra_instructions}")
-    if not omit_ax_tree:
+    suppress_ax = omit_ax_tree or format_platform_os_label(ctx.platform_os) == "Windows"
+    if not suppress_ax:
         ax_block = _format_duplex_ax_tree(ctx.frame.ax_tree, skydive_17=skydive_17)
         if ax_block:
             lines.append(ax_block)

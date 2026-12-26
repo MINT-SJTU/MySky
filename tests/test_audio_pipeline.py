@@ -2694,14 +2694,22 @@ def test_qwen3_asr_default_mlx_backend_installer_and_no_firered_download(
     assert dir_06 is not None and dir_06.name == QWEN3_ASR_06B_DIR_NAME
     assert dir_17 is not None and dir_17.name == QWEN3_ASR_17B_DIR_NAME
 
-    # 3. Non-Apple-Silicon hosts without sherpa_onnx or qwen_asr surface clear guidance;
-    #    1.7B without PyTorch/qwen-asr fails fast on setup-voice.
+    # 3. Non-Apple-Silicon hosts without sherpa_onnx or qwen_asr default 0.6B to sherpa_onnx
+    #    with local-asr install guidance (never MLX-only or FireRedASR2); 1.7B fails fast.
     monkeypatch.setattr(asr_mod, "is_apple_silicon", lambda: False)
     monkeypatch.setattr(enh_mod, "is_apple_silicon", lambda: False)
     monkeypatch.setattr(importlib.util, "find_spec", lambda _name: None)
+    assert asr_mod.resolve_qwen3_asr_engine("qwen3_asr_06b") == "sherpa_onnx"
     ok_non_mac, detail_non_mac = probe_local_asr_status("")
     assert ok_non_mac is False
-    assert "Apple Silicon" in detail_non_mac and "firered_asr2" in detail_non_mac
+    assert "sherpa-onnx" in detail_non_mac and "local-asr" in detail_non_mac
+    assert "MLX" not in detail_non_mac and "firered_asr2" not in detail_non_mac
+    caps_no_deps = probe_local_audio_capabilities(AudioSettings())
+    assert caps_no_deps["local_asr_engine"] == "sherpa_onnx"
+    assert caps_no_deps["local_asr_ready"] is False
+    built_no_deps = asr_mod.build_local_asr_backend(AudioSettings())
+    assert isinstance(built_no_deps, asr_mod.Qwen3OnnxLocalASRBackend)
+    asyncio.run(built_no_deps.close())
     with pytest.raises(RuntimeError, match="local-asr-torch"):
         setup_local_voice_models(models_dir=cache_root, asr_model="qwen3_asr_17b")
 
@@ -3336,14 +3344,57 @@ def test_qwen3_asr_cross_platform_sherpa_onnx_and_pytorch_cuda_backends(
     assert ok_17_missing_torch is False
     assert "local-asr-torch" in detail_17
 
+    def _pb_varint(val: int) -> bytes:
+        out = bytearray()
+        n = int(val)
+        while True:
+            chunk = n & 0x7F
+            n >>= 7
+            if n:
+                out.append(chunk | 0x80)
+            else:
+                out.append(chunk)
+                break
+        return bytes(out)
+
+    def _pb_len(field_num: int, payload: bytes) -> bytes:
+        return _pb_varint((field_num << 3) | 2) + _pb_varint(len(payload)) + payload
+
+    def _pb_int(field_num: int, val: int) -> bytes:
+        return _pb_varint((field_num << 3) | 0) + _pb_varint(val)
+
+    def _make_valid_onnx_bytes(min_size: int = 1_050_000, tag: bytes = b"v1") -> bytes:
+        node = _pb_len(1, b"x") + _pb_len(2, b"y") + _pb_len(4, b"Identity")
+        inp = _pb_len(1, b"x")
+        out = _pb_len(1, b"y")
+        pad = tag + (b"\x00" * max(16, min_size))
+        init = _pb_len(8, b"pad") + _pb_len(9, pad)
+        graph = _pb_len(1, node) + _pb_len(5, init) + _pb_len(11, inp) + _pb_len(12, out)
+        opset = _pb_int(2, 13)
+        return _pb_int(1, 8) + _pb_len(7, graph) + _pb_len(8, opset)
+
     onnx_urls: list[str] = []
 
-    def _write_fake_qwen3_onnx_tar(dest: pathlib.Path, *, tag: str = "v1") -> None:
+    def _write_fake_qwen3_onnx_tar(
+        dest: pathlib.Path,
+        *,
+        tag: str = "v1",
+        dummy_bytes: bool = False,
+    ) -> None:
+        conv_raw = (
+            b"C" * 1_050_000 if dummy_bytes else _make_valid_onnx_bytes(tag=f"C-{tag}".encode())
+        )
+        enc_raw = (
+            b"E" * 1_050_000 if dummy_bytes else _make_valid_onnx_bytes(tag=f"E-{tag}".encode())
+        )
+        dec_raw = (
+            b"D" * 1_050_000 if dummy_bytes else _make_valid_onnx_bytes(tag=f"D-{tag}".encode())
+        )
         with tarfile.open(dest, "w:bz2") as tf:
             entries: list[tuple[str, bytes]] = [
-                (f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/conv_frontend.onnx", b"C" * 1_050_000),
-                (f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/encoder.int8.onnx", b"E" * 1_050_000),
-                (f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/decoder.int8.onnx", b"D" * 1_050_000),
+                (f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/conv_frontend.onnx", conv_raw),
+                (f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/encoder.int8.onnx", enc_raw),
+                (f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/decoder.int8.onnx", dec_raw),
                 (
                     f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/tokenizer/vocab.json",
                     json.dumps({"tag": tag}).encode("utf-8"),
@@ -3385,7 +3436,7 @@ def test_qwen3_asr_cross_platform_sherpa_onnx_and_pytorch_cuda_backends(
 
     onnx_files = resolve_local_qwen3_onnx_files("")
     assert onnx_files is not None
-    assert probe_local_asr_status("", model="qwen3_asr_06b") == (True, "files_present_unverified")
+    assert probe_local_asr_status("", model="qwen3_asr_06b") == (True, "ok")
     caps_onnx = probe_local_audio_capabilities(AudioSettings())
     assert caps_onnx["local_asr_ready"] is True
     assert caps_onnx["local_asr_engine"] == "sherpa_onnx"
@@ -3393,9 +3444,33 @@ def test_qwen3_asr_cross_platform_sherpa_onnx_and_pytorch_cuda_backends(
     assert pub_onnx["local_asr_ready"] is True
     assert "sherpa-onnx INT8" in pub_onnx["local_asr_hint"]
 
-    # Fingerprint detects ONNX weight change; truncated decoder fails probe and auto-repairs.
+    # Strict protobuf structural integrity:
+    # (a) Bad archive with dummy non-ONNX bytes raises ValueError & preserves valid cache intact.
+    def _bad_dummy_dl(url: str, dest: pathlib.Path) -> None:
+        assert url == QWEN3_ASR_06B_ONNX_URL
+        _write_fake_qwen3_onnx_tar(dest, tag="bad", dummy_bytes=True)
+
+    with pytest.raises(ValueError, match="completeness"):
+        setup_local_voice_models(
+            models_dir=cache_root,
+            skip_vad=True,
+            skip_denoiser=True,
+            force=True,
+            download_fn=_bad_dummy_dl,
+        )
+    assert json.loads((onnx_files[3] / "vocab.json").read_text(encoding="utf-8")) == {"tag": "v1"}
+    assert probe_local_asr_status("", model="qwen3_asr_06b") == (True, "ok")
+
+    # (b) Replacing an ONNX file with dummy bytes (>1MB!) is rejected by probe & validator.
+    valid_dec_bytes = onnx_files[2].read_bytes()
+    onnx_files[2].write_bytes(b"C" * 1_050_000)
+    assert asr_mod._inspect_qwen3_onnx_files(*onnx_files)[0] is False
+    assert probe_local_asr_status("", model="qwen3_asr_06b")[0] is False
+
+    # (c) Truncating even 1 byte from a valid >1MB ONNX file fails probe and repairs via force=False.
     fp1 = local_asr_model_fingerprint("", model="qwen3_asr_06b")
-    onnx_files[2].write_bytes(b"short")
+    onnx_files[2].write_bytes(valid_dec_bytes[:-1])
+    assert len(valid_dec_bytes[:-1]) > 1_000_000
     fp2 = local_asr_model_fingerprint("", model="qwen3_asr_06b")
     assert fp1 is not None and fp2 is not None and fp1 != fp2
     ok_trunc, detail_trunc = probe_local_asr_status("", model="qwen3_asr_06b")
@@ -3407,7 +3482,18 @@ def test_qwen3_asr_cross_platform_sherpa_onnx_and_pytorch_cuda_backends(
         download_fn=_fake_onnx_dl,
     )
     assert repaired_onnx["artifacts"]["qwen3_asr_06b"]["status"] == "downloaded"
-    assert probe_local_asr_status("", model="qwen3_asr_06b") == (True, "files_present_unverified")
+    assert probe_local_asr_status("", model="qwen3_asr_06b") == (True, "ok")
+
+    # (d) Empty vocab.json or whitespace-only merges.txt is rejected.
+    orig_vocab = (onnx_files[3] / "vocab.json").read_bytes()
+    orig_merges = (onnx_files[3] / "merges.txt").read_bytes()
+    (onnx_files[3] / "vocab.json").write_text("{}", encoding="utf-8")
+    assert asr_mod._inspect_qwen3_onnx_files(*onnx_files)[0] is False
+    (onnx_files[3] / "vocab.json").write_bytes(orig_vocab)
+    (onnx_files[3] / "merges.txt").write_text("   \n\t\n", encoding="utf-8")
+    assert asr_mod._inspect_qwen3_onnx_files(*onnx_files)[0] is False
+    (onnx_files[3] / "merges.txt").write_bytes(orig_merges)
+    assert asr_mod._inspect_qwen3_onnx_files(*onnx_files) == (True, "ok")
 
     # Qwen3OnnxLocalASRBackend resamples, merges hotwords, guards silence, and redacts paths.
     onnx_calls: list[dict[str, object]] = []

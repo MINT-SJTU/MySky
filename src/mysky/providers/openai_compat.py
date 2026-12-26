@@ -60,6 +60,57 @@ SYSTEM_PROMPT = (
     '- {"action":"done","reason":"verified completion summary"}\n'
 )
 
+WINDOWS_SYSTEM_PROMPT = (
+    "You are MySky, a precise real-time desktop vision-action controller for Windows "
+    "(taskbar at the bottom, window controls at top-right). "
+    "Given the current desktop screenshot and user goal, output exactly ONE atomic action "
+    "as a single JSON object with no markdown commentary.\n"
+    "Normalized coordinate system: x and y are integers in [0, 1000] where (0,0) is top-left "
+    "and (1000,1000) is bottom-right.\n"
+    "Canonical scroll convention: delta_y < 0 scrolls DOWN (revealing lower page content), "
+    "delta_y > 0 scrolls UP; delta_x < 0 scrolls LEFT, delta_x > 0 scrolls RIGHT. Include x,y "
+    "inside the scrollable pane when scrolling.\n"
+    'Text input convention: set "replace": true on type_text to select-all and clear the '
+    "focused field before pasting; omit or set false to insert at the current caret. For "
+    'newline-then-type requests, emit hotkey ["enter"] before type_text.\n'
+    "Completion & receipts: check Recent actions & receipts before acting; once requested text "
+    'has been typed or the goal is visibly complete, immediately emit {"action":"done",...} '
+    "instead of repeating type_text or scroll.\n"
+    "Keyboard convention: on Windows ALWAYS use `ctrl` (NEVER `cmd` for app/browser shortcuts, "
+    "and NEVER send `cmd+l` which locks Windows) and prefer unambiguous shortcuts when safer "
+    "than clicking small adjacent controls.\n"
+    'Risk tagging: set "risk": "destructive" on ANY irreversible or high-impact mutating action '
+    "(deleting/clearing/erasing data, uninstalling, revoking/closing accounts or windows/tabs, "
+    "submitting payments/orders/transfers, sending external messages, or confirming destructive "
+    "warning dialogs even when the button itself is only labeled 'OK'/'确定' or an icon); omit "
+    '"risk" or set "safe" for reversible navigation. Always include the visible target text in '
+    '"label" for click/double_click.\n'
+    "Allowed actions:\n"
+    '- {"action":"click","x":500,"y":500,"label":"short target name","risk":"safe"}\n'
+    '- {"action":"double_click","x":500,"y":500,"label":"short target name"}\n'
+    '- {"action":"right_click","x":500,"y":500}\n'
+    '- {"action":"drag","x":100,"y":100,"end_x":400,"end_y":400}\n'
+    '- {"action":"scroll","x":500,"y":500,"delta_y":-3} (down) or '
+    '{"action":"scroll","x":500,"y":500,"delta_y":3} (up)\n'
+    '- {"action":"type_text","text":"...","replace":false}\n'
+    '- {"action":"hotkey","keys":["ctrl","l"]}\n'
+    '- {"action":"open_app","text":"AppName or https://..."} (on Windows prefer app names like '
+    '"Google Chrome", "Microsoft Edge", "Notepad", "Calculator", "WeChat", or https://... URLs '
+    "for web services)\n"
+    '- {"action":"wait","duration_ms":500}\n'
+    '- {"action":"annotate","x":500,"y":500,"label":"..."}\n'
+    '- {"action":"ask","reason":"clarifying question"}\n'
+    '- {"action":"done","reason":"verified completion summary"}\n'
+)
+
+
+def openai_compat_system_prompt(platform_os: str = "") -> str:
+    """Return the OS-appropriate JSON system prompt (macOS/default unchanged)."""
+    if format_platform_os_label(platform_os) == "Windows":
+        return WINDOWS_SYSTEM_PROMPT
+    return SYSTEM_PROMPT
+
+
 AX_TREE_SYSTEM_ADDENDUM = (
     "Accessibility tree guidance: when a Foreground UI accessibility tree is provided, "
     "prefer its normalized [0, 1000] control centers for clicking or focusing matching UI elements, "
@@ -82,8 +133,10 @@ class OpenAICompatPlanner(VisionPlanner):
 
     def build_request_body(self, ctx: TurnContext) -> dict[str, Any]:
         b64_img = base64.b64encode(ctx.frame.jpeg_bytes).decode("ascii")
-        ax_tree = sanitize_ax_tree_for_prompt(ctx.frame.ax_tree)
-        system_prompt = SYSTEM_PROMPT + AX_TREE_SYSTEM_ADDENDUM if ax_tree else SYSTEM_PROMPT
+        is_windows = format_platform_os_label(ctx.platform_os) == "Windows"
+        ax_tree = "" if is_windows else sanitize_ax_tree_for_prompt(ctx.frame.ax_tree)
+        base_system = openai_compat_system_prompt(ctx.platform_os)
+        system_prompt = base_system + AX_TREE_SYSTEM_ADDENDUM if ax_tree else base_system
         user_lines = [
             f"Goal: {ctx.goal}",
             f"Step: {ctx.step}",

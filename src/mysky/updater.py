@@ -40,6 +40,7 @@ import os
 import pathlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -49,7 +50,7 @@ import time
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
-from typing import Any, Literal, cast
+from typing import Any, ClassVar, Literal, cast
 from urllib.parse import urljoin, urlsplit
 
 import httpx
@@ -85,7 +86,7 @@ except ImportError:  # pragma: no cover - non-Windows fallback
 
 
 class _Win32Overlapped(ctypes.Structure):
-    _fields_ = [
+    _fields_: ClassVar[Any] = [
         ("Internal", ctypes.c_size_t),
         ("InternalHigh", ctypes.c_size_t),
         ("Offset", ctypes.c_ulong),
@@ -181,6 +182,13 @@ def _is_win32_junction(path: pathlib.Path) -> bool:
             return bool(is_junc(path))
         except OSError:
             return False
+    if sys.platform == "win32":
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return False
+        mount_tag = int(getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003))
+        return bool(getattr(st, "st_reparse_tag", 0) == mount_tag)
     return False
 
 

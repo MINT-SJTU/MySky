@@ -33,7 +33,7 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, ClassVar, Protocol
 
 from .base import DispatchAborted
 from .win32_backend import _POINT, _RECT, ensure_win32_dpi_awareness, win32_is_available
@@ -293,7 +293,7 @@ def _fail(
 
 
 class _GUID(ctypes.Structure):
-    _fields_ = [
+    _fields_: ClassVar[Any] = [
         ("Data1", ctypes.c_uint32),
         ("Data2", ctypes.c_uint16),
         ("Data3", ctypes.c_uint16),
@@ -1268,7 +1268,7 @@ def check_win32_focused_text_target(
             transaction_timeout_ms=max(timeout_ms, 400),
         ) as provider:
             if not provider.is_available():
-                return (True, "uia_unavailable")
+                return (False, "Refused Win32 text input: UI Automation unavailable")
             _, elem = provider.focused_element()
             try:
                 ctype = provider.control_type(elem) if elem is not None else None
@@ -1292,11 +1292,17 @@ def check_win32_focused_text_target(
                         if not _is_chrome_host(ctype, cls_low):
                             break
                 if elem is None:
-                    return (True, "uia_no_focused_element")
+                    return (False, "Refused Win32 text input: focused UIA control unavailable")
+                if _is_chrome_host(ctype, cls_low):
+                    return (
+                        False,
+                        "Refused Win32 text input: browser focused control not exposed via UIA",
+                    )
                 pw_st = provider.is_password_status(elem)
-                if pw_st.value is True or (pw_st.failed and ctype in _TEXT_INPUT_TYPES):
+                if pw_st.value is True or pw_st.failed:
                     return (False, "Refused Win32 text input on secure password field")
-                if provider.is_enabled_status(elem).value is False:
+                en_st = provider.is_enabled_status(elem)
+                if en_st.value is False:
                     return (False, "Refused Win32 text input on disabled control")
                 elem_hwnd = provider.native_window_handle(elem)
                 if (
@@ -1309,4 +1315,4 @@ def check_win32_focused_text_target(
                 if elem is not None:
                     provider.release(elem)
     except Exception:
-        return (True, "uia_error")
+        return (False, "Refused Win32 text input: UI Automation focus check failed")

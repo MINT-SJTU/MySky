@@ -986,13 +986,153 @@ def resolve_local_qwen3_onnx_files(
     return None
 
 
+def _validate_proto_opset_import(fh: Any, sub_end: int) -> bool:
+    """Validate an ONNX `OperatorSetIdProto` sub-message in O(1) memory."""
+    has_version = False
+    while fh.tell() < sub_end:
+        tag = _read_proto_varint(fh, sub_end)
+        if tag is None or tag <= 0:
+            return False
+        fnum = tag >> 3
+        wtype = tag & 7
+        if fnum <= 0:
+            return False
+        if wtype == 0:
+            val = _read_proto_varint(fh, sub_end)
+            if val is None:
+                return False
+            if fnum == 2 and val > 0:
+                has_version = True
+        elif wtype == 1:
+            if fnum == 2 or fh.tell() + 8 > sub_end:
+                return False
+            fh.seek(8, os.SEEK_CUR)
+        elif wtype == 5:
+            if fnum == 2 or fh.tell() + 4 > sub_end:
+                return False
+            fh.seek(4, os.SEEK_CUR)
+        elif wtype == 2:
+            if fnum == 2:
+                return False
+            length = _read_proto_varint(fh, sub_end)
+            if length is None or length < 0 or fh.tell() + length > sub_end:
+                return False
+            fh.seek(length, os.SEEK_CUR)
+        else:
+            return False
+    return fh.tell() == sub_end and has_version
+
+
+def _validate_proto_onnx_graph(fh: Any, graph_end: int) -> bool:
+    """Validate top-level `GraphProto` framing via `seek()` in O(1) memory."""
+    has_node = False
+    has_input_or_init = False
+    has_output = False
+    while fh.tell() < graph_end:
+        tag = _read_proto_varint(fh, graph_end)
+        if tag is None or tag <= 0:
+            return False
+        fnum = tag >> 3
+        wtype = tag & 7
+        if fnum <= 0:
+            return False
+        if wtype == 0:
+            if fnum in (1, 5, 11, 12) or _read_proto_varint(fh, graph_end) is None:
+                return False
+        elif wtype == 1:
+            if fnum in (1, 5, 11, 12) or fh.tell() + 8 > graph_end:
+                return False
+            fh.seek(8, os.SEEK_CUR)
+        elif wtype == 5:
+            if fnum in (1, 5, 11, 12) or fh.tell() + 4 > graph_end:
+                return False
+            fh.seek(4, os.SEEK_CUR)
+        elif wtype == 2:
+            length = _read_proto_varint(fh, graph_end)
+            if length is None or length < 0 or fh.tell() + length > graph_end:
+                return False
+            if fnum == 1 and length > 0:
+                has_node = True
+            elif fnum in (5, 11) and length > 0:
+                has_input_or_init = True
+            elif fnum == 12 and length > 0:
+                has_output = True
+            fh.seek(length, os.SEEK_CUR)
+        else:
+            return False
+    return fh.tell() == graph_end and has_node and has_input_or_init and has_output
+
+
+def _validate_onnx_model_file(path: pathlib.Path, *, min_bytes: int) -> bool:
+    """Strictly validate ONNX `ModelProto` protobuf framing and structure in O(1) memory."""
+    try:
+        file_size = path.stat().st_size
+    except OSError:
+        return False
+    if file_size < min_bytes:
+        return False
+    has_ir_version = False
+    has_opset = False
+    has_valid_graph = False
+    try:
+        with path.open("rb") as fh:
+            while fh.tell() < file_size:
+                tag = _read_proto_varint(fh, file_size)
+                if tag is None or tag <= 0:
+                    return False
+                fnum = tag >> 3
+                wtype = tag & 7
+                if fnum <= 0:
+                    return False
+                if wtype == 0:
+                    if fnum in (7, 8):
+                        return False
+                    val = _read_proto_varint(fh, file_size)
+                    if val is None:
+                        return False
+                    if fnum == 1:
+                        if not (1 <= val <= 64):
+                            return False
+                        has_ir_version = True
+                elif wtype == 1:
+                    if fnum in (1, 7, 8) or fh.tell() + 8 > file_size:
+                        return False
+                    fh.seek(8, os.SEEK_CUR)
+                elif wtype == 5:
+                    if fnum in (1, 7, 8) or fh.tell() + 4 > file_size:
+                        return False
+                    fh.seek(4, os.SEEK_CUR)
+                elif wtype == 2:
+                    if fnum == 1:
+                        return False
+                    length = _read_proto_varint(fh, file_size)
+                    if length is None or length < 0 or fh.tell() + length > file_size:
+                        return False
+                    sub_end = fh.tell() + length
+                    if fnum == 8:
+                        if length == 0 or not _validate_proto_opset_import(fh, sub_end):
+                            return False
+                        has_opset = True
+                    elif fnum == 7:
+                        if length == 0 or not _validate_proto_onnx_graph(fh, sub_end):
+                            return False
+                        has_valid_graph = True
+                    else:
+                        fh.seek(length, os.SEEK_CUR)
+                else:
+                    return False
+            return fh.tell() == file_size and has_ir_version and has_opset and has_valid_graph
+    except OSError:
+        return False
+
+
 def _inspect_qwen3_onnx_files(
     conv_path: pathlib.Path,
     encoder_path: pathlib.Path,
     decoder_path: pathlib.Path,
     tokenizer_dir: pathlib.Path,
 ) -> tuple[bool, str]:
-    """Validate sherpa-onnx Qwen3-ASR-0.6B ONNX files and tokenizer metadata."""
+    """Validate sherpa-onnx Qwen3-ASR-0.6B ONNX protobuf structure and tokenizer metadata."""
     root_dir = conv_path.parent
     if root_dir.is_symlink():
         return False, _INCOMPLETE_QWEN3_ONNX_MSG
@@ -1006,10 +1146,7 @@ def _inspect_qwen3_onnx_files(
     for onnx_path in (conv_path, encoder_path, decoder_path):
         if onnx_path.is_symlink() or not _is_contained_regular_file(onnx_path, base):
             return False, _INCOMPLETE_QWEN3_ONNX_MSG
-        try:
-            if onnx_path.stat().st_size < _MIN_QWEN3_ONNX_FILE_BYTES:
-                return False, _INCOMPLETE_QWEN3_ONNX_MSG
-        except OSError:
+        if not _validate_onnx_model_file(onnx_path, min_bytes=_MIN_QWEN3_ONNX_FILE_BYTES):
             return False, _INCOMPLETE_QWEN3_ONNX_MSG
 
     if tokenizer_dir.is_symlink():
@@ -1032,8 +1169,17 @@ def _inspect_qwen3_onnx_files(
                 return False, _INCOMPLETE_QWEN3_ONNX_MSG
             if not isinstance(parsed, dict):
                 return False, _INCOMPLETE_QWEN3_ONNX_MSG
+            if fname == "vocab.json" and not parsed:
+                return False, _INCOMPLETE_QWEN3_ONNX_MSG
+        elif fname == "merges.txt":
+            try:
+                raw_merges = fpath.read_text(encoding="utf-8", errors="strict")
+            except (OSError, UnicodeDecodeError):
+                return False, _INCOMPLETE_QWEN3_ONNX_MSG
+            if not any(line.strip() for line in raw_merges.splitlines()):
+                return False, _INCOMPLETE_QWEN3_ONNX_MSG
 
-    return True, "files_present_unverified"
+    return True, "ok"
 
 
 def _has_complete_qwen3_onnx_files(
@@ -1186,7 +1332,7 @@ def resolve_qwen3_asr_engine(
         return "sherpa_onnx"
     if torch_installed:
         return "torch"
-    return "unsupported"
+    return "sherpa_onnx"
 
 
 def _list_visible_safetensors_entries(directory: pathlib.Path) -> list[pathlib.Path] | None:
@@ -2015,7 +2161,7 @@ class Qwen3TorchLocalASRBackend(_LocalASRBackendBase):
         if self._closed:
             return ""
         parts: list[str] = []
-        for item in res if isinstance(res, (list, tuple)) else (res,):
+        for item in res if isinstance(res, list | tuple) else (res,):
             if item is None:
                 continue
             txt = (

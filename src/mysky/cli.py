@@ -262,7 +262,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     setup_voice = sub.add_parser(
         "setup-voice",
-        help="Download selected on-device ASR model (default Qwen3-ASR-0.6B MLX; optional FireRedASR2-CTC) + Silero VAD + GTCRN denoiser",
+        help=(
+            "Download selected on-device ASR model (default Qwen3-ASR-0.6B: Apple Silicon MLX 8bit "
+            "/ Windows & Linux sherpa-onnx INT8; optional PyTorch CUDA 1.7B or FireRedASR2-CTC) "
+            "+ Silero VAD + GTCRN denoiser"
+        ),
         allow_abbrev=False,
     )
     setup_voice.add_argument(
@@ -270,8 +274,10 @@ def build_parser() -> argparse.ArgumentParser:
         choices=list(LOCAL_ASR_MODELS),
         default=None,
         help=(
-            "Local ASR model to download: qwen3_asr_06b (default, Apple Silicon MLX 8bit), "
-            "qwen3_asr_17b (MLX 4bit), or firered_asr2 (Xiaohongshu CPU optional; never downloaded unless selected). "
+            "Local ASR model to download: qwen3_asr_06b (default, Apple Silicon MLX 8bit / "
+            "Windows & Linux sherpa-onnx INT8), qwen3_asr_17b (Apple Silicon MLX 4bit / "
+            "Windows & Linux optional PyTorch CUDA), or firered_asr2 (Xiaohongshu CPU optional; "
+            "never downloaded unless selected). "
             f"Defaults to MYSKY_LOCAL_ASR_MODEL or {DEFAULT_LOCAL_ASR_MODEL}."
         ),
     )
@@ -279,7 +285,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--source",
         choices=["huggingface", "modelscope"],
         default="huggingface",
-        help="Download source for Qwen3-ASR MLX weights (default: huggingface; honors HTTPS HF_ENDPOINT)",
+        help=(
+            "Download source for Qwen3-ASR weights (MLX / PyTorch; "
+            "default: huggingface; honors HTTPS HF_ENDPOINT)"
+        ),
     )
     setup_voice.add_argument(
         "--models-dir",

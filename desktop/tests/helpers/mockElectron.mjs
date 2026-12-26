@@ -62,6 +62,9 @@ export async function bootMainShell(options = {}) {
     daemonSettings = null,
     daemonHotkeyStatus = null,
     registerShortcut = null,
+    spawn = null,
+    spawnSync = null,
+    consoleError = null,
     cursorPoint: initialCursorPoint = { x: 100, y: 100 },
     zoomFactor: initialZoomFactor = 1,
   } = options;
@@ -379,7 +382,12 @@ export async function bootMainShell(options = {}) {
     "./voiceHotkey.cjs": voiceHotkeyMod,
     "node:path": path,
     "node:crypto": { randomBytes: () => Buffer.from("0123456789abcdef0123456789abcdef") },
-    "node:child_process": { spawn: () => ({ once() {}, kill() {} }) },
+    "node:child_process": {
+      spawn: (...args) =>
+        typeof spawn === "function" ? spawn(...args) : { once() {}, kill() {} },
+      spawnSync: (...args) =>
+        typeof spawnSync === "function" ? spawnSync(...args) : { status: 0 },
+    },
     "node:net": {
       createServer: () => ({
         unref() {},
@@ -496,7 +504,12 @@ export async function bootMainShell(options = {}) {
       },
       platform,
     },
-    console: { log() {}, error() {} },
+    console: {
+      log() {},
+      error(...args) {
+        if (typeof consoleError === "function") consoleError(...args);
+      },
+    },
     __dirname: "/fixture/desktop/electron",
     URL,
     Buffer,

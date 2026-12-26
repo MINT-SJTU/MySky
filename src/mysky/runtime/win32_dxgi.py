@@ -16,7 +16,7 @@ import ctypes
 import sys
 import threading
 import uuid
-from typing import Any
+from typing import Any, ClassVar
 
 from PIL import Image
 
@@ -67,7 +67,7 @@ _D3D11_MAP_READ = 1
 
 
 class _GUID(ctypes.Structure):
-    _fields_ = [
+    _fields_: ClassVar[Any] = [
         ("Data1", ctypes.c_uint32),
         ("Data2", ctypes.c_uint16),
         ("Data3", ctypes.c_uint16),
@@ -85,7 +85,7 @@ _IID_ID3D11Texture2D = _GUID.from_uuid_str("6f15aaf2-d208-4e89-9ab4-489535d34f9c
 
 
 class _DXGI_OUTPUT_DESC(ctypes.Structure):
-    _fields_ = [
+    _fields_: ClassVar[Any] = [
         ("DeviceName", ctypes.c_wchar * 32),
         ("DesktopCoordinates", _RECT),
         ("AttachedToDesktop", ctypes.c_int32),
@@ -95,14 +95,14 @@ class _DXGI_OUTPUT_DESC(ctypes.Structure):
 
 
 class _DXGI_OUTDUPL_POINTER_POSITION(ctypes.Structure):
-    _fields_ = [
+    _fields_: ClassVar[Any] = [
         ("Position", _POINT),
         ("Visible", ctypes.c_int32),
     ]
 
 
 class _DXGI_OUTDUPL_FRAME_INFO(ctypes.Structure):
-    _fields_ = [
+    _fields_: ClassVar[Any] = [
         ("LastPresentTime", ctypes.c_int64),
         ("LastMouseUpdateTime", ctypes.c_int64),
         ("AccumulatedFrames", ctypes.c_uint32),
@@ -115,7 +115,7 @@ class _DXGI_OUTDUPL_FRAME_INFO(ctypes.Structure):
 
 
 class _D3D11_TEXTURE2D_DESC(ctypes.Structure):
-    _fields_ = [
+    _fields_: ClassVar[Any] = [
         ("Width", ctypes.c_uint32),
         ("Height", ctypes.c_uint32),
         ("MipLevels", ctypes.c_uint32),
@@ -131,7 +131,7 @@ class _D3D11_TEXTURE2D_DESC(ctypes.Structure):
 
 
 class _D3D11_MAPPED_SUBRESOURCE(ctypes.Structure):
-    _fields_ = [
+    _fields_: ClassVar[Any] = [
         ("pData", ctypes.c_void_p),
         ("RowPitch", ctypes.c_uint32),
         ("DepthPitch", ctypes.c_uint32),
@@ -263,6 +263,7 @@ class DxgiDesktopDuplicator:
         factory_ptr = _check_ptr(hr, "CreateDXGIFactory1", factory)
 
         found_outputs: list[tuple[bool, int, int, int, int, int, int, int]] = []
+        enum_ok = False
         try:
             enum_adapters1 = _vtable_fn(
                 factory_ptr,
@@ -281,50 +282,66 @@ class DxgiDesktopDuplicator:
                     break
                 adapter_idx += 1
                 adapter_ptr = int(adapter.value)
-                enum_outputs = _vtable_fn(
-                    adapter_ptr,
-                    7,
-                    ctypes.c_long,
-                    ctypes.c_uint,
-                    ctypes.POINTER(ctypes.c_void_p),
-                )
-                out_idx = 0
-                while True:
-                    output = ctypes.c_void_p()
-                    ohr = int(
-                        enum_outputs(ctypes.c_void_p(adapter_ptr), out_idx, ctypes.byref(output))
+                try:
+                    enum_outputs = _vtable_fn(
+                        adapter_ptr,
+                        7,
+                        ctypes.c_long,
+                        ctypes.c_uint,
+                        ctypes.POINTER(ctypes.c_void_p),
                     )
-                    if ohr == _DXGI_ERROR_NOT_FOUND or ohr < 0 or not output.value:
-                        break
-                    out_idx += 1
-                    out_ptr = int(output.value)
-                    desc = _DXGI_OUTPUT_DESC()
-                    get_desc = _vtable_fn(
-                        out_ptr, 7, ctypes.c_long, ctypes.POINTER(_DXGI_OUTPUT_DESC)
-                    )
-                    dhr = int(get_desc(ctypes.c_void_p(out_ptr), ctypes.byref(desc)))
-                    rc = desc.DesktopCoordinates
-                    w = int(rc.right - rc.left)
-                    h = int(rc.bottom - rc.top)
-                    if dhr >= 0 and desc.AttachedToDesktop and w > 0 and h > 0:
-                        is_primary = rc.left == 0 and rc.top == 0
-                        _vtable_fn(adapter_ptr, 1, ctypes.c_ulong)(ctypes.c_void_p(adapter_ptr))
-                        found_outputs.append(
-                            (
-                                is_primary,
-                                int(rc.left),
-                                int(rc.top),
-                                w,
-                                h,
-                                int(desc.Rotation),
-                                adapter_ptr,
-                                out_ptr,
+                    out_idx = 0
+                    while True:
+                        output = ctypes.c_void_p()
+                        ohr = int(
+                            enum_outputs(
+                                ctypes.c_void_p(adapter_ptr), out_idx, ctypes.byref(output)
                             )
                         )
-                    else:
-                        _com_release(out_ptr)
-                _com_release(adapter_ptr)
+                        if ohr == _DXGI_ERROR_NOT_FOUND or ohr < 0 or not output.value:
+                            break
+                        out_idx += 1
+                        out_ptr = int(output.value)
+                        kept_output = False
+                        try:
+                            desc = _DXGI_OUTPUT_DESC()
+                            get_desc = _vtable_fn(
+                                out_ptr, 7, ctypes.c_long, ctypes.POINTER(_DXGI_OUTPUT_DESC)
+                            )
+                            dhr = int(get_desc(ctypes.c_void_p(out_ptr), ctypes.byref(desc)))
+                            rc = desc.DesktopCoordinates
+                            w = int(rc.right - rc.left)
+                            h = int(rc.bottom - rc.top)
+                            if dhr >= 0 and desc.AttachedToDesktop and w > 0 and h > 0:
+                                is_primary = rc.left == 0 and rc.top == 0
+                                _vtable_fn(adapter_ptr, 1, ctypes.c_ulong)(
+                                    ctypes.c_void_p(adapter_ptr)
+                                )
+                                found_outputs.append(
+                                    (
+                                        is_primary,
+                                        int(rc.left),
+                                        int(rc.top),
+                                        w,
+                                        h,
+                                        int(desc.Rotation),
+                                        adapter_ptr,
+                                        out_ptr,
+                                    )
+                                )
+                                kept_output = True
+                        finally:
+                            if not kept_output:
+                                _com_release(out_ptr)
+                finally:
+                    _com_release(adapter_ptr)
+            enum_ok = True
         finally:
+            if not enum_ok:
+                for entry in found_outputs:
+                    _com_release(entry[7])
+                    _com_release(entry[6])
+                found_outputs.clear()
             _com_release(int(factory.value) if factory.value else None)
 
         if not found_outputs:
@@ -381,22 +398,30 @@ class DxgiDesktopDuplicator:
                     ctypes.byref(ctx),
                 )
             )
+            if dhr < 0 or not (dev.value and ctx.value):
+                _com_release(int(ctx.value) if ctx.value else None)
+                _com_release(int(dev.value) if dev.value else None)
             _check_hr(dhr, "D3D11CreateDevice", dev.value and ctx.value)
             dev_ptr, ctx_ptr = int(dev.value or 0), int(ctx.value or 0)
-
-            output1 = _com_query_interface(sel_output, _IID_IDXGIOutput1)
             try:
-                dup_fn = _vtable_fn(
-                    output1, 22, ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
-                )
-                dupl = ctypes.c_void_p()
-                uhr = int(dup_fn(ctypes.c_void_p(output1), dev, ctypes.byref(dupl)))
-                if uhr < 0 or not dupl.value:
-                    _com_release(ctx_ptr)
-                    _com_release(dev_ptr)
-                dupl_ptr = _check_ptr(uhr, "IDXGIOutput1::DuplicateOutput", dupl)
-            finally:
-                _com_release(output1)
+                output1 = _com_query_interface(sel_output, _IID_IDXGIOutput1)
+                try:
+                    dup_fn = _vtable_fn(
+                        output1,
+                        22,
+                        ctypes.c_long,
+                        ctypes.c_void_p,
+                        ctypes.POINTER(ctypes.c_void_p),
+                    )
+                    dupl = ctypes.c_void_p()
+                    uhr = int(dup_fn(ctypes.c_void_p(output1), dev, ctypes.byref(dupl)))
+                    dupl_ptr = _check_ptr(uhr, "IDXGIOutput1::DuplicateOutput", dupl)
+                finally:
+                    _com_release(output1)
+            except Exception:
+                _com_release(ctx_ptr)
+                _com_release(dev_ptr)
+                raise
 
             self._device = dev_ptr
             self._context = ctx_ptr
@@ -450,7 +475,10 @@ class DxgiDesktopDuplicator:
     def _ensure_full_staging_locked(self, width: int, height: int, fmt: int) -> int:
         if self._staging_full and self._staging_full_spec == (width, height, fmt):
             return self._staging_full
-        _com_release(self._staging_full)
+        old_staging = self._staging_full
+        self._staging_full = None
+        self._staging_full_spec = (0, 0, 0)
+        _com_release(old_staging)
         self._staging_full = self._create_tex2d_locked(self._staging_desc(width, height, fmt))
         self._staging_full_spec = (width, height, fmt)
         return self._staging_full
@@ -484,23 +512,25 @@ class DxgiDesktopDuplicator:
                 MiscFlags=_D3D11_RESOURCE_MISC_GENERATE_MIPS,
             )
         )
-        create_srv = _vtable_fn(
-            self._device,
-            7,
-            ctypes.c_long,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_void_p),
-        )
-        srv = ctypes.c_void_p()
-        hr = int(
-            create_srv(
-                ctypes.c_void_p(self._device), ctypes.c_void_p(gpu_tex), None, ctypes.byref(srv)
+        try:
+            create_srv = _vtable_fn(
+                self._device,
+                7,
+                ctypes.c_long,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_void_p),
             )
-        )
-        if hr < 0 or not srv.value:
+            srv = ctypes.c_void_p()
+            hr = int(
+                create_srv(
+                    ctypes.c_void_p(self._device), ctypes.c_void_p(gpu_tex), None, ctypes.byref(srv)
+                )
+            )
+            srv_ptr = _check_ptr(hr, "CreateShaderResourceView", srv)
+        except Exception:
             _com_release(gpu_tex)
-        srv_ptr = _check_ptr(hr, "CreateShaderResourceView", srv)
+            raise
         try:
             staging_half = self._create_tex2d_locked(self._staging_desc(half_w, half_h, fmt))
         except Exception:
@@ -750,3 +780,21 @@ def get_shared_dxgi_duplicator(monitor_index: int = 1) -> DxgiDesktopDuplicator:
             inst = DxgiDesktopDuplicator(idx)
             _SHARED_DUPLICATORS[idx] = inst
         return inst
+
+
+def close_shared_dxgi_duplicator(
+    monitor_index: int = 1,
+    *,
+    target: DxgiDesktopDuplicator | None = None,
+) -> None:
+    """Evict and close the shared DXGI duplicator for `monitor_index` (releasing GPU handles)."""
+    idx = max(1, int(monitor_index))
+    evicted: DxgiDesktopDuplicator | None = None
+    with _SHARED_DUPLICATORS_LOCK:
+        inst = _SHARED_DUPLICATORS.get(idx)
+        if inst is not None and (target is None or inst is target):
+            evicted = _SHARED_DUPLICATORS.pop(idx)
+    if evicted is not None:
+        evicted.close()
+    elif target is not None:
+        target.close()

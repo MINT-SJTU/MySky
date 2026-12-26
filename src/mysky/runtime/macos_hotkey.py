@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import Any, ClassVar
 
 _CTYPES_ANY: Any = ctypes
 
@@ -74,11 +74,11 @@ _PM_NOREMOVE = 0x0000
 
 
 class _Win32Point(ctypes.Structure):
-    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+    _fields_: ClassVar[Any] = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
 
 class _Win32Msg(ctypes.Structure):
-    _fields_ = [
+    _fields_: ClassVar[Any] = [
         ("hwnd", ctypes.c_void_p),
         ("message", ctypes.c_uint),
         ("wParam", ctypes.c_size_t),
@@ -89,7 +89,7 @@ class _Win32Msg(ctypes.Structure):
 
 
 class _KbdLlHookStruct(ctypes.Structure):
-    _fields_ = [
+    _fields_: ClassVar[Any] = [
         ("vkCode", ctypes.c_ulong),
         ("scanCode", ctypes.c_ulong),
         ("flags", ctypes.c_ulong),
@@ -99,7 +99,7 @@ class _KbdLlHookStruct(ctypes.Structure):
 
 
 class _MsLlHookStruct(ctypes.Structure):
-    _fields_ = [
+    _fields_: ClassVar[Any] = [
         ("pt", _Win32Point),
         ("mouseData", ctypes.c_ulong),
         ("flags", ctypes.c_ulong),
