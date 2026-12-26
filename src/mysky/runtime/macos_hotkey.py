@@ -286,63 +286,63 @@ class MacOSModifierHotkeyMonitor:
         self._win32_mouse_hook: int | None = None
         self._win32_callback_refs: tuple[Any, ...] = ()
 
+    def _set_disabled_locked(self) -> None:
+        self._enabled = False
+        self._key = ""
+        self._detector = None
+        self._win32_adapter = None
+        self._active = False
+        self._ok = True
+        self._error = ""
+
+    def _set_error_locked(self, error: str, *, key: str | None = None) -> None:
+        if key is not None:
+            self._enabled = True
+            self._key = key
+            self._detector = None
+            self._win32_adapter = None
+        self._ok = False
+        self._active = False
+        self._error = error
+
+    def _activate_key_locked(self, key: str, *, with_win32_adapter: bool) -> dict[str, Any]:
+        if self._detector is None or self._key != key:
+            self._detector = SingleModifierTapDetector(key)
+            if with_win32_adapter:
+                self._win32_adapter = Win32SingleModifierAdapter(self._detector)
+        self._enabled = True
+        self._key = key
+        self._ok = True
+        self._error = ""
+        self._active = not self._suspended
+        return self._status_locked()
+
     def configure(self, *, enabled: bool, key: str) -> dict[str, Any]:
         """Enable, switch, or disable single-modifier monitoring based on current settings."""
         clean_key = key.strip() if isinstance(key, str) else ""
         if not enabled or clean_key not in SINGLE_MODIFIER_SPECS:
             self._stop_tap()
             with self._lock:
-                self._enabled = False
-                self._key = ""
-                self._detector = None
-                self._win32_adapter = None
-                self._active = False
-                self._ok = True
-                self._error = ""
+                self._set_disabled_locked()
             return self.status()
 
         if not self._enable_os_tap:
             with self._lock:
-                if self._detector is None or self._key != clean_key:
-                    self._detector = SingleModifierTapDetector(clean_key)
-                    self._win32_adapter = Win32SingleModifierAdapter(self._detector)
-                self._enabled = True
-                self._key = clean_key
-                self._ok = True
-                self._error = ""
-                self._active = not self._suspended
-            return self.status()
+                return self._activate_key_locked(clean_key, with_win32_adapter=True)
 
         if sys.platform == "win32":
             if clean_key not in WIN32_SINGLE_MODIFIER_KEYS:
                 self._stop_tap()
                 with self._lock:
-                    self._enabled = True
-                    self._key = clean_key
-                    self._detector = None
-                    self._win32_adapter = None
-                    self._ok = False
-                    self._active = False
-                    self._error = _WIN32_FN_UNSUPPORTED_ERROR
+                    self._set_error_locked(_WIN32_FN_UNSUPPORTED_ERROR, key=clean_key)
                 return self.status()
-
             with self._lock:
-                win_running = (
+                if (
                     self._thread is not None
                     and self._thread.is_alive()
                     and self._win32_kb_hook is not None
-                )
-                if win_running:
-                    if self._detector is None or self._key != clean_key:
-                        self._detector = SingleModifierTapDetector(clean_key)
-                        self._win32_adapter = Win32SingleModifierAdapter(self._detector)
-                    self._enabled = True
-                    self._key = clean_key
-                    self._ok = True
-                    self._error = ""
-                    self._active = not self._suspended
-                    return self._status_locked()
-
+                ):
+                    return self._activate_key_locked(clean_key, with_win32_adapter=True)
             self._stop_tap()
             self._start_win32_hooks(clean_key)
             return self.status()
@@ -350,28 +350,12 @@ class MacOSModifierHotkeyMonitor:
         if sys.platform != "darwin":
             self._stop_tap()
             with self._lock:
-                self._enabled = True
-                self._key = clean_key
-                self._detector = None
-                self._win32_adapter = None
-                self._ok = False
-                self._active = False
-                self._error = _UNSUPPORTED_PLATFORM_ERROR
+                self._set_error_locked(_UNSUPPORTED_PLATFORM_ERROR, key=clean_key)
             return self.status()
 
         with self._lock:
-            already_running = (
-                self._thread is not None and self._thread.is_alive() and self._tap_port is not None
-            )
-            if already_running:
-                if self._detector is None or self._key != clean_key:
-                    self._detector = SingleModifierTapDetector(clean_key)
-                self._enabled = True
-                self._key = clean_key
-                self._ok = True
-                self._error = ""
-                self._active = not self._suspended
-                return self._status_locked()
+            if self._thread is not None and self._thread.is_alive() and self._tap_port is not None:
+                return self._activate_key_locked(clean_key, with_win32_adapter=False)
 
         self._stop_tap()
         self._start_macos_tap(clean_key)
@@ -408,13 +392,7 @@ class MacOSModifierHotkeyMonitor:
         """Cleanly stop the background event loop / hooks and invalidate native listeners."""
         self._stop_tap()
         with self._lock:
-            self._enabled = False
-            self._key = ""
-            self._detector = None
-            self._win32_adapter = None
-            self._active = False
-            self._ok = True
-            self._error = ""
+            self._set_disabled_locked()
 
     def _start_win32_hooks(self, key: str) -> None:
         ready = threading.Event()
@@ -439,76 +417,51 @@ class MacOSModifierHotkeyMonitor:
         if not ready.wait(timeout=2.0):
             self._stop_tap()
             with self._lock:
-                self._ok = False
-                self._active = False
-                self._error = _WIN32_HOOK_ERROR
+                self._set_error_locked(_WIN32_HOOK_ERROR)
 
     def _run_win32_hook_thread(self, ready: threading.Event) -> None:
+        def _fail_ready() -> None:
+            with self._lock:
+                self._set_error_locked(_WIN32_HOOK_ERROR)
+            ready.set()
+
         if not (self._enable_os_tap and sys.platform == "win32"):
             ready.set()
             return
         windll = getattr(ctypes, "windll", None)
         if windll is None:
-            with self._lock:
-                self._ok = False
-                self._active = False
-                self._error = _WIN32_HOOK_ERROR
-            ready.set()
+            _fail_ready()
             return
 
-        user32 = windll.user32
-        kernel32 = windll.kernel32
-        user32.SetWindowsHookExW.argtypes = [
+        user32, kernel32 = windll.user32, windll.kernel32
+        vp, ci, cu, cs, css, pmsg = (
+            ctypes.c_void_p,
             ctypes.c_int,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
             ctypes.c_ulong,
-        ]
-        user32.SetWindowsHookExW.restype = ctypes.c_void_p
-        user32.UnhookWindowsHookEx.argtypes = [ctypes.c_void_p]
-        user32.UnhookWindowsHookEx.restype = ctypes.c_int
-        user32.CallNextHookEx.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_int,
             ctypes.c_size_t,
             ctypes.c_ssize_t,
-        ]
-        user32.CallNextHookEx.restype = ctypes.c_ssize_t
-        user32.PeekMessageW.argtypes = [
             ctypes.POINTER(_Win32Msg),
-            ctypes.c_void_p,
-            ctypes.c_uint,
-            ctypes.c_uint,
-            ctypes.c_uint,
-        ]
-        user32.PeekMessageW.restype = ctypes.c_int
-        user32.GetMessageW.argtypes = [
-            ctypes.POINTER(_Win32Msg),
-            ctypes.c_void_p,
-            ctypes.c_uint,
-            ctypes.c_uint,
-        ]
-        user32.GetMessageW.restype = ctypes.c_int
-        user32.TranslateMessage.argtypes = [ctypes.POINTER(_Win32Msg)]
-        user32.DispatchMessageW.argtypes = [ctypes.POINTER(_Win32Msg)]
-        kernel32.GetCurrentThreadId.argtypes = []
-        kernel32.GetCurrentThreadId.restype = ctypes.c_ulong
-
-        hook_proc_t = _CTYPES_ANY.WINFUNCTYPE(
-            ctypes.c_ssize_t,
-            ctypes.c_int,
-            ctypes.c_size_t,
-            ctypes.c_ssize_t,
         )
+        for name, at, rt in (
+            ("SetWindowsHookExW", [ci, vp, vp, cu], vp),
+            ("UnhookWindowsHookEx", [vp], ci),
+            ("CallNextHookEx", [vp, ci, cs, css], css),
+            ("PeekMessageW", [pmsg, vp, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint], ci),
+            ("GetMessageW", [pmsg, vp, ctypes.c_uint, ctypes.c_uint], ci),
+            ("TranslateMessage", [pmsg], ci),
+            ("DispatchMessageW", [pmsg], css),
+        ):
+            fn = getattr(user32, name)
+            fn.argtypes, fn.restype = at, rt
+        kernel32.GetCurrentThreadId.argtypes, kernel32.GetCurrentThreadId.restype = [], cu
+
+        hook_proc_t = _CTYPES_ANY.WINFUNCTYPE(css, ci, cs, css)
 
         def _kb_proc(n_code: int, w_param: int, l_param: int) -> int:
             if n_code >= 0 and l_param:
                 is_down = w_param in (_WM_KEYDOWN, _WM_SYSKEYDOWN)
-                is_up = w_param in (_WM_KEYUP, _WM_SYSKEYUP)
-                if is_down or is_up:
+                if is_down or w_param in (_WM_KEYUP, _WM_SYSKEYUP):
                     info = ctypes.cast(l_param, ctypes.POINTER(_KbdLlHookStruct)).contents
-                    vk = int(info.vkCode)
-                    injected = bool(int(info.flags) & _LLKHF_INJECTED)
                     fire = False
                     with self._lock:
                         adapter = self._win32_adapter
@@ -517,9 +470,9 @@ class MacOSModifierHotkeyMonitor:
                                 adapter.reset()
                             else:
                                 fire = adapter.handle_key_event(
-                                    vk,
+                                    int(info.vkCode),
                                     is_down=is_down,
-                                    is_injected=injected,
+                                    is_injected=bool(int(info.flags) & _LLKHF_INJECTED),
                                     now=time.monotonic(),
                                 )
                     if fire:
@@ -529,18 +482,18 @@ class MacOSModifierHotkeyMonitor:
 
         def _mouse_proc(n_code: int, w_param: int, l_param: int) -> int:
             if n_code >= 0 and w_param in (_WM_LBUTTONDOWN, _WM_RBUTTONDOWN, _WM_MBUTTONDOWN):
-                injected = False
-                if l_param:
-                    info = ctypes.cast(l_param, ctypes.POINTER(_MsLlHookStruct)).contents
-                    injected = bool(int(info.flags) & _LLMHF_INJECTED)
+                injected = bool(
+                    l_param
+                    and int(ctypes.cast(l_param, ctypes.POINTER(_MsLlHookStruct)).contents.flags)
+                    & _LLMHF_INJECTED
+                )
                 with self._lock:
                     adapter = self._win32_adapter
                     if adapter is not None and not self._suspended and self._enabled:
                         adapter.handle_mouse_button_down(is_injected=injected)
             return int(user32.CallNextHookEx(None, n_code, w_param, l_param))
 
-        kb_cb = hook_proc_t(_kb_proc)
-        mouse_cb = hook_proc_t(_mouse_proc)
+        kb_cb, mouse_cb = hook_proc_t(_kb_proc), hook_proc_t(_mouse_proc)
         kb_hook: int | None = None
         mouse_hook: int | None = None
         tid = int(kernel32.GetCurrentThreadId())
@@ -551,14 +504,9 @@ class MacOSModifierHotkeyMonitor:
 
             kb_raw = user32.SetWindowsHookExW(_WH_KEYBOARD_LL, kb_cb, None, 0)
             if not kb_raw:
-                with self._lock:
-                    self._ok = False
-                    self._active = False
-                    self._error = _WIN32_HOOK_ERROR
-                ready.set()
+                _fail_ready()
                 return
             kb_hook = int(kb_raw)
-
             mouse_raw = user32.SetWindowsHookExW(_WH_MOUSE_LL, mouse_cb, None, 0)
             mouse_hook = int(mouse_raw) if mouse_raw else None
 
@@ -576,25 +524,16 @@ class MacOSModifierHotkeyMonitor:
             ready.set()
 
             msg = _Win32Msg()
-            while True:
-                rc = int(user32.GetMessageW(ctypes.byref(msg), None, 0, 0))
-                if rc <= 0:
-                    break
+            while int(user32.GetMessageW(ctypes.byref(msg), None, 0, 0)) > 0:
                 user32.TranslateMessage(ctypes.byref(msg))
                 user32.DispatchMessageW(ctypes.byref(msg))
         except Exception:
-            with self._lock:
-                self._ok = False
-                self._active = False
-                self._error = _WIN32_HOOK_ERROR
-            ready.set()
+            _fail_ready()
         finally:
-            if mouse_hook:
-                with contextlib.suppress(Exception):
-                    user32.UnhookWindowsHookEx(ctypes.c_void_p(mouse_hook))
-            if kb_hook:
-                with contextlib.suppress(Exception):
-                    user32.UnhookWindowsHookEx(ctypes.c_void_p(kb_hook))
+            for hook in (mouse_hook, kb_hook):
+                if hook:
+                    with contextlib.suppress(Exception):
+                        user32.UnhookWindowsHookEx(ctypes.c_void_p(hook))
             with self._lock:
                 if self._win32_thread_id == tid:
                     self._win32_thread_id = None

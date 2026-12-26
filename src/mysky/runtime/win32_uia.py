@@ -30,12 +30,13 @@ import math
 import sys
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
 from .base import DispatchAborted
-from .win32_backend import ensure_win32_dpi_awareness, win32_is_available
+from .win32_backend import _POINT, _RECT, ensure_win32_dpi_awareness, win32_is_available
 
 _CTYPES_ANY: Any = ctypes
 
@@ -246,50 +247,49 @@ class Win32UIAProvider(Protocol):
     """Minimal UIA COM abstraction enabling deterministic cross-platform unit testing."""
 
     def is_available(self) -> bool: ...
-
     def element_from_point(self, x_px: int, y_px: int) -> tuple[int, Any | None]: ...
-
     def element_from_handle(self, hwnd: int) -> tuple[int, Any | None]: ...
-
     def parent_status(self, element: Any) -> UIAElementAttrStatus: ...
-
     def first_child(self, element: Any) -> Any | None: ...
-
     def next_sibling(self, element: Any) -> Any | None: ...
-
     def is_same(self, a: Any, b: Any) -> bool: ...
-
     def control_type(self, element: Any) -> int | None: ...
-
     def process_id(self, element: Any) -> int | None: ...
-
     def native_window_handle(self, element: Any) -> int: ...
-
     def root_window_handle(self, hwnd: int) -> int: ...
-
     def owner_window_handle(self, hwnd: int) -> int: ...
-
     def name_status(self, element: Any) -> UIAStrStatus: ...
-
     def class_name(self, element: Any) -> str: ...
-
     def aria_role(self, element: Any) -> str: ...
-
     def is_enabled_status(self, element: Any) -> UIABoolStatus: ...
-
     def is_password_status(self, element: Any) -> UIABoolStatus: ...
-
     def is_keyboard_focusable(self, element: Any) -> bool: ...
-
     def is_offscreen(self, element: Any) -> bool: ...
-
     def bounding_rect(self, element: Any) -> tuple[float, float, float, float] | None: ...
-
     def available_patterns(self, element: Any) -> tuple[str, ...]: ...
-
     def invoke_pattern(self, element: Any, pattern: str) -> int: ...
-
     def release(self, element: Any) -> None: ...
+
+
+_UNAVAIL = "blocked: Windows independent activation unavailable"
+
+
+def _fail(
+    code: str,
+    detail: str,
+    *,
+    ctype: int = 0,
+    pattern: str = "",
+    hresult: int = 0,
+) -> Win32UIAActivationResult:
+    return Win32UIAActivationResult(
+        ok=False,
+        reason_code=code,
+        detail=detail,
+        control_type=_control_type_label(ctype) if ctype else "",
+        pattern_used=pattern,
+        hresult=hresult,
+    )
 
 
 class _GUID(ctypes.Structure):
@@ -301,28 +301,8 @@ class _GUID(ctypes.Structure):
     ]
 
 
-class _POINT(ctypes.Structure):
-    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
-
-
-class _RECT(ctypes.Structure):
-    _fields_ = [
-        ("left", ctypes.c_long),
-        ("top", ctypes.c_long),
-        ("right", ctypes.c_long),
-        ("bottom", ctypes.c_long),
-    ]
-
-
 def _parse_guid(raw: str) -> _GUID:
-    parts = raw.strip("{}").split("-")
-    d4 = bytes.fromhex(parts[3] + parts[4])
-    return _GUID(
-        int(parts[0], 16),
-        int(parts[1], 16),
-        int(parts[2], 16),
-        (ctypes.c_ubyte * 8)(*d4),
-    )
+    return _GUID.from_buffer_copy(uuid.UUID(raw).bytes_le)
 
 
 _CLSID_CUI_AUTOMATION8 = _parse_guid("{E22AD333-B25F-460C-83D0-0581107395C9}")
@@ -334,6 +314,14 @@ _IID_EXPAND_COLLAPSE_PATTERN = _parse_guid("{619BE086-1F4E-4EE4-BAFA-21012873873
 _IID_SELECTION_ITEM_PATTERN = _parse_guid("{A8EFA66A-0FDA-421A-9194-38021F3578EA}")
 _IID_TOGGLE_PATTERN = _parse_guid("{94CF8058-9B8D-4AB9-8BFD-4CD0A33C8C70}")
 _IID_LEGACY_IACCESSIBLE_PATTERN = _parse_guid("{828055AD-355B-4435-86D5-3B51C14A9B1B}")
+
+
+_SIMPLE_INVOKE_SPECS: dict[str, tuple[int, _GUID, int]] = {
+    "invoke": (_UIA_INVOKE_PATTERN_ID, _IID_INVOKE_PATTERN, 3),
+    "toggle": (_UIA_TOGGLE_PATTERN_ID, _IID_TOGGLE_PATTERN, 3),
+    "selection_item": (_UIA_SELECTION_ITEM_PATTERN_ID, _IID_SELECTION_ITEM_PATTERN, 3),
+    "legacy_default": (_UIA_LEGACY_IACCESSIBLE_PATTERN_ID, _IID_LEGACY_IACCESSIBLE_PATTERN, 4),
+}
 
 
 def _com_method(ptr: int, slot: int, restype: Any, *argtypes: Any) -> Any:
@@ -379,24 +367,20 @@ class _Win32CTypesUIAProvider:
             user32 = windll.user32
         except Exception:
             return
-        ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-        ole32.CoInitializeEx.restype = ctypes.c_long
-        ole32.CoUninitialize.argtypes = []
-        ole32.CoUninitialize.restype = None
+        vp, u32, cl = ctypes.c_void_p, ctypes.c_uint32, ctypes.c_long
+        ole32.CoInitializeEx.argtypes, ole32.CoInitializeEx.restype = [vp, u32], cl
+        ole32.CoUninitialize.argtypes, ole32.CoUninitialize.restype = [], None
         ole32.CoCreateInstance.argtypes = [
             ctypes.POINTER(_GUID),
-            ctypes.c_void_p,
-            ctypes.c_uint32,
+            vp,
+            u32,
             ctypes.POINTER(_GUID),
-            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(vp),
         ]
-        ole32.CoCreateInstance.restype = ctypes.c_long
-        oleaut32.SysFreeString.argtypes = [ctypes.c_void_p]
-        oleaut32.SysFreeString.restype = None
-        user32.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-        user32.GetAncestor.restype = ctypes.c_void_p
-        user32.GetWindow.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-        user32.GetWindow.restype = ctypes.c_void_p
+        ole32.CoCreateInstance.restype = cl
+        oleaut32.SysFreeString.argtypes, oleaut32.SysFreeString.restype = [vp], None
+        user32.GetAncestor.argtypes, user32.GetAncestor.restype = [vp, u32], vp
+        user32.GetWindow.argtypes, user32.GetWindow.restype = [vp, u32], vp
 
         hr_init = int(ole32.CoInitializeEx(None, _COINIT_MULTITHREADED))
         if hr_init in (_S_OK, _S_FALSE):
@@ -404,57 +388,44 @@ class _Win32CTypesUIAProvider:
         elif hr_init != _RPC_E_CHANGED_MODE:
             return
 
-        self._ole32 = ole32
-        self._oleaut32 = oleaut32
-        self._user32 = user32
+        self._ole32, self._oleaut32, self._user32 = ole32, oleaut32, user32
 
-        uia_out = ctypes.c_void_p()
-        hr = int(
-            ole32.CoCreateInstance(
-                ctypes.byref(_CLSID_CUI_AUTOMATION8),
-                None,
-                _CLSCTX_INPROC_SERVER,
-                ctypes.byref(_IID_IUI_AUTOMATION2),
-                ctypes.byref(uia_out),
-            )
-        )
-        is_uia2 = hr >= 0 and bool(uia_out.value)
-        if not is_uia2:
+        is_uia2 = False
+        for clsid, iid, v2 in (
+            (_CLSID_CUI_AUTOMATION8, _IID_IUI_AUTOMATION2, True),
+            (_CLSID_CUI_AUTOMATION, _IID_IUI_AUTOMATION, False),
+        ):
             uia_out = ctypes.c_void_p()
             hr = int(
                 ole32.CoCreateInstance(
-                    ctypes.byref(_CLSID_CUI_AUTOMATION),
+                    ctypes.byref(clsid),
                     None,
                     _CLSCTX_INPROC_SERVER,
-                    ctypes.byref(_IID_IUI_AUTOMATION),
+                    ctypes.byref(iid),
                     ctypes.byref(uia_out),
                 )
             )
-            if hr < 0 or not uia_out.value:
-                self.close()
-                return
-        self._uia_ptr = int(uia_out.value or 0)
-        if is_uia2 and self._uia_ptr:
+            if hr >= 0 and uia_out.value:
+                self._uia_ptr = int(uia_out.value)
+                is_uia2 = v2
+                break
+        if not self._uia_ptr:
+            self.close()
+            return
+        if is_uia2:
             with contextlib.suppress(Exception):
-                # Disable AutoSetFocus so UIA invokes immediately (< 1ms) instead of stalling
-                # ~2000ms trying SetForegroundWindow on cross-process targets.
-                _com_method(self._uia_ptr, 59, ctypes.c_long, ctypes.c_int)(
-                    ctypes.c_void_p(self._uia_ptr), 0
-                )
-                _com_method(self._uia_ptr, 61, ctypes.c_long, ctypes.c_uint32)(
-                    ctypes.c_void_p(self._uia_ptr), self._conn_timeout_ms
-                )
-                _com_method(self._uia_ptr, 63, ctypes.c_long, ctypes.c_uint32)(
-                    ctypes.c_void_p(self._uia_ptr), self._tx_timeout_ms
-                )
-        walker_out = ctypes.c_void_p()
-        hr_w = int(
-            _com_method(self._uia_ptr, 14, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(
-                ctypes.c_void_p(self._uia_ptr), ctypes.byref(walker_out)
-            )
-        )
-        if hr_w >= 0 and walker_out.value:
-            self._walker_ptr = int(walker_out.value)
+                # Disable AutoSetFocus so UIA invokes immediately (< 1ms) instead of stalling ~2s.
+                for slot, ctype_arg, val in (
+                    (59, ctypes.c_int, 0),
+                    (61, ctypes.c_uint32, self._conn_timeout_ms),
+                    (63, ctypes.c_uint32, self._tx_timeout_ms),
+                ):
+                    _com_method(self._uia_ptr, slot, ctypes.c_long, ctype_arg)(
+                        ctypes.c_void_p(self._uia_ptr), val
+                    )
+        hr_w, walker_ptr = self._out_ptr(self._uia_ptr, 14)
+        if hr_w >= 0 and walker_ptr:
+            self._walker_ptr = walker_ptr
 
     def close(self) -> None:
         if self._walker_ptr:
@@ -488,91 +459,74 @@ class _Win32CTypesUIAProvider:
                 with contextlib.suppress(Exception):
                     self._oleaut32.SysFreeString(ctypes.c_void_p(val))
 
-    def element_from_point(self, x_px: int, y_px: int) -> tuple[int, Any | None]:
-        if not self._uia_ptr:
-            return (-1, None)
-        out = ctypes.c_void_p()
+    def _out_ptr(self, obj: int, slot: int, *extra: tuple[Any, Any]) -> tuple[int, int]:
+        if not obj:
+            return (-1, 0)
+        out = ctypes.c_void_p(0)
+        argtypes = [t for t, _ in extra] + [ctypes.POINTER(ctypes.c_void_p)]
+        args = [v for _, v in extra] + [ctypes.byref(out)]
+        hr = int(_com_method(obj, slot, ctypes.c_long, *argtypes)(ctypes.c_void_p(obj), *args))
+        return (hr, int(out.value or 0) if hr >= 0 else 0)
+
+    def _out_int(self, obj: int, slot: int) -> tuple[int, int]:
+        if not obj:
+            return (-1, 0)
+        val = ctypes.c_int(0)
         hr = int(
-            _com_method(self._uia_ptr, 7, ctypes.c_long, _POINT, ctypes.POINTER(ctypes.c_void_p))(
-                ctypes.c_void_p(self._uia_ptr), _POINT(int(x_px), int(y_px)), ctypes.byref(out)
+            _com_method(obj, slot, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(
+                ctypes.c_void_p(obj), ctypes.byref(val)
             )
         )
-        if hr < 0 or not out.value:
-            return (hr, None)
-        return (hr, int(out.value))
+        return (hr, int(val.value))
+
+    def _out_bstr(self, element: Any, slot: int) -> tuple[int, str]:
+        if not element:
+            return (-1, "")
+        out = ctypes.c_void_p(0)
+        hr = int(
+            _com_method(int(element), slot, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(
+                ctypes.c_void_p(int(element)), ctypes.byref(out)
+            )
+        )
+        return (hr, self._consume_bstr(out) if hr >= 0 else "")
+
+    def element_from_point(self, x_px: int, y_px: int) -> tuple[int, Any | None]:
+        hr, ptr = self._out_ptr(self._uia_ptr, 7, (_POINT, _POINT(int(x_px), int(y_px))))
+        return (hr, ptr or None)
 
     def element_from_handle(self, hwnd: int) -> tuple[int, Any | None]:
-        if not self._uia_ptr or hwnd <= 0:
+        if hwnd <= 0:
             return (-1, None)
-        out = ctypes.c_void_p()
-        hr = int(
-            _com_method(
-                self._uia_ptr, 6, ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
-            )(ctypes.c_void_p(self._uia_ptr), ctypes.c_void_p(int(hwnd)), ctypes.byref(out))
-        )
-        if hr < 0 or not out.value:
-            return (hr, None)
-        return (hr, int(out.value))
+        hr, ptr = self._out_ptr(self._uia_ptr, 6, (ctypes.c_void_p, ctypes.c_void_p(int(hwnd))))
+        return (hr, ptr or None)
 
     def focused_element(self) -> tuple[int, Any | None]:
-        if not self._uia_ptr:
-            return (-1, None)
-        out = ctypes.c_void_p()
-        hr = int(
-            _com_method(self._uia_ptr, 8, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(
-                ctypes.c_void_p(self._uia_ptr), ctypes.byref(out)
-            )
-        )
-        if hr < 0 or not out.value:
-            return (hr, None)
-        return (hr, int(out.value))
+        hr, ptr = self._out_ptr(self._uia_ptr, 8)
+        return (hr, ptr or None)
 
     def parent_status(self, element: Any) -> UIAElementAttrStatus:
-        if not self._walker_ptr or not element:
+        if not element:
             return UIAElementAttrStatus(value=None, failed=True)
-        out = ctypes.c_void_p()
-        hr = int(
-            _com_method(
-                self._walker_ptr,
-                3,
-                ctypes.c_long,
-                ctypes.c_void_p,
-                ctypes.POINTER(ctypes.c_void_p),
-            )(ctypes.c_void_p(self._walker_ptr), ctypes.c_void_p(int(element)), ctypes.byref(out))
+        hr, ptr = self._out_ptr(
+            self._walker_ptr, 3, (ctypes.c_void_p, ctypes.c_void_p(int(element)))
         )
-        if hr < 0:
-            return UIAElementAttrStatus(value=None, failed=True)
-        return UIAElementAttrStatus(value=int(out.value) if out.value else None, failed=False)
+        return UIAElementAttrStatus(value=ptr or None, failed=hr < 0)
 
     def first_child(self, element: Any) -> Any | None:
-        if not self._walker_ptr or not element:
+        if not element:
             return None
-        out = ctypes.c_void_p()
-        hr = int(
-            _com_method(
-                self._walker_ptr,
-                4,
-                ctypes.c_long,
-                ctypes.c_void_p,
-                ctypes.POINTER(ctypes.c_void_p),
-            )(ctypes.c_void_p(self._walker_ptr), ctypes.c_void_p(int(element)), ctypes.byref(out))
+        _, ptr = self._out_ptr(
+            self._walker_ptr, 4, (ctypes.c_void_p, ctypes.c_void_p(int(element)))
         )
-        return int(out.value) if (hr >= 0 and out.value) else None
+        return ptr or None
 
     def next_sibling(self, element: Any) -> Any | None:
-        if not self._walker_ptr or not element:
+        if not element:
             return None
-        out = ctypes.c_void_p()
-        hr = int(
-            _com_method(
-                self._walker_ptr,
-                6,
-                ctypes.c_long,
-                ctypes.c_void_p,
-                ctypes.POINTER(ctypes.c_void_p),
-            )(ctypes.c_void_p(self._walker_ptr), ctypes.c_void_p(int(element)), ctypes.byref(out))
+        _, ptr = self._out_ptr(
+            self._walker_ptr, 6, (ctypes.c_void_p, ctypes.c_void_p(int(element)))
         )
-        return int(out.value) if (hr >= 0 and out.value) else None
+        return ptr or None
 
     def is_same(self, a: Any, b: Any) -> bool:
         if a == b:
@@ -598,97 +552,40 @@ class _Win32CTypesUIAProvider:
         return hr >= 0 and bool(same.value)
 
     def control_type(self, element: Any) -> int | None:
-        if not element:
-            return None
-        val = ctypes.c_int(0)
-        hr = int(
-            _com_method(int(element), 21, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(
-                ctypes.c_void_p(int(element)), ctypes.byref(val)
-            )
-        )
-        return int(val.value) if hr >= 0 else None
+        hr, val = self._out_int(int(element) if element else 0, 21)
+        return val if hr >= 0 else None
 
     def process_id(self, element: Any) -> int | None:
-        if not element:
-            return None
-        val = ctypes.c_int(0)
-        hr = int(
-            _com_method(int(element), 20, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(
-                ctypes.c_void_p(int(element)), ctypes.byref(val)
-            )
-        )
-        return int(val.value) if hr >= 0 else None
+        hr, val = self._out_int(int(element) if element else 0, 20)
+        return val if hr >= 0 else None
 
     def native_window_handle(self, element: Any) -> int:
-        if not element:
-            return 0
-        val = ctypes.c_void_p(0)
-        hr = int(
-            _com_method(int(element), 36, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(
-                ctypes.c_void_p(int(element)), ctypes.byref(val)
-            )
-        )
-        return int(val.value or 0) if hr >= 0 else 0
+        _, ptr = self._out_ptr(int(element) if element else 0, 36)
+        return ptr
 
     def root_window_handle(self, hwnd: int) -> int:
         if not hwnd or self._user32 is None:
             return 0
-        root = self._user32.GetAncestor(ctypes.c_void_p(int(hwnd)), _GA_ROOT)
-        return int(root or hwnd)
+        return int(self._user32.GetAncestor(ctypes.c_void_p(int(hwnd)), _GA_ROOT) or hwnd)
 
     def owner_window_handle(self, hwnd: int) -> int:
         if not hwnd or self._user32 is None:
             return 0
-        owner = self._user32.GetWindow(ctypes.c_void_p(int(hwnd)), _GW_OWNER)
-        return int(owner or 0)
+        return int(self._user32.GetWindow(ctypes.c_void_p(int(hwnd)), _GW_OWNER) or 0)
 
     def name_status(self, element: Any) -> UIAStrStatus:
-        if not element:
-            return UIAStrStatus(failed=True)
-        out = ctypes.c_void_p(0)
-        hr = int(
-            _com_method(int(element), 23, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(
-                ctypes.c_void_p(int(element)), ctypes.byref(out)
-            )
-        )
-        if hr < 0:
-            return UIAStrStatus(failed=True)
-        return UIAStrStatus(value=self._consume_bstr(out), failed=False)
+        hr, text = self._out_bstr(element, 23)
+        return UIAStrStatus(value=text, failed=hr < 0)
 
     def class_name(self, element: Any) -> str:
-        if not element:
-            return ""
-        out = ctypes.c_void_p(0)
-        hr = int(
-            _com_method(int(element), 30, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(
-                ctypes.c_void_p(int(element)), ctypes.byref(out)
-            )
-        )
-        return self._consume_bstr(out) if hr >= 0 else ""
+        return self._out_bstr(element, 30)[1]
 
     def aria_role(self, element: Any) -> str:
-        if not element:
-            return ""
-        out = ctypes.c_void_p(0)
-        hr = int(
-            _com_method(int(element), 45, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(
-                ctypes.c_void_p(int(element)), ctypes.byref(out)
-            )
-        )
-        return self._consume_bstr(out) if hr >= 0 else ""
+        return self._out_bstr(element, 45)[1]
 
     def _bool_prop(self, element: Any, slot: int) -> UIABoolStatus:
-        if not element:
-            return UIABoolStatus(failed=True)
-        val = ctypes.c_int(0)
-        hr = int(
-            _com_method(int(element), slot, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(
-                ctypes.c_void_p(int(element)), ctypes.byref(val)
-            )
-        )
-        if hr < 0:
-            return UIABoolStatus(failed=True)
-        return UIABoolStatus(value=bool(val.value), failed=False)
+        hr, val = self._out_int(int(element) if element else 0, slot)
+        return UIABoolStatus(value=bool(val) if hr >= 0 else None, failed=hr < 0)
 
     def is_enabled_status(self, element: Any) -> UIABoolStatus:
         return self._bool_prop(element, 28)
@@ -715,53 +612,40 @@ class _Win32CTypesUIAProvider:
         )
         if hr < 0:
             return None
-        w = float(rect.right - rect.left)
-        h = float(rect.bottom - rect.top)
-        return (float(rect.left), float(rect.top), w, h)
+        return (
+            float(rect.left),
+            float(rect.top),
+            float(rect.right - rect.left),
+            float(rect.bottom - rect.top),
+        )
 
     def _get_pattern(self, element: Any, pattern_id: int, iid: _GUID) -> int:
         if not element:
             return 0
-        out = ctypes.c_void_p(0)
-        hr = int(
-            _com_method(
-                int(element),
-                14,
-                ctypes.c_long,
-                ctypes.c_int,
-                ctypes.POINTER(_GUID),
-                ctypes.POINTER(ctypes.c_void_p),
-            )(
-                ctypes.c_void_p(int(element)),
-                int(pattern_id),
-                ctypes.byref(iid),
-                ctypes.byref(out),
-            )
+        _, ptr = self._out_ptr(
+            int(element),
+            14,
+            (ctypes.c_int, int(pattern_id)),
+            (ctypes.POINTER(_GUID), ctypes.byref(iid)),
         )
-        return int(out.value or 0) if hr >= 0 else 0
+        return ptr
 
     def available_patterns(self, element: Any) -> tuple[str, ...]:
         if not element:
             return ()
         found: list[str] = []
-        checks = (
+        for name, pid_const, iid in (
             ("invoke", _UIA_INVOKE_PATTERN_ID, _IID_INVOKE_PATTERN),
             ("toggle", _UIA_TOGGLE_PATTERN_ID, _IID_TOGGLE_PATTERN),
             ("selection_item", _UIA_SELECTION_ITEM_PATTERN_ID, _IID_SELECTION_ITEM_PATTERN),
             ("expand_collapse", _UIA_EXPAND_COLLAPSE_PATTERN_ID, _IID_EXPAND_COLLAPSE_PATTERN),
-        )
-        for name, pid_const, iid in checks:
+        ):
             pat = self._get_pattern(element, pid_const, iid)
             if pat:
                 try:
                     if name == "expand_collapse":
-                        st = ctypes.c_int(_EXPAND_STATE_LEAF_NODE)
-                        hr = int(
-                            _com_method(pat, 5, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(
-                                ctypes.c_void_p(pat), ctypes.byref(st)
-                            )
-                        )
-                        if hr >= 0 and st.value != _EXPAND_STATE_LEAF_NODE:
+                        hr, st_val = self._out_int(pat, 5)
+                        if hr >= 0 and st_val != _EXPAND_STATE_LEAF_NODE:
                             found.append(name)
                     else:
                         found.append(name)
@@ -772,16 +656,9 @@ class _Win32CTypesUIAProvider:
         )
         if legacy:
             try:
-                out_act = ctypes.c_void_p(0)
-                hr = int(
-                    _com_method(legacy, 15, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(
-                        ctypes.c_void_p(legacy), ctypes.byref(out_act)
-                    )
-                )
-                if hr >= 0:
-                    action_str = self._consume_bstr(out_act).strip().lower()
-                    if action_str not in _IGNORED_DEFAULT_ACTIONS:
-                        found.append("legacy_default")
+                hr, act_str = self._out_bstr(legacy, 15)
+                if hr >= 0 and act_str.strip().lower() not in _IGNORED_DEFAULT_ACTIONS:
+                    found.append("legacy_default")
             finally:
                 _com_release(legacy)
         return tuple(found)
@@ -791,30 +668,13 @@ class _Win32CTypesUIAProvider:
             return -1
         if pattern == "set_focus":
             return int(_com_method(int(element), 3, ctypes.c_long)(ctypes.c_void_p(int(element))))
-        if pattern == "invoke":
-            pat = self._get_pattern(element, _UIA_INVOKE_PATTERN_ID, _IID_INVOKE_PATTERN)
+        if pattern in _SIMPLE_INVOKE_SPECS:
+            pid_const, iid, slot = _SIMPLE_INVOKE_SPECS[pattern]
+            pat = self._get_pattern(element, pid_const, iid)
             if not pat:
                 return -1
             try:
-                return int(_com_method(pat, 3, ctypes.c_long)(ctypes.c_void_p(pat)))
-            finally:
-                _com_release(pat)
-        if pattern == "toggle":
-            pat = self._get_pattern(element, _UIA_TOGGLE_PATTERN_ID, _IID_TOGGLE_PATTERN)
-            if not pat:
-                return -1
-            try:
-                return int(_com_method(pat, 3, ctypes.c_long)(ctypes.c_void_p(pat)))
-            finally:
-                _com_release(pat)
-        if pattern == "selection_item":
-            pat = self._get_pattern(
-                element, _UIA_SELECTION_ITEM_PATTERN_ID, _IID_SELECTION_ITEM_PATTERN
-            )
-            if not pat:
-                return -1
-            try:
-                return int(_com_method(pat, 3, ctypes.c_long)(ctypes.c_void_p(pat)))
+                return int(_com_method(pat, slot, ctypes.c_long)(ctypes.c_void_p(pat)))
             finally:
                 _com_release(pat)
         if pattern == "expand_collapse":
@@ -824,25 +684,9 @@ class _Win32CTypesUIAProvider:
             if not pat:
                 return -1
             try:
-                st = ctypes.c_int(_EXPAND_STATE_COLLAPSED)
-                hr_st = int(
-                    _com_method(pat, 5, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(
-                        ctypes.c_void_p(pat), ctypes.byref(st)
-                    )
-                )
-                if hr_st >= 0 and st.value == _EXPAND_STATE_EXPANDED:
-                    return int(_com_method(pat, 4, ctypes.c_long)(ctypes.c_void_p(pat)))
-                return int(_com_method(pat, 3, ctypes.c_long)(ctypes.c_void_p(pat)))
-            finally:
-                _com_release(pat)
-        if pattern == "legacy_default":
-            pat = self._get_pattern(
-                element, _UIA_LEGACY_IACCESSIBLE_PATTERN_ID, _IID_LEGACY_IACCESSIBLE_PATTERN
-            )
-            if not pat:
-                return -1
-            try:
-                return int(_com_method(pat, 4, ctypes.c_long)(ctypes.c_void_p(pat)))
+                hr_st, st_val = self._out_int(pat, 5)
+                slot = 4 if (hr_st >= 0 and st_val == _EXPAND_STATE_EXPANDED) else 3
+                return int(_com_method(pat, slot, ctypes.c_long)(ctypes.c_void_p(pat)))
             finally:
                 _com_release(pat)
         return -1
@@ -946,21 +790,15 @@ class _Win32UIAPointActivator:
     def _choose_pattern(self, element: Any, ctype: int) -> str | None:
         patterns = set(self._provider.available_patterns(element))
         if ctype in _TOGGLE_PREFERRED_TYPES:
-            for pat in ("toggle", "invoke", "legacy_default"):
-                if pat in patterns:
-                    return pat
+            order: tuple[str, ...] = ("toggle", "invoke", "legacy_default")
         elif ctype in _SELECT_PREFERRED_TYPES:
-            for pat in ("selection_item", "invoke", "toggle", "expand_collapse", "legacy_default"):
-                if pat in patterns:
-                    return pat
+            order = ("selection_item", "invoke", "toggle", "expand_collapse", "legacy_default")
         elif ctype in _EXPAND_PREFERRED_TYPES:
-            for pat in ("expand_collapse", "invoke", "legacy_default"):
-                if pat in patterns:
-                    return pat
+            order = ("expand_collapse", "invoke", "legacy_default")
         else:
-            for pat in ("invoke", "toggle", "selection_item", "expand_collapse", "legacy_default"):
-                if pat in patterns:
-                    return pat
+            order = ("invoke", "toggle", "selection_item", "expand_collapse", "legacy_default")
+        if (hit := next((p for p in order if p in patterns), None)) is not None:
+            return hit
 
         if ctype in _FOCUS_ONLY_INPUT_TYPES and self._provider.is_keyboard_focusable(element):
             return "set_focus"
@@ -974,26 +812,18 @@ class _Win32UIAPointActivator:
     def _check_secure_field(self, element: Any, ctype: int) -> Win32UIAActivationResult | None:
         pw_st = self._provider.is_password_status(element)
         if pw_st.value is True or (pw_st.failed and ctype in _TEXT_INPUT_TYPES):
-            return Win32UIAActivationResult(
-                ok=False,
-                reason_code="secure_field",
-                detail="blocked: Windows independent activation refused on secure text field",
-                control_type=_control_type_label(ctype),
+            return _fail(
+                "secure_field",
+                "blocked: Windows independent activation refused on secure text field",
+                ctype=ctype,
             )
         if pw_st.failed:
-            return Win32UIAActivationResult(
-                ok=False,
-                reason_code="protected_window",
-                detail="blocked: protected foreground window",
-                control_type=_control_type_label(ctype),
-            )
+            return _fail("protected_window", "blocked: protected foreground window", ctype=ctype)
         return None
 
     def _check_container_safe(self, element: Any) -> bool:
         name_st = self._provider.name_status(element)
-        if name_st.failed:
-            return False
-        return not (name_st.value and self._is_protected(name_st.value))
+        return not name_st.failed and not (name_st.value and self._is_protected(name_st.value))
 
     def _hwnd_matches_expected(self, elem_hwnd: int, elem_pid: int | None) -> bool:
         if elem_hwnd <= 0:
@@ -1001,11 +831,26 @@ class _Win32UIAPointActivator:
         root = self._provider.root_window_handle(elem_hwnd) or elem_hwnd
         if root == self._expected_hwnd or elem_hwnd == self._expected_hwnd:
             return True
-        if self._pid > 0 and elem_pid == self._pid:
-            owner = self._provider.owner_window_handle(root)
-            if owner == self._expected_hwnd:
-                return True
-        return False
+        return (
+            self._pid > 0
+            and elem_pid == self._pid
+            and self._provider.owner_window_handle(root) == self._expected_hwnd
+        )
+
+    def _step_parent(
+        self, cur: Any, visited: list[Any], owned: list[Any]
+    ) -> tuple[Any | None, Win32UIAActivationResult | None]:
+        parent_st = self._provider.parent_status(cur)
+        if parent_st.failed:
+            return None, _fail("protected_window", "blocked: protected foreground window")
+        nxt = parent_st.value
+        if nxt is None:
+            return None, None
+        owned.append(nxt)
+        if any(self._provider.is_same(nxt, seen) for seen in visited):
+            return None, _fail("protected_window", "blocked: protected foreground window")
+        visited.append(nxt)
+        return nxt, None
 
     def _resolve_root_window_and_dims(
         self, start_elem: Any, owned: list[Any]
@@ -1017,29 +862,15 @@ class _Win32UIAPointActivator:
 
         for _ in range(_MAX_WINDOW_WALK_DEPTH):
             if self._is_cancelled():
-                return None, Win32UIAActivationResult(
-                    ok=False, reason_code="cancelled", detail="cancelled"
-                )
+                return None, _fail("cancelled", "cancelled")
             ctype = self._provider.control_type(cur)
             if ctype is None:
-                return None, Win32UIAActivationResult(
-                    ok=False,
-                    reason_code="protected_window",
-                    detail="blocked: protected foreground window",
-                )
-            sec_err = self._check_secure_field(cur, ctype)
-            if sec_err is not None:
+                return None, _fail("protected_window", "blocked: protected foreground window")
+            if (sec_err := self._check_secure_field(cur, ctype)) is not None:
                 return None, sec_err
-            en_st = self._provider.is_enabled_status(cur)
-            if en_st.value is False:
-                return None, Win32UIAActivationResult(
-                    ok=False,
-                    reason_code="target_disabled",
-                    detail=(
-                        "blocked: Windows independent activation unavailable "
-                        "(target control is disabled)"
-                    ),
-                    control_type=_control_type_label(ctype),
+            if self._provider.is_enabled_status(cur).value is False:
+                return None, _fail(
+                    "target_disabled", f"{_UNAVAIL} (target control is disabled)", ctype=ctype
                 )
             hwnd = self._provider.native_window_handle(cur)
             pid = self._provider.process_id(cur)
@@ -1048,11 +879,8 @@ class _Win32UIAPointActivator:
                 and (ctype == UIA_WINDOW or hwnd > 0)
                 and not self._check_container_safe(cur)
             ):
-                return None, Win32UIAActivationResult(
-                    ok=False,
-                    reason_code="protected_window",
-                    detail="blocked: protected foreground window",
-                    control_type=_control_type_label(ctype),
+                return None, _fail(
+                    "protected_window", "blocked: protected foreground window", ctype=ctype
                 )
             if hwnd > 0 and self._hwnd_matches_expected(hwnd, pid):
                 matched_hwnd = True
@@ -1062,43 +890,21 @@ class _Win32UIAPointActivator:
                 if ctype == UIA_WINDOW:
                     break
             elif hwnd > 0 and ctype == UIA_WINDOW:
-                return None, Win32UIAActivationResult(
-                    ok=False,
-                    reason_code="window_unverified",
-                    detail=(
-                        "blocked: Windows independent activation unavailable "
-                        "(target outside verified foreground window)"
-                    ),
-                    control_type=_control_type_label(ctype),
+                return None, _fail(
+                    "window_unverified",
+                    f"{_UNAVAIL} (target outside verified foreground window)",
+                    ctype=ctype,
                 )
-            parent_st = self._provider.parent_status(cur)
-            if parent_st.failed:
-                return None, Win32UIAActivationResult(
-                    ok=False,
-                    reason_code="protected_window",
-                    detail="blocked: protected foreground window",
-                )
-            nxt = parent_st.value
+            nxt, step_err = self._step_parent(cur, visited, owned)
+            if step_err is not None:
+                return None, step_err
             if nxt is None:
                 break
-            owned.append(nxt)
-            if any(self._provider.is_same(nxt, seen) for seen in visited):
-                return None, Win32UIAActivationResult(
-                    ok=False,
-                    reason_code="protected_window",
-                    detail="blocked: protected foreground window",
-                )
-            visited.append(nxt)
             cur = nxt
 
         if not matched_hwnd:
-            return None, Win32UIAActivationResult(
-                ok=False,
-                reason_code="window_unverified",
-                detail=(
-                    "blocked: Windows independent activation unavailable "
-                    "(target outside verified foreground window)"
-                ),
+            return None, _fail(
+                "window_unverified", f"{_UNAVAIL} (target outside verified foreground window)"
             )
         if ref_rect is not None:
             return (ref_rect[2], ref_rect[3]), None
@@ -1141,191 +947,109 @@ class _Win32UIAPointActivator:
         self,
     ) -> tuple[Any | None, list[Any], int, str, Win32UIAActivationResult | None]:
         owned: list[Any] = []
+
+        def _err(
+            res: Win32UIAActivationResult, ctype: int = 0
+        ) -> tuple[Any | None, list[Any], int, str, Win32UIAActivationResult | None]:
+            return (None, owned, ctype, "", res)
+
         try:
             if self._is_cancelled():
-                return (
-                    None,
-                    owned,
-                    0,
-                    "",
-                    Win32UIAActivationResult(ok=False, reason_code="cancelled", detail="cancelled"),
-                )
+                return _err(_fail("cancelled", "cancelled"))
             hr, hit_elem = self._provider.element_from_point(self._x_px, self._y_px)
             if hit_elem is not None:
                 owned.append(hit_elem)
             if self._is_cancelled():
-                return (
-                    None,
-                    owned,
-                    0,
-                    "",
-                    Win32UIAActivationResult(ok=False, reason_code="cancelled", detail="cancelled"),
-                )
+                return _err(_fail("cancelled", "cancelled"))
             if hit_elem is not None and self._excluded_pids:
                 hit_pid = self._provider.process_id(hit_elem)
                 if hit_pid is not None and hit_pid in self._excluded_pids and hit_pid != self._pid:
                     hit_elem = self._hit_test_within_expected_hwnd(owned)
             if hit_elem is None:
-                return (
-                    None,
-                    owned,
-                    0,
-                    "",
-                    Win32UIAActivationResult(
-                        ok=False,
-                        reason_code="no_pressable_target",
-                        detail=(
-                            "blocked: Windows independent activation unavailable "
-                            "(no accessibility element at target)"
-                        ),
+                return _err(
+                    _fail(
+                        "no_pressable_target",
+                        f"{_UNAVAIL} (no accessibility element at target)",
                         hresult=hr,
-                    ),
+                    )
                 )
 
             ref_dims, win_err = self._resolve_root_window_and_dims(hit_elem, owned)
             if win_err is not None or ref_dims is None:
-                return None, owned, 0, "", win_err
+                return (None, owned, 0, "", win_err)
             ref_w, ref_h = ref_dims
 
             cur: Any = hit_elem
             seen_nodes: list[Any] = [hit_elem]
-            fallback_node: Any | None = None
-            fallback_ctype = 0
-            fallback_pattern = ""
+            fallback: tuple[Any, int, str] | None = None
 
             for depth in range(self._max_ancestors + 1):
                 if self._is_cancelled():
-                    return (
-                        None,
-                        owned,
-                        0,
-                        "",
-                        Win32UIAActivationResult(
-                            ok=False, reason_code="cancelled", detail="cancelled"
-                        ),
-                    )
+                    return _err(_fail("cancelled", "cancelled"))
                 ctype = self._provider.control_type(cur)
                 if ctype is None:
-                    return (
-                        None,
-                        owned,
-                        0,
-                        "",
-                        Win32UIAActivationResult(
-                            ok=False,
-                            reason_code="protected_window",
-                            detail="blocked: protected foreground window",
-                        ),
-                    )
-                sec_err = self._check_secure_field(cur, ctype)
-                if sec_err is not None:
-                    return None, owned, ctype, "", sec_err
+                    return _err(_fail("protected_window", "blocked: protected foreground window"))
+                if (sec_err := self._check_secure_field(cur, ctype)) is not None:
+                    return _err(sec_err, ctype)
 
                 hwnd = self._provider.native_window_handle(cur)
                 if ctype in _WINDOW_CONTAINER_TYPES and (ctype == UIA_WINDOW or hwnd > 0):
                     if not self._check_container_safe(cur):
-                        return (
-                            None,
-                            owned,
-                            ctype,
-                            "",
-                            Win32UIAActivationResult(
-                                ok=False,
-                                reason_code="protected_window",
-                                detail="blocked: protected foreground window",
-                                control_type=_control_type_label(ctype),
+                        return _err(
+                            _fail(
+                                "protected_window",
+                                "blocked: protected foreground window",
+                                ctype=ctype,
                             ),
+                            ctype,
                         )
                     if ctype == UIA_WINDOW:
                         break
                 if ctype in _FORBIDDEN_ACTIVATE_TYPES:
                     break
-
-                en_st = self._provider.is_enabled_status(cur)
-                if en_st.value is False:
-                    return (
-                        None,
-                        owned,
-                        ctype,
-                        "",
-                        Win32UIAActivationResult(
-                            ok=False,
-                            reason_code="target_disabled",
-                            detail=(
-                                "blocked: Windows independent activation unavailable "
-                                "(target control is disabled)"
-                            ),
-                            control_type=_control_type_label(ctype),
+                if self._provider.is_enabled_status(cur).value is False:
+                    return _err(
+                        _fail(
+                            "target_disabled",
+                            f"{_UNAVAIL} (target control is disabled)",
+                            ctype=ctype,
                         ),
+                        ctype,
                     )
 
                 cls_low = self._provider.class_name(cur).strip().lower()
-                is_explorer_cell_edit = ctype == UIA_EDIT and cls_low == "uiproperty"
                 is_semantic = (
-                    ctype in _DIRECT_ACTIVATABLE_TYPES and not is_explorer_cell_edit
+                    ctype in _DIRECT_ACTIVATABLE_TYPES
+                    and not (ctype == UIA_EDIT and cls_low == "uiproperty")
                 ) or (ctype == UIA_DOCUMENT and cls_low in _EDITOR_DOCUMENT_CLASSES)
                 pattern = self._choose_pattern(cur, ctype)
-                if pattern is not None:
-                    rect = self._provider.bounding_rect(cur)
-                    if self._geometry_is_valid(
-                        rect, is_semantic=is_semantic, ref_w=ref_w, ref_h=ref_h
-                    ):
-                        if is_semantic:
-                            return cur, owned, ctype, pattern, None
-                        if fallback_node is None and pattern != "set_focus":
-                            fallback_node = cur
-                            fallback_ctype = ctype
-                            fallback_pattern = pattern
+                if pattern is not None and self._geometry_is_valid(
+                    self._provider.bounding_rect(cur),
+                    is_semantic=is_semantic,
+                    ref_w=ref_w,
+                    ref_h=ref_h,
+                ):
+                    if is_semantic:
+                        return cur, owned, ctype, pattern, None
+                    if fallback is None and pattern != "set_focus":
+                        fallback = (cur, ctype, pattern)
 
                 if depth >= self._max_ancestors:
                     break
-                parent_st = self._provider.parent_status(cur)
-                if parent_st.failed:
-                    return (
-                        None,
-                        owned,
-                        0,
-                        "",
-                        Win32UIAActivationResult(
-                            ok=False,
-                            reason_code="protected_window",
-                            detail="blocked: protected foreground window",
-                        ),
-                    )
-                nxt = parent_st.value
+                nxt, step_err = self._step_parent(cur, seen_nodes, owned)
+                if step_err is not None:
+                    return _err(step_err)
                 if nxt is None:
                     break
-                owned.append(nxt)
-                if any(self._provider.is_same(nxt, seen) for seen in seen_nodes):
-                    return (
-                        None,
-                        owned,
-                        0,
-                        "",
-                        Win32UIAActivationResult(
-                            ok=False,
-                            reason_code="protected_window",
-                            detail="blocked: protected foreground window",
-                        ),
-                    )
-                seen_nodes.append(nxt)
                 cur = nxt
 
-            if fallback_node is not None:
-                return fallback_node, owned, fallback_ctype, fallback_pattern, None
-            return (
-                None,
-                owned,
-                0,
-                "",
-                Win32UIAActivationResult(
-                    ok=False,
-                    reason_code="no_pressable_target",
-                    detail=(
-                        "blocked: Windows independent activation unavailable "
-                        "(no clickable accessibility control at target)"
-                    ),
-                ),
+            if fallback is not None:
+                return fallback[0], owned, fallback[1], fallback[2], None
+            return _err(
+                _fail(
+                    "no_pressable_target",
+                    f"{_UNAVAIL} (no clickable accessibility control at target)",
+                )
             )
         except BaseException:
             for handle in owned:
@@ -1334,36 +1058,19 @@ class _Win32UIAPointActivator:
 
     def activate(self) -> Win32UIAActivationResult:
         if self._is_cancelled():
-            return Win32UIAActivationResult(ok=False, reason_code="cancelled", detail="cancelled")
+            return _fail("cancelled", "cancelled")
         if self._expected_hwnd <= 0 or self._screen_bounds[2] <= 0 or self._screen_bounds[3] <= 0:
-            return Win32UIAActivationResult(
-                ok=False,
-                reason_code="window_unverified",
-                detail=(
-                    "blocked: Windows independent activation unavailable "
-                    "(target outside verified foreground window)"
-                ),
+            return _fail(
+                "window_unverified", f"{_UNAVAIL} (target outside verified foreground window)"
             )
         if self._expected_window_title and self._is_protected(self._expected_window_title):
-            return Win32UIAActivationResult(
-                ok=False,
-                reason_code="protected_window",
-                detail="blocked: protected foreground window",
-            )
+            return _fail("protected_window", "blocked: protected foreground window")
         if not self._provider.is_available():
-            return Win32UIAActivationResult(
-                ok=False,
-                reason_code="unsupported_platform",
-                detail=(
-                    "blocked: Windows independent activation unavailable "
-                    "(Accessibility API unavailable)"
-                ),
-            )
+            return _fail("unsupported_platform", f"{_UNAVAIL} (Accessibility API unavailable)")
 
         owned: list[Any] = []
         try:
             target_node, owned, target_ctype, pattern, err_res = self._resolve_target_once()
-
             if (
                 target_node is None
                 and err_res is not None
@@ -1376,19 +1083,12 @@ class _Win32UIAPointActivator:
                 if warm_elem is not None:
                     self._provider.release(warm_elem)
                 deadline = self._clock() + self._init_budget_s
-                while self._clock() < deadline:
+                while (remaining := deadline - self._clock()) > 0.0:
                     if self._is_cancelled():
-                        return Win32UIAActivationResult(
-                            ok=False, reason_code="cancelled", detail="cancelled"
-                        )
-                    remaining = deadline - self._clock()
-                    if remaining <= 0.0:
-                        break
+                        return _fail("cancelled", "cancelled")
                     self._sleep(min(self._init_poll_s, remaining))
                     if self._is_cancelled():
-                        return Win32UIAActivationResult(
-                            ok=False, reason_code="cancelled", detail="cancelled"
-                        )
+                        return _fail("cancelled", "cancelled")
                     if self._before_press is not None:
                         self._before_press()
                     for handle in owned:
@@ -1410,40 +1110,28 @@ class _Win32UIAPointActivator:
                     "secure_field",
                 }:
                     _mark_pid_hydrated(self._pid, self._clock())
-                return err_res or Win32UIAActivationResult(
-                    ok=False,
-                    reason_code="no_pressable_target",
-                    detail=(
-                        "blocked: Windows independent activation unavailable "
-                        "(no clickable accessibility control at target)"
-                    ),
+                return err_res or _fail(
+                    "no_pressable_target",
+                    f"{_UNAVAIL} (no clickable accessibility control at target)",
                 )
 
             _mark_pid_hydrated(self._pid, self._clock())
             if self._is_cancelled():
-                return Win32UIAActivationResult(
-                    ok=False, reason_code="cancelled", detail="cancelled"
-                )
+                return _fail("cancelled", "cancelled")
             _, enc_err = self._resolve_root_window_and_dims(target_node, owned)
             if enc_err is not None:
                 return enc_err
             if self._before_press is not None:
                 self._before_press()
             if self._is_cancelled():
-                return Win32UIAActivationResult(
-                    ok=False, reason_code="cancelled", detail="cancelled"
-                )
+                return _fail("cancelled", "cancelled")
             hr = self._provider.invoke_pattern(target_node, pattern)
             if hr < 0:
-                return Win32UIAActivationResult(
-                    ok=False,
-                    reason_code="uia_invoke_failed",
-                    detail=(
-                        "blocked: Windows independent activation unavailable "
-                        f"(UIA activation failed, HRESULT=0x{hr & 0xFFFFFFFF:08X})"
-                    ),
-                    control_type=_control_type_label(target_ctype),
-                    pattern_used=pattern,
+                return _fail(
+                    "uia_invoke_failed",
+                    f"{_UNAVAIL} (UIA activation failed, HRESULT=0x{hr & 0xFFFFFFFF:08X})",
+                    ctype=target_ctype,
+                    pattern=pattern,
                     hresult=hr,
                 )
             return Win32UIAActivationResult(
@@ -1533,14 +1221,7 @@ def activate_win32_uia_at_point(
     `before_press` so mid-dispatch takeover or cancellation stops immediately.
     """
     if sys.platform != "win32" or not win32_is_available():
-        return Win32UIAActivationResult(
-            ok=False,
-            reason_code="unsupported_platform",
-            detail=(
-                "blocked: Windows independent activation unavailable "
-                "(Accessibility API unavailable)"
-            ),
-        )
+        return _fail("unsupported_platform", f"{_UNAVAIL} (Accessibility API unavailable)")
     try:
         with _Win32CTypesUIAProvider(
             connection_timeout_ms=timeout_ms,
@@ -1565,11 +1246,7 @@ def activate_win32_uia_at_point(
     except DispatchAborted:
         raise
     except Exception as exc:
-        return Win32UIAActivationResult(
-            ok=False,
-            reason_code="uia_error",
-            detail=(f"blocked: Windows independent activation unavailable ({type(exc).__name__})"),
-        )
+        return _fail("uia_error", f"{_UNAVAIL} ({type(exc).__name__})")
 
 
 def check_win32_focused_text_target(
@@ -1581,6 +1258,10 @@ def check_win32_focused_text_target(
     """Verify via UIA `GetFocusedElement` that the focused control is writable and not a password."""
     if sys.platform != "win32" or not win32_is_available() or expected_hwnd <= 0:
         return (True, "uia_skipped")
+
+    def _is_chrome_host(ct: int | None, cls_low: str) -> bool:
+        return ct in (UIA_PANE, UIA_WINDOW) and cls_low.startswith("chrome_widgetwin")
+
     try:
         with _Win32CTypesUIAProvider(
             connection_timeout_ms=timeout_ms,
@@ -1593,10 +1274,7 @@ def check_win32_focused_text_target(
                 ctype = provider.control_type(elem) if elem is not None else None
                 cls_low = provider.class_name(elem).strip().lower() if elem is not None else ""
                 # Wake lazy Chromium/Electron UIA trees so <input type="password"> is visible on cold focus.
-                if (
-                    elem is None
-                    or (ctype in (UIA_PANE, UIA_WINDOW) and cls_low.startswith("chrome_widgetwin"))
-                ) and wake_budget_s > 0.0:
+                if (elem is None or _is_chrome_host(ctype, cls_low)) and wake_budget_s > 0.0:
                     _, wake_el = provider.element_from_handle(expected_hwnd)
                     if wake_el is not None:
                         provider.release(wake_el)
@@ -1606,31 +1284,26 @@ def check_win32_focused_text_target(
                         _, next_el = provider.focused_element()
                         if next_el is None:
                             continue
-                        next_ct = provider.control_type(next_el)
-                        next_cls = provider.class_name(next_el).strip().lower()
                         if elem is not None:
                             provider.release(elem)
                         elem = next_el
-                        ctype = next_ct
-                        cls_low = next_cls
-                        if not (
-                            ctype in (UIA_PANE, UIA_WINDOW)
-                            and cls_low.startswith("chrome_widgetwin")
-                        ):
+                        ctype = provider.control_type(elem)
+                        cls_low = provider.class_name(elem).strip().lower()
+                        if not _is_chrome_host(ctype, cls_low):
                             break
                 if elem is None:
                     return (True, "uia_no_focused_element")
                 pw_st = provider.is_password_status(elem)
                 if pw_st.value is True or (pw_st.failed and ctype in _TEXT_INPUT_TYPES):
                     return (False, "Refused Win32 text input on secure password field")
-                en_st = provider.is_enabled_status(elem)
-                if en_st.value is False:
+                if provider.is_enabled_status(elem).value is False:
                     return (False, "Refused Win32 text input on disabled control")
                 elem_hwnd = provider.native_window_handle(elem)
-                if elem_hwnd > 0:
-                    elem_root = provider.root_window_handle(elem_hwnd) or elem_hwnd
-                    if elem_root != expected_hwnd:
-                        return (False, "Focused UIA element does not belong to foreground window")
+                if (
+                    elem_hwnd > 0
+                    and (provider.root_window_handle(elem_hwnd) or elem_hwnd) != expected_hwnd
+                ):
+                    return (False, "Focused UIA element does not belong to foreground window")
                 return (True, "ok")
             finally:
                 if elem is not None:

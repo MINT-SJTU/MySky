@@ -913,35 +913,30 @@ def _qwen3_onnx_files_in_dir(
     try:
         if directory.is_symlink() or not directory.is_dir():
             return None
-        conv_path: pathlib.Path | None = None
-        for cand in ("conv_frontend.onnx", "conv_frontend.int8.onnx"):
-            p = directory / cand
-            if not p.is_symlink() and p.is_file() and p.stat().st_size > 0:
-                conv_path = p
-                break
-        if conv_path is None:
-            return None
-        encoder_path: pathlib.Path | None = None
-        for cand in ("encoder.int8.onnx", "encoder.onnx"):
-            p = directory / cand
-            if not p.is_symlink() and p.is_file() and p.stat().st_size > 0:
-                encoder_path = p
-                break
-        if encoder_path is None:
-            return None
-        decoder_path: pathlib.Path | None = None
-        for cand in ("decoder.int8.onnx", "decoder.onnx"):
-            p = directory / cand
-            if not p.is_symlink() and p.is_file() and p.stat().st_size > 0:
-                decoder_path = p
-                break
-        if decoder_path is None:
-            return None
+        picked: list[pathlib.Path] = []
+        for names in (
+            ("conv_frontend.onnx", "conv_frontend.int8.onnx"),
+            ("encoder.int8.onnx", "encoder.onnx"),
+            ("decoder.int8.onnx", "decoder.onnx"),
+        ):
+            hit = next(
+                (
+                    p
+                    for name in names
+                    if not (p := directory / name).is_symlink()
+                    and p.is_file()
+                    and p.stat().st_size > 0
+                ),
+                None,
+            )
+            if hit is None:
+                return None
+            picked.append(hit)
         tok_dir = directory / "tokenizer"
         if not tok_dir.is_symlink() and tok_dir.is_dir():
-            return conv_path, encoder_path, decoder_path, tok_dir
+            return picked[0], picked[1], picked[2], tok_dir
         if (directory / "vocab.json").is_file():
-            return conv_path, encoder_path, decoder_path, directory
+            return picked[0], picked[1], picked[2], directory
     except OSError:
         return None
     return None
@@ -1072,23 +1067,28 @@ def _dir_is_mlx_quantized_qwen3(directory: pathlib.Path) -> bool:
         return False
 
 
-def resolve_local_qwen3_asr_dir(
-    model_dir: str = "",
+def _resolve_qwen3_dir(
+    model_dir: str,
     *,
-    model: LocalAsrModel = DEFAULT_LOCAL_ASR_MODEL,
+    model: LocalAsrModel,
+    canonical_name: str,
+    skip_prefixes: tuple[str, ...],
+    reject_mlx_quantized: bool = False,
 ) -> pathlib.Path | None:
-    """Locate a local Qwen3-ASR MLX model directory on disk without confusing variants or FireRed."""
-    target_model: LocalAsrModel = "qwen3_asr_17b" if model == "qwen3_asr_17b" else "qwen3_asr_06b"
+    def _matches(d: pathlib.Path) -> bool:
+        return _dir_has_qwen3_config(d) and (
+            not reject_mlx_quantized or not _dir_is_mlx_quantized_qwen3(d)
+        )
+
     explicit = model_dir.strip()
     if explicit:
         root = pathlib.Path(explicit).expanduser()
-        if _dir_has_qwen3_config(root):
+        if _matches(root):
             return root
         roots = [root]
     else:
         roots = [_default_model_cache_root()]
 
-    canonical_name = qwen3_asr_dir_name(target_model)
     for root in roots:
         canonical = root / canonical_name
         if _dir_has_qwen3_config(canonical):
@@ -1096,28 +1096,37 @@ def resolve_local_qwen3_asr_dir(
         try:
             if not root.is_dir():
                 continue
-            entries = list(root.iterdir())
+            entries = sorted(root.iterdir(), key=lambda p: p.name)
         except OSError:
             continue
-        children: list[pathlib.Path] = []
         for entry in entries:
-            if entry.name.startswith("."):
-                continue
-            low = entry.name.lower()
-            if low.startswith(("sherpa-onnx", "qwen--")):
+            name = entry.name
+            if name.startswith(".") or name.lower().startswith(skip_prefixes):
                 continue
             with contextlib.suppress(OSError):
                 if (
                     not entry.is_symlink()
                     and entry.is_dir()
-                    and _is_qwen3_variant_dir_name(entry.name, target_model)
+                    and _is_qwen3_variant_dir_name(name, model)
+                    and _matches(entry)
                 ):
-                    children.append(entry)
-        children.sort(key=lambda p: p.name)
-        for child in children:
-            if _dir_has_qwen3_config(child):
-                return child
+                    return entry
     return None
+
+
+def resolve_local_qwen3_asr_dir(
+    model_dir: str = "",
+    *,
+    model: LocalAsrModel = DEFAULT_LOCAL_ASR_MODEL,
+) -> pathlib.Path | None:
+    """Locate a local Qwen3-ASR MLX model directory on disk without confusing variants or FireRed."""
+    target: LocalAsrModel = "qwen3_asr_17b" if model == "qwen3_asr_17b" else "qwen3_asr_06b"
+    return _resolve_qwen3_dir(
+        model_dir,
+        model=target,
+        canonical_name=qwen3_asr_dir_name(target),
+        skip_prefixes=("sherpa-onnx", "qwen--"),
+    )
 
 
 def resolve_local_qwen3_torch_dir(
@@ -1126,46 +1135,14 @@ def resolve_local_qwen3_torch_dir(
     model: LocalAsrModel = DEFAULT_LOCAL_ASR_MODEL,
 ) -> pathlib.Path | None:
     """Locate an official HuggingFace/ModelScope PyTorch Qwen3-ASR directory on disk."""
-    target_model: LocalAsrModel = "qwen3_asr_17b" if model == "qwen3_asr_17b" else "qwen3_asr_06b"
-    explicit = model_dir.strip()
-    if explicit:
-        root = pathlib.Path(explicit).expanduser()
-        if _dir_has_qwen3_config(root) and not _dir_is_mlx_quantized_qwen3(root):
-            return root
-        roots = [root]
-    else:
-        roots = [_default_model_cache_root()]
-
-    canonical_name = qwen3_asr_torch_dir_name(target_model)
-    for root in roots:
-        canonical = root / canonical_name
-        if _dir_has_qwen3_config(canonical):
-            return canonical
-        try:
-            if not root.is_dir():
-                continue
-            entries = list(root.iterdir())
-        except OSError:
-            continue
-        children: list[pathlib.Path] = []
-        for entry in entries:
-            if entry.name.startswith("."):
-                continue
-            low = entry.name.lower()
-            if low.startswith(("sherpa-onnx", "mlx-community")):
-                continue
-            with contextlib.suppress(OSError):
-                if (
-                    not entry.is_symlink()
-                    and entry.is_dir()
-                    and _is_qwen3_variant_dir_name(entry.name, target_model)
-                ):
-                    children.append(entry)
-        children.sort(key=lambda p: p.name)
-        for child in children:
-            if _dir_has_qwen3_config(child) and not _dir_is_mlx_quantized_qwen3(child):
-                return child
-    return None
+    target: LocalAsrModel = "qwen3_asr_17b" if model == "qwen3_asr_17b" else "qwen3_asr_06b"
+    return _resolve_qwen3_dir(
+        model_dir,
+        model=target,
+        canonical_name=qwen3_asr_torch_dir_name(target),
+        skip_prefixes=("sherpa-onnx", "mlx-community"),
+        reject_mlx_quantized=True,
+    )
 
 
 def resolve_qwen3_asr_engine(
@@ -2037,26 +2014,22 @@ class Qwen3TorchLocalASRBackend(_LocalASRBackendBase):
         )
         if self._closed:
             return ""
-        if res is None:
-            raw_text = ""
-        elif isinstance(res, str):
-            raw_text = res
-        elif isinstance(res, dict):
-            raw_text = str(res.get("text") or "")
-        elif isinstance(res, (list, tuple)):
-            parts: list[str] = []
-            for item in res:
-                if isinstance(item, str):
-                    txt = item
-                elif isinstance(item, dict):
-                    txt = str(item.get("text") or "")
-                else:
-                    txt = str(getattr(item, "text", "") or "")
-                if txt.strip():
-                    parts.append(txt.strip())
-            raw_text = " ".join(parts)
-        else:
-            raw_text = str(getattr(res, "text", "") or "")
+        parts: list[str] = []
+        for item in res if isinstance(res, (list, tuple)) else (res,):
+            if item is None:
+                continue
+            txt = (
+                item
+                if isinstance(item, str)
+                else str(
+                    item.get("text", "")
+                    if isinstance(item, dict)
+                    else getattr(item, "text", "") or ""
+                )
+            ).strip()
+            if txt:
+                parts.append(txt)
+        raw_text = " ".join(parts)
         cleaned = _CTC_SPECIAL_TOKEN_RE.sub("", strip_sensevoice_tags(raw_text))
         return cleaned.strip()
 

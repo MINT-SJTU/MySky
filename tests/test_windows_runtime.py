@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import os
 import sys
+from dataclasses import dataclass
 from typing import Any
 from unittest.mock import patch
 
@@ -509,11 +510,140 @@ def test_win32_single_modifier_adapter_and_monitor_fn_rejection() -> None:
         mon.stop()
 
 
+@dataclass
+class _FakeUIANode:
+    ctype: int
+    name: str = ""
+    cls: str = ""
+    name_failed: bool = False
+    pid: int = 1234
+    hwnd: int = 0
+    enabled: bool | None = True
+    is_password: bool = False
+    password_failed: bool = False
+    focusable: bool = False
+    offscreen: bool = False
+    rect: tuple[float, float, float, float] | None = (100.0, 100.0, 120.0, 40.0)
+    patterns: tuple[str, ...] = ()
+    parent: _FakeUIANode | None = None
+    children: tuple[_FakeUIANode, ...] = ()
+    invoke_hr: int = 0
+    invoked: list[str] | None = None
+
+
+class _FakeUIAProvider:
+    def __init__(
+        self,
+        *,
+        hit_fn: Any,
+        hwnd_map: dict[int, _FakeUIANode] | None = None,
+        root_map: dict[int, int] | None = None,
+        owner_map: dict[int, int] | None = None,
+        available: bool = True,
+    ) -> None:
+        self._hit_fn = hit_fn
+        self._hwnd_map = hwnd_map or {}
+        self._root_map = root_map or {}
+        self._owner_map = owner_map or {}
+        self._available = available
+        self.acquired = 0
+        self.released = 0
+
+    def _acq(self, node: _FakeUIANode | None) -> _FakeUIANode | None:
+        if node is not None:
+            self.acquired += 1
+        return node
+
+    def is_available(self) -> bool:
+        return self._available
+
+    def element_from_point(self, x_px: int, y_px: int) -> tuple[int, Any | None]:
+        hr, node = self._hit_fn(x_px, y_px)
+        return hr, self._acq(node)
+
+    def element_from_handle(self, hwnd: int) -> tuple[int, Any | None]:
+        node = self._hwnd_map.get(hwnd)
+        return (0, self._acq(node)) if node is not None else (-1, None)
+
+    def parent_status(self, el: Any) -> Any:
+        from mysky.runtime.win32_uia import UIAElementAttrStatus
+
+        return UIAElementAttrStatus(value=self._acq(el.parent), failed=False)
+
+    def first_child(self, el: Any) -> Any | None:
+        return self._acq(el.children[0]) if el.children else None
+
+    def next_sibling(self, el: Any) -> Any | None:
+        if el.parent is None:
+            return None
+        for idx, child in enumerate(el.parent.children):
+            if child is el and idx + 1 < len(el.parent.children):
+                return self._acq(el.parent.children[idx + 1])
+        return None
+
+    def is_same(self, a: Any, b: Any) -> bool:
+        return a is b
+
+    def control_type(self, el: Any) -> int | None:
+        return int(el.ctype)
+
+    def process_id(self, el: Any) -> int | None:
+        return int(el.pid)
+
+    def native_window_handle(self, el: Any) -> int:
+        return int(el.hwnd)
+
+    def root_window_handle(self, hwnd: int) -> int:
+        return self._root_map.get(hwnd, hwnd)
+
+    def owner_window_handle(self, hwnd: int) -> int:
+        return self._owner_map.get(hwnd, 0)
+
+    def name_status(self, el: Any) -> Any:
+        from mysky.runtime.win32_uia import UIAStrStatus
+
+        return UIAStrStatus(value=el.name, failed=el.name_failed)
+
+    def class_name(self, el: Any) -> str:
+        return el.cls
+
+    def aria_role(self, _el: Any) -> str:
+        return ""
+
+    def is_enabled_status(self, el: Any) -> Any:
+        from mysky.runtime.win32_uia import UIABoolStatus
+
+        return UIABoolStatus(value=el.enabled, failed=False)
+
+    def is_password_status(self, el: Any) -> Any:
+        from mysky.runtime.win32_uia import UIABoolStatus
+
+        return UIABoolStatus(value=el.is_password, failed=el.password_failed)
+
+    def is_keyboard_focusable(self, el: Any) -> bool:
+        return bool(el.focusable)
+
+    def is_offscreen(self, el: Any) -> bool:
+        return bool(el.offscreen)
+
+    def bounding_rect(self, el: Any) -> tuple[float, float, float, float] | None:
+        return el.rect
+
+    def available_patterns(self, el: Any) -> tuple[str, ...]:
+        return el.patterns
+
+    def invoke_pattern(self, el: Any, pattern: str) -> int:
+        if el.invoked is not None:
+            el.invoked.append(pattern)
+        return int(el.invoke_hr)
+
+    def release(self, _el: Any) -> None:
+        self.released += 1
+
+
 def test_windows_uia_independent_green_cursor_patterns_security_and_runtime(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from dataclasses import dataclass
-
     import mysky.runtime.desktop as desk_mod
     from mysky.runtime.win32_uia import (
         UIA_BUTTON,
@@ -524,135 +654,12 @@ def test_windows_uia_independent_green_cursor_patterns_security_and_runtime(
         UIA_TAB_ITEM,
         UIA_TEXT,
         UIA_WINDOW,
-        UIABoolStatus,
-        UIAElementAttrStatus,
-        UIAStrStatus,
         Win32UIAActivationResult,
         _clear_uia_hydration_cache,
         activate_win32_uia_at_point_from_provider,
     )
 
-    @dataclass
-    class _FakeNode:
-        ctype: int
-        name: str = ""
-        name_failed: bool = False
-        pid: int = 1234
-        hwnd: int = 0
-        enabled: bool | None = True
-        is_password: bool = False
-        password_failed: bool = False
-        focusable: bool = False
-        offscreen: bool = False
-        rect: tuple[float, float, float, float] | None = (100.0, 100.0, 120.0, 40.0)
-        patterns: tuple[str, ...] = ()
-        parent: _FakeNode | None = None
-        children: tuple[_FakeNode, ...] = ()
-        invoke_hr: int = 0
-        invoked: list[str] | None = None
-
-    class _FakeUIAProvider:
-        def __init__(
-            self,
-            *,
-            hit_fn: Any,
-            hwnd_map: dict[int, _FakeNode] | None = None,
-            root_map: dict[int, int] | None = None,
-            owner_map: dict[int, int] | None = None,
-            available: bool = True,
-        ) -> None:
-            self._hit_fn = hit_fn
-            self._hwnd_map = hwnd_map or {}
-            self._root_map = root_map or {}
-            self._owner_map = owner_map or {}
-            self._available = available
-            self.acquired = 0
-            self.released = 0
-
-        def _acq(self, node: _FakeNode | None) -> _FakeNode | None:
-            if node is not None:
-                self.acquired += 1
-            return node
-
-        def is_available(self) -> bool:
-            return self._available
-
-        def element_from_point(self, x_px: int, y_px: int) -> tuple[int, Any | None]:
-            hr, node = self._hit_fn(x_px, y_px)
-            return hr, self._acq(node)
-
-        def element_from_handle(self, hwnd: int) -> tuple[int, Any | None]:
-            node = self._hwnd_map.get(hwnd)
-            return (0, self._acq(node)) if node is not None else (-1, None)
-
-        def parent_status(self, element: Any) -> UIAElementAttrStatus:
-            return UIAElementAttrStatus(value=self._acq(element.parent), failed=False)
-
-        def first_child(self, element: Any) -> Any | None:
-            return self._acq(element.children[0]) if element.children else None
-
-        def next_sibling(self, element: Any) -> Any | None:
-            parent = element.parent
-            if parent is None:
-                return None
-            for idx, child in enumerate(parent.children):
-                if child is element and idx + 1 < len(parent.children):
-                    return self._acq(parent.children[idx + 1])
-            return None
-
-        def is_same(self, a: Any, b: Any) -> bool:
-            return a is b
-
-        def control_type(self, element: Any) -> int | None:
-            return int(element.ctype)
-
-        def process_id(self, element: Any) -> int | None:
-            return int(element.pid)
-
-        def native_window_handle(self, element: Any) -> int:
-            return int(element.hwnd)
-
-        def root_window_handle(self, hwnd: int) -> int:
-            return self._root_map.get(hwnd, hwnd)
-
-        def owner_window_handle(self, hwnd: int) -> int:
-            return self._owner_map.get(hwnd, 0)
-
-        def name_status(self, element: Any) -> UIAStrStatus:
-            return UIAStrStatus(value=element.name, failed=element.name_failed)
-
-        def class_name(self, _element: Any) -> str:
-            return ""
-
-        def aria_role(self, _element: Any) -> str:
-            return ""
-
-        def is_enabled_status(self, element: Any) -> UIABoolStatus:
-            return UIABoolStatus(value=element.enabled, failed=False)
-
-        def is_password_status(self, element: Any) -> UIABoolStatus:
-            return UIABoolStatus(value=element.is_password, failed=element.password_failed)
-
-        def is_keyboard_focusable(self, element: Any) -> bool:
-            return bool(element.focusable)
-
-        def is_offscreen(self, element: Any) -> bool:
-            return bool(element.offscreen)
-
-        def bounding_rect(self, element: Any) -> tuple[float, float, float, float] | None:
-            return element.rect
-
-        def available_patterns(self, element: Any) -> tuple[str, ...]:
-            return element.patterns
-
-        def invoke_pattern(self, element: Any, pattern: str) -> int:
-            if element.invoked is not None:
-                element.invoked.append(pattern)
-            return int(element.invoke_hr)
-
-        def release(self, _element: Any) -> None:
-            self.released += 1
-
+    _FakeNode = _FakeUIANode
     _clear_uia_hydration_cache()
     win_root = _FakeNode(
         ctype=UIA_WINDOW,
@@ -900,9 +907,6 @@ def test_windows_hotkey_normalization_scroll_uia_explorer_and_dxgi_reset(
         UIA_EDIT,
         UIA_LIST_ITEM,
         UIA_WINDOW,
-        UIABoolStatus,
-        UIAElementAttrStatus,
-        UIAStrStatus,
         activate_win32_uia_at_point_from_provider,
     )
     from mysky.skydive_dsl import _map_symbolic_hotkey
@@ -969,129 +973,37 @@ def test_windows_hotkey_normalization_scroll_uia_explorer_and_dxgi_reset(
     assert rt.green_cursor_norm() == NormCoord(500, 500)
 
     # 3. Explorer UIProperty child Edit ascends to parent ListItem (selection_item) cleanly.
-    class _ExplorerFakeUIA:
-        def __init__(self) -> None:
-            self.invoked: list[tuple[str, str]] = []
-            self.acquired: list[str] = []
-            self.released: list[str] = []
-            self._nodes = {
-                "win": {
-                    "type": UIA_WINDOW,
-                    "pid": 42,
-                    "hwnd": 700,
-                    "name": "Files",
-                    "cls": "CabinetWClass",
-                    "rect": (0.0, 0.0, 1000.0, 800.0),
-                    "pats": (),
-                    "parent": None,
-                },
-                "row": {
-                    "type": UIA_LIST_ITEM,
-                    "pid": 42,
-                    "hwnd": 700,
-                    "name": "report.pdf",
-                    "cls": "UIItem",
-                    "rect": (20.0, 100.0, 400.0, 28.0),
-                    "pats": ("selection_item",),
-                    "parent": "win",
-                },
-                "cell": {
-                    "type": UIA_EDIT,
-                    "pid": 42,
-                    "hwnd": 700,
-                    "name": "Name",
-                    "cls": "UIProperty",
-                    "rect": (24.0, 102.0, 200.0, 24.0),
-                    "pats": (),
-                    "parent": "row",
-                },
-            }
-
-        def is_available(self) -> bool:
-            return True
-
-        def element_from_point(self, x: int, y: int) -> tuple[int, Any | None]:
-            self.acquired.append("cell")
-            return (0, "cell")
-
-        def element_from_handle(self, hwnd: int) -> tuple[int, Any | None]:
-            self.acquired.append("win")
-            return (0, "win")
-
-        def first_child(self, elem: Any) -> Any | None:
-            if elem == "win":
-                self.acquired.append("c0")
-                return "c0"
-            return None
-
-        def next_sibling(self, elem: Any) -> Any | None:
-            if isinstance(elem, str) and elem.startswith("c"):
-                nxt = f"c{int(elem[1:]) + 1}"
-                self.acquired.append(nxt)
-                return nxt
-            return None
-
-        def parent_status(self, elem: Any) -> UIAElementAttrStatus:
-            p = self._nodes[elem]["parent"]
-            if p is not None:
-                self.acquired.append(p)
-            return UIAElementAttrStatus(value=p)
-
-        def is_same(self, a: Any, b: Any) -> bool:
-            return a == b
-
-        def control_type(self, elem: Any) -> int | None:
-            return int(self._nodes[elem]["type"])
-
-        def process_id(self, elem: Any) -> int | None:
-            return int(self._nodes[elem]["pid"])
-
-        def native_window_handle(self, elem: Any) -> int:
-            return int(self._nodes[elem]["hwnd"])
-
-        def root_window_handle(self, hwnd: int) -> int:
-            return hwnd
-
-        def owner_window_handle(self, hwnd: int) -> int:
-            return 0
-
-        def name_status(self, elem: Any) -> UIAStrStatus:
-            return UIAStrStatus(value=str(self._nodes[elem]["name"]))
-
-        def class_name(self, elem: Any) -> str:
-            return str(self._nodes[elem]["cls"])
-
-        def aria_role(self, elem: Any) -> str:
-            return ""
-
-        def is_password_status(self, elem: Any) -> UIABoolStatus:
-            return UIABoolStatus(value=False)
-
-        def is_enabled_status(self, elem: Any) -> UIABoolStatus:
-            return UIABoolStatus(value=True)
-
-        def is_offscreen(self, elem: Any) -> bool:
-            return False
-
-        def is_keyboard_focusable(self, elem: Any) -> bool:
-            return elem == "cell"
-
-        def bounding_rect(self, elem: Any) -> tuple[float, float, float, float] | None:
-            if elem not in self._nodes:
-                return (900.0, 900.0, 10.0, 10.0)
-            return self._nodes[elem]["rect"]
-
-        def available_patterns(self, elem: Any) -> tuple[str, ...]:
-            return self._nodes[elem]["pats"]
-
-        def invoke_pattern(self, elem: Any, pattern: str) -> int:
-            self.invoked.append((elem, pattern))
-            return 0
-
-        def release(self, elem: Any) -> None:
-            self.released.append(elem)
-
-    fake_uia = _ExplorerFakeUIA()
+    row_invoked: list[str] = []
+    exp_win = _FakeUIANode(
+        ctype=UIA_WINDOW,
+        name="Files",
+        cls="CabinetWClass",
+        pid=42,
+        hwnd=700,
+        rect=(0.0, 0.0, 1000.0, 800.0),
+    )
+    exp_row = _FakeUIANode(
+        ctype=UIA_LIST_ITEM,
+        name="report.pdf",
+        cls="UIItem",
+        pid=42,
+        hwnd=700,
+        rect=(20.0, 100.0, 400.0, 28.0),
+        patterns=("selection_item",),
+        parent=exp_win,
+        invoked=row_invoked,
+    )
+    exp_cell = _FakeUIANode(
+        ctype=UIA_EDIT,
+        name="Name",
+        cls="UIProperty",
+        pid=42,
+        hwnd=700,
+        rect=(24.0, 102.0, 200.0, 24.0),
+        focusable=True,
+        parent=exp_row,
+    )
+    fake_uia = _FakeUIAProvider(hit_fn=lambda _x, _y: (0, exp_cell))
     res_exp = activate_win32_uia_at_point_from_provider(
         fake_uia,
         pid=42,
@@ -1101,14 +1013,20 @@ def test_windows_hotkey_normalization_scroll_uia_explorer_and_dxgi_reset(
         expected_hwnd=700,
         expected_window_title="Files",
     )
-    assert res_exp.ok is True
-    assert res_exp.pattern_used == "selection_item"
-    assert fake_uia.invoked == [("row", "selection_item")]
-    assert len(fake_uia.acquired) == len(fake_uia.released)
+    assert res_exp.ok is True and res_exp.pattern_used == "selection_item"
+    assert row_invoked == ["selection_item"]
+    assert fake_uia.acquired == fake_uia.released
 
     # 4. _hit_test_within_expected_hwnd releases every acquired child even when hitting visited cap.
     monkeypatch.setattr(uia_mod, "_MAX_SUBTREE_HIT_VISITED", 3)
-    fake_cap = _ExplorerFakeUIA()
+    cap_children = tuple(
+        _FakeUIANode(
+            ctype=UIA_EDIT, pid=42, hwnd=700, rect=(900.0, 900.0, 10.0, 10.0), parent=exp_win
+        )
+        for _ in range(6)
+    )
+    exp_win.children = cap_children
+    fake_cap = _FakeUIAProvider(hit_fn=lambda _x, _y: (0, exp_cell), hwnd_map={700: exp_win})
     act_cap = uia_mod._Win32UIAPointActivator(
         fake_cap,
         pid=42,
@@ -1121,7 +1039,7 @@ def test_windows_hotkey_normalization_scroll_uia_explorer_and_dxgi_reset(
     act_cap._hit_test_within_expected_hwnd(owned_cap)
     for h in owned_cap:
         fake_cap.release(h)
-    assert len(fake_cap.acquired) == len(fake_cap.released)
+    assert fake_cap.acquired == fake_cap.released
 
     # 5. DXGI _close_locked clears cached frame and digest/JPEG epochs.
     dup = DxgiDesktopDuplicator(monitor_index=1)
