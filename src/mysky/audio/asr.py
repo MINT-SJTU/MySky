@@ -1953,14 +1953,28 @@ class Qwen3TorchLocalASRBackend(_LocalASRBackendBase):
             max_new_tokens=self.max_tokens,
         )
         inner_model = getattr(loaded, "model", None)
-        gen_cfg = getattr(inner_model, "generation_config", None)
-        if gen_cfg is not None and getattr(gen_cfg, "pad_token_id", None) is None:
-            eos_id = getattr(gen_cfg, "eos_token_id", None)
-            if isinstance(eos_id, (list, tuple)):
-                eos_id = eos_id[0] if eos_id else None
-            if isinstance(eos_id, int) and not isinstance(eos_id, bool):
-                with contextlib.suppress(Exception):
-                    gen_cfg.pad_token_id = eos_id
+        thinker = getattr(inner_model, "thinker", None)
+        tokenizer = getattr(getattr(loaded, "processor", None), "tokenizer", None)
+        resolved_pad_id = next(
+            (
+                v
+                for v in (
+                    getattr(getattr(inner_model, "generation_config", None), "pad_token_id", None),
+                    getattr(getattr(thinker, "generation_config", None), "pad_token_id", None),
+                    getattr(tokenizer, "pad_token_id", None),
+                    getattr(getattr(inner_model, "config", None), "pad_token_id", None),
+                    getattr(getattr(thinker, "config", None), "pad_token_id", None),
+                )
+                if isinstance(v, int) and not isinstance(v, bool)
+            ),
+            None,
+        )
+        if resolved_pad_id is not None:
+            for mod in (inner_model, thinker):
+                gen_cfg = getattr(mod, "generation_config", None)
+                if gen_cfg is not None and getattr(gen_cfg, "pad_token_id", None) is None:
+                    with contextlib.suppress(Exception):
+                        gen_cfg.pad_token_id = resolved_pad_id
         return loaded
 
     def _ensure_loaded_sync(self) -> Any:

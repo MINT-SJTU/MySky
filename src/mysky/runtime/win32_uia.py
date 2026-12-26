@@ -514,6 +514,19 @@ class _Win32CTypesUIAProvider:
             return (hr, None)
         return (hr, int(out.value))
 
+    def focused_element(self) -> tuple[int, Any | None]:
+        if not self._uia_ptr:
+            return (-1, None)
+        out = ctypes.c_void_p()
+        hr = int(
+            _com_method(self._uia_ptr, 8, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(
+                ctypes.c_void_p(self._uia_ptr), ctypes.byref(out)
+            )
+        )
+        if hr < 0 or not out.value:
+            return (hr, None)
+        return (hr, int(out.value))
+
     def parent_status(self, element: Any) -> UIAElementAttrStatus:
         if not self._walker_ptr or not element:
             return UIAElementAttrStatus(value=None, failed=True)
@@ -1107,8 +1120,10 @@ class _Win32UIAPointActivator:
                 break
             child = self._provider.first_child(cur)
             matched_child: Any | None = None
-            while child is not None and visited < _MAX_SUBTREE_HIT_VISITED:
+            while child is not None:
                 owned.append(child)
+                if visited >= _MAX_SUBTREE_HIT_VISITED or self._is_cancelled():
+                    break
                 visited += 1
                 if not self._provider.is_offscreen(child) and self._point_in_rect(
                     self._provider.bounding_rect(child), slack=2.0
@@ -1244,10 +1259,11 @@ class _Win32UIAPointActivator:
                         ),
                     )
 
-                is_semantic = ctype in _DIRECT_ACTIVATABLE_TYPES or (
-                    ctype == UIA_DOCUMENT
-                    and self._provider.class_name(cur).strip().lower() in _EDITOR_DOCUMENT_CLASSES
-                )
+                cls_low = self._provider.class_name(cur).strip().lower()
+                is_explorer_cell_edit = ctype == UIA_EDIT and cls_low == "uiproperty"
+                is_semantic = (
+                    ctype in _DIRECT_ACTIVATABLE_TYPES and not is_explorer_cell_edit
+                ) or (ctype == UIA_DOCUMENT and cls_low in _EDITOR_DOCUMENT_CLASSES)
                 pattern = self._choose_pattern(cur, ctype)
                 if pattern is not None:
                     rect = self._provider.bounding_rect(cur)
@@ -1554,3 +1570,70 @@ def activate_win32_uia_at_point(
             reason_code="uia_error",
             detail=(f"blocked: Windows independent activation unavailable ({type(exc).__name__})"),
         )
+
+
+def check_win32_focused_text_target(
+    *,
+    expected_hwnd: int,
+    timeout_ms: int = 250,
+    wake_budget_s: float = 0.14,
+) -> tuple[bool, str]:
+    """Verify via UIA `GetFocusedElement` that the focused control is writable and not a password."""
+    if sys.platform != "win32" or not win32_is_available() or expected_hwnd <= 0:
+        return (True, "uia_skipped")
+    try:
+        with _Win32CTypesUIAProvider(
+            connection_timeout_ms=timeout_ms,
+            transaction_timeout_ms=max(timeout_ms, 400),
+        ) as provider:
+            if not provider.is_available():
+                return (True, "uia_unavailable")
+            _, elem = provider.focused_element()
+            try:
+                ctype = provider.control_type(elem) if elem is not None else None
+                cls_low = provider.class_name(elem).strip().lower() if elem is not None else ""
+                # Wake lazy Chromium/Electron UIA trees so <input type="password"> is visible on cold focus.
+                if (
+                    elem is None
+                    or (ctype in (UIA_PANE, UIA_WINDOW) and cls_low.startswith("chrome_widgetwin"))
+                ) and wake_budget_s > 0.0:
+                    _, wake_el = provider.element_from_handle(expected_hwnd)
+                    if wake_el is not None:
+                        provider.release(wake_el)
+                    deadline = time.monotonic() + wake_budget_s
+                    while time.monotonic() < deadline:
+                        time.sleep(0.02)
+                        _, next_el = provider.focused_element()
+                        if next_el is None:
+                            continue
+                        next_ct = provider.control_type(next_el)
+                        next_cls = provider.class_name(next_el).strip().lower()
+                        if elem is not None:
+                            provider.release(elem)
+                        elem = next_el
+                        ctype = next_ct
+                        cls_low = next_cls
+                        if not (
+                            ctype in (UIA_PANE, UIA_WINDOW)
+                            and cls_low.startswith("chrome_widgetwin")
+                        ):
+                            break
+                if elem is None:
+                    return (True, "uia_no_focused_element")
+                pw_st = provider.is_password_status(elem)
+                if pw_st.value is True or (pw_st.failed and ctype in _TEXT_INPUT_TYPES):
+                    return (False, "Refused Win32 text input on secure password field")
+                en_st = provider.is_enabled_status(elem)
+                if en_st.value is False:
+                    return (False, "Refused Win32 text input on disabled control")
+                elem_hwnd = provider.native_window_handle(elem)
+                if elem_hwnd > 0:
+                    elem_root = provider.root_window_handle(elem_hwnd) or elem_hwnd
+                    if elem_root != expected_hwnd:
+                        return (False, "Focused UIA element does not belong to foreground window")
+                return (True, "ok")
+            finally:
+                if elem is not None:
+                    provider.release(elem)
+    except Exception:
+        return (True, "uia_error")

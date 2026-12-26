@@ -1420,6 +1420,9 @@ function ensureOverlayWindow() {
     } else if (typeof win.show === "function") {
       win.show();
     }
+    if (process.platform === "win32") {
+      syncOverlayBounds();
+    }
     shell.overlayVisible = true;
     syncCaptureExclusions();
   });

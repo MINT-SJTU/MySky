@@ -227,6 +227,7 @@ _WINDOWS_SYMBOLIC_HOTKEYS: dict[str, tuple[str, ...]] = {
     "screenshot_region": ("cmd", "shift", "s"),
     "screenshot_to_clipboard": ("printscreen",),
     "screenshot_region_to_clipboard": ("cmd", "shift", "s"),
+    "focus_menu_bar": ("f10",),
     "focus_next_window": ("alt", "tab"),
     "character_viewer": ("cmd", "."),
     "zoom_in": ("ctrl", "plus"),
@@ -727,9 +728,7 @@ def parse_skydive_program(
 
 def _map_symbolic_hotkey(symbolic_name: str, platform_os: str) -> tuple[str, ...] | None:
     if _is_windows_platform(platform_os):
-        return _WINDOWS_SYMBOLIC_HOTKEYS.get(symbolic_name) or _MACOS_SYMBOLIC_HOTKEYS.get(
-            symbolic_name
-        )
+        return _WINDOWS_SYMBOLIC_HOTKEYS.get(symbolic_name)
     if _is_linux_platform(platform_os):
         return _LINUX_SYMBOLIC_HOTKEYS.get(symbolic_name) or _MACOS_SYMBOLIC_HOTKEYS.get(
             symbolic_name

@@ -240,6 +240,14 @@ class DxgiDesktopDuplicator:
         self._context = None
         _com_release(self._device)
         self._device = None
+        # Drop cached surfaces on teardown/recovery so a recreated duplicator never serves
+        # stale pre-reset frames if the first AcquireNextFrame(0) hits WAIT_TIMEOUT.
+        self._last_full_image = None
+        self._last_encode_image = None
+        self._cached_digest_epoch = -1
+        self._cached_digest = ""
+        self._cached_jpeg_epoch = -1
+        self._cached_jpeg = b""
 
     def __del__(self) -> None:
         with contextlib.suppress(Exception):
@@ -632,18 +640,21 @@ class DxgiDesktopDuplicator:
                 raise RuntimeError(f"AcquireNextFrame failed (hr=0x{hr & 0xFFFFFFFF:08X})")
 
             res_ptr = int(res.value) if res.value else 0
+            frame_acquired = True
             try:
                 if info.LastPresentTime == 0:
                     if res_ptr:
                         _com_release(res_ptr)
                         res_ptr = 0
                     release_frame_fn(ctypes.c_void_p(self._dupl))
+                    frame_acquired = False
                     if cached_img is not None:
                         return cached_img, self._last_native_size, self._frame_epoch
                     return self._seed_from_gdi_locked()
 
                 if not res_ptr:
                     release_frame_fn(ctypes.c_void_p(self._dupl))
+                    frame_acquired = False
                     if cached_img is not None:
                         return cached_img, self._last_native_size, self._frame_epoch
                     return self._seed_from_gdi_locked()
@@ -721,6 +732,7 @@ class DxgiDesktopDuplicator:
                 _com_release(res_ptr)
                 res_ptr = 0
                 release_frame_fn(ctypes.c_void_p(self._dupl))
+                frame_acquired = False
 
                 if use_half_mip:
                     _vtable_fn(self._context, 54, None, ctypes.c_void_p)(
@@ -750,6 +762,9 @@ class DxgiDesktopDuplicator:
             finally:
                 if res_ptr:
                     _com_release(res_ptr)
+                if frame_acquired and self._dupl:
+                    with contextlib.suppress(Exception):
+                        release_frame_fn(ctypes.c_void_p(self._dupl))
 
         raise RuntimeError("DXGI Desktop Duplication failed after session recovery")
 
