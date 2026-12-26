@@ -172,11 +172,11 @@ _DISPATCH_EXC_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 
 _SAFE_RECEIPT_DETAIL_RE = re.compile(
     r"^(?:"
-    r"(?:x11|macos) (?:click|double_click|right_click|move) \(-?\d+, -?\d+\)"
-    r"|(?:x11|macos) drag \(-?\d+,-?\d+\)->\(-?\d+,-?\d+\)"
-    r"|(?:x11|macos) scroll dx=-?\d+ dy=-?\d+"
-    r"|(?:x11|macos) (?:type|paste|replace) \d+ chars"
-    r"|(?:x11|macos) hotkey [A-Za-z0-9_+.-]{1,48}"
+    r"(?:x11|macos|win32) (?:click|double_click|right_click|move) \(-?\d+, -?\d+\)"
+    r"|(?:x11|macos|win32) drag \(-?\d+,-?\d+\)->\(-?\d+,-?\d+\)"
+    r"|(?:x11|macos|win32) scroll dx=-?\d+ dy=-?\d+"
+    r"|(?:x11|macos|win32) (?:type|paste|replace) \d+ chars"
+    r"|(?:x11|macos|win32) hotkey [A-Za-z0-9_+.-]{1,48}"
     r"|moved to \(-?\d+, -?\d+\)"
     r"|(?:click|double_click|right_click) (?:hit '[A-Za-z0-9 _-]{1,32}' )?"
     r"at \(-?\d+, -?\d+\)(?: \(no button hit\))?"
@@ -194,7 +194,7 @@ _SAFE_RECEIPT_DETAIL_RE = re.compile(
 
 _SAFE_TYPE_TEXT_DETAIL_RE = re.compile(
     r"^(?:"
-    r"(?:x11|macos) (?:type|paste|replace) \d+ chars"
+    r"(?:x11|macos|win32) (?:type|paste|replace) \d+ chars"
     r"|(?:typed|replaced with) \d+ chars"
     r"|aborted before input"
     r"|ok|blocked|failed"

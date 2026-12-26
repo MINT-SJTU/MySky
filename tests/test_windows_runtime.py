@@ -11,7 +11,12 @@ from unittest.mock import patch
 import pytest
 
 from mysky.config import SafetySettings
-from mysky.protocol import ActionKind, DesktopAction, NormCoord
+from mysky.protocol import (
+    ActionKind,
+    DesktopAction,
+    NormCoord,
+    format_target_os_line,
+)
 from mysky.runtime import (
     LocalDesktopRuntime,
     MacOSModifierHotkeyMonitor,
@@ -31,7 +36,13 @@ from mysky.runtime.win32_backend import (
     win32_pid_is_alive,
 )
 from mysky.safety import SafetyGuard
-from mysky.skydive_dsl import parse_skydive_to_desktop_action
+from mysky.skydive_dsl import (
+    UNCHANGED_ACTION_WARNING,
+    WINDOWS_UNCHANGED_ACTION_WARNING,
+    build_skydive_user_prompt,
+    format_unchanged_action_warning,
+    parse_skydive_to_desktop_action,
+)
 
 
 def test_windows_symbolic_hotkeys_and_open_app_dsl() -> None:
@@ -68,6 +79,142 @@ def test_windows_symbolic_hotkeys_and_open_app_dsl() -> None:
         platform_os="windows",
     )
     assert open_calc == DesktopAction(kind=ActionKind.OPEN_APP, text="计算器")
+
+
+def test_windows_prompt_injection_and_receipt_sanitization() -> None:
+    from mysky.config import DuplexSettings, ModelSettings
+    from mysky.duplex import RealtimeDuplexPlanner
+    from mysky.gateway.server import _sanitize_receipt_detail
+    from mysky.providers.base import TurnContext
+    from mysky.providers.openai_compat import OpenAICompatPlanner
+    from mysky.runtime.virtual import VirtualDesktopRuntime
+
+    # 1. Shared Target OS prompt helper gives explicit OS guidance for Windows, macOS, and Linux.
+    win_line = format_target_os_line("windows")
+    assert win_line == format_target_os_line("win32") == format_target_os_line("Windows")
+    assert "Target OS: Windows" in win_line
+    assert "use `ctrl`, never `cmd`" in win_line
+    assert "never send `cmd+l`" in win_line
+    assert "taskbar is at the bottom" in win_line
+    assert "{" not in win_line and "}" not in win_line
+    assert (
+        format_target_os_line("darwin")
+        == "Target OS: macOS (use `cmd`, never `ctrl`, for shortcuts)"
+    )
+    assert (
+        format_target_os_line("linux")
+        == "Target OS: Linux (use `ctrl`, never `cmd`, for shortcuts)"
+    )
+    assert format_target_os_line("") == ""
+
+    # 2. Skydive-17 user prompts (Step-1, streaming partial, unchanged warning) inject Windows info.
+    u_win_step1 = build_skydive_user_prompt(
+        goal="用Chrome打开GitHub",
+        step=1,
+        window_title="新标签页 - Google Chrome",
+        platform_os="windows",
+        has_progress=False,
+    )
+    assert win_line in u_win_step1
+    assert "Notepad/Calculator/Explorer" in u_win_step1
+    assert "use `ctrl+l` or `ctrl+t` — NEVER `cmd`" in u_win_step1
+    assert "{" not in u_win_step1 and "}" not in u_win_step1
+
+    u_win_partial = build_skydive_user_prompt(
+        goal="帮我打开记事本",
+        step=1,
+        window_title="Desktop",
+        platform_os="win32",
+        streaming_partial=True,
+    )
+    assert win_line in u_win_partial
+    assert "{" not in u_win_partial and "}" not in u_win_partial
+
+    unchanged_hist = (
+        {"action": {"kind": "click", "x": 100, "y": 100}, "ok": True, "screen_changed": False},
+    )
+    u_win_unchanged = build_skydive_user_prompt(
+        goal="打开记事本",
+        step=2,
+        window_title="Desktop",
+        platform_os="windows",
+        history=unchanged_hist,
+    )
+    assert WINDOWS_UNCHANGED_ACTION_WARNING in u_win_unchanged
+    assert format_unchanged_action_warning("windows") == WINDOWS_UNCHANGED_ACTION_WARNING
+    assert format_unchanged_action_warning("darwin") == UNCHANGED_ACTION_WARNING
+
+    # 3. Duplex full + delta turns (both skydive_17 and JSON) avoid macOS-only phrasing on Windows.
+    frame = VirtualDesktopRuntime().capture_frame(1)
+    skydive_planner = RealtimeDuplexPlanner(
+        DuplexSettings(profile="aura_silent", action_format="skydive_17")
+    )
+    delta_win = skydive_planner._format_delta_turn(
+        TurnContext(
+            session_id="s-win-delta",
+            revision=1,
+            step=2,
+            goal="打开记事本",
+            frame=frame,
+            platform_os="windows",
+            history=unchanged_hist,
+        ),
+        "打开记事本",
+    )
+    assert win_line in delta_win
+    assert WINDOWS_UNCHANGED_ACTION_WARNING in delta_win
+    assert "{" not in delta_win and "}" not in delta_win
+
+    json_planner = RealtimeDuplexPlanner(
+        DuplexSettings(profile="aura_silent", action_format="json")
+    )
+    json_win_turn = json_planner._format_user_turn(
+        TurnContext(
+            session_id="s-win-json",
+            revision=1,
+            step=1,
+            goal="打开记事本",
+            frame=frame,
+            platform_os="windows",
+        ),
+        "打开记事本",
+    )
+    assert win_line in json_win_turn
+    assert "canonical macOS app name" not in json_win_turn
+    assert "Windows app name" in json_win_turn
+
+    # 4. OpenAICompatPlanner injects the rich Windows Target OS line on Windows.
+    oai = OpenAICompatPlanner(
+        ModelSettings(provider="openai_compat", base_url="http://127.0.0.1:8000/v1")
+    )
+    oai_body = oai.build_request_body(
+        TurnContext(
+            session_id="s-win-oai",
+            revision=1,
+            step=1,
+            goal="Open Notepad",
+            frame=frame,
+            platform_os="windows",
+        )
+    )
+    oai_user = oai_body["messages"][1]["content"][0]["text"]
+    assert win_line in oai_user
+
+    # 5. Gateway receipt sanitizer preserves win32 receipt details (not degraded to bare 'ok').
+    for detail, kind in (
+        ("win32 click (960, 540)", "click"),
+        ("win32 double_click (100, 200)", "double_click"),
+        ("win32 right_click (100, 200)", "right_click"),
+        ("win32 move (320, 180)", "move"),
+        ("win32 drag (10,20)->(30,40)", "drag"),
+        ("win32 scroll dx=0 dy=-5", "scroll"),
+        ("win32 type 12 chars", "type_text"),
+        ("win32 replace 5 chars", "type_text"),
+        ("win32 hotkey ctrl+l", "hotkey"),
+    ):
+        assert (
+            _sanitize_receipt_detail(detail, ok=True, blocked=False, action_kind=kind) == detail
+        ), detail
 
 
 def test_windows_protected_executables_blocklist() -> None:

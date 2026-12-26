@@ -49,6 +49,7 @@ from .protocol import (
     ProtocolError,
     clamp_scroll,
     format_platform_os_label,
+    format_target_os_line,
     normalize_key_name,
     parse_canonical_hotkey,
     sanitize_ax_tree_for_prompt,
@@ -1391,6 +1392,20 @@ UNCHANGED_ACTION_WARNING = (
     "or open it via Spotlight) instead of repeating sleep/wait."
 )
 
+WINDOWS_UNCHANGED_ACTION_WARNING = (
+    "Warning: the last action produced NO screen or foreground window change. "
+    "Check Foreground window and focus/activate the target Windows app (click its visible "
+    "window or taskbar icon, or launch it via `hotkey spotlight` + `sleep 300` + "
+    "`text <app>` + `press enter`) instead of repeating sleep/wait."
+)
+
+
+def format_unchanged_action_warning(platform_os: str = "") -> str:
+    """Return the OS-appropriate unchanged-screen warning for Skydive-17 prompts."""
+    if format_platform_os_label(platform_os) == "Windows":
+        return WINDOWS_UNCHANGED_ACTION_WARNING
+    return UNCHANGED_ACTION_WARNING
+
 
 def last_mutating_action_unchanged(history: Sequence[dict[str, Any]]) -> bool:
     """Return True when the most recent mutating receipt succeeded with zero screen/window change."""
@@ -1493,11 +1508,9 @@ def build_skydive_user_prompt(
             f"Step: {step}",
             f"Foreground window: {window_title or 'unknown'}",
         ]
-        os_label = format_platform_os_label(platform_os)
-        if os_label == "macOS":
-            lines.append("Target OS: macOS (use `cmd`, never `ctrl`, for shortcuts)")
-        elif os_label:
-            lines.append(f"Target OS: {os_label}")
+        os_line = format_target_os_line(platform_os)
+        if os_line:
+            lines.append(os_line)
         if extra_instructions:
             lines.append(f"Constraints: {extra_instructions}")
         cleaned_ax = sanitize_ax_tree_for_prompt(ax_tree)
@@ -1528,10 +1541,9 @@ def build_skydive_user_prompt(
         f"Foreground window: {window_title or 'unknown'}",
     ]
     os_label = format_platform_os_label(platform_os)
-    if os_label == "macOS":
-        lines.append("Target OS: macOS (use `cmd`, never `ctrl`, for shortcuts)")
-    elif os_label:
-        lines.append(f"Target OS: {os_label}")
+    os_line = format_target_os_line(platform_os)
+    if os_line:
+        lines.append(os_line)
     if steering:
         lines.append(f"[Live user steering]: {steering}")
     if extra_instructions:
@@ -1551,17 +1563,29 @@ def build_skydive_user_prompt(
                 "Do NOT output <|silent|>."
             )
         elif unchanged_last:
-            lines.append(UNCHANGED_ACTION_WARNING)
+            lines.append(format_unchanged_action_warning(platform_os))
         elif not has_progress:
-            lines.append(
-                "Action required: no mutating action has succeeded yet for this explicit user "
-                "goal. Do NOT output <|silent|>. Emit Skydive-17 command(s) now (check "
-                "Foreground window first — visible on screen != focused; use `hotkey spotlight` "
-                "+ `sleep 300` + `text <app>` + `press enter` ONLY for a native desktop app "
-                "(including launching or activating/focusing an unfocused browser like Google "
-                "Chrome); when a browser is ALREADY the Foreground window, use the browser "
-                "address bar or new tab — NEVER search a website in Spotlight)."
-            )
+            if os_label == "Windows":
+                lines.append(
+                    "Action required: no mutating action has succeeded yet for this explicit user "
+                    "goal. Do NOT output <|silent|>. Emit Skydive-17 command(s) now (check "
+                    "Foreground window first — visible on screen != focused; use `hotkey spotlight` "
+                    "+ `sleep 300` + `text <app>` + `press enter` ONLY for a native Windows desktop "
+                    "app such as Notepad/Calculator/Explorer or launching/focusing an unfocused "
+                    "browser like Chrome/Edge; when a browser is ALREADY the Foreground window, "
+                    "use `ctrl+l` or `ctrl+t` — NEVER `cmd` and NEVER search a website in Windows "
+                    "Start/Spotlight)."
+                )
+            else:
+                lines.append(
+                    "Action required: no mutating action has succeeded yet for this explicit user "
+                    "goal. Do NOT output <|silent|>. Emit Skydive-17 command(s) now (check "
+                    "Foreground window first — visible on screen != focused; use `hotkey spotlight` "
+                    "+ `sleep 300` + `text <app>` + `press enter` ONLY for a native desktop app "
+                    "(including launching or activating/focusing an unfocused browser like Google "
+                    "Chrome); when a browser is ALREADY the Foreground window, use the browser "
+                    "address bar or new tab — NEVER search a website in Spotlight)."
+                )
         else:
             lines.append(
                 "Verify Recent commands against the full Goal: if the goal is already visibly "

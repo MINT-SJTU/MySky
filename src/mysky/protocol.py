@@ -95,6 +95,24 @@ def format_platform_os_label(platform_os: str) -> str:
     return cleaned
 
 
+def format_target_os_line(platform_os: str) -> str:
+    """Format the per-turn `Target OS:` prompt line with OS-specific shortcut and layout guidance."""
+    label = format_platform_os_label(platform_os)
+    if not label:
+        return ""
+    if label == "macOS":
+        return "Target OS: macOS (use `cmd`, never `ctrl`, for shortcuts)"
+    if label == "Windows":
+        return (
+            "Target OS: Windows (use `ctrl`, never `cmd`, for app/browser shortcuts like "
+            "`ctrl+t`/`ctrl+l`/`ctrl+a`/`ctrl+c`/`ctrl+v`; `cmd` is the Windows key — never "
+            "send `cmd+l`; taskbar is at the bottom and window controls are at top-right)"
+        )
+    if label == "Linux":
+        return "Target OS: Linux (use `ctrl`, never `cmd`, for shortcuts)"
+    return f"Target OS: {label}"
+
+
 def clamp_scroll(value: int) -> int:
     """Clamp scroll wheel delta to the canonical cross-platform `[-20, 20]` range."""
     return max(-SCROLL_DELTA_LIMIT, min(SCROLL_DELTA_LIMIT, int(value)))
