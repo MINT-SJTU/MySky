@@ -94,10 +94,15 @@ from .win32_dxgi import (
     dxgi_is_supported,
     get_shared_dxgi_duplicator,
 )
-from .win32_uia import activate_win32_uia_at_point, win32_uia_is_available
+from .win32_uia import (
+    activate_win32_uia_at_point,
+    check_win32_focused_text_target,
+    win32_uia_is_available,
+)
 
 _ORIG_WIN32_TYPE_TEXT = win32_type_text
 _ORIG_WIN32_VALIDATE_TEXT_INPUT_TARGET = win32_validate_text_input_target
+_ORIG_CHECK_WIN32_FOCUSED_TEXT_TARGET = check_win32_focused_text_target
 
 # Main-thread asyncio event loop ref so macOS worker threads (`asyncio.to_thread`) can drain
 # the main thread's CFRunLoop and query `NSWorkspace.frontmostApplication()` without freezing.
@@ -2525,7 +2530,23 @@ class LocalDesktopRuntime(DesktopRuntime):
             if ident is not None:
                 _, expected_hwnd = ident
 
-        def _verify_text_target() -> None:
+        pinned_focus_hwnd: int | None = None
+        use_native_pin = (
+            win32_type_text is _ORIG_WIN32_TYPE_TEXT
+            and win32_validate_text_input_target is _ORIG_WIN32_VALIDATE_TEXT_INPUT_TARGET
+        )
+
+        from . import win32_uia as _win32_uia
+
+        use_uia_guard = (
+            use_native_pin
+            and _win32_uia.check_win32_focused_text_target is _ORIG_CHECK_WIN32_FOCUSED_TEXT_TARGET
+        )
+
+        def _verify_text_target(
+            uia_guard: _win32_uia.Win32FocusedTextGuard | None, *, initial: bool
+        ) -> None:
+            nonlocal expected_hwnd, pinned_focus_hwnd
             if self._is_dispatch_cancelled():
                 raise DispatchAborted("cancelled", "cancelled")
             if (
@@ -2534,43 +2555,89 @@ class LocalDesktopRuntime(DesktopRuntime):
             ):
                 return
             try:
-                win32_validate_text_input_target(expected_hwnd=expected_hwnd)
+                if win32_validate_text_input_target is _ORIG_WIN32_VALIDATE_TEXT_INPUT_TARGET:
+                    res = win32_validate_text_input_target(
+                        expected_hwnd=expected_hwnd,
+                        expected_focus_hwnd=pinned_focus_hwnd,
+                        skip_uia=uia_guard is not None,
+                    )
+                else:
+                    res = win32_validate_text_input_target(expected_hwnd=expected_hwnd)
             except RuntimeError as exc:
                 raise DispatchAborted("blocked", f"blocked: {exc}") from exc
+            if res is not None:
+                fg_hwnd, _, focus_hwnd = res
+                if expected_hwnd is None:
+                    expected_hwnd = fg_hwnd
+                if pinned_focus_hwnd is None:
+                    pinned_focus_hwnd = focus_hwnd
+                elif focus_hwnd != pinned_focus_hwnd:
+                    raise DispatchAborted(
+                        "blocked",
+                        "blocked: Focused Win32 control changed before Win32 text input",
+                    )
+            if uia_guard is not None:
+                uia_ok, uia_reason = uia_guard.acquire() if initial else uia_guard.verify_same()
+                if not uia_ok:
+                    raise DispatchAborted("blocked", f"blocked: {uia_reason}")
 
-        _verify_text_target()
-        if action.replace:
-            win32_select_all()
-            if not self._sleep_dispatch_settle(self._MACOS_REPLACE_SELECT_SETTLE_S):
-                raise DispatchAborted("cancelled", "cancelled")
-            self._recheck_before_input(None)
-            _verify_text_target()
-            win32_tap_backspace()
-            if not self._sleep_dispatch_settle(self._MACOS_REPLACE_DELETE_SETTLE_S):
-                raise DispatchAborted("cancelled", "cancelled")
-            self._recheck_before_input(None)
-            _verify_text_target()
-        if self._is_dispatch_cancelled():
-            raise DispatchAborted("cancelled", "cancelled")
-
-        def _mid_type_recheck() -> None:
+        def _dispatch_with_guard(uia_guard: _win32_uia.Win32FocusedTextGuard | None) -> str:
+            _verify_text_target(uia_guard, initial=True)
+            if action.replace:
+                win32_select_all()
+                if not self._sleep_dispatch_settle(self._MACOS_REPLACE_SELECT_SETTLE_S):
+                    raise DispatchAborted("cancelled", "cancelled")
+                self._recheck_before_input(None)
+                _verify_text_target(uia_guard, initial=False)
+                win32_tap_backspace()
+                if not self._sleep_dispatch_settle(self._MACOS_REPLACE_DELETE_SETTLE_S):
+                    raise DispatchAborted("cancelled", "cancelled")
+                self._recheck_before_input(None)
+                _verify_text_target(uia_guard, initial=False)
             if self._is_dispatch_cancelled():
                 raise DispatchAborted("cancelled", "cancelled")
-            self._recheck_before_input(None)
 
-        try:
-            if win32_type_text is _ORIG_WIN32_TYPE_TEXT:
-                win32_type_text(
-                    action.text,
-                    expected_hwnd=expected_hwnd,
-                    recheck=_mid_type_recheck,
-                )
-            else:
-                win32_type_text(action.text)
-        except RuntimeError as exc:
-            raise DispatchAborted("blocked", f"blocked: {exc}") from exc
-        verb = "replace" if action.replace else "type"
-        return f"win32 {verb} {len(action.text)} chars"
+            def _mid_type_recheck() -> None:
+                if self._is_dispatch_cancelled():
+                    raise DispatchAborted("cancelled", "cancelled")
+                self._recheck_before_input(None)
+                if uia_guard is not None:
+                    uia_ok, uia_reason = uia_guard.verify_same()
+                    if not uia_ok:
+                        raise RuntimeError(uia_reason)
+
+            def _on_tab_reacquire() -> None:
+                if uia_guard is not None:
+                    uia_ok, uia_reason = uia_guard.acquire()
+                    if not uia_ok:
+                        raise RuntimeError(uia_reason)
+
+            try:
+                if win32_type_text is _ORIG_WIN32_TYPE_TEXT:
+                    win32_type_text(
+                        action.text,
+                        expected_hwnd=expected_hwnd,
+                        expected_focus_hwnd=pinned_focus_hwnd,
+                        recheck=_mid_type_recheck,
+                        on_tab_focus_change=_on_tab_reacquire if uia_guard is not None else None,
+                        skip_initial_uia=uia_guard is not None,
+                    )
+                else:
+                    win32_type_text(action.text)
+            except RuntimeError as exc:
+                raise DispatchAborted("blocked", f"blocked: {exc}") from exc
+            verb = "replace" if action.replace else "type"
+            return f"win32 {verb} {len(action.text)} chars"
+
+        if use_uia_guard and expected_hwnd is not None and expected_hwnd > 0:
+            try:
+                with _win32_uia.Win32FocusedTextGuard(expected_hwnd=expected_hwnd) as uia_guard:
+                    return _dispatch_with_guard(uia_guard)
+            except DispatchAborted:
+                raise
+            except RuntimeError as exc:
+                raise DispatchAborted("blocked", f"blocked: {exc}") from exc
+        return _dispatch_with_guard(None)
 
     def _windows_dispatch_open_app(self, action: DesktopAction) -> str:
         prep = self._get_pinned_prep() or {}

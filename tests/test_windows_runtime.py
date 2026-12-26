@@ -2094,3 +2094,279 @@ def test_live_win32_screen_capture_foreground_and_app_aliases() -> None:
     frame2 = rt2.capture_frame(2)
     assert frame2.width == w and frame2.height == h
     assert len(frame2.jpeg_bytes) > 20_000
+
+
+def test_windows_replace_pins_focus_hwnd_and_uia_element_across_transitions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #9 Rev 3: pin writable/enabled UIA + HWND focus across select-all, delete, and WM_CHAR."""
+    import ctypes
+    from types import SimpleNamespace
+
+    import mysky.runtime.win32_backend as wb
+    import mysky.runtime.win32_uia as uia_mod
+    from mysky.protocol import ActionKind, DesktopAction
+    from mysky.runtime.base import DispatchAborted, WindowInfo
+    from mysky.runtime.desktop import LocalDesktopRuntime
+
+    rt = LocalDesktopRuntime()
+    rt.system = "windows"
+    win = WindowInfo(
+        title="Editor",
+        app_name="Editor",
+        bundle_id="editor.exe",
+        window_id="win32:400:1000",
+        bounds=(0, 0, 1920, 1080),
+    )
+
+    state: dict[str, Any] = {"case": "normal", "keys": [], "chars": []}
+
+    def _cur_hwnd() -> int:
+        c = state["case"]
+        if (
+            (c == "sibling" and state["keys"])
+            or (c == "post_delete" and len(state["keys"]) >= 2)
+            or (c == "after_first" and state["chars"])
+        ):
+            return 1002
+        return 1001
+
+    def _cur_uia_elem() -> int | None:
+        c = state["case"]
+        if c == "chrome_dom_sibling" and state["keys"]:
+            return 2002
+        if c == "chrome_dom_after_first" and state["chars"]:
+            return 2002
+        return _cur_hwnd()
+
+    def _fake_gui(_tid: int, ptr: Any) -> int:
+        ctypes.cast(ptr, ctypes.POINTER(wb._GUITHREADINFO)).contents.hwndFocus = _cur_hwnd()
+        return 1
+
+    def _fake_post(h: Any, msg: int, val: int, _lp: int) -> int:
+        state["chars"].append((int(h.value), msg, val))
+        return 1
+
+    fake_user32 = SimpleNamespace(
+        GetForegroundWindow=lambda: 1000,
+        IsWindowVisible=lambda _h: 1,
+        GetGUIThreadInfo=_fake_gui,
+        GetAncestor=lambda *_a: 1000,
+        GetWindowLongW=lambda *_a: 0,
+        PostMessageW=_fake_post,
+        MapVirtualKeyW=lambda *_a: 1,
+    )
+    monkeypatch.setattr(wb, "_windll", lambda: SimpleNamespace(user32=fake_user32))
+    monkeypatch.setattr(wb, "_configure_win32_window_signatures", lambda: None)
+    monkeypatch.setattr(wb, "ensure_win32_dpi_awareness", lambda: True)
+    monkeypatch.setattr(wb, "_hwnd_tid_pid", lambda *_a: (401, 400))
+    monkeypatch.setattr(
+        wb,
+        "_hwnd_class",
+        lambda *_a: {"button": "Button", "list": "SysListView32"}.get(state["case"], "Edit"),
+    )
+    monkeypatch.setattr(wb, "win32_is_available", lambda: True)
+    monkeypatch.setattr(uia_mod, "win32_is_available", lambda: True)
+    monkeypatch.setattr(uia_mod.sys, "platform", "win32")
+    monkeypatch.setattr(
+        wb,
+        "_send_inputs",
+        lambda evs: state["keys"].append((_cur_hwnd(), len(evs))),
+    )
+
+    class _Provider:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def __enter__(self) -> _Provider:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            pass
+
+        def is_available(self) -> bool:
+            return True
+
+        def focused_element(self) -> tuple[int, Any | None]:
+            return (0, _cur_uia_elem())
+
+        def element_from_handle(self, _h: int) -> tuple[int, Any | None]:
+            return (0, None)
+
+        def class_name(self, _e: Any) -> str:
+            return {"button": "Button", "list": "ListViewItem", "ctype_fail": ""}.get(
+                state["case"], "Edit"
+            )
+
+        def control_type(self, _e: Any) -> int | None:
+            return {
+                "button": uia_mod.UIA_BUTTON,
+                "list": uia_mod.UIA_LIST_ITEM,
+                "ctype_fail": None,
+            }.get(state["case"], uia_mod.UIA_EDIT)
+
+        def is_password_status(self, _e: Any) -> uia_mod.UIABoolStatus:
+            return uia_mod.UIABoolStatus(value=False, failed=False)
+
+        def is_enabled_status(self, _e: Any) -> uia_mod.UIABoolStatus:
+            if state["case"] == "enabled_hr_failed":
+                return uia_mod.UIABoolStatus(value=None, failed=True)
+            return uia_mod.UIABoolStatus(value=True, failed=False)
+
+        def native_window_handle(self, _e: Any) -> int:
+            return 1000
+
+        def root_window_handle(self, h: int) -> int:
+            return 1000 if h in (1000, 1001, 1002) else h
+
+        def is_same(self, a: Any, b: Any) -> bool:
+            return bool(a == b)
+
+        def release(self, _e: Any) -> None:
+            pass
+
+    monkeypatch.setattr(uia_mod, "_Win32CTypesUIAProvider", _Provider)
+
+    action = DesktopAction(kind=ActionKind.TYPE_TEXT, text="测A", replace=True)
+
+    # Normal writable Edit completes cleanly on pinned HWND 1001.
+    state.update(case="normal", keys=[], chars=[])
+    with rt.pin_action_prep({"_expected_window": win}):
+        res = rt.dispatch(action, "normal")
+    assert res.ok is True and len(state["chars"]) == 2
+    assert all(h == 1001 for h, _, _ in state["chars"])
+
+    # Non-text / unknown control type / IsEnabled COM error all block with zero key/char output.
+    for bad in ("button", "list", "ctype_fail", "enabled_hr_failed"):
+        state.update(case=bad, keys=[], chars=[])
+        with (
+            rt.pin_action_prep({"_expected_window": win}),
+            pytest.raises(DispatchAborted) as exc_info,
+        ):
+            rt.dispatch(action, bad)
+        assert exc_info.value.kind == "blocked"
+        assert exc_info.value.reason.startswith("blocked: ")
+        assert not exc_info.value.reason.startswith("blocked: blocked:")
+        assert state["keys"] == [] and state["chars"] == []
+
+    # Focus jump to sibling HWND or shared-HWND DOM element after Ctrl+A or Backspace blocks before touching target 2.
+    for jump in ("sibling", "post_delete", "chrome_dom_sibling"):
+        state.update(case=jump, keys=[], chars=[])
+        with (
+            rt.pin_action_prep({"_expected_window": win}),
+            pytest.raises(DispatchAborted) as exc_info,
+        ):
+            rt.dispatch(action, jump)
+        assert exc_info.value.kind == "blocked"
+        assert exc_info.value.reason.startswith("blocked: ")
+        assert state["chars"] == []
+        assert all(h == 1001 for h, _ in state["keys"])
+
+    # Mid-typing jump after first char stops before second char (both HWND and shared-HWND DOM).
+    for mid in ("after_first", "chrome_dom_after_first"):
+        state.update(case=mid, keys=[], chars=[])
+        with (
+            rt.pin_action_prep({"_expected_window": win}),
+            pytest.raises(DispatchAborted) as exc_info,
+        ):
+            rt.dispatch(action, mid)
+        assert exc_info.value.kind == "blocked"
+        assert exc_info.value.reason.startswith("blocked: ")
+        assert len(state["chars"]) == 1 and state["chars"][0][0] == 1001
+
+
+def test_windows_uwp_corewindow_order_invariant_and_unverified_core_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #9 Rev 3: UWP CoreWindow resolution is enumeration-order invariant and fails closed on ambiguity."""
+    import itertools
+    from types import SimpleNamespace
+
+    import mysky.runtime.win32_backend as wb
+    from mysky.client.controller import MySkyController
+    from mysky.config import SafetySettings
+    from mysky.safety import SafetyGuard
+
+    guard = SafetyGuard(SafetySettings())
+    pids = {1000: 100, 1001: 101, 1002: 102, 1003: 101}
+    classes = {
+        1000: "ApplicationFrameWindow",
+        1001: "Windows.UI.Core.CoreWindow",
+        1002: "AuxiliaryPane",
+        1003: "ContentPane",
+    }
+
+    def _identity_cb(fn: Any) -> Any:
+        return fn
+
+    monkeypatch.setattr(wb._CTYPES_ANY, "WINFUNCTYPE", lambda *_a: _identity_cb, raising=False)
+    monkeypatch.setattr(wb, "win32_is_available", lambda: True)
+    monkeypatch.setattr(wb, "_configure_win32_window_signatures", lambda: None)
+    monkeypatch.setattr(wb, "ensure_win32_dpi_awareness", lambda: True)
+    monkeypatch.setattr(wb, "_hwnd_title", lambda *_a: "设置")
+    monkeypatch.setattr(wb, "_hwnd_class", lambda _u, h, *_a: classes[int(h)])
+    monkeypatch.setattr(wb, "_hwnd_tid_pid", lambda _u, h: (81, pids[int(h)]))
+
+    def _pidof(handle: Any, out_ptr: Any) -> int:
+        out_ptr._obj.value = pids[int(handle.value)]
+        return 81
+
+    # 1. All 6 enumeration orders of [CoreWindow(101), AuxiliaryPane(102), ContentPane(101)].
+    for core_exe in ("SystemSettings.exe", "CalculatorApp.exe"):
+        exes = {100: "ApplicationFrameHost.exe", 101: core_exe, 102: "Helper.exe"}
+        monkeypatch.setattr(wb, "_query_process_exe_name", lambda pid, _e=exes: _e.get(pid, ""))
+        for order in itertools.permutations([1001, 1002, 1003]):
+            posted: list[int] = []
+
+            def _enum(_parent: Any, cb: Any, _lp: int, _ord: tuple[int, ...] = order) -> int:
+                for h in _ord:
+                    if not cb(h, 0):
+                        return 0
+                return 1
+
+            fake_user32 = SimpleNamespace(
+                GetForegroundWindow=lambda: 1000,
+                IsWindowVisible=lambda _h: 1,
+                GetWindowRect=lambda *_a: 0,
+                EnumChildWindows=_enum,
+                GetWindowThreadProcessId=_pidof,
+                PostMessageW=lambda h, *_r, _p=posted: _p.append(int(h.value)) or 1,
+            )
+            monkeypatch.setattr(wb, "_windll", lambda _u=fake_user32: SimpleNamespace(user32=_u))
+
+            fg = win32_foreground_window()
+            reason = MySkyController._validate_live_window(guard, fg, require_window_id=True)
+            if core_exe == "SystemSettings.exe":
+                assert fg.readable is True and fg.bundle_id == "systemsettings.exe"
+                assert reason == MySkyController._PROTECTED_FOREGROUND
+            else:
+                assert fg.readable is True and fg.bundle_id == "calculatorapp.exe"
+                assert reason is None
+                for target in (1001, 1002, 1003):
+                    monkeypatch.setattr(
+                        wb, "_resolve_child_hwnd_at_screen_point", lambda *_a, _t=target: _t
+                    )
+                    wb.win32_scroll_window_at_point(1000, 500, 400, 0, 1)
+                assert posted == [1001, 1003]
+
+    # 2. Unreadable CoreWindow identity with readable Helper.exe MUST fail closed (readable=False).
+    exes_unreadable = {100: "ApplicationFrameHost.exe", 101: "", 102: "Helper.exe"}
+    monkeypatch.setattr(wb, "_query_process_exe_name", lambda pid: exes_unreadable.get(pid, ""))
+
+    def _enum_mixed(_parent: Any, cb: Any, _lp: int) -> int:
+        if not cb(1002, 0):
+            return 0
+        return int(cb(1001, 0))
+
+    fake_user32_mixed = SimpleNamespace(
+        GetForegroundWindow=lambda: 1000,
+        IsWindowVisible=lambda _h: 1,
+        GetWindowRect=lambda *_a: 0,
+        EnumChildWindows=_enum_mixed,
+        GetWindowThreadProcessId=_pidof,
+        PostMessageW=lambda *_a: 1,
+    )
+    monkeypatch.setattr(wb, "_windll", lambda: SimpleNamespace(user32=fake_user32_mixed))
+    assert win32_foreground_window().readable is False
+    monkeypatch.setattr(wb, "_resolve_child_hwnd_at_screen_point", lambda *_a: 1002)
+    assert wb.win32_scroll_window_at_point(1000, 500, 400, 0, 1) is False

@@ -757,6 +757,7 @@ async def test_ui_cli_subprocess_logs_never_leak_token_on_accept_or_reject(
     import sys
 
     import websockets
+    import websockets.exceptions
 
     marker = secrets.token_urlsafe(24)
     env = dict(os.environ)
