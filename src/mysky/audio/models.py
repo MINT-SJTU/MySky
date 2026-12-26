@@ -22,17 +22,24 @@ import httpx
 
 from ..config import DEFAULT_LOCAL_ASR_MODEL, LOCAL_ASR_MODELS, LocalAsrModel
 from .asr import (
+    _MISSING_QWEN3_TORCH_MSG,
     _NON_APPLE_SILICON_QWEN3_MSG,
+    QWEN3_ASR_06B_ONNX_DIR_NAME,
     QWEN3_ASR_METADATA_FILES,
+    Qwen3AsrEngine,
     _default_model_cache_root,
     _has_complete_firered_files,
     _has_complete_qwen3_asr_dir,
+    _has_complete_qwen3_onnx_files,
     _inspect_qwen3_asr_dir,
     _is_safe_shard_filename,
     _model_files_in_dir,
-    is_apple_silicon,
+    _qwen3_onnx_files_in_dir,
     qwen3_asr_dir_name,
     qwen3_asr_repo_id,
+    qwen3_asr_torch_dir_name,
+    qwen3_asr_torch_repo_id,
+    resolve_qwen3_asr_engine,
 )
 from .enhancer import _MIN_DENOISER_MODEL_BYTES, _MIN_VAD_MODEL_BYTES, _valid_model_file
 
@@ -45,6 +52,10 @@ FIRERED_ASR2_DIR_NAME = "sherpa-onnx-fire-red-asr2-ctc-zh_en-int8-2026-02-25"
 FIRERED_ASR2_URL = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
     "sherpa-onnx-fire-red-asr2-ctc-zh_en-int8-2026-02-25.tar.bz2"
+)
+QWEN3_ASR_06B_ONNX_URL = (
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
+    "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25.tar.bz2"
 )
 SILERO_VAD_FILENAME = "silero_vad.onnx"
 SILERO_VAD_URL = (
@@ -392,22 +403,129 @@ def _install_firered_archive(
             _remove_path(stage_dir)
 
 
+def _qwen3_onnx_weights_bytes(target_dir: pathlib.Path) -> int:
+    files = _qwen3_onnx_files_in_dir(target_dir)
+    if files is None:
+        return 0
+    total = 0
+    for p in files[:3]:
+        with contextlib.suppress(OSError):
+            total += p.stat().st_size
+    return total
+
+
+def _install_qwen3_onnx_archive(
+    models_dir: pathlib.Path,
+    *,
+    force: bool,
+    download_fn: DownloadFn,
+) -> dict[str, Any]:
+    target_dir = models_dir / QWEN3_ASR_06B_ONNX_DIR_NAME
+    existing = _qwen3_onnx_files_in_dir(target_dir)
+    if not force and existing is not None and _has_complete_qwen3_onnx_files(*existing):
+        return {
+            "status": "skipped",
+            "path": str(target_dir),
+            "model_bytes": _qwen3_onnx_weights_bytes(target_dir),
+            "engine": "sherpa_onnx",
+        }
+
+    models_dir.mkdir(parents=True, exist_ok=True)
+    fd, tmp_archive_name = tempfile.mkstemp(
+        prefix=".qwen3-asr-06b-onnx.", suffix=".tar.bz2.tmp", dir=str(models_dir)
+    )
+    os.close(fd)
+    tmp_archive = pathlib.Path(tmp_archive_name)
+    stage_dir = pathlib.Path(tempfile.mkdtemp(prefix=".qwen3-onnx-stage.", dir=str(models_dir)))
+    backup_dir: pathlib.Path | None = None
+    try:
+        download_fn(QWEN3_ASR_06B_ONNX_URL, tmp_archive)
+        _safe_extract_tar_bz2(tmp_archive, stage_dir)
+
+        extracted_dir = stage_dir / QWEN3_ASR_06B_ONNX_DIR_NAME
+        if not extracted_dir.is_dir():
+            direct = _qwen3_onnx_files_in_dir(stage_dir)
+            if direct is not None:
+                extracted_dir = stage_dir
+            else:
+                subdirs = [p for p in stage_dir.iterdir() if p.is_dir()]
+                found_sub = next(
+                    (p for p in subdirs if _qwen3_onnx_files_in_dir(p) is not None), None
+                )
+                if found_sub is None:
+                    raise ValueError(
+                        "Extracted Qwen3-ASR ONNX archive missing conv_frontend/encoder/decoder/tokenizer"
+                    )
+                extracted_dir = found_sub
+
+        files = _qwen3_onnx_files_in_dir(extracted_dir)
+        if files is None or not _has_complete_qwen3_onnx_files(*files):
+            raise ValueError("Extracted Qwen3-ASR ONNX files failed completeness check")
+
+        with _target_install_lock(target_dir):
+            existing_now = _qwen3_onnx_files_in_dir(target_dir)
+            if (
+                not force
+                and existing_now is not None
+                and _has_complete_qwen3_onnx_files(*existing_now)
+            ):
+                return {
+                    "status": "skipped",
+                    "path": str(target_dir),
+                    "model_bytes": _qwen3_onnx_weights_bytes(target_dir),
+                    "engine": "sherpa_onnx",
+                }
+            if target_dir.is_symlink() or target_dir.exists():
+                backup_dir = pathlib.Path(
+                    tempfile.mkdtemp(prefix=".qwen3-onnx-backup.", dir=str(models_dir))
+                )
+                shutil.rmtree(backup_dir)
+                os.replace(target_dir, backup_dir)
+            try:
+                if extracted_dir == stage_dir:
+                    os.replace(stage_dir, target_dir)
+                else:
+                    os.replace(extracted_dir, target_dir)
+            except BaseException:
+                if backup_dir is not None and (backup_dir.is_symlink() or backup_dir.exists()):
+                    if not target_dir.is_symlink() and not target_dir.exists():
+                        with contextlib.suppress(OSError):
+                            os.replace(backup_dir, target_dir)
+                    if target_dir.is_symlink() or target_dir.exists():
+                        _remove_path(backup_dir)
+                raise
+            if backup_dir is not None and (backup_dir.is_symlink() or backup_dir.exists()):
+                _remove_path(backup_dir)
+            return {
+                "status": "downloaded",
+                "path": str(target_dir),
+                "model_bytes": _qwen3_onnx_weights_bytes(target_dir),
+                "engine": "sherpa_onnx",
+            }
+    finally:
+        with contextlib.suppress(OSError):
+            tmp_archive.unlink(missing_ok=True)
+        if stage_dir.is_symlink() or stage_dir.exists():
+            _remove_path(stage_dir)
+
+
 def qwen3_asr_file_url(
     model: LocalAsrModel,
     filename: str,
     *,
     source: DownloadSource = "huggingface",
+    repo_id: str = "",
 ) -> str:
-    """Build a strict-HTTPS download URL for a Qwen3-ASR MLX artifact file."""
-    repo_id = qwen3_asr_repo_id(model)
+    """Build a strict-HTTPS download URL for a Qwen3-ASR (MLX or PyTorch) artifact file."""
+    resolved_repo = repo_id.strip() or qwen3_asr_repo_id(model)
     clean_name = filename.strip()
     if not clean_name or "/" in clean_name or "\\" in clean_name or ".." in clean_name:
         raise ValueError(f"Invalid Qwen3-ASR artifact filename: {filename!r}")
     if source == "modelscope":
-        url = f"{MODELSCOPE_BASE_URL}/models/{repo_id}/resolve/master/{clean_name}"
+        url = f"{MODELSCOPE_BASE_URL}/models/{resolved_repo}/resolve/master/{clean_name}"
     elif source == "huggingface":
         hf_base = (os.environ.get("HF_ENDPOINT", "").strip() or DEFAULT_HF_BASE_URL).rstrip("/")
-        url = f"{hf_base}/{repo_id}/resolve/main/{clean_name}"
+        url = f"{hf_base}/{resolved_repo}/resolve/main/{clean_name}"
     else:
         raise ValueError(f"Unsupported download source: {source!r}")
     return _validate_https_download_url(url, label="Qwen3-ASR model URL")
@@ -435,41 +553,62 @@ def _install_qwen3_asr_model(
     source: DownloadSource,
     force: bool,
     download_fn: DownloadFn,
+    engine: Literal["mlx", "torch"] = "mlx",
 ) -> dict[str, Any]:
-    target_dir = models_dir / qwen3_asr_dir_name(model)
+    if engine == "torch":
+        repo_id = qwen3_asr_torch_repo_id(model)
+        dir_name = qwen3_asr_torch_dir_name(model)
+        has_index = model == "qwen3_asr_17b"
+    else:
+        repo_id = qwen3_asr_repo_id(model)
+        dir_name = qwen3_asr_dir_name(model)
+        has_index = True
+
+    target_dir = models_dir / dir_name
     if not force and _has_complete_qwen3_asr_dir(target_dir, model=model):
         return {
             "status": "skipped",
             "path": str(target_dir),
             "model_bytes": _qwen3_weights_bytes(target_dir),
+            "engine": engine,
         }
 
     models_dir.mkdir(parents=True, exist_ok=True)
     stage_dir = pathlib.Path(tempfile.mkdtemp(prefix=f".{model}-stage.", dir=str(models_dir)))
     backup_dir: pathlib.Path | None = None
     try:
-        for fname in (*QWEN3_ASR_METADATA_FILES, QWEN3_ASR_INDEX_FILENAME):
+        meta_files = (
+            (*QWEN3_ASR_METADATA_FILES, QWEN3_ASR_INDEX_FILENAME)
+            if has_index
+            else QWEN3_ASR_METADATA_FILES
+        )
+        for fname in meta_files:
             dst = stage_dir / fname
-            download_fn(qwen3_asr_file_url(model, fname, source=source), dst)
+            download_fn(qwen3_asr_file_url(model, fname, source=source, repo_id=repo_id), dst)
             if not dst.is_file() or dst.stat().st_size <= 0:
                 raise ValueError(f"Downloaded {fname} is empty or missing")
 
-        idx_obj = json.loads((stage_dir / QWEN3_ASR_INDEX_FILENAME).read_text(encoding="utf-8"))
-        weight_map = idx_obj.get("weight_map") if isinstance(idx_obj, dict) else None
-        if not isinstance(weight_map, dict) or not weight_map:
-            raise ValueError("Qwen3-ASR model.safetensors.index.json missing weight_map")
         shard_names: list[str] = []
-        seen_shards: set[str] = set()
-        for raw_shard in weight_map.values():
-            if not isinstance(raw_shard, str) or not _is_safe_shard_filename(raw_shard):
-                raise ValueError(f"Unsafe Qwen3-ASR shard filename: {raw_shard!r}")
-            if raw_shard not in seen_shards:
-                seen_shards.add(raw_shard)
-                shard_names.append(raw_shard)
+        if has_index:
+            idx_obj = json.loads((stage_dir / QWEN3_ASR_INDEX_FILENAME).read_text(encoding="utf-8"))
+            weight_map = idx_obj.get("weight_map") if isinstance(idx_obj, dict) else None
+            if not isinstance(weight_map, dict) or not weight_map:
+                raise ValueError("Qwen3-ASR model.safetensors.index.json missing weight_map")
+            seen_shards: set[str] = set()
+            for raw_shard in weight_map.values():
+                if not isinstance(raw_shard, str) or not _is_safe_shard_filename(raw_shard):
+                    raise ValueError(f"Unsafe Qwen3-ASR shard filename: {raw_shard!r}")
+                if raw_shard not in seen_shards:
+                    seen_shards.add(raw_shard)
+                    shard_names.append(raw_shard)
+        else:
+            shard_names = ["model.safetensors"]
 
         for shard_name in shard_names:
             shard_dst = stage_dir / shard_name
-            download_fn(qwen3_asr_file_url(model, shard_name, source=source), shard_dst)
+            download_fn(
+                qwen3_asr_file_url(model, shard_name, source=source, repo_id=repo_id), shard_dst
+            )
 
         ok_dir, detail = _inspect_qwen3_asr_dir(stage_dir, model=model)
         if not ok_dir:
@@ -481,6 +620,7 @@ def _install_qwen3_asr_model(
                     "status": "skipped",
                     "path": str(target_dir),
                     "model_bytes": _qwen3_weights_bytes(target_dir),
+                    "engine": engine,
                 }
             if target_dir.is_symlink() or target_dir.exists():
                 backup_dir = pathlib.Path(
@@ -504,6 +644,7 @@ def _install_qwen3_asr_model(
                 "status": "downloaded",
                 "path": str(target_dir),
                 "model_bytes": _qwen3_weights_bytes(target_dir),
+                "engine": engine,
             }
     finally:
         if stage_dir.is_symlink() or stage_dir.exists():
@@ -519,11 +660,14 @@ def setup_local_voice_models(
     skip_denoiser: bool = False,
     force: bool = False,
     download_fn: DownloadFn | None = None,
+    qwen3_engine: Qwen3AsrEngine | None = None,
 ) -> dict[str, Any]:
     """Download and verify MySky's selected on-device voice bundle.
 
-    Defaults to `qwen3_asr_06b` (Apple Silicon MLX 8bit) + Silero VAD + GTCRN denoiser.
-    Optional `firered_asr2` (Xiaohongshu CPU ONNX) is NEVER downloaded unless explicitly selected.
+    Defaults to `qwen3_asr_06b` (Apple Silicon MLX 8bit, or cross-platform sherpa-onnx INT8
+    on Windows/Linux) + Silero VAD + GTCRN denoiser. Optional `qwen3_asr_17b` uses MLX 4bit
+    on Apple Silicon or official PyTorch/CUDA (`Qwen/Qwen3-ASR-1.7B`) when `qwen-asr` + `torch`
+    are installed. Optional `firered_asr2` is NEVER downloaded unless explicitly selected.
     """
     if asr_model not in LOCAL_ASR_MODELS:
         raise ValueError(
@@ -531,8 +675,18 @@ def setup_local_voice_models(
         )
     if source not in ("huggingface", "modelscope"):
         raise ValueError(f"Unsupported source={source!r}; expected 'huggingface' or 'modelscope'")
-    if asr_model != "firered_asr2" and download_fn is None and not is_apple_silicon():
-        raise RuntimeError(_NON_APPLE_SILICON_QWEN3_MSG)
+
+    selected_engine: Qwen3AsrEngine | None = None
+    if asr_model != "firered_asr2":
+        selected_engine = (
+            qwen3_engine
+            if qwen3_engine is not None
+            else resolve_qwen3_asr_engine(asr_model, for_install=True)
+        )
+        if selected_engine == "unsupported":
+            if asr_model == "qwen3_asr_17b":
+                raise RuntimeError(_MISSING_QWEN3_TORCH_MSG)
+            raise RuntimeError(_NON_APPLE_SILICON_QWEN3_MSG)
 
     target_root = (
         pathlib.Path(models_dir).expanduser()
@@ -549,13 +703,21 @@ def setup_local_voice_models(
             force=force,
             download_fn=downloader,
         )
+    elif selected_engine == "sherpa_onnx":
+        artifacts[asr_model] = _install_qwen3_onnx_archive(
+            target_root,
+            force=force,
+            download_fn=downloader,
+        )
     else:
+        assert selected_engine in ("mlx", "torch")
         artifacts[asr_model] = _install_qwen3_asr_model(
             target_root,
             model=asr_model,
             source=source,
             force=force,
             download_fn=downloader,
+            engine=selected_engine,
         )
     if skip_vad:
         artifacts["silero_vad"] = {"status": "disabled"}

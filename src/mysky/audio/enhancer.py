@@ -21,11 +21,15 @@ from ..config import (
     VoiceSensitivity,
 )
 from .asr import (
+    _MISSING_QWEN3_TORCH_MSG,
     _default_model_cache_root,
     coerce_local_asr_model,
     is_apple_silicon,
+    is_cuda_available,
+    is_qwen3_torch_available,
     probe_local_asr_status,
     qwen3_asr_display_name,
+    resolve_qwen3_asr_engine,
 )
 from .pipeline import AudioGatePipeline, DenoiserHook, EnergySpectralVad, VadHook
 
@@ -250,6 +254,7 @@ def probe_local_audio_capabilities(audio_cfg: AudioSettings | None = None) -> di
     apple_silicon = is_apple_silicon()
     mlx_audio_installed = importlib.util.find_spec("mlx_audio") is not None
     sherpa_installed = importlib.util.find_spec("sherpa_onnx") is not None
+    qwen3_torch_installed = is_qwen3_torch_available()
     silero_path = resolve_silero_vad_model(vad_model_path, local_asr_model_dir=local_asr_model_dir)
     firered_vad_path = resolve_firered_vad_model(
         vad_model_path, local_asr_model_dir=local_asr_model_dir
@@ -261,11 +266,27 @@ def probe_local_audio_capabilities(audio_cfg: AudioSettings | None = None) -> di
     local_asr_ready, local_asr_detail = probe_local_asr_status(
         local_asr_model_dir, model=local_asr_model
     )
+    local_asr_engine: str
     if local_asr_model == "firered_asr2":
+        local_asr_engine = "firered_onnx" if sherpa_installed else "unsupported"
         if not sherpa_installed:
             local_asr_ready = False
-    elif not (apple_silicon and mlx_audio_installed):
-        local_asr_ready = False
+    else:
+        local_asr_engine = resolve_qwen3_asr_engine(local_asr_model, model_dir=local_asr_model_dir)
+        if local_asr_engine == "mlx":
+            if not (apple_silicon and mlx_audio_installed):
+                local_asr_ready = False
+        elif local_asr_engine == "sherpa_onnx":
+            if not sherpa_installed:
+                local_asr_ready = False
+        elif local_asr_engine == "torch":
+            if not qwen3_torch_installed:
+                local_asr_ready = False
+        else:
+            local_asr_ready = False
+    cuda_available = (
+        is_cuda_available() if (local_asr_engine == "torch" and qwen3_torch_installed) else False
+    )
     neural_vad_ready = bool(sherpa_installed and neural_vad is not None)
     vad_backend: VadBackendKind = (
         neural_vad[1] if (sherpa_installed and neural_vad is not None) else "energy"
@@ -274,7 +295,10 @@ def probe_local_audio_capabilities(audio_cfg: AudioSettings | None = None) -> di
         "apple_silicon": apple_silicon,
         "mlx_audio_installed": mlx_audio_installed,
         "sherpa_onnx_installed": sherpa_installed,
+        "qwen3_torch_installed": qwen3_torch_installed,
+        "cuda_available": cuda_available,
         "local_asr_model": local_asr_model,
+        "local_asr_engine": local_asr_engine,
         "local_asr_ready": bool(local_asr_ready),
         "local_asr_detail": local_asr_detail,
         "silero_vad_ready": bool(sherpa_installed and silero_path is not None),
@@ -294,9 +318,12 @@ def public_local_audio_capabilities(audio_cfg: AudioSettings | None = None) -> d
     apple_silicon = bool(caps["apple_silicon"])
     mlx_audio_installed = bool(caps["mlx_audio_installed"])
     sherpa_installed = bool(caps["sherpa_onnx_installed"])
+    qwen3_torch_installed = bool(caps.get("qwen3_torch_installed", False))
+    cuda_available = bool(caps.get("cuda_available", False))
     local_asr_model: LocalAsrModel = coerce_local_asr_model(
         caps.get("local_asr_model"), DEFAULT_LOCAL_ASR_MODEL
     )
+    local_asr_engine = str(caps.get("local_asr_engine") or "")
     silero_ready = bool(caps["silero_vad_ready"])
     neural_vad_ready = bool(caps["neural_vad_ready"])
     gtcrn_ready = bool(caps["gtcrn_denoiser_ready"])
@@ -339,22 +366,47 @@ def public_local_audio_capabilities(audio_cfg: AudioSettings | None = None) -> d
             if local_asr_model == DEFAULT_LOCAL_ASR_MODEL
             else f"mysky setup-voice --asr-model {local_asr_model}"
         )
-        if not apple_silicon:
-            asr_hint = "Qwen3-ASR (MLX) 仅支持 Apple Silicon macOS；当前平台请切换为小红书备选模型 FireRedASR2-CTC"
-        elif not mlx_audio_installed:
-            asr_hint = "未安装 mlx-audio（运行 pip install 'mysky[local-asr]'）"
-        elif local_asr_ready:
-            asr_hint = f"{qwen_label} ({quant_tag}) 离线识别已就绪"
-        elif "不兼容" in local_asr_detail or "不完整" in local_asr_detail:
-            asr_hint = local_asr_detail
+        if local_asr_engine == "mlx":
+            if not mlx_audio_installed:
+                asr_hint = "未安装 mlx-audio（运行 pip install 'mysky[local-asr]'）"
+            elif local_asr_ready:
+                asr_hint = f"{qwen_label} ({quant_tag}) 离线识别已就绪"
+            elif "不兼容" in local_asr_detail or "不完整" in local_asr_detail:
+                asr_hint = local_asr_detail
+            else:
+                asr_hint = f"未检测到 {qwen_label} 模型（运行 {setup_cmd} 一键下载）"
+        elif local_asr_engine == "sherpa_onnx":
+            if not sherpa_installed:
+                asr_hint = "未安装 sherpa-onnx（运行 pip install 'mysky[local-asr]'）"
+            elif local_asr_ready:
+                asr_hint = "Qwen3-ASR-0.6B (sherpa-onnx INT8) 离线识别已就绪"
+            elif "不兼容" in local_asr_detail or "不完整" in local_asr_detail:
+                asr_hint = local_asr_detail
+            else:
+                asr_hint = "未检测到 Qwen3-ASR-0.6B (ONNX) 模型（运行 mysky setup-voice 一键下载）"
+        elif local_asr_engine == "torch":
+            device_tag = "PyTorch CUDA" if cuda_available else "PyTorch CPU"
+            if not qwen3_torch_installed:
+                asr_hint = _MISSING_QWEN3_TORCH_MSG
+            elif local_asr_ready:
+                asr_hint = f"{qwen_label} ({device_tag}) 离线识别已就绪"
+            elif "不兼容" in local_asr_detail or "不完整" in local_asr_detail:
+                asr_hint = local_asr_detail
+            else:
+                asr_hint = f"未检测到 {qwen_label} ({device_tag}) 模型（运行 {setup_cmd} 一键下载）"
+        elif local_asr_model == "qwen3_asr_17b":
+            asr_hint = _MISSING_QWEN3_TORCH_MSG
         else:
-            asr_hint = f"未检测到 {qwen_label} 模型（运行 {setup_cmd} 一键下载）"
+            asr_hint = "未安装 sherpa-onnx 或 qwen-asr（运行 pip install 'mysky[local-asr]' 启用 Qwen3-ASR-0.6B）"
 
     return {
         "apple_silicon": apple_silicon,
         "mlx_audio_installed": mlx_audio_installed,
         "sherpa_onnx_installed": sherpa_installed,
+        "qwen3_torch_installed": qwen3_torch_installed,
+        "cuda_available": cuda_available,
         "local_asr_model": local_asr_model,
+        "local_asr_engine": local_asr_engine,
         "local_asr_ready": local_asr_ready,
         "silero_vad_ready": silero_ready,
         "neural_vad_ready": neural_vad_ready,
