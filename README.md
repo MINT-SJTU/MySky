@@ -16,7 +16,7 @@
   <a href="https://huggingface.co/syding9/MySky-9B-v2"><img src="https://img.shields.io/badge/Model-MySky--9B--v2-0ea5e9?style=flat-square&logo=huggingface&logoColor=white" alt="MySky-9B-v2"></a>
   <a href="#models"><img src="https://img.shields.io/badge/arXiv-Coming%20Soon-b31b1b?style=flat-square&logo=arxiv&logoColor=white" alt="Technical Report Coming Soon"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-334155?style=flat-square" alt="MIT License"></a>
-  <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-475569?style=flat-square&logo=apple&logoColor=white" alt="macOS, Windows, and Linux">
+  <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-475569?style=flat-square" alt="macOS, Windows, and Linux">
 </p>
 
 <p>
@@ -53,6 +53,7 @@
 
 ## News
 
+- **`[2026-12]`** Shipped **Native Windows 10/11 Support (Preview)** in **[`v0.1.142`](https://github.com/MINT-SJTU/MySky/releases/tag/v0.1.142)**: native **DXGI** capture, **UIA** independent green-cursor clicking, local UWP / password-field protection, and cross-platform on-device **`Qwen3-ASR-0.6B`** (`sherpa-onnx` INT8 on Windows/Linux, MLX on Apple Silicon).
 - **`[2026-12]`** Shipped **Native Standard `vLLM` Full-Duplex (`profile=vllm_mysky`)**: run `MySky-9B-v2` full-duplex directly on standard `vllm serve` on a single GPU (with KV prefix caching, batch eviction, and instant HTTP stream cancellation), no longer requiring `vLLM-Omni`, AURA, or custom server patches (upstream `vllm-project/vllm` Recipe PR in progress).
 - **`[2026-12]`** Shipped **Act-While-Speaking** speculative execution: MySky acts on streaming on-device ASR partials **before you finish speaking** (**+3.92 s** head start on mid-task barge-in, **+1.91 s** from idle, **0 duplicate clicks**).
 - **`[2026-12]`** Released merged full weights for **[`MySky-9B-v2`](https://huggingface.co/syding9/MySky-9B-v2)** (upgraded Chinese GUI grounding, zero-`<think>` low-latency execution, and stronger multi-step autonomy) alongside **[`MySky-9B-v1`](https://huggingface.co/syding9/MySky-9B-v1)** in the [Hugging Face MySky Collection](https://huggingface.co/collections/syding9/mysky-6b2a9ead38ca2fa26bff670f).
@@ -185,13 +186,13 @@ Most open desktop agents wrap stateless cloud APIs with polling loops and extern
 
 - **01 · Local Input**: Changed-frame vision capture (`Quartz` / `DXGI` / `X11`) paired with default on-device Qwen3-ASR-0.6B (`voice_channel=local`: Apple Silicon MLX 8bit, Windows/Linux `sherpa-onnx` INT8; optional PyTorch CUDA 1.7B or FireRedASR2-CTC) and 5-layer anti-noise gating (`src/mysky/audio/pipeline.py`).
 - **02 · Local 9B Model**: Native `vllm serve` HTTP/SSE full-duplex planner (`src/mysky/duplex/vllm_duplex.py`, default `profile=vllm_mysky`) with KV prefix caching, batch image/AX eviction, native `<|silent|>` / `<|respond|>` gating, and instant HTTP stream cancellation on barge-in.
-- **03 · Guarded Action**: Deterministic local `SafetyGuard` (`src/mysky/safety.py`) verifies every `skydive_17` action before OS execution. On macOS, the independent emerald cursor activates supported Accessibility (`AXPress`) controls inside the verified foreground window without moving your macOS pointer, failing closed on secure/password fields and protected windows.
+- **03 · Guarded Action**: Deterministic local `SafetyGuard` (`src/mysky/safety.py`) verifies every `skydive_17` action before OS execution. On macOS (`AXPress`) and Windows (UI Automation), the independent emerald cursor clicks supported controls inside the verified foreground window without moving your physical mouse pointer, failing closed on secure/password fields, UWP System Settings, and protected windows.
 
 Deep dive: [Architecture Overview](docs/ARCHITECTURE.md) · [Full-Duplex Wire Protocol](docs/FULL_DUPLEX.md)
 
 ## Quick Start
 
-Requires **Python 3.10+** and **Node.js 22.12+** (24 recommended, matching Electron 45 & CI; **macOS Apple Silicon** primary; **Windows 10/11** native DXGI/Win32 supported; **Linux X11** supported via virtual sandbox & mocked X11 CI tests — install `xdotool` for live X11 desktop input; the virtual sandbox runs everywhere).
+Requires **Python 3.10+** and **Node.js 22.12+** (24 recommended, matching Electron 45 & CI; **macOS Apple Silicon** primary; **Windows 10/11** native DXGI/Win32 Preview supported; **Linux X11** supported via virtual sandbox & mocked X11 CI tests — install `xdotool` for live X11 desktop input; the virtual sandbox runs everywhere).
 
 ### 1. Install
 
@@ -200,7 +201,7 @@ git clone https://github.com/MINT-SJTU/MySky.git
 cd MySky
 pip install -e ".[desktop,local-asr]"   # add ",dev" for tests & linters (e.g. ".[desktop,local-asr,dev]")
 mysky setup-voice                       # Qwen3-ASR-0.6B (Apple Silicon MLX / Win+Linux sherpa-onnx INT8) + Silero VAD + GTCRN
-# Optional NVIDIA CUDA high-accuracy Qwen3-ASR-1.7B on Windows / Linux:
+# Optional NVIDIA CUDA high-accuracy Qwen3-ASR-1.7B on Windows / Linux (install CUDA torch from pytorch.org first):
 # pip install -e ".[desktop,local-asr,local-asr-torch]" && mysky setup-voice --asr-model qwen3_asr_17b
 # Optional CPU fallback (FireRedASR2-CTC):
 # mysky setup-voice --asr-model firered_asr2
@@ -252,7 +253,30 @@ mysky gateway --host 127.0.0.1 --port 8000
 cd desktop && npm install && MYSKY_VIRTUAL=1 npm start
 ```
 
-> Remove `MYSKY_VIRTUAL=1` only when you are ready to drive your real desktop. On macOS, grant **Screen Recording**, **Accessibility** (required for independent green-cursor `AXPress` clicking), and **Microphone** permissions, then run `mysky doctor` to verify display, input, and local voice models.
+> Remove `MYSKY_VIRTUAL=1` only when you are ready to drive your real desktop. On **macOS**, grant **Screen Recording**, **Accessibility** (required for independent green-cursor `AXPress` clicking), and **Microphone** permissions. On **Windows 10/11 (Preview)**, native DXGI capture (with automatic `mss` / GDI fallback) and UIA green-cursor clicking work out of the box (run MySky as Administrator only when controlling elevated windows due to Windows UIPI). Run `mysky doctor` on any OS to verify display, input, and local voice models.
+
+<details>
+<summary><strong>Windows 10/11 PowerShell Launch &amp; Runtime Notes (Preview)</strong></summary>
+
+```powershell
+# Terminal 1: start local gateway against your vLLM server
+$env:MYSKY_MODEL_PROVIDER = "duplex"
+$env:MYSKY_DUPLEX_PROFILE = "vllm_mysky"
+$env:MYSKY_DUPLEX_BASE_URL = "http://127.0.0.1:8001/v1"
+$env:MYSKY_DUPLEX_MODEL = "syding9/MySky-9B-v2"
+mysky gateway --host 127.0.0.1 --port 8000
+
+# Terminal 2: launch desktop client (keep MYSKY_VIRTUAL=1 first for sandbox dry-run)
+cd desktop
+npm install
+$env:MYSKY_VIRTUAL = "1"; npm start
+```
+
+- **Capture backend**: defaults to `MYSKY_WINDOWS_CAPTURE_BACKEND=auto` (DXGI Desktop Duplication with automatic `mss` / GDI fallback).
+- **Voice hotkey & privacy**: defaults to `F5` (customizable to native single modifiers such as Right `Alt` / Right `Ctrl` via `WH_KEYBOARD_LL`, which only detects modifier transitions and never logs keystrokes).
+- **Emergency stop**: `Alt+Shift+Esc` (falls back to `Ctrl+Shift+Esc` if needed).
+
+</details>
 
 <details>
 <summary><strong>Zero-Dependency Virtual Sandbox (no model server required)</strong></summary>
@@ -305,9 +329,9 @@ mysky gateway --host 127.0.0.1 --port 8000 --provider openai_compat
 | `Esc` | Always on | Stop active run or collapse panel |
 | `Y` / `N` | `supervised` | Confirm or deny destructive actions locally |
 | `"stop"` / `「停一下」` | Always on | Spoken stop or immediate mid-task redirect |
-| Protected Windows | Settings, Keychain, 1Password, Bitwarden | Auto-pauses by bundle ID and window title |
+| Protected Windows | macOS Settings &amp; Keychain, Windows Settings / UAC / Credential UI, 1Password, Bitwarden | Auto-pauses by bundle ID, executable / UWP hosted process, and window title |
 | `MYSKY_TAKEOVER_PX` | `0` (off) | Optional pointer-movement pause threshold |
-| macOS Independent Green Cursor | On (`MYSKY_MACOS_INDEPENDENT_CURSOR=0` to disable) | Clicks supported `AXPress` targets in the verified foreground window without moving the macOS cursor; fails closed on secure/password fields and protected windows |
+| Independent Green Cursor (macOS &amp; Windows) | On (`MYSKY_MACOS_INDEPENDENT_CURSOR=0` / `MYSKY_WINDOWS_INDEPENDENT_CURSOR=0` to disable) | Clicks supported `AXPress` (macOS) or UI Automation (Windows) targets inside the verified foreground window without moving the physical mouse; fails closed on secure/password fields and protected windows |
 | Version & Updates | Notify-only (`release` channel) | `mysky update --check` or Desktop Preferences (`版本与更新`) checks maintainer-published releases and notifies only without silent auto-install (apply manually via UI or `mysky update`) |
 
 ## Development & License

@@ -14,10 +14,14 @@ src/mysky/
 │   ├── base.py            # DesktopRuntime interface & ExecutionReceipt
 │   ├── virtual.py         # Deterministic headless PIL desktop for offline E2E testing
 │   ├── macos_ax.py        # Zero-dependency macOS AXUIElement ctypes accessibility tree extractor
-│   └── desktop.py         # Cross-platform macOS (Quartz/CoreGraphics) & Linux X11 (mss/xdotool) runtime
+│   ├── macos_hotkey.py    # Native single-modifier global voice hotkey listener (macOS CGEventTap & Windows WH_KEYBOARD_LL)
+│   ├── win32_backend.py   # Native Windows Win32 input, DPI, UWP process resolution & protected-window guard
+│   ├── win32_dxgi.py      # Native Windows DXGI Desktop Duplication capture (with automatic mss/GDI fallback)
+│   ├── win32_uia.py       # Native Windows UI Automation focused-control guard & independent green-cursor clicking
+│   └── desktop.py         # Cross-platform macOS (Quartz), Windows (DXGI/Win32/UIA) & Linux X11 (mss/xdotool) runtime
 ├── audio/
 │   ├── pipeline.py        # 5-layer anti-noise & barge-in speech gate (80Hz HPF + DenoiserHook + VAD + SNR + onset)
-│   └── asr.py             # On-device ONNX ASR backend abstraction (FireRedASR2-CTC / Mock)
+│   └── asr.py             # Cross-platform on-device ASR backends (Qwen3-ASR-0.6B/1.7B via MLX / sherpa-onnx / PyTorch, FireRedASR2-CTC, Mock)
 ├── duplex/
 │   ├── vllm_duplex.py      # Native standard vLLM HTTP/SSE full-duplex planner (default vllm_mysky profile)
 │   ├── realtime_adapter.py # Optional Realtime WebSocket planner (aura_silent & minicpm_tdm)

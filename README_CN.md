@@ -16,7 +16,7 @@
   <a href="https://huggingface.co/syding9/MySky-9B-v2"><img src="https://img.shields.io/badge/Model-MySky--9B--v2-0ea5e9?style=flat-square&logo=huggingface&logoColor=white" alt="MySky-9B-v2"></a>
   <a href="#开源模型"><img src="https://img.shields.io/badge/arXiv-Coming%20Soon-b31b1b?style=flat-square&logo=arxiv&logoColor=white" alt="技术报告即将发布"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-334155?style=flat-square" alt="MIT 协议"></a>
-  <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-475569?style=flat-square&logo=apple&logoColor=white" alt="支持 macOS、Windows 与 Linux">
+  <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-475569?style=flat-square" alt="支持 macOS、Windows 与 Linux">
 </p>
 
 <p>
@@ -53,6 +53,7 @@
 
 ## 最新动态
 
+- **`[2026-12]`** 在 **[`v0.1.142`](https://github.com/MINT-SJTU/MySky/releases/tag/v0.1.142)** 上线 **Windows 10/11 原生支持（Preview）**：支持原生 **DXGI** 抓屏、**UIA** 独立绿光标点击、UWP 与密码框本地保护，以及跨平台默认本机 **`Qwen3-ASR-0.6B`**（Windows/Linux 走 `sherpa-onnx` INT8，Apple Silicon 走 MLX）。
 - **`[2026-12]`** 上线 **原生标准 `vLLM` 全双工模式（`profile=vllm_mysky`）**：直接基于标准 `vllm serve` 单卡运行 `MySky-9B-v2` 全双工（支持 KV 前缀缓存、图像批量淘汰与毫秒级流式中断），不再依赖 `vLLM-Omni` / AURA 或服务端补丁（官方 `vllm-project/vllm` Recipe PR 同步推进中）。
 - **`[2026-12]`** 重磅上线 **「边说边动」（Act-While-Speaking）** 抢先执行：依托本机语音实时流式字幕，MySky 在你**话还没说完前**即可抢先点击执行（中途打断提前 **+3.92 s**，空闲态起手提前 **+1.91 s**，话毕 **0 重复点击**无缝衔接）。
 - **`[2026-12]`** 在 [Hugging Face MySky 项目合集](https://huggingface.co/collections/syding9/mysky-6b2a9ead38ca2fa26bff670f) 正式公开 **[`MySky-9B-v2`](https://huggingface.co/syding9/MySky-9B-v2)**（中文界面理解、零冗余思考低延迟与多步自主执行全面升级）及 **[`MySky-9B-v1`](https://huggingface.co/syding9/MySky-9B-v1)** 已合并完整权重。
@@ -185,13 +186,13 @@
 
 - **01 · 本地输入**：仅推变化帧的纯视觉抓屏（`Quartz` / `DXGI` / `X11`）+ 默认本机 Qwen3-ASR-0.6B 语音识别（`voice_channel=local`：Apple Silicon 走 MLX 8bit，Windows / Linux 走 `sherpa-onnx` INT8；可选 PyTorch CUDA 1.7B 或 FireRedASR2-CTC）与 5 层抗噪门控（`src/mysky/audio/pipeline.py`）。
 - **02 · 本地 9B 模型**：默认直连标准 `vllm serve` 的 HTTP/SSE 原生全双工规划器（`src/mysky/duplex/vllm_duplex.py`，默认 `profile=vllm_mysky`），具备热 KV 前缀缓存、图像/AX 批量淘汰、原生 `<|silent|>` / `<|respond|>` 门控与在途 HTTP 流毫秒级中断。
-- **03 · 安全执行**：确定性本地 `SafetyGuard`（`src/mysky/safety.py`）在真正触发系统键鼠前完成受保护窗口屏蔽、防死循环与高危确认；在 macOS 上支持翡翠绿独立光标通过辅助功能（`AXPress`）直接点击当前已校验前台窗口内的受支持控件而不移动系统鼠标，遇到密码输入框或受保护窗口时严格 fail-closed 暂停。
+- **03 · 安全执行**：确定性本地 `SafetyGuard`（`src/mysky/safety.py`）在真正触发系统键鼠前完成受保护窗口屏蔽、防死循环与高危确认；在 macOS（`AXPress`）与 Windows（UI Automation）上均支持翡翠绿独立光标直接点击当前已校验前台窗口内的受支持控件而不移动物理鼠标，遇到密码输入框、UWP 系统设置或受保护窗口时严格 fail-closed 暂停。
 
 深入阅读：[架构说明](docs/ARCHITECTURE.md) · [全双工协议详解](docs/FULL_DUPLEX.md)
 
 ## 快速开始
 
-环境要求：**Python 3.10+** 与 **Node.js 22.12+**（推荐 24，匹配 Electron 45 与 CI；优先支持 **macOS Apple Silicon**，同时支持 **Windows 10/11** 原生 DXGI/Win32 与 **Linux X11** —— 实机 Linux 桌面输入需安装 `xdotool`，虚拟沙盒可跨平台运行）。
+环境要求：**Python 3.10+** 与 **Node.js 22.12+**（推荐 24，匹配 Electron 45 与 CI；优先支持 **macOS Apple Silicon**，现已支持 **Windows 10/11** 原生 DXGI/Win32（Preview）与 **Linux X11** —— 实机 Linux 桌面输入需安装 `xdotool`，虚拟沙盒可跨平台运行）。
 
 ### 1. 安装依赖
 
@@ -200,7 +201,7 @@ git clone https://github.com/MINT-SJTU/MySky.git
 cd MySky
 pip install -e ".[desktop,local-asr]"   # 如需运行测试与静态检查可改为 ".[desktop,local-asr,dev]"
 mysky setup-voice                       # Qwen3-ASR-0.6B（Apple Silicon MLX / Win·Linux sherpa-onnx INT8）+ Silero VAD + GTCRN
-# 可选 Windows / Linux NVIDIA CUDA 高精 Qwen3-ASR-1.7B：
+# 可选 Windows / Linux NVIDIA CUDA 高精 Qwen3-ASR-1.7B（请先按 PyTorch 官网对应 CUDA 版本安装 GPU 版 torch）：
 # pip install -e ".[desktop,local-asr,local-asr-torch]" && mysky setup-voice --asr-model qwen3_asr_17b
 # 可选 CPU 备选模型（FireRedASR2-CTC）：
 # mysky setup-voice --asr-model firered_asr2
@@ -252,7 +253,30 @@ mysky gateway --host 127.0.0.1 --port 8000
 cd desktop && npm install && MYSKY_VIRTUAL=1 npm start
 ```
 
-> 确认需要操控真实桌面时再去掉 `MYSKY_VIRTUAL=1`。在 macOS 上请授予「屏幕录制」「辅助功能」（独立绿光标 `AXPress` 点击所需）「麦克风」权限，并运行 `mysky doctor` 校验桌面与本机语音模型状态。
+> 确认需要操控真实桌面时再去掉 `MYSKY_VIRTUAL=1`。在 **macOS** 上请授予「屏幕录制」「辅助功能」（独立绿光标 `AXPress` 点击所需）「麦克风」权限；在 **Windows 10/11（Preview）** 上原生 DXGI 抓屏（自动回退 `mss`/GDI）与 UIA 独立绿光标点击开箱即用（受 Windows UIPI 限制，仅在需操控管理员权限窗口时以管理员身份运行 MySky）。各平台均可运行 `mysky doctor` 校验桌面、输入与本机语音模型状态。
+
+<details>
+<summary><strong>Windows 10/11 PowerShell 启动命令与运行说明（Preview）</strong></summary>
+
+```powershell
+# 终端 1：启动本地网关对接 vLLM 服务
+$env:MYSKY_MODEL_PROVIDER = "duplex"
+$env:MYSKY_DUPLEX_PROFILE = "vllm_mysky"
+$env:MYSKY_DUPLEX_BASE_URL = "http://127.0.0.1:8001/v1"
+$env:MYSKY_DUPLEX_MODEL = "syding9/MySky-9B-v2"
+mysky gateway --host 127.0.0.1 --port 8000
+
+# 终端 2：启动桌面客户端（先保留 MYSKY_VIRTUAL=1 在安全虚拟沙盒中试跑）
+cd desktop
+npm install
+$env:MYSKY_VIRTUAL = "1"; npm start
+```
+
+- **抓屏后端**：默认 `MYSKY_WINDOWS_CAPTURE_BACKEND=auto`（优先 DXGI Desktop Duplication，不可用时自动回退 `mss` / GDI）。
+- **语音热键与隐私**：默认 `F5`（可在设置页改绑右 `Alt` / 右 `Ctrl` 等原生单修饰键；Windows 低级钩子 `WH_KEYBOARD_LL` 仅判定修饰键按抬并忽略注入事件，不记录按键内容）。
+- **全局急停**：优先 `Alt+Shift+Esc`（不可用时自动回退 `Ctrl+Shift+Esc`）。
+
+</details>
 
 <details>
 <summary><strong>零外部依赖虚拟沙盒（无需模型即可试跑）</strong></summary>
@@ -305,9 +329,9 @@ mysky gateway --host 127.0.0.1 --port 8000 --provider openai_compat
 | `Esc` | 始终生效 | 运行中立即停手，空闲时收起面板 |
 | `Y` / `N` | `supervised` | 删除与高危操作本地二次确认 |
 | `「停一下」` / `"stop"` | 始终生效 | 口头喊停或中途改向立即生效 |
-| 受保护窗口 | 系统设置、钥匙串、1Password、Bitwarden | 按 Bundle ID 与窗口标题自动停手 |
+| 受保护窗口 | macOS 系统设置与钥匙串、Windows 系统设置 / UAC / 凭据窗、1Password、Bitwarden | 按 Bundle ID、进程名 / UWP 真实托管进程与窗口标题自动停手 |
 | `MYSKY_TAKEOVER_PX` | `0`（默认关闭） | 可选鼠标移动接管阈值，默认关防误触 |
-| macOS 独立绿光标点击 | 默认开启（`MYSKY_MACOS_INDEPENDENT_CURSOR=0` 可关闭） | 对已校验前台窗口内的受支持控件通过 `AXPress` 独立点击而不移动系统鼠标；遇到密码框或受保护窗口时 fail-closed 暂停 |
+| 独立绿光标点击（macOS &amp; Windows） | 默认开启（`MYSKY_MACOS_INDEPENDENT_CURSOR=0` / `MYSKY_WINDOWS_INDEPENDENT_CURSOR=0` 可关闭） | 对已校验前台窗口内的受支持控件通过 `AXPress`（macOS）或 UI Automation（Windows）独立点击而不移动物理鼠标；遇到密码框或受保护窗口时 fail-closed 暂停 |
 | 版本与更新 | 仅提醒（默认 `release` 通道） | 通过 `mysky update --check` 或桌面端「偏好设置 → 版本与更新」检查维护者手动发布的正式版本，仅提醒不静默自动安装（手动确认或运行 `mysky update` 更新） |
 
 ## 开发与开源协议

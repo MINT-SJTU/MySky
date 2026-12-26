@@ -16,8 +16,8 @@
   <rect x="54" y="106" width="132" height="22" rx="6" fill="#0e1623" stroke="#2d3f5a" stroke-width="1"/>
   <text x="120" y="121" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="700" fill="#38bdf8">01 · LOCAL INPUT</text>
   <text x="54" y="152" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#f8fafc">Live Screen &amp; On-Device Voice</text>
-  <text x="54" y="178" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#cbd5e1">Changed-frame capture (Quartz / X11)</text>
-  <text x="54" y="200" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#cbd5e1">On-device FireRedASR2-CTC INT8 local ASR</text>
+  <text x="54" y="178" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#cbd5e1">Changed-frame capture (Quartz / DXGI / X11)</text>
+  <text x="54" y="200" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#cbd5e1">On-device Qwen3-ASR-0.6B (MLX / sherpa-onnx)</text>
   <text x="54" y="222" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#cbd5e1">5-layer anti-noise &amp; barge-in gate</text>
   <text x="54" y="248" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#94a3b8">audio/pipeline.py · client/controller.py</text>
 
@@ -56,7 +56,7 @@
   <text x="846" y="152" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#f8fafc">Local SafetyGuard &amp; Dispatch</text>
   <text x="846" y="178" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#cbd5e1">Auto-pause on Settings &amp; password apps</text>
   <text x="846" y="200" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#cbd5e1">Destructive confirm (Y / N) + 4 loop guards</text>
-  <text x="846" y="222" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#cbd5e1">Cmd+Shift+Esc kill switch before OS control</text>
+  <text x="846" y="222" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#cbd5e1">Cmd/Alt+Shift+Esc kill switch before OS</text>
   <text x="846" y="248" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#94a3b8">safety.py · runtime/desktop.py</text>
 
   <!-- Bottom Return Rail -->
