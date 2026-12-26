@@ -253,7 +253,7 @@ def test_windows_dispatch_pointer_drag_scroll_type_hotkey_and_open_app(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     events: list[tuple[str, Any]] = []
-    rt = LocalDesktopRuntime()
+    rt = LocalDesktopRuntime(independent_cursor=False)
     rt.system = "windows"
     rt.screen_bounds = lambda: (0, 0, 1920, 1080)  # type: ignore[method-assign]
 
@@ -509,6 +509,386 @@ def test_win32_single_modifier_adapter_and_monitor_fn_rejection() -> None:
         mon.stop()
 
 
+def test_windows_uia_independent_green_cursor_patterns_security_and_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import dataclass
+
+    import mysky.runtime.desktop as desk_mod
+    from mysky.runtime.win32_uia import (
+        UIA_BUTTON,
+        UIA_CHECKBOX,
+        UIA_COMBOBOX,
+        UIA_CUSTOM,
+        UIA_EDIT,
+        UIA_TAB_ITEM,
+        UIA_TEXT,
+        UIA_WINDOW,
+        UIABoolStatus,
+        UIAElementAttrStatus,
+        UIAStrStatus,
+        Win32UIAActivationResult,
+        _clear_uia_hydration_cache,
+        activate_win32_uia_at_point_from_provider,
+    )
+
+    @dataclass
+    class _FakeNode:
+        ctype: int
+        name: str = ""
+        name_failed: bool = False
+        pid: int = 1234
+        hwnd: int = 0
+        enabled: bool | None = True
+        is_password: bool = False
+        password_failed: bool = False
+        focusable: bool = False
+        offscreen: bool = False
+        rect: tuple[float, float, float, float] | None = (100.0, 100.0, 120.0, 40.0)
+        patterns: tuple[str, ...] = ()
+        parent: _FakeNode | None = None
+        children: tuple[_FakeNode, ...] = ()
+        invoke_hr: int = 0
+        invoked: list[str] | None = None
+
+    class _FakeUIAProvider:
+        def __init__(
+            self,
+            *,
+            hit_fn: Any,
+            hwnd_map: dict[int, _FakeNode] | None = None,
+            root_map: dict[int, int] | None = None,
+            owner_map: dict[int, int] | None = None,
+            available: bool = True,
+        ) -> None:
+            self._hit_fn = hit_fn
+            self._hwnd_map = hwnd_map or {}
+            self._root_map = root_map or {}
+            self._owner_map = owner_map or {}
+            self._available = available
+            self.acquired = 0
+            self.released = 0
+
+        def _acq(self, node: _FakeNode | None) -> _FakeNode | None:
+            if node is not None:
+                self.acquired += 1
+            return node
+
+        def is_available(self) -> bool:
+            return self._available
+
+        def element_from_point(self, x_px: int, y_px: int) -> tuple[int, Any | None]:
+            hr, node = self._hit_fn(x_px, y_px)
+            return hr, self._acq(node)
+
+        def element_from_handle(self, hwnd: int) -> tuple[int, Any | None]:
+            node = self._hwnd_map.get(hwnd)
+            return (0, self._acq(node)) if node is not None else (-1, None)
+
+        def parent_status(self, element: Any) -> UIAElementAttrStatus:
+            return UIAElementAttrStatus(value=self._acq(element.parent), failed=False)
+
+        def first_child(self, element: Any) -> Any | None:
+            return self._acq(element.children[0]) if element.children else None
+
+        def next_sibling(self, element: Any) -> Any | None:
+            parent = element.parent
+            if parent is None:
+                return None
+            for idx, child in enumerate(parent.children):
+                if child is element and idx + 1 < len(parent.children):
+                    return self._acq(parent.children[idx + 1])
+            return None
+
+        def is_same(self, a: Any, b: Any) -> bool:
+            return a is b
+
+        def control_type(self, element: Any) -> int | None:
+            return int(element.ctype)
+
+        def process_id(self, element: Any) -> int | None:
+            return int(element.pid)
+
+        def native_window_handle(self, element: Any) -> int:
+            return int(element.hwnd)
+
+        def root_window_handle(self, hwnd: int) -> int:
+            return self._root_map.get(hwnd, hwnd)
+
+        def owner_window_handle(self, hwnd: int) -> int:
+            return self._owner_map.get(hwnd, 0)
+
+        def name_status(self, element: Any) -> UIAStrStatus:
+            return UIAStrStatus(value=element.name, failed=element.name_failed)
+
+        def class_name(self, _element: Any) -> str:
+            return ""
+
+        def aria_role(self, _element: Any) -> str:
+            return ""
+
+        def is_enabled_status(self, element: Any) -> UIABoolStatus:
+            return UIABoolStatus(value=element.enabled, failed=False)
+
+        def is_password_status(self, element: Any) -> UIABoolStatus:
+            return UIABoolStatus(value=element.is_password, failed=element.password_failed)
+
+        def is_keyboard_focusable(self, element: Any) -> bool:
+            return bool(element.focusable)
+
+        def is_offscreen(self, element: Any) -> bool:
+            return bool(element.offscreen)
+
+        def bounding_rect(self, element: Any) -> tuple[float, float, float, float] | None:
+            return element.rect
+
+        def available_patterns(self, element: Any) -> tuple[str, ...]:
+            return element.patterns
+
+        def invoke_pattern(self, element: Any, pattern: str) -> int:
+            if element.invoked is not None:
+                element.invoked.append(pattern)
+            return int(element.invoke_hr)
+
+        def release(self, _element: Any) -> None:
+            self.released += 1
+
+    _clear_uia_hydration_cache()
+    win_root = _FakeNode(
+        ctype=UIA_WINDOW,
+        name="Google Chrome",
+        pid=1234,
+        hwnd=5000,
+        rect=(0.0, 0.0, 1280.0, 800.0),
+    )
+
+    # 1. Ancestor walk: inner Text inside Button resolves Button and runs InvokePattern cleanly.
+    invoked: list[str] = []
+    btn = _FakeNode(
+        ctype=UIA_BUTTON,
+        name="Search",
+        pid=1234,
+        patterns=("invoke", "legacy_default"),
+        parent=win_root,
+        rect=(100.0, 100.0, 120.0, 40.0),
+        invoked=invoked,
+    )
+    lbl = _FakeNode(
+        ctype=UIA_TEXT,
+        name="Search",
+        pid=1234,
+        parent=btn,
+        rect=(110.0, 108.0, 80.0, 20.0),
+    )
+    before_calls: list[str] = []
+    prov = _FakeUIAProvider(hit_fn=lambda _x, _y: (0, lbl))
+    res = activate_win32_uia_at_point_from_provider(
+        prov,
+        pid=1234,
+        x_px=140,
+        y_px=120,
+        screen_bounds=(0, 0, 1920, 1080),
+        expected_hwnd=5000,
+        expected_window_title="Google Chrome",
+        init_budget_s=0.0,
+        before_press=lambda: before_calls.append("recheck"),
+    )
+    assert res.ok is True and res.pattern_used == "invoke" and res.control_type == "Button"
+    assert invoked == ["invoke"] and before_calls == ["recheck"]
+    assert prov.acquired == prov.released
+
+    # 2. CheckBox -> toggle, TabItem -> selection_item, ComboBox -> expand_collapse, Edit -> set_focus, Custom -> legacy_default.
+    for ctype, pats, focusable, expected_pat in (
+        (UIA_CHECKBOX, ("invoke", "toggle"), False, "toggle"),
+        (UIA_TAB_ITEM, ("invoke", "selection_item"), False, "selection_item"),
+        (UIA_COMBOBOX, ("expand_collapse",), True, "expand_collapse"),
+        (UIA_EDIT, (), True, "set_focus"),
+        (UIA_CUSTOM, ("legacy_default",), False, "legacy_default"),
+    ):
+        calls_i: list[str] = []
+        node = _FakeNode(
+            ctype=ctype,
+            pid=1234,
+            patterns=pats,
+            focusable=focusable,
+            parent=win_root,
+            rect=(200.0, 200.0, 120.0, 36.0),
+            invoked=calls_i,
+        )
+        p_i = _FakeUIAProvider(hit_fn=lambda _x, _y, n=node: (0, n))
+        r_i = activate_win32_uia_at_point_from_provider(
+            p_i,
+            pid=1234,
+            x_px=250,
+            y_px=215,
+            screen_bounds=(0, 0, 1920, 1080),
+            expected_hwnd=5000,
+            init_budget_s=0.0,
+        )
+        assert r_i.ok is True and r_i.pattern_used == expected_pat
+        assert calls_i == [expected_pat]
+        assert p_i.acquired == p_i.released
+
+    # 3. Security fail-closed: password field, disabled control, protected window, foreign HWND.
+    pw_node = _FakeNode(ctype=UIA_EDIT, pid=1234, is_password=True, focusable=True, parent=win_root)
+    p_pw = _FakeUIAProvider(hit_fn=lambda _x, _y: (0, pw_node))
+    r_pw = activate_win32_uia_at_point_from_provider(
+        p_pw,
+        pid=1234,
+        x_px=150,
+        y_px=120,
+        screen_bounds=(0, 0, 1920, 1080),
+        expected_hwnd=5000,
+        init_budget_s=0.0,
+    )
+    assert r_pw.ok is False and r_pw.reason_code == "secure_field"
+    assert "refused on secure text field" in r_pw.detail
+    assert p_pw.acquired == p_pw.released
+
+    dis_node = _FakeNode(
+        ctype=UIA_BUTTON, pid=1234, enabled=False, patterns=("invoke",), parent=win_root
+    )
+    p_dis = _FakeUIAProvider(hit_fn=lambda _x, _y: (0, dis_node))
+    r_dis = activate_win32_uia_at_point_from_provider(
+        p_dis,
+        pid=1234,
+        x_px=150,
+        y_px=120,
+        screen_bounds=(0, 0, 1920, 1080),
+        expected_hwnd=5000,
+        init_budget_s=0.0,
+    )
+    assert r_dis.ok is False and r_dis.reason_code == "target_disabled"
+    assert p_dis.acquired == p_dis.released
+
+    prot_root = _FakeNode(ctype=UIA_WINDOW, name="1Password", pid=1234, hwnd=5000)
+    prot_btn = _FakeNode(ctype=UIA_BUTTON, pid=1234, patterns=("invoke",), parent=prot_root)
+    p_prot = _FakeUIAProvider(hit_fn=lambda _x, _y: (0, prot_btn))
+    r_prot = activate_win32_uia_at_point_from_provider(
+        p_prot,
+        pid=1234,
+        x_px=150,
+        y_px=120,
+        screen_bounds=(0, 0, 1920, 1080),
+        expected_hwnd=5000,
+        is_protected_title=lambda t: "1password" in t.lower(),
+        init_budget_s=0.0,
+    )
+    assert r_prot.ok is False and r_prot.reason_code == "protected_window"
+    assert p_prot.acquired == p_prot.released
+
+    other_root = _FakeNode(ctype=UIA_WINDOW, name="Other", pid=9999, hwnd=9000)
+    other_btn = _FakeNode(ctype=UIA_BUTTON, pid=9999, patterns=("invoke",), parent=other_root)
+    p_other = _FakeUIAProvider(hit_fn=lambda _x, _y: (0, other_btn))
+    r_other = activate_win32_uia_at_point_from_provider(
+        p_other,
+        pid=1234,
+        x_px=150,
+        y_px=120,
+        screen_bounds=(0, 0, 1920, 1080),
+        expected_hwnd=5000,
+        init_budget_s=0.0,
+    )
+    assert r_other.ok is False and r_other.reason_code == "window_unverified"
+    assert p_other.acquired == p_other.released
+
+    # 4. Own transparent overlay PID falls through cleanly to ElementFromHandle(expected_hwnd).
+    overlay_node = _FakeNode(ctype=UIA_WINDOW, name="MySky Overlay", pid=7777, hwnd=7777)
+    real_calls: list[str] = []
+    real_btn = _FakeNode(
+        ctype=UIA_BUTTON,
+        name="Play",
+        pid=1234,
+        patterns=("invoke",),
+        rect=(100.0, 100.0, 120.0, 40.0),
+        invoked=real_calls,
+    )
+    win_with_child = _FakeNode(
+        ctype=UIA_WINDOW,
+        name="Chrome",
+        pid=1234,
+        hwnd=5000,
+        rect=(0.0, 0.0, 1280.0, 800.0),
+        children=(real_btn,),
+    )
+    real_btn.parent = win_with_child
+    p_ov = _FakeUIAProvider(
+        hit_fn=lambda _x, _y: (0, overlay_node),
+        hwnd_map={5000: win_with_child},
+    )
+    r_ov = activate_win32_uia_at_point_from_provider(
+        p_ov,
+        pid=1234,
+        x_px=150,
+        y_px=120,
+        screen_bounds=(0, 0, 1920, 1080),
+        expected_hwnd=5000,
+        excluded_pids=frozenset({7777}),
+        init_budget_s=0.0,
+    )
+    assert r_ov.ok is True and real_calls == ["invoke"]
+    assert p_ov.acquired == p_ov.released
+
+    # 5. LocalDesktopRuntime defaults to independent green cursor on Windows (never moves OS mouse).
+    moved_calls: list[tuple[int, int]] = []
+    click_calls: list[str] = []
+    uia_calls: list[tuple[int, int, int, int]] = []
+
+    monkeypatch.setattr(desk_mod, "win32_move_cursor", lambda x, y: moved_calls.append((x, y)))
+    monkeypatch.setattr(desk_mod, "win32_mouse_click", lambda b: click_calls.append(b))
+    monkeypatch.setattr(
+        desk_mod,
+        "activate_win32_uia_at_point",
+        lambda **kw: (
+            uia_calls.append((kw["pid"], kw["expected_hwnd"], kw["x_px"], kw["y_px"])),
+            Win32UIAActivationResult(ok=True, control_type="Button", pattern_used="invoke"),
+        )[1],
+    )
+
+    rt = LocalDesktopRuntime()
+    rt.system = "windows"
+    rt.screen_bounds = lambda: (0, 0, 1920, 1080)  # type: ignore[method-assign]
+    assert rt.uses_independent_cursor() is True
+    click_act = DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500))
+    assert rt.expected_pointer_after(click_act) is None
+
+    r_move = rt.dispatch(DesktopAction(kind=ActionKind.MOVE, target=NormCoord(250, 500)), "m1")
+    assert r_move.ok is True and r_move.detail == "win32 move (480, 540)"
+    assert rt.green_cursor_position() == (480, 540)
+    assert moved_calls == [] and click_calls == []
+
+    fg_win = WindowInfo(
+        title="Chrome", app_name="chrome", bundle_id="chrome.exe", window_id="win32:1234:5000"
+    )
+    with rt.pin_action_prep({"_expected_window": fg_win}):
+        r_click = rt.dispatch(click_act, "c1")
+    assert r_click.ok is True and r_click.detail == "win32 click (960, 540)"
+    assert uia_calls == [(1234, 5000, 960, 540)]
+    assert moved_calls == [] and click_calls == []
+
+    # Double-click, right-click, and drag fail closed without moving physical pointer.
+    for act, verb in (
+        (DesktopAction(kind=ActionKind.DOUBLE_CLICK, target=NormCoord(500, 500)), "double_click"),
+        (DesktopAction(kind=ActionKind.RIGHT_CLICK, target=NormCoord(500, 500)), "right_click"),
+        (
+            DesktopAction(
+                kind=ActionKind.DRAG, target=NormCoord(100, 100), end_target=NormCoord(400, 400)
+            ),
+            "drag",
+        ),
+    ):
+        r_unsup = rt.dispatch(act, f"u-{verb}")
+        assert r_unsup.ok is False and r_unsup.blocked is True
+        assert f"Windows independent activation unavailable ({verb}" in r_unsup.detail
+    assert moved_calls == [] and click_calls == []
+
+    # Env opt-out switches cleanly back to OS pointer mode.
+    monkeypatch.setenv("MYSKY_WINDOWS_INDEPENDENT_CURSOR", "0")
+    assert rt.uses_independent_cursor() is False
+    assert rt.expected_pointer_after(click_act) == (960, 540)
+    monkeypatch.delenv("MYSKY_WINDOWS_INDEPENDENT_CURSOR", raising=False)
+
+
 def _is_interactive_windows_desktop() -> bool:
     if sys.platform != "win32":
         return False
@@ -557,6 +937,7 @@ def test_live_win32_screen_capture_foreground_and_app_aliases() -> None:
     assert rep["platform"] == "windows"
     assert rep["win32_available"] is True
     assert rep["dxgi_available"] is True
+    assert rep["uia_available"] is True
     assert rep["windows_capture_backend"] == "dxgi"
     assert rep["dpi_aware"] is True
     assert win32_pid_is_alive(os.getpid()) is True

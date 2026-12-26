@@ -676,6 +676,14 @@ async function bootstrapDaemon() {
     delete childEnv.MYSKY_CAPTURE_EXCLUDE_PID;
   }
   const isWin = process.platform === "win32";
+  if (
+    isWin &&
+    Number.isSafeInteger(process.pid) &&
+    process.pid > 0 &&
+    process.pid <= 0x7fffffff
+  ) {
+    childEnv.MYSKY_SHELL_PID = String(process.pid);
+  }
   const proc = spawn(pyBin, spawnArgs, {
     cwd: PROJECT_ROOT,
     env: childEnv,
