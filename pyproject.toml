@@ -32,6 +32,10 @@ local-asr = [
   "mlx-audio>=0.6.0; sys_platform == 'darwin' and platform_machine == 'arm64'",
   "sherpa-onnx>=1.13.0",
 ]
+local-asr-torch = [
+  "qwen-asr>=0.0.6",
+  "torch>=2.6.0",
+]
 dev = [
   "mypy>=1.11.0",
   "pre-commit>=3.7.0",

@@ -199,8 +199,10 @@
 git clone https://github.com/MINT-SJTU/MySky.git
 cd MySky
 pip install -e ".[desktop,local-asr]"   # 如需运行测试与静态检查可改为 ".[desktop,local-asr,dev]"
-mysky setup-voice                       # Apple Silicon：Qwen3-ASR-0.6B MLX + Silero VAD + GTCRN
-# Windows / Linux（CPU ONNX）：
+mysky setup-voice                       # Qwen3-ASR-0.6B（Apple Silicon MLX / Win·Linux sherpa-onnx INT8）+ Silero VAD + GTCRN
+# 可选 Windows / Linux NVIDIA CUDA 高精 Qwen3-ASR-1.7B：
+# pip install -e ".[desktop,local-asr,local-asr-torch]" && mysky setup-voice --asr-model qwen3_asr_17b
+# 可选 CPU 备选模型（FireRedASR2-CTC）：
 # mysky setup-voice --asr-model firered_asr2
 cp .env.example .env
 ```

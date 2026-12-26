@@ -2589,7 +2589,6 @@ def test_qwen3_asr_default_mlx_backend_installer_and_no_firered_download(
 
     import mysky.audio.asr as asr_mod
     import mysky.audio.enhancer as enh_mod
-    import mysky.audio.models as models_mod
     from mysky.audio import (
         DEFAULT_QWEN3_ASR_HOTWORDS,
         FIRERED_ASR2_DIR_NAME,
@@ -2615,6 +2614,8 @@ def test_qwen3_asr_default_mlx_backend_installer_and_no_firered_download(
 
     cache_root = tmp_path / "xdg" / "mysky" / "models"
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setattr(asr_mod, "is_apple_silicon", lambda: True)
+    monkeypatch.setattr(enh_mod, "is_apple_silicon", lambda: True)
 
     valid_st = _make_minimal_safetensors(128)
     dl_urls: list[str] = []
@@ -2693,15 +2694,16 @@ def test_qwen3_asr_default_mlx_backend_installer_and_no_firered_download(
     assert dir_06 is not None and dir_06.name == QWEN3_ASR_06B_DIR_NAME
     assert dir_17 is not None and dir_17.name == QWEN3_ASR_17B_DIR_NAME
 
-    # 3. Non-Apple-Silicon hosts surface clear fallback guidance and fail fast on real setup-voice.
+    # 3. Non-Apple-Silicon hosts without sherpa_onnx or qwen_asr surface clear guidance;
+    #    1.7B without PyTorch/qwen-asr fails fast on setup-voice.
     monkeypatch.setattr(asr_mod, "is_apple_silicon", lambda: False)
     monkeypatch.setattr(enh_mod, "is_apple_silicon", lambda: False)
-    monkeypatch.setattr(models_mod, "is_apple_silicon", lambda: False)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: None)
     ok_non_mac, detail_non_mac = probe_local_asr_status("")
     assert ok_non_mac is False
     assert "Apple Silicon" in detail_non_mac and "firered_asr2" in detail_non_mac
-    with pytest.raises(RuntimeError, match="Apple Silicon"):
-        setup_local_voice_models(models_dir=cache_root)
+    with pytest.raises(RuntimeError, match="local-asr-torch"):
+        setup_local_voice_models(models_dir=cache_root, asr_model="qwen3_asr_17b")
 
     # 4. On Apple Silicon + mlx_audio installed (even WITHOUT sherpa_onnx!), Qwen3-ASR reports ready.
     monkeypatch.setattr(asr_mod, "is_apple_silicon", lambda: True)
@@ -2835,6 +2837,8 @@ def test_qwen3_asr_strict_safetensors_symlink_variant_and_atomic_install(
         resolve_local_qwen3_asr_dir,
         setup_local_voice_models,
     )
+
+    monkeypatch.setattr(asr_mod, "is_apple_silicon", lambda: True)
 
     def _st_blob(header_obj: dict[str, object] | bytes, payload: bytes) -> bytes:
         raw_hdr = (
@@ -3275,3 +3279,310 @@ def test_qwen3_asr_strict_safetensors_symlink_variant_and_atomic_install(
         weight_map={"a": "model.safetensors"},
     )
     assert asr_mod._inspect_qwen3_asr_dir(bracket_target, model="qwen3_asr_06b")[0] is True
+
+
+def test_qwen3_asr_cross_platform_sherpa_onnx_and_pytorch_cuda_backends(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import importlib.util
+    import io
+    import json
+    import tarfile
+    from types import SimpleNamespace
+
+    import mysky.audio.asr as asr_mod
+    import mysky.audio.enhancer as enh_mod
+    from mysky.audio import (
+        DEFAULT_QWEN3_ASR_HOTWORDS,
+        FIRERED_ASR2_DIR_NAME,
+        GTCRN_DENOISER_URL,
+        QWEN3_ASR_06B_ONNX_DIR_NAME,
+        QWEN3_ASR_06B_ONNX_URL,
+        QWEN3_ASR_06B_TORCH_DIR_NAME,
+        QWEN3_ASR_17B_TORCH_DIR_NAME,
+        SILERO_VAD_URL,
+        Qwen3OnnxLocalASRBackend,
+        Qwen3TorchLocalASRBackend,
+        build_local_asr_backend,
+        local_asr_model_fingerprint,
+        probe_local_asr_status,
+        probe_local_audio_capabilities,
+        public_local_audio_capabilities,
+        resolve_local_qwen3_onnx_files,
+        resolve_local_qwen3_torch_dir,
+        resolve_qwen3_asr_engine,
+        setup_local_voice_models,
+    )
+    from mysky.config import AudioSettings
+
+    cache_root = tmp_path / "xdg" / "mysky" / "models"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    monkeypatch.delenv("MYSKY_QWEN3_ASR_BACKEND", raising=False)
+    monkeypatch.setattr(asr_mod, "is_apple_silicon", lambda: False)
+    monkeypatch.setattr(enh_mod, "is_apple_silicon", lambda: False)
+
+    # 1. Non-Apple-Silicon default 0.6B uses sherpa-onnx ONNX without PyTorch.
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name: object() if name == "sherpa_onnx" else None,
+    )
+    assert resolve_qwen3_asr_engine("qwen3_asr_06b") == "sherpa_onnx"
+    assert resolve_qwen3_asr_engine("qwen3_asr_17b") == "unsupported"
+    assert probe_local_asr_status("", model="qwen3_asr_06b")[0] is False
+    ok_17_missing_torch, detail_17 = probe_local_asr_status("", model="qwen3_asr_17b")
+    assert ok_17_missing_torch is False
+    assert "local-asr-torch" in detail_17
+
+    onnx_urls: list[str] = []
+
+    def _write_fake_qwen3_onnx_tar(dest: pathlib.Path, *, tag: str = "v1") -> None:
+        with tarfile.open(dest, "w:bz2") as tf:
+            entries: list[tuple[str, bytes]] = [
+                (f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/conv_frontend.onnx", b"C" * 1_050_000),
+                (f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/encoder.int8.onnx", b"E" * 1_050_000),
+                (f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/decoder.int8.onnx", b"D" * 1_050_000),
+                (
+                    f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/tokenizer/vocab.json",
+                    json.dumps({"tag": tag}).encode("utf-8"),
+                ),
+                (f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/tokenizer/merges.txt", b"a b\n"),
+                (
+                    f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/tokenizer/tokenizer_config.json",
+                    json.dumps({"model_max_length": 512}).encode("utf-8"),
+                ),
+            ]
+            for name, payload in entries:
+                info = tarfile.TarInfo(name=name)
+                info.size = len(payload)
+                tf.addfile(info, io.BytesIO(payload))
+
+    def _fake_onnx_dl(url: str, dest: pathlib.Path) -> None:
+        onnx_urls.append(url)
+        if url == QWEN3_ASR_06B_ONNX_URL:
+            _write_fake_qwen3_onnx_tar(dest, tag="v1")
+        elif url == SILERO_VAD_URL:
+            dest.write_bytes(b"v" * 120_000)
+        elif url == GTCRN_DENOISER_URL:
+            dest.write_bytes(b"g" * 60_000)
+        else:
+            raise AssertionError(f"Unexpected download URL: {url}")
+
+    summary_onnx = setup_local_voice_models(models_dir=cache_root, download_fn=_fake_onnx_dl)
+    assert summary_onnx["ok"] is True
+    assert summary_onnx["artifacts"]["qwen3_asr_06b"]["status"] == "downloaded"
+    assert summary_onnx["artifacts"]["qwen3_asr_06b"]["engine"] == "sherpa_onnx"
+    assert QWEN3_ASR_06B_ONNX_URL in onnx_urls
+    assert not (cache_root / FIRERED_ASR2_DIR_NAME).exists()
+
+    # Re-run skips cleanly.
+    onnx_urls.clear()
+    summary_onnx_skip = setup_local_voice_models(models_dir=cache_root, download_fn=_fake_onnx_dl)
+    assert summary_onnx_skip["artifacts"]["qwen3_asr_06b"]["status"] == "skipped"
+    assert onnx_urls == []
+
+    onnx_files = resolve_local_qwen3_onnx_files("")
+    assert onnx_files is not None
+    assert probe_local_asr_status("", model="qwen3_asr_06b") == (True, "files_present_unverified")
+    caps_onnx = probe_local_audio_capabilities(AudioSettings())
+    assert caps_onnx["local_asr_ready"] is True
+    assert caps_onnx["local_asr_engine"] == "sherpa_onnx"
+    pub_onnx = public_local_audio_capabilities(AudioSettings())
+    assert pub_onnx["local_asr_ready"] is True
+    assert "sherpa-onnx INT8" in pub_onnx["local_asr_hint"]
+
+    # Fingerprint detects ONNX weight change; truncated decoder fails probe and auto-repairs.
+    fp1 = local_asr_model_fingerprint("", model="qwen3_asr_06b")
+    onnx_files[2].write_bytes(b"short")
+    fp2 = local_asr_model_fingerprint("", model="qwen3_asr_06b")
+    assert fp1 is not None and fp2 is not None and fp1 != fp2
+    ok_trunc, detail_trunc = probe_local_asr_status("", model="qwen3_asr_06b")
+    assert ok_trunc is False and "不完整" in detail_trunc
+    repaired_onnx = setup_local_voice_models(
+        models_dir=cache_root,
+        skip_vad=True,
+        skip_denoiser=True,
+        download_fn=_fake_onnx_dl,
+    )
+    assert repaired_onnx["artifacts"]["qwen3_asr_06b"]["status"] == "downloaded"
+    assert probe_local_asr_status("", model="qwen3_asr_06b") == (True, "files_present_unverified")
+
+    # Qwen3OnnxLocalASRBackend resamples, merges hotwords, guards silence, and redacts paths.
+    onnx_calls: list[dict[str, object]] = []
+
+    class _FakeOnnxStream:
+        def __init__(self) -> None:
+            self.samples: list[tuple[int, int]] = []
+            self.result = SimpleNamespace(text="<|zh|>打开 Chrome<unk>")
+
+        def accept_waveform(self, sr: int, samples: np.ndarray) -> None:
+            self.samples.append((sr, int(samples.size)))
+
+    class _FakeOnnxRec:
+        def create_stream(self) -> _FakeOnnxStream:
+            return _FakeOnnxStream()
+
+        def decode_stream(self, stream: _FakeOnnxStream) -> None:
+            onnx_calls.append({"decoded": stream.samples[-1]})
+
+    def _fake_onnx_factory(**kwargs: object) -> _FakeOnnxRec:
+        onnx_calls.append({"factory": kwargs})
+        return _FakeOnnxRec()
+
+    async def _run_onnx_backend() -> None:
+        backend = Qwen3OnnxLocalASRBackend(
+            hotwords=("Cursor", "MySky"),
+            recognizer_factory=_fake_onnx_factory,
+        )
+        try:
+            await backend.ensure_ready()
+            assert await backend.transcribe(bytes(16000)) == ""
+            t48 = np.arange(12000, dtype=np.float32) / 48000.0
+            pcm48 = _pcm_from_float(0.15 * np.sin(2.0 * np.pi * 440.0 * t48))
+            assert await backend.transcribe(pcm48, sample_rate=48000) == "打开 Chrome"
+            factory_kw = onnx_calls[0]["factory"]
+            assert isinstance(factory_kw, dict)
+            assert "Cursor" in str(factory_kw["hotwords"])
+            assert DEFAULT_QWEN3_ASR_HOTWORDS[0] in str(factory_kw["hotwords"])
+            assert onnx_calls[1]["decoded"] == (48000, 12000)
+        finally:
+            await backend.close()
+
+        broken_onnx = Qwen3OnnxLocalASRBackend(
+            recognizer_factory=lambda **_kw: (_ for _ in ()).throw(
+                RuntimeError("bad /secret/path/decoder.int8.onnx")
+            )
+        )
+        try:
+            with pytest.raises(
+                RuntimeError, match=r"本机 Qwen3-ASR-0\.6B \(ONNX\) 模型加载失败（RuntimeError）"
+            ) as ei:
+                await broken_onnx.ensure_ready()
+            assert "/secret/path" not in str(ei.value)
+        finally:
+            await broken_onnx.close()
+
+    asyncio.run(_run_onnx_backend())
+    built_06 = build_local_asr_backend(AudioSettings())
+    assert isinstance(built_06, Qwen3OnnxLocalASRBackend)
+    asyncio.run(built_06.close())
+
+    # 2. Optional PyTorch CUDA backend supports 1.7B (sharded) and 0.6B (single-shard).
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name: object() if name in {"sherpa_onnx", "torch", "qwen_asr"} else None,
+    )
+    monkeypatch.setattr(asr_mod, "is_cuda_available", lambda: True)
+    monkeypatch.setattr(enh_mod, "is_cuda_available", lambda: True)
+    assert resolve_qwen3_asr_engine("qwen3_asr_17b") == "torch"
+    assert resolve_qwen3_asr_engine("qwen3_asr_06b") == "sherpa_onnx"
+
+    valid_st = _make_minimal_safetensors(128)
+    torch_urls: list[str] = []
+
+    def _fake_torch_dl(url: str, dest: pathlib.Path) -> None:
+        torch_urls.append(url)
+        if url.endswith("/config.json"):
+            is_17b = "1.7B" in url
+            dest.write_text(
+                json.dumps(
+                    {
+                        "model_type": "qwen3_asr",
+                        "thinker_config": {
+                            "text_config": {"hidden_size": 2048 if is_17b else 1024},
+                            "audio_config": {"d_model": 1024 if is_17b else 896},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+        elif url.endswith("/model.safetensors.index.json"):
+            dest.write_text(
+                json.dumps({"weight_map": {"w": "model-00001-of-00001.safetensors"}}),
+                encoding="utf-8",
+            )
+        elif url.endswith(".safetensors"):
+            dest.write_bytes(valid_st)
+        else:
+            dest.write_text("{}", encoding="utf-8")
+
+    summary_17_torch = setup_local_voice_models(
+        models_dir=cache_root,
+        asr_model="qwen3_asr_17b",
+        source="modelscope",
+        skip_vad=True,
+        skip_denoiser=True,
+        download_fn=_fake_torch_dl,
+    )
+    assert summary_17_torch["artifacts"]["qwen3_asr_17b"]["status"] == "downloaded"
+    assert summary_17_torch["artifacts"]["qwen3_asr_17b"]["engine"] == "torch"
+    assert any(
+        u == "https://modelscope.cn/models/Qwen/Qwen3-ASR-1.7B/resolve/master/config.json"
+        for u in torch_urls
+    )
+    dir_17_torch = resolve_local_qwen3_torch_dir("", model="qwen3_asr_17b")
+    assert dir_17_torch is not None and dir_17_torch.name == QWEN3_ASR_17B_TORCH_DIR_NAME
+    assert probe_local_asr_status("", model="qwen3_asr_17b") == (True, "files_present_unverified")
+    pub_17_torch = public_local_audio_capabilities(AudioSettings(local_asr_model="qwen3_asr_17b"))
+    assert pub_17_torch["local_asr_ready"] is True
+    assert pub_17_torch["local_asr_engine"] == "torch"
+    assert pub_17_torch["cuda_available"] is True
+    assert "PyTorch CUDA" in pub_17_torch["local_asr_hint"]
+
+    # Explicit torch engine for 0.6B downloads single-shard Qwen/Qwen3-ASR-0.6B without index JSON.
+    torch_urls.clear()
+    summary_06_torch = setup_local_voice_models(
+        models_dir=cache_root,
+        asr_model="qwen3_asr_06b",
+        skip_vad=True,
+        skip_denoiser=True,
+        download_fn=_fake_torch_dl,
+        qwen3_engine="torch",
+    )
+    assert summary_06_torch["artifacts"]["qwen3_asr_06b"]["status"] == "downloaded"
+    assert not any("index.json" in u for u in torch_urls)
+    dir_06_torch = resolve_local_qwen3_torch_dir("", model="qwen3_asr_06b")
+    assert dir_06_torch is not None and dir_06_torch.name == QWEN3_ASR_06B_TORCH_DIR_NAME
+
+    torch_calls: list[dict[str, object]] = []
+    cache_clears: list[str] = []
+
+    class _FakeTorchModel:
+        def transcribe(self, **kwargs: object) -> list[object]:
+            torch_calls.append(kwargs)
+            return [SimpleNamespace(text="<|zh|>打开 VS Code<unk>", language="Chinese")]
+
+    async def _run_torch_backend() -> None:
+        backend = Qwen3TorchLocalASRBackend(
+            model="qwen3_asr_17b",
+            hotwords=("Cursor", "MySky"),
+            model_loader=lambda _path: _FakeTorchModel(),
+        )
+        backend._torch_module = SimpleNamespace(
+            cuda=SimpleNamespace(empty_cache=lambda: cache_clears.append("cleared"))
+        )
+        backend._used_cuda = True
+        try:
+            await backend.ensure_ready()
+            assert await backend.transcribe(bytes(16000)) == ""
+            assert torch_calls == []
+            t48 = np.arange(12000, dtype=np.float32) / 48000.0
+            pcm48 = _pcm_from_float(0.15 * np.sin(2.0 * np.pi * 440.0 * t48))
+            assert await backend.transcribe(pcm48, sample_rate=48000) == "打开 VS Code"
+            assert len(torch_calls) == 1
+            audio_arg = torch_calls[0]["audio"]
+            assert isinstance(audio_arg, tuple) and audio_arg[1] == 16000
+            assert int(audio_arg[0].size) == 4000
+            assert torch_calls[0]["language"] == "Chinese"
+            assert "Cursor" in str(torch_calls[0]["context"])
+        finally:
+            await backend.close()
+        assert cache_clears == ["cleared"]
+
+    asyncio.run(_run_torch_backend())
+    built_17 = build_local_asr_backend(AudioSettings(local_asr_model="qwen3_asr_17b"))
+    assert isinstance(built_17, Qwen3TorchLocalASRBackend)
+    asyncio.run(built_17.close())

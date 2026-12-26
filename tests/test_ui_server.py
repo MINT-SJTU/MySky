@@ -2137,13 +2137,29 @@ def test_doctor_checks_local_asr_status_and_conditional_warning(
     assert rep_local_ready["local_asr_detail"] == "files_present_unverified"
     assert not any("local ASR" in w for w in rep_local_ready["warnings"])
 
-    # mlx_audio_installed=False overrides local_asr_ready for default Qwen3-ASR.
+    # mlx_audio_installed=False overrides local_asr_ready for default Qwen3-ASR on Apple Silicon.
+    import mysky.audio.asr as asr_mod
+
+    monkeypatch.setattr(asr_mod, "is_apple_silicon", lambda: True)
+    monkeypatch.setattr(desktop_mod, "is_apple_silicon", lambda: True)
     monkeypatch.setattr(desktop_mod, "_has_module", lambda name: name != "mlx_audio")
     rep_qwen_inconsistent = desktop_mod.doctor_checks()
     assert rep_qwen_inconsistent["mlx_audio_installed"] is False
     assert rep_qwen_inconsistent["local_asr_ready"] is False
     assert "mlx-audio" in rep_qwen_inconsistent["local_asr_detail"]
     assert any("local ASR not ready" in w for w in rep_qwen_inconsistent["warnings"])
+
+    # On non-Apple-Silicon, sherpa_onnx_installed=False overrides local_asr_ready for 0.6B ONNX.
+    monkeypatch.setattr(asr_mod, "is_apple_silicon", lambda: False)
+    monkeypatch.setattr(desktop_mod, "is_apple_silicon", lambda: False)
+    monkeypatch.setattr(desktop_mod, "_has_module", lambda name: name != "sherpa_onnx")
+    monkeypatch.setattr(asr_mod, "resolve_qwen3_asr_engine", lambda *_a, **_kw: "sherpa_onnx")
+    monkeypatch.setattr(desktop_mod, "resolve_qwen3_asr_engine", lambda *_a, **_kw: "sherpa_onnx")
+    rep_qwen_onnx_inconsistent = desktop_mod.doctor_checks()
+    assert rep_qwen_onnx_inconsistent["sherpa_onnx_installed"] is False
+    assert rep_qwen_onnx_inconsistent["local_asr_ready"] is False
+    assert "sherpa-onnx" in rep_qwen_onnx_inconsistent["local_asr_detail"]
+    assert any("local ASR not ready" in w for w in rep_qwen_onnx_inconsistent["warnings"])
 
     # sherpa_onnx_installed=False overrides local_asr_ready when optional FireRedASR2 is selected.
     monkeypatch.setenv("MYSKY_LOCAL_ASR_MODEL", "firered_asr2")

@@ -56,7 +56,10 @@ export interface AudioCapabilities {
   apple_silicon?: boolean;
   mlx_audio_installed?: boolean;
   sherpa_onnx_installed: boolean;
+  qwen3_torch_installed?: boolean;
+  cuda_available?: boolean;
   local_asr_model?: LocalAsrModel;
+  local_asr_engine?: string;
   local_asr_ready: boolean;
   silero_vad_ready: boolean;
   neural_vad_ready: boolean;

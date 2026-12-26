@@ -278,12 +278,12 @@ export function buildSparsePatch(
 
 export function describeLocalAsrModel(model: LocalAsrModel): string {
   if (model === "qwen3_asr_17b") {
-    return "Apple Silicon MLX 4bit 高精档，强噪与中英混说准确率最高（约 1.5 GB）；未选小红书时不下载 FireRedASR2";
+    return "高精档（Apple Silicon 走 MLX 4bit；Windows / Linux 装 local-asr-torch 后可走 NVIDIA CUDA / PyTorch），强噪与中英混说准确率最高";
   }
   if (model === "firered_asr2") {
     return "小红书开源 CPU 离线备选（sherpa-onnx INT8，跨平台可用）；仅在选择本项后按需下载（mysky setup-voice --asr-model firered_asr2）";
   }
-  return "默认 · Apple Silicon MLX 8bit，中英专有名词与口音表现大幅领先（约 1.1 GB 内存）；未选小红书时不下载 FireRedASR2";
+  return "默认 · 跨平台推荐（Apple Silicon 走 MLX 8bit，Windows / Linux 走零 PyTorch 依赖的 sherpa-onnx INT8），中英专有名词与口音表现大幅领先";
 }
 
 export function describeVoiceDenoiseMode(mode: VoiceDenoiseMode): string {

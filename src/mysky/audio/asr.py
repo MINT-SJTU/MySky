@@ -1,4 +1,4 @@
-"""Pluggable ASR backend interfaces (local Qwen3-ASR MLX default, FireRedASR2-CTC ONNX optional, Mock)."""
+"""Pluggable ASR backend interfaces (Qwen3-ASR via MLX / sherpa-onnx ONNX / PyTorch CUDA, FireRedASR2-CTC ONNX, Mock)."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ import sys
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -58,6 +58,18 @@ QWEN3_ASR_06B_REPO_ID = "mlx-community/Qwen3-ASR-0.6B-8bit"
 QWEN3_ASR_17B_REPO_ID = "mlx-community/Qwen3-ASR-1.7B-4bit"
 QWEN3_ASR_06B_DIR_NAME = "mlx-community--Qwen3-ASR-0.6B-8bit"
 QWEN3_ASR_17B_DIR_NAME = "mlx-community--Qwen3-ASR-1.7B-4bit"
+QWEN3_ASR_06B_ONNX_DIR_NAME = "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25"
+QWEN3_ASR_06B_TORCH_REPO_ID = "Qwen/Qwen3-ASR-0.6B"
+QWEN3_ASR_17B_TORCH_REPO_ID = "Qwen/Qwen3-ASR-1.7B"
+QWEN3_ASR_06B_TORCH_DIR_NAME = "Qwen--Qwen3-ASR-0.6B"
+QWEN3_ASR_17B_TORCH_DIR_NAME = "Qwen--Qwen3-ASR-1.7B"
+QWEN3_ASR_ONNX_TOKENIZER_FILES: tuple[str, ...] = (
+    "vocab.json",
+    "merges.txt",
+    "tokenizer_config.json",
+)
+_MIN_QWEN3_ONNX_FILE_BYTES = 1_000_000
+Qwen3AsrEngine = Literal["mlx", "sherpa_onnx", "torch", "unsupported"]
 QWEN3_ASR_METADATA_FILES: tuple[str, ...] = (
     "config.json",
     "generation_config.json",
@@ -107,12 +119,64 @@ _INCOMPATIBLE_FIRERED_MODEL_MSG = (
     "（请运行 mysky setup-voice --asr-model firered_asr2 重新下载，并清空或更新 MYSKY_LOCAL_ASR_MODEL_DIR；文字输入不受影响）"
 )
 _UPGRADE_SHERPA_FIRERED_MSG = "本机 sherpa-onnx 版本过旧，不支持 FireRedASR2-CTC（请运行 pip install -U 'mysky[local-asr]' 升级）"
+_UPGRADE_SHERPA_QWEN3_MSG = (
+    "本机 sherpa-onnx 版本过旧，不支持 Qwen3-ASR（请运行 pip install -U 'mysky[local-asr]' 升级）"
+)
+_MISSING_QWEN3_TORCH_MSG = (
+    "Qwen3-ASR-1.7B 在非 Apple Silicon 平台需要安装 PyTorch + qwen-asr（推荐 NVIDIA GPU CUDA；"
+    "运行 pip install 'mysky[local-asr-torch]'），或切换为默认跨平台模型 Qwen3-ASR-0.6B（sherpa-onnx）"
+)
+_MISSING_QWEN3_ONNX_MSG = (
+    "未找到本机 Qwen3-ASR-0.6B (ONNX) 模型文件（请运行 mysky setup-voice 一键下载，"
+    "或设置 MYSKY_LOCAL_ASR_MODEL_DIR）"
+)
+_INCOMPLETE_QWEN3_ONNX_MSG = (
+    "本机 Qwen3-ASR-0.6B (ONNX) 模型或分词器文件不完整（请运行 mysky setup-voice --force 重新下载，"
+    "或检查 MYSKY_LOCAL_ASR_MODEL_DIR）"
+)
 _CLOSED_SENTINEL: Any = object()
 
 
 def is_apple_silicon() -> bool:
     """Return True iff the current host is Apple Silicon macOS (`darwin` + `arm64`)."""
     return sys.platform == "darwin" and platform.machine().lower() in {"arm64", "aarch64"}
+
+
+def is_qwen3_torch_available() -> bool:
+    """Return True iff both `torch` and `qwen_asr` are importable in this Python environment."""
+    return (
+        importlib.util.find_spec("torch") is not None
+        and importlib.util.find_spec("qwen_asr") is not None
+    )
+
+
+_CUDA_AVAILABLE_CACHE: bool | None = None
+
+
+def is_cuda_available() -> bool:
+    """Return True iff PyTorch is installed and reports an available CUDA GPU."""
+    global _CUDA_AVAILABLE_CACHE
+    if importlib.util.find_spec("torch") is None:
+        return False
+    if _CUDA_AVAILABLE_CACHE is not None:
+        return _CUDA_AVAILABLE_CACHE
+    try:
+        import torch
+
+        _CUDA_AVAILABLE_CACHE = bool(torch.cuda.is_available())
+        return _CUDA_AVAILABLE_CACHE
+    except Exception:
+        return False
+
+
+def qwen3_asr_torch_dir_name(model: LocalAsrModel) -> str:
+    return (
+        QWEN3_ASR_17B_TORCH_DIR_NAME if model == "qwen3_asr_17b" else QWEN3_ASR_06B_TORCH_DIR_NAME
+    )
+
+
+def qwen3_asr_torch_repo_id(model: LocalAsrModel) -> str:
+    return QWEN3_ASR_17B_TORCH_REPO_ID if model == "qwen3_asr_17b" else QWEN3_ASR_06B_TORCH_REPO_ID
 
 
 def coerce_local_asr_model(
@@ -842,6 +906,150 @@ def _resolve_qwen3_index_shards(
     return shards, expected_by_shard
 
 
+def _qwen3_onnx_files_in_dir(
+    directory: pathlib.Path,
+) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path, pathlib.Path] | None:
+    """Return `(conv_frontend, encoder, decoder, tokenizer_dir)` inside `directory` if present."""
+    try:
+        if directory.is_symlink() or not directory.is_dir():
+            return None
+        conv_path: pathlib.Path | None = None
+        for cand in ("conv_frontend.onnx", "conv_frontend.int8.onnx"):
+            p = directory / cand
+            if not p.is_symlink() and p.is_file() and p.stat().st_size > 0:
+                conv_path = p
+                break
+        if conv_path is None:
+            return None
+        encoder_path: pathlib.Path | None = None
+        for cand in ("encoder.int8.onnx", "encoder.onnx"):
+            p = directory / cand
+            if not p.is_symlink() and p.is_file() and p.stat().st_size > 0:
+                encoder_path = p
+                break
+        if encoder_path is None:
+            return None
+        decoder_path: pathlib.Path | None = None
+        for cand in ("decoder.int8.onnx", "decoder.onnx"):
+            p = directory / cand
+            if not p.is_symlink() and p.is_file() and p.stat().st_size > 0:
+                decoder_path = p
+                break
+        if decoder_path is None:
+            return None
+        tok_dir = directory / "tokenizer"
+        if not tok_dir.is_symlink() and tok_dir.is_dir():
+            return conv_path, encoder_path, decoder_path, tok_dir
+        if (directory / "vocab.json").is_file():
+            return conv_path, encoder_path, decoder_path, directory
+    except OSError:
+        return None
+    return None
+
+
+def resolve_local_qwen3_onnx_files(
+    model_dir: str = "",
+) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path, pathlib.Path] | None:
+    """Locate official sherpa-onnx Qwen3-ASR-0.6B ONNX weights and tokenizer directory on disk."""
+    explicit = model_dir.strip()
+    if explicit:
+        root = pathlib.Path(explicit).expanduser()
+        direct = _qwen3_onnx_files_in_dir(root)
+        if direct is not None:
+            return direct
+        roots = [root]
+    else:
+        roots = [_default_model_cache_root()]
+
+    for root in roots:
+        canonical = root / QWEN3_ASR_06B_ONNX_DIR_NAME
+        found = _qwen3_onnx_files_in_dir(canonical)
+        if found is not None:
+            return found
+        try:
+            if not root.is_dir():
+                continue
+            entries = list(root.iterdir())
+        except OSError:
+            continue
+        children: list[pathlib.Path] = []
+        for entry in entries:
+            if entry.name.startswith("."):
+                continue
+            with contextlib.suppress(OSError):
+                if (
+                    not entry.is_symlink()
+                    and entry.is_dir()
+                    and _is_qwen3_variant_dir_name(entry.name, "qwen3_asr_06b")
+                ):
+                    children.append(entry)
+        children.sort(key=lambda p: p.name)
+        for child in children:
+            found = _qwen3_onnx_files_in_dir(child)
+            if found is not None:
+                return found
+    return None
+
+
+def _inspect_qwen3_onnx_files(
+    conv_path: pathlib.Path,
+    encoder_path: pathlib.Path,
+    decoder_path: pathlib.Path,
+    tokenizer_dir: pathlib.Path,
+) -> tuple[bool, str]:
+    """Validate sherpa-onnx Qwen3-ASR-0.6B ONNX files and tokenizer metadata."""
+    root_dir = conv_path.parent
+    if root_dir.is_symlink():
+        return False, _INCOMPLETE_QWEN3_ONNX_MSG
+    try:
+        base = root_dir.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return False, _MISSING_QWEN3_ONNX_MSG
+    if not base.is_dir():
+        return False, _MISSING_QWEN3_ONNX_MSG
+
+    for onnx_path in (conv_path, encoder_path, decoder_path):
+        if onnx_path.is_symlink() or not _is_contained_regular_file(onnx_path, base):
+            return False, _INCOMPLETE_QWEN3_ONNX_MSG
+        try:
+            if onnx_path.stat().st_size < _MIN_QWEN3_ONNX_FILE_BYTES:
+                return False, _INCOMPLETE_QWEN3_ONNX_MSG
+        except OSError:
+            return False, _INCOMPLETE_QWEN3_ONNX_MSG
+
+    if tokenizer_dir.is_symlink():
+        return False, _INCOMPLETE_QWEN3_ONNX_MSG
+    try:
+        tok_base = tokenizer_dir.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return False, _INCOMPLETE_QWEN3_ONNX_MSG
+    if not tok_base.is_dir() or not tok_base.is_relative_to(base):
+        return False, _INCOMPLETE_QWEN3_ONNX_MSG
+
+    for fname in QWEN3_ASR_ONNX_TOKENIZER_FILES:
+        fpath = tokenizer_dir / fname
+        if fpath.is_symlink() or not _is_contained_regular_file(fpath, tok_base):
+            return False, _INCOMPLETE_QWEN3_ONNX_MSG
+        if fname.endswith(".json"):
+            try:
+                parsed = json.loads(fpath.read_text(encoding="utf-8", errors="strict"))
+            except (OSError, UnicodeDecodeError, ValueError):
+                return False, _INCOMPLETE_QWEN3_ONNX_MSG
+            if not isinstance(parsed, dict):
+                return False, _INCOMPLETE_QWEN3_ONNX_MSG
+
+    return True, "files_present_unverified"
+
+
+def _has_complete_qwen3_onnx_files(
+    conv_path: pathlib.Path,
+    encoder_path: pathlib.Path,
+    decoder_path: pathlib.Path,
+    tokenizer_dir: pathlib.Path,
+) -> bool:
+    return _inspect_qwen3_onnx_files(conv_path, encoder_path, decoder_path, tokenizer_dir)[0]
+
+
 def _dir_has_qwen3_config(directory: pathlib.Path) -> bool:
     try:
         return (
@@ -850,6 +1058,17 @@ def _dir_has_qwen3_config(directory: pathlib.Path) -> bool:
             and (directory / "config.json").is_file()
         )
     except OSError:
+        return False
+
+
+def _dir_is_mlx_quantized_qwen3(directory: pathlib.Path) -> bool:
+    low = directory.name.lower()
+    if "mlx-community" in low or low.endswith("-8bit") or low.endswith("-4bit"):
+        return True
+    try:
+        cfg = json.loads((directory / "config.json").read_text(encoding="utf-8", errors="strict"))
+        return isinstance(cfg, dict) and isinstance(cfg.get("quantization"), dict)
+    except (OSError, UnicodeDecodeError, ValueError):
         return False
 
 
@@ -884,6 +1103,9 @@ def resolve_local_qwen3_asr_dir(
         for entry in entries:
             if entry.name.startswith("."):
                 continue
+            low = entry.name.lower()
+            if low.startswith(("sherpa-onnx", "qwen--")):
+                continue
             with contextlib.suppress(OSError):
                 if (
                     not entry.is_symlink()
@@ -896,6 +1118,98 @@ def resolve_local_qwen3_asr_dir(
             if _dir_has_qwen3_config(child):
                 return child
     return None
+
+
+def resolve_local_qwen3_torch_dir(
+    model_dir: str = "",
+    *,
+    model: LocalAsrModel = DEFAULT_LOCAL_ASR_MODEL,
+) -> pathlib.Path | None:
+    """Locate an official HuggingFace/ModelScope PyTorch Qwen3-ASR directory on disk."""
+    target_model: LocalAsrModel = "qwen3_asr_17b" if model == "qwen3_asr_17b" else "qwen3_asr_06b"
+    explicit = model_dir.strip()
+    if explicit:
+        root = pathlib.Path(explicit).expanduser()
+        if _dir_has_qwen3_config(root) and not _dir_is_mlx_quantized_qwen3(root):
+            return root
+        roots = [root]
+    else:
+        roots = [_default_model_cache_root()]
+
+    canonical_name = qwen3_asr_torch_dir_name(target_model)
+    for root in roots:
+        canonical = root / canonical_name
+        if _dir_has_qwen3_config(canonical):
+            return canonical
+        try:
+            if not root.is_dir():
+                continue
+            entries = list(root.iterdir())
+        except OSError:
+            continue
+        children: list[pathlib.Path] = []
+        for entry in entries:
+            if entry.name.startswith("."):
+                continue
+            low = entry.name.lower()
+            if low.startswith(("sherpa-onnx", "mlx-community")):
+                continue
+            with contextlib.suppress(OSError):
+                if (
+                    not entry.is_symlink()
+                    and entry.is_dir()
+                    and _is_qwen3_variant_dir_name(entry.name, target_model)
+                ):
+                    children.append(entry)
+        children.sort(key=lambda p: p.name)
+        for child in children:
+            if _dir_has_qwen3_config(child) and not _dir_is_mlx_quantized_qwen3(child):
+                return child
+    return None
+
+
+def resolve_qwen3_asr_engine(
+    model: LocalAsrModel = DEFAULT_LOCAL_ASR_MODEL,
+    *,
+    model_dir: str = "",
+    for_install: bool = False,
+) -> Qwen3AsrEngine:
+    """Select the Qwen3-ASR runtime engine for the current host (`mlx`, `sherpa_onnx`, `torch`, or `unsupported`)."""
+    target_model: LocalAsrModel = "qwen3_asr_17b" if model == "qwen3_asr_17b" else "qwen3_asr_06b"
+    override = os.environ.get("MYSKY_QWEN3_ASR_BACKEND", "").strip().lower()
+    if override in {"mlx", "mlx_audio"}:
+        return "mlx" if is_apple_silicon() else "unsupported"
+    if override in {"sherpa", "sherpa_onnx", "onnx"}:
+        return "sherpa_onnx" if target_model == "qwen3_asr_06b" else "unsupported"
+    if override in {"torch", "cuda", "pytorch", "qwen_asr"}:
+        if for_install or is_qwen3_torch_available():
+            return "torch"
+        return "unsupported"
+
+    if is_apple_silicon():
+        return "mlx"
+
+    if target_model == "qwen3_asr_17b":
+        return "torch" if is_qwen3_torch_available() else "unsupported"
+
+    sherpa_installed = importlib.util.find_spec("sherpa_onnx") is not None
+    torch_installed = is_qwen3_torch_available()
+    if for_install:
+        if sherpa_installed:
+            return "sherpa_onnx"
+        if torch_installed:
+            return "torch"
+        return "sherpa_onnx"
+
+    if sherpa_installed and resolve_local_qwen3_onnx_files(model_dir) is not None:
+        return "sherpa_onnx"
+    if torch_installed and resolve_local_qwen3_torch_dir(model_dir, model=target_model) is not None:
+        return "torch"
+    if sherpa_installed:
+        return "sherpa_onnx"
+    if torch_installed:
+        return "torch"
+    return "unsupported"
 
 
 def _list_visible_safetensors_entries(directory: pathlib.Path) -> list[pathlib.Path] | None:
@@ -999,14 +1313,34 @@ def probe_local_asr_status(
             return False, _MISSING_FIRERED_MODEL_MSG
         return _inspect_firered_files(*files)
 
-    if not is_apple_silicon():
-        return False, _NON_APPLE_SILICON_QWEN3_MSG
-    if importlib.util.find_spec("mlx_audio") is None:
-        return False, _MISSING_MLX_AUDIO_MSG
-    target_dir = resolve_local_qwen3_asr_dir(model_dir, model=selected)
-    if target_dir is None:
-        return False, _missing_qwen3_model_msg(selected)
-    return _inspect_qwen3_asr_dir(target_dir, model=selected)
+    engine = resolve_qwen3_asr_engine(selected, model_dir=model_dir)
+    if engine == "mlx":
+        if importlib.util.find_spec("mlx_audio") is None:
+            return False, _MISSING_MLX_AUDIO_MSG
+        target_dir = resolve_local_qwen3_asr_dir(model_dir, model=selected)
+        if target_dir is None:
+            return False, _missing_qwen3_model_msg(selected)
+        return _inspect_qwen3_asr_dir(target_dir, model=selected)
+
+    if engine == "sherpa_onnx":
+        if importlib.util.find_spec("sherpa_onnx") is None:
+            return False, _MISSING_SHERPA_ONNX_MSG
+        onnx_files = resolve_local_qwen3_onnx_files(model_dir)
+        if onnx_files is None:
+            return False, _MISSING_QWEN3_ONNX_MSG
+        return _inspect_qwen3_onnx_files(*onnx_files)
+
+    if engine == "torch":
+        if not is_qwen3_torch_available():
+            return False, _MISSING_QWEN3_TORCH_MSG
+        target_dir = resolve_local_qwen3_torch_dir(model_dir, model=selected)
+        if target_dir is None:
+            return False, _missing_qwen3_model_msg(selected)
+        return _inspect_qwen3_asr_dir(target_dir, model=selected)
+
+    if selected == "qwen3_asr_17b":
+        return False, _MISSING_QWEN3_TORCH_MSG
+    return False, _NON_APPLE_SILICON_QWEN3_MSG
 
 
 class ASRBackend(ABC):
@@ -1453,6 +1787,256 @@ class Qwen3MlxLocalASRBackend(_LocalASRBackendBase):
         return cleaned.strip()
 
 
+class Qwen3OnnxLocalASRBackend(_LocalASRBackendBase):
+    """Cross-platform on-device Qwen3-ASR-0.6B INT8 ONNX recognizer via `sherpa-onnx`."""
+
+    def __init__(
+        self,
+        *,
+        model_dir: str = "",
+        num_threads: int = 0,
+        provider: str = "cpu",
+        hotwords: tuple[str, ...] | list[str] | None = None,
+        max_tokens: int = 128,
+        recognizer_factory: Callable[..., Any] | None = None,
+    ) -> None:
+        super().__init__(
+            model_dir=model_dir,
+            num_threads=num_threads,
+            recognizer_factory=recognizer_factory,
+        )
+        self.model: LocalAsrModel = "qwen3_asr_06b"
+        self.provider = (provider or "cpu").strip() or "cpu"
+        self.hotwords = _merge_qwen3_hotwords(hotwords)
+        self.max_tokens = max(32, min(256, int(max_tokens)))
+
+    def _ensure_loaded_sync(self) -> Any:
+        if self._closed:
+            raise RuntimeError("Local ASR backend is closed")
+        if self._recognizer is not None:
+            return self._recognizer
+        with self._load_lock:
+            if self._closed:
+                raise RuntimeError("Local ASR backend is closed")
+            if self._recognizer is not None:
+                return self._recognizer
+            files = resolve_local_qwen3_onnx_files(self.model_dir)
+            if files is None:
+                raise RuntimeError(_MISSING_QWEN3_ONNX_MSG)
+            conv_path, encoder_path, decoder_path, tokenizer_dir = files
+            resolved_factory: Callable[..., Any]
+            if self._recognizer_factory is not None:
+                resolved_factory = self._recognizer_factory
+            else:
+                ok_files, detail = _inspect_qwen3_onnx_files(
+                    conv_path, encoder_path, decoder_path, tokenizer_dir
+                )
+                if not ok_files:
+                    raise RuntimeError(detail)
+                try:
+                    import sherpa_onnx
+                except ImportError as exc:
+                    raise RuntimeError(_MISSING_SHERPA_ONNX_MSG) from exc
+                raw_factory = getattr(sherpa_onnx.OfflineRecognizer, "from_qwen3_asr", None)
+                if not callable(raw_factory):
+                    raise RuntimeError(_UPGRADE_SHERPA_QWEN3_MSG)
+                resolved_factory = raw_factory
+            try:
+                rec = resolved_factory(
+                    conv_frontend=str(conv_path),
+                    encoder=str(encoder_path),
+                    decoder=str(decoder_path),
+                    tokenizer=str(tokenizer_dir),
+                    num_threads=self.num_threads,
+                    sample_rate=16000,
+                    feature_dim=128,
+                    decoding_method="greedy_search",
+                    provider=self.provider,
+                    max_total_len=512,
+                    max_new_tokens=self.max_tokens,
+                    hotwords=",".join(self.hotwords) if self.hotwords else "",
+                )
+                if self._closed:
+                    raise RuntimeError("Local ASR backend is closed")
+                if self._recognizer_factory is None:
+                    probe_stream = rec.create_stream()
+                    probe_stream.accept_waveform(16000, np.zeros(1600, dtype=np.float32))
+                    rec.decode_stream(probe_stream)
+            except Exception as exc:
+                if self._closed:
+                    raise RuntimeError("Local ASR backend is closed") from exc
+                msg = f"本机 Qwen3-ASR-0.6B (ONNX) 模型加载失败（{type(exc).__name__}）"
+                raise RuntimeError(msg) from exc
+            if self._closed:
+                self._release_resources_sync()
+                raise RuntimeError("Local ASR backend is closed")
+            self._recognizer = rec
+            self._ready = True
+            return self._recognizer
+
+    def _decode_samples_sync(self, rec: Any, samples: np.ndarray, sample_rate: int) -> str:
+        if self._closed:
+            return ""
+        stream = rec.create_stream()
+        stream.accept_waveform(sample_rate, samples)
+        rec.decode_stream(stream)
+        if self._closed:
+            return ""
+        raw_text = str(getattr(stream.result, "text", "") or "")
+        cleaned = _CTC_SPECIAL_TOKEN_RE.sub("", strip_sensevoice_tags(raw_text))
+        return cleaned.strip()
+
+
+class Qwen3TorchLocalASRBackend(_LocalASRBackendBase):
+    """Optional PyTorch/CUDA Qwen3-ASR (0.6B / 1.7B) recognizer via official `qwen-asr`."""
+
+    def __init__(
+        self,
+        *,
+        model: LocalAsrModel = "qwen3_asr_17b",
+        model_dir: str = "",
+        language: str = "Chinese",
+        hotwords: tuple[str, ...] | list[str] | None = None,
+        max_tokens: int = 256,
+        device: str = "auto",
+        model_loader: Callable[[str], Any] | None = None,
+    ) -> None:
+        super().__init__(model_dir=model_dir, num_threads=1)
+        self.model: LocalAsrModel = "qwen3_asr_17b" if model == "qwen3_asr_17b" else "qwen3_asr_06b"
+        self.language = (language or "Chinese").strip() or "Chinese"
+        self.hotwords = _merge_qwen3_hotwords(hotwords)
+        self.max_tokens = max(32, min(1024, int(max_tokens)))
+        self.device = (device or "auto").strip() or "auto"
+        self._model_loader = model_loader
+        self._torch_module: Any | None = None
+        self._used_cuda: bool = False
+
+    def _release_resources_sync(self) -> None:
+        super()._release_resources_sync()
+        torch_mod = self._torch_module
+        used_cuda = self._used_cuda
+        self._torch_module = None
+        self._used_cuda = False
+        if used_cuda and torch_mod is not None:
+            cuda_mod = getattr(torch_mod, "cuda", None)
+            empty_cache = getattr(cuda_mod, "empty_cache", None)
+            if callable(empty_cache):
+                with contextlib.suppress(Exception):
+                    empty_cache()
+
+    def _default_load_model(self, target_dir: str) -> Any:
+        try:
+            import torch
+            from qwen_asr import Qwen3ASRModel
+        except ImportError as exc:
+            raise RuntimeError(_MISSING_QWEN3_TORCH_MSG) from exc
+        if not self._closed:
+            self._torch_module = torch
+        use_cuda = False
+        if self.device == "auto":
+            use_cuda = bool(torch.cuda.is_available())
+            device_map = "cuda:0" if use_cuda else "cpu"
+        else:
+            device_map = self.device
+            use_cuda = device_map.startswith("cuda")
+        if use_cuda:
+            bf16_ok = bool(getattr(torch.cuda, "is_bf16_supported", lambda: False)())
+            dtype: Any = torch.bfloat16 if bf16_ok else torch.float16
+            if not self._closed:
+                self._used_cuda = True
+        else:
+            dtype = torch.float32
+        return Qwen3ASRModel.from_pretrained(
+            target_dir,
+            dtype=dtype,
+            device_map=device_map,
+            max_new_tokens=self.max_tokens,
+        )
+
+    def _ensure_loaded_sync(self) -> Any:
+        if self._closed:
+            raise RuntimeError("Local ASR backend is closed")
+        if self._recognizer is not None:
+            return self._recognizer
+        with self._load_lock:
+            if self._closed:
+                raise RuntimeError("Local ASR backend is closed")
+            if self._recognizer is not None:
+                return self._recognizer
+            if self._model_loader is None and not is_qwen3_torch_available():
+                raise RuntimeError(_MISSING_QWEN3_TORCH_MSG)
+            target_dir = resolve_local_qwen3_torch_dir(self.model_dir, model=self.model)
+            if target_dir is None:
+                raise RuntimeError(_missing_qwen3_model_msg(self.model))
+            loader: Callable[[str], Any]
+            if self._model_loader is not None:
+                ok_variant, variant_detail = _check_qwen3_dir_variant(target_dir, model=self.model)
+                if not ok_variant:
+                    raise RuntimeError(variant_detail)
+                loader = self._model_loader
+            else:
+                ok_dir, detail = _inspect_qwen3_asr_dir(target_dir, model=self.model)
+                if not ok_dir:
+                    raise RuntimeError(detail)
+                loader = self._default_load_model
+            label = qwen3_asr_display_name(self.model)
+            try:
+                loaded = loader(str(target_dir))
+                if self._closed:
+                    raise RuntimeError("Local ASR backend is closed")
+                if self._model_loader is None:
+                    loaded.transcribe(
+                        audio=(np.zeros(1600, dtype=np.float32), 16000),
+                        language=self.language,
+                    )
+            except Exception as exc:
+                if self._closed:
+                    raise RuntimeError("Local ASR backend is closed") from exc
+                msg = f"本机 {label} (PyTorch) 模型加载失败（{type(exc).__name__}）"
+                raise RuntimeError(msg) from exc
+            if self._closed:
+                self._release_resources_sync()
+                raise RuntimeError("Local ASR backend is closed")
+            self._recognizer = loaded
+            self._ready = True
+            return self._recognizer
+
+    def _decode_samples_sync(self, rec: Any, samples: np.ndarray, sample_rate: int) -> str:
+        if self._closed:
+            return ""
+        wav16 = _resample_to_16k(samples, sample_rate)
+        context = ", ".join(self.hotwords) if self.hotwords else ""
+        res = rec.transcribe(
+            audio=(wav16, 16000),
+            language=self.language,
+            context=context,
+        )
+        if self._closed:
+            return ""
+        if res is None:
+            raw_text = ""
+        elif isinstance(res, str):
+            raw_text = res
+        elif isinstance(res, dict):
+            raw_text = str(res.get("text") or "")
+        elif isinstance(res, (list, tuple)):
+            parts: list[str] = []
+            for item in res:
+                if isinstance(item, str):
+                    txt = item
+                elif isinstance(item, dict):
+                    txt = str(item.get("text") or "")
+                else:
+                    txt = str(getattr(item, "text", "") or "")
+                if txt.strip():
+                    parts.append(txt.strip())
+            raw_text = " ".join(parts)
+        else:
+            raw_text = str(getattr(res, "text", "") or "")
+        cleaned = _CTC_SPECIAL_TOKEN_RE.sub("", strip_sensevoice_tags(raw_text))
+        return cleaned.strip()
+
+
 def build_local_asr_backend(audio_cfg: AudioSettings) -> _LocalASRBackendBase:
     """Instantiate the configured on-device ASR backend (`qwen3_asr_*` default, `firered_asr2` optional)."""
     selected = coerce_local_asr_model(audio_cfg.local_asr_model, DEFAULT_LOCAL_ASR_MODEL)
@@ -1460,6 +2044,25 @@ def build_local_asr_backend(audio_cfg: AudioSettings) -> _LocalASRBackendBase:
         return FireRedLocalASRBackend(
             model_dir=audio_cfg.local_asr_model_dir,
             num_threads=audio_cfg.local_asr_threads,
+        )
+    engine = resolve_qwen3_asr_engine(selected, model_dir=audio_cfg.local_asr_model_dir)
+    if engine == "sherpa_onnx":
+        return Qwen3OnnxLocalASRBackend(
+            model_dir=audio_cfg.local_asr_model_dir,
+            num_threads=audio_cfg.local_asr_threads,
+            hotwords=audio_cfg.local_asr_hotwords,
+        )
+    if engine == "torch":
+        return Qwen3TorchLocalASRBackend(
+            model=selected,
+            model_dir=audio_cfg.local_asr_model_dir,
+            hotwords=audio_cfg.local_asr_hotwords,
+        )
+    if engine == "unsupported" and selected == "qwen3_asr_17b" and not is_apple_silicon():
+        return Qwen3TorchLocalASRBackend(
+            model=selected,
+            model_dir=audio_cfg.local_asr_model_dir,
+            hotwords=audio_cfg.local_asr_hotwords,
         )
     return Qwen3MlxLocalASRBackend(
         model=selected,
@@ -1495,7 +2098,34 @@ def local_asr_model_fingerprint(
             ts.st_mtime_ns,
         )
 
-    target_dir = resolve_local_qwen3_asr_dir(model_dir, model=selected)
+    engine = resolve_qwen3_asr_engine(selected, model_dir=model_dir)
+    if engine == "sherpa_onnx":
+        onnx_files = resolve_local_qwen3_onnx_files(model_dir)
+        if onnx_files is not None:
+            conv_p, enc_p, dec_p, tok_dir = onnx_files
+            onnx_parts: list[Any] = [selected, "sherpa_onnx", str(conv_p.parent)]
+            for path in (
+                conv_p,
+                enc_p,
+                dec_p,
+                *(tok_dir / name for name in QWEN3_ASR_ONNX_TOKENIZER_FILES),
+            ):
+                try:
+                    st = path.stat()
+                    onnx_parts.extend((path.name, st.st_size, st.st_mtime_ns))
+                except OSError:
+                    onnx_parts.append((path.name, None))
+            return tuple(onnx_parts)
+
+    target_dir: pathlib.Path | None
+    if engine == "torch":
+        target_dir = resolve_local_qwen3_torch_dir(model_dir, model=selected)
+        if target_dir is None:
+            target_dir = resolve_local_qwen3_asr_dir(model_dir, model=selected)
+    else:
+        target_dir = resolve_local_qwen3_asr_dir(model_dir, model=selected)
+        if target_dir is None:
+            target_dir = resolve_local_qwen3_torch_dir(model_dir, model=selected)
     if target_dir is None:
         return None
     parts: list[Any] = [selected, str(target_dir)]

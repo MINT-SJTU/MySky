@@ -199,8 +199,10 @@ Requires **Python 3.10+** and **Node.js 22.12+** (24 recommended, matching Elect
 git clone https://github.com/MINT-SJTU/MySky.git
 cd MySky
 pip install -e ".[desktop,local-asr]"   # add ",dev" for tests & linters (e.g. ".[desktop,local-asr,dev]")
-mysky setup-voice                       # Apple Silicon: Qwen3-ASR-0.6B MLX + Silero VAD + GTCRN
-# Windows / Linux (CPU ONNX):
+mysky setup-voice                       # Qwen3-ASR-0.6B (Apple Silicon MLX / Win+Linux sherpa-onnx INT8) + Silero VAD + GTCRN
+# Optional NVIDIA CUDA high-accuracy Qwen3-ASR-1.7B on Windows / Linux:
+# pip install -e ".[desktop,local-asr,local-asr-torch]" && mysky setup-voice --asr-model qwen3_asr_17b
+# Optional CPU fallback (FireRedASR2-CTC):
 # mysky setup-voice --asr-model firered_asr2
 cp .env.example .env
 ```

@@ -34,6 +34,7 @@ from ..audio import (
     is_apple_silicon,
     probe_local_asr_status,
     public_local_audio_capabilities,
+    resolve_qwen3_asr_engine,
 )
 from ..config import DEFAULT_LOCAL_ASR_MODEL, SafetySettings
 from ..protocol import (
@@ -749,23 +750,34 @@ def doctor_checks() -> dict[str, Any]:
     apple_silicon = is_apple_silicon()
     mlx_audio_installed = _has_module("mlx_audio")
     sherpa_installed = _has_module("sherpa_onnx")
+    qwen3_torch_installed = _has_module("torch") and _has_module("qwen_asr")
     local_asr_model = coerce_local_asr_model(
         os.environ.get("MYSKY_LOCAL_ASR_MODEL", ""), DEFAULT_LOCAL_ASR_MODEL
     )
     local_asr_dir = os.environ.get("MYSKY_LOCAL_ASR_MODEL_DIR", "").strip()
     local_asr_ready, local_asr_detail = probe_local_asr_status(local_asr_dir, model=local_asr_model)
     audio_caps = public_local_audio_capabilities()
+    local_asr_engine = (
+        ("firered_onnx" if sherpa_installed else "unsupported")
+        if local_asr_model == "firered_asr2"
+        else resolve_qwen3_asr_engine(local_asr_model, model_dir=local_asr_dir)
+    )
     if not sherpa_installed:
         audio_caps["silero_vad_ready"] = False
         audio_caps["neural_vad_ready"] = False
         audio_caps["gtcrn_denoiser_ready"] = False
         audio_caps["vad_backend"] = "energy"
-        if local_asr_model == "firered_asr2" and local_asr_ready:
+        if (
+            local_asr_model == "firered_asr2" or local_asr_engine == "sherpa_onnx"
+        ) and local_asr_ready:
             local_asr_ready = False
             local_asr_detail = "未安装 sherpa-onnx（运行 pip install 'mysky[local-asr]'）"
-    if local_asr_model != "firered_asr2" and not mlx_audio_installed and local_asr_ready:
+    if local_asr_engine == "mlx" and not mlx_audio_installed and local_asr_ready:
         local_asr_ready = False
         local_asr_detail = "未安装 mlx-audio（运行 pip install 'mysky[local-asr]'）"
+    if local_asr_engine == "torch" and not qwen3_torch_installed and local_asr_ready:
+        local_asr_ready = False
+        local_asr_detail = "未安装 PyTorch / qwen-asr（运行 pip install 'mysky[local-asr-torch]'）"
     checks: dict[str, Any] = {
         "platform": system,
         "python": sys.version.split()[0],
@@ -773,7 +785,10 @@ def doctor_checks() -> dict[str, Any]:
         "apple_silicon": apple_silicon,
         "mlx_audio_installed": mlx_audio_installed,
         "sherpa_onnx_installed": sherpa_installed,
+        "qwen3_torch_installed": qwen3_torch_installed,
+        "cuda_available": bool(audio_caps.get("cuda_available", False)),
         "local_asr_model": local_asr_model,
+        "local_asr_engine": local_asr_engine,
         "local_asr_ready": bool(local_asr_ready),
         "local_asr_files_present": bool(local_asr_ready),
         "local_asr_verified": False,
