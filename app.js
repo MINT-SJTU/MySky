@@ -20,7 +20,7 @@
       'nav.setup': 'Quick Start',
       'nav.github': 'GitHub',
 
-      'hero.eyebrow': 'ADAPTED 9B VISION BACKBONE · LOCAL FULL-DUPLEX · MIT OPEN SOURCE',
+      'hero.eyebrow': '9B LOCAL FULL-DUPLEX · MACOS / WINDOWS / LINUX · MIT OPEN SOURCE',
       'hero.taglineLead': 'An adapted 9B local full-duplex desktop model.',
       'hero.taglineAccent': 'Not a cloud API wrapper. Not trained from scratch.',
       'hero.desc': 'Post-trained 9B vision model with native full-duplex over a persistent local WebSocket.',
@@ -49,6 +49,9 @@
       'news.kicker': 'NEWS',
       'news.title': 'Latest updates',
       'news.jump': 'Deploy with standard vLLM →',
+      'news.d0': '2026-12',
+      'news.t0': 'Native Windows 10/11 Support (Preview):',
+      'news.b0': 'Shipped native DXGI capture, UIA independent green-cursor clicking, local UWP / password-field protection, and cross-platform on-device `Qwen3-ASR-0.6B` (`sherpa-onnx` INT8 on Windows/Linux, MLX on Apple Silicon) in `v0.1.142`.',
       'news.d1': '2026-12',
       'news.t1': 'Native Standard vLLM Full-Duplex:',
       'news.b1': 'Shipped `profile=vllm_mysky` — run `MySky-9B-v2` full-duplex directly on standard `vllm serve` on a single GPU (KV prefix caching, batch eviction, instant stream cancellation), no longer requiring `vLLM-Omni`, AURA, or custom server patches (upstream `vllm-project/vllm` Recipe PR in progress).',
@@ -215,24 +218,27 @@
       'controls.sub': 'All shortcuts, voice stops, and privacy checks run locally before OS dispatch.',
       'controls.colTrigger': 'Trigger',
       'controls.colBehavior': 'Local Behavior',
+      'controls.r1Alt': 'Win: Alt+Shift+Esc · Linux: Ctrl+Shift+Esc',
       'controls.r1Desc': 'Global emergency stop. Immediately halts active runs.',
-      'controls.r2Desc': 'Mute or unmute microphone listening.',
+      'controls.r2Key': 'Right Option',
+      'controls.r2Alt': 'Win / Linux: F5 (customizable)',
+      'controls.r2Desc': 'Toggle microphone listening; macOS & Windows support native single-modifier keys.',
       'controls.r3Desc': 'Stop active run, or collapse panel when idle.',
       'controls.r4Desc': 'Confirm or deny destructive actions locally.',
       'controls.r5Key': '"stop" / "wait a second"',
       'controls.r5Desc': 'Spoken stop or correction takes effect immediately.',
       'controls.r6Key': 'Protected Windows',
-      'controls.r6Alt': 'Settings · Keychain · Passwords · 1Password · Bitwarden',
-      'controls.r6Desc': 'Auto-pauses on password and system settings apps.',
+      'controls.r6Alt': 'Settings · Keychain · UAC · 1Password · Bitwarden',
+      'controls.r6Desc': 'Auto-pauses on System Settings, UAC, and password apps.',
       'controls.r7Alt': 'Default off',
       'controls.r7Desc': 'Mouse takeover defaults to 0 to avoid accidental pauses.',
 
       'setup.kicker': 'QUICK START · MIT OPEN SOURCE',
       'setup.title': 'Run locally in minutes.',
       'setup.sub': 'Try the zero-dependency sandbox first, then connect your local 9B server.',
-      'setup.req1': 'Python 3.10+ & Node.js 22.12+ (macOS / Linux)',
+      'setup.req1': 'Python 3.10+ & Node.js 22.12+ (macOS · Windows 10/11 Preview · Linux)',
       'setup.req2': 'Safe virtual sandbox enabled by default (`MYSKY_VIRTUAL=1`)',
-      'setup.req3': 'Grant Screen Recording, Accessibility, and Mic permissions on macOS',
+      'setup.req3': 'macOS: grant Screen Recording, Accessibility & Mic; Windows: native DXGI + UIA (run as Admin only for elevated apps)',
       'setup.sourceLink': 'Browse source code on GitHub',
       'setup.tabSandbox': 'Sandbox Demo',
       'setup.tabDuplex': 'Local 9B (vLLM)',
@@ -257,7 +263,7 @@
       'nav.setup': '快速上手',
       'nav.github': 'GitHub',
 
-      'hero.eyebrow': '9B 视觉基模改造 · 本地真全双工 · MIT 开源',
+      'hero.eyebrow': '9B 本地真全双工 · macOS / Windows / Linux · MIT 开源',
       'hero.taglineLead': '把开源 9B 视觉基模改造成本地真全双工',
       'hero.taglineAccent': '不套云端 API，也不从头硬训。',
       'hero.desc': '基于 9B 视觉基模后训练，通过本地持久化 WebSocket 实现原生全双工。',
@@ -286,6 +292,9 @@
       'news.kicker': '最新动态',
       'news.title': '项目进展',
       'news.jump': '查看标准 vLLM 启动方式 →',
+      'news.d0': '2026-12',
+      'news.t0': '原生 Windows 10/11 支持上线（Preview）：',
+      'news.b0': '在 `v0.1.142` 上线原生 DXGI 抓屏、UIA 独立绿光标点击、UWP 与密码框本地保护，以及跨平台默认本机 `Qwen3-ASR-0.6B`（Windows/Linux 走 `sherpa-onnx` INT8，Apple Silicon 走 MLX）。',
       'news.d1': '2026-12',
       'news.t1': '原生标准 vLLM 全双工上线：',
       'news.b1': '上线默认模式 `profile=vllm_mysky`，直接基于标准 `vllm serve` 单卡运行 `MySky-9B-v2` 全双工（支持 KV 前缀缓存、图像批量淘汰与毫秒级流式中断），不再依赖 `vLLM-Omni` / AURA 或服务端补丁（官方 `vllm-project/vllm` Recipe PR 同步推进中）。',
@@ -452,24 +461,27 @@
       'controls.sub': '所有快捷键、口头急停与隐私拦截都在本机生效。',
       'controls.colTrigger': '触发方式',
       'controls.colBehavior': '本地行为',
+      'controls.r1Alt': 'Win: Alt+Shift+Esc · Linux: Ctrl+Shift+Esc',
       'controls.r1Desc': '全局急停，立刻终止当前任务。',
-      'controls.r2Desc': '一键静音或恢复麦克风监听。',
+      'controls.r2Key': '右 Option',
+      'controls.r2Alt': 'Win / Linux: F5（支持自定义）',
+      'controls.r2Desc': '一键开关麦克风监听；macOS 与 Windows 均原生支持单修饰键。',
       'controls.r3Desc': '运行中立刻停手，空闲时收起面板。',
       'controls.r4Desc': '删除与高危操作本地二次确认。',
       'controls.r5Key': '「停一下」 / 「等等」',
       'controls.r5Desc': '口头喊停或改向立即生效。',
       'controls.r6Key': '受保护窗口',
-      'controls.r6Alt': '系统设置 · 钥匙串 · 密码 · 1Password · Bitwarden',
-      'controls.r6Desc': '密码与系统设置窗口自动停手。',
+      'controls.r6Alt': '系统设置 · 钥匙串 · UAC · 1Password · Bitwarden',
+      'controls.r6Desc': '系统设置、UAC 与密码窗口自动停手。',
       'controls.r7Alt': '默认关闭',
       'controls.r7Desc': '默认关闭鼠标微动停手，防止误触打断。',
 
       'setup.kicker': '快速上手 · MIT 开源',
       'setup.title': '几分钟本地跑起来。',
       'setup.sub': '先在零依赖虚拟沙盒里试跑，再接入本地 9B 服务。',
-      'setup.req1': 'Python 3.10+ 与 Node.js 22.12+（macOS / Linux）',
+      'setup.req1': 'Python 3.10+ 与 Node.js 22.12+（macOS · Windows 10/11 Preview · Linux）',
       'setup.req2': '默认开启 `MYSKY_VIRTUAL=1` 安全虚拟沙盒',
-      'setup.req3': 'macOS 真机运行需授权录屏、辅助功能与麦克风',
+      'setup.req3': 'macOS 需授录屏、辅助功能与麦克风权限；Windows 原生 DXGI + UIA 开箱即用（操控管理员窗口需同权运行）',
       'setup.sourceLink': '前往 GitHub 查看完整源码',
       'setup.tabSandbox': '沙盒体验',
       'setup.tabDuplex': '本地 9B（vLLM）',
@@ -491,13 +503,13 @@
   const ARCH_NODES = {
     screen: {
       path: 'src/mysky/client/controller.py',
-      en: 'Pure-vision capture; streams changed frames only.',
-      zh: '纯视觉抓屏，仅推送变化画面。'
+      en: 'Pure-vision changed-frame capture across macOS Quartz, Windows DXGI/GDI, and Linux X11.',
+      zh: '跨平台纯视觉变化帧抓屏（macOS Quartz · Windows DXGI/GDI · Linux X11）。'
     },
     voice: {
       path: 'src/mysky/audio/pipeline.py',
-      en: 'On-device FireRedASR2-CTC + Silero VAD + 5-layer noise gate.',
-      zh: '本机离线 FireRedASR2-CTC + Silero VAD + 5 层抗噪门控。'
+      en: 'On-device Qwen3-ASR-0.6B (MLX 8-bit / sherpa-onnx INT8) + Silero VAD + 5-layer noise gate.',
+      zh: '本机离线 Qwen3-ASR-0.6B（MLX 8-bit / sherpa-onnx INT8）+ Silero VAD + 5 层抗噪门控。'
     },
     core9b: {
       path: 'src/mysky/duplex/vllm_duplex.py',
@@ -516,8 +528,8 @@
     },
     runtime: {
       path: 'src/mysky/runtime/desktop.py',
-      en: 'Native macOS Quartz / Linux X11 + virtual sandbox.',
-      zh: '原生 macOS Quartz / Linux X11 与虚拟桌面沙盒。'
+      en: 'Native macOS (Quartz/AX) · Windows (DXGI/Win32/UIA) · Linux (X11) + virtual sandbox.',
+      zh: '原生 macOS（Quartz/AX）· Windows（DXGI/Win32/UIA）· Linux（X11）与虚拟桌面沙盒。'
     }
   };
 
@@ -544,7 +556,8 @@
         { type: 'blank', text: '' },
         { type: 'comment', text: '# 3. Setup on-device voice & launch desktop client' },
         { type: 'cmd', text: 'mysky setup-voice && mysky doctor' },
-        { type: 'cmd', text: 'cd desktop && npm install && MYSKY_VIRTUAL=1 npm start' }
+        { type: 'cmd', text: 'cd desktop && npm install && MYSKY_VIRTUAL=1 npm start' },
+        { type: 'comment', text: '# Win PowerShell: $env:MYSKY_VIRTUAL="1"; npm start' }
       ],
       zh: [
         { type: 'comment', text: '# 1. 使用标准 vLLM 单卡启动 MySky-9B-v2（标准 BF16 去掉 --quantization 即可）' },
@@ -562,9 +575,10 @@
         { type: 'env', text: 'export MYSKY_DUPLEX_MODEL="syding9/MySky-9B-v2"' },
         { type: 'cmd', text: 'mysky gateway --host 127.0.0.1 --port 8000' },
         { type: 'blank', text: '' },
-        { type: 'comment', text: '# 3. 下载本机语音模型、自检权限并启动桌面端（操控真机时去掉 MYSKY_VIRTUAL=1）' },
+        { type: 'comment', text: '# 3. 下载本机语音模型、自检并启动桌面端（操控真机时去掉 MYSKY_VIRTUAL=1）' },
         { type: 'cmd', text: 'mysky setup-voice && mysky doctor' },
-        { type: 'cmd', text: 'cd desktop && npm install && MYSKY_VIRTUAL=1 npm start' }
+        { type: 'cmd', text: 'cd desktop && npm install && MYSKY_VIRTUAL=1 npm start' },
+        { type: 'comment', text: '# Win PowerShell: $env:MYSKY_VIRTUAL="1"; npm start' }
       ],
       hintKey: 'setup.hintDuplex'
     },
@@ -580,7 +594,8 @@
         { type: 'blank', text: '' },
         { type: 'comment', text: '# 3. Launch gateway + Electron client in safe virtual sandbox' },
         { type: 'cmd', text: 'mysky gateway --host 127.0.0.1 --port 8000 --provider mock' },
-        { type: 'cmd', text: 'cd desktop && npm install && MYSKY_VIRTUAL=1 npm start' }
+        { type: 'cmd', text: 'cd desktop && npm install && MYSKY_VIRTUAL=1 npm start' },
+        { type: 'comment', text: '# Win PowerShell: $env:MYSKY_VIRTUAL="1"; npm start' }
       ],
       zh: [
         { type: 'comment', text: '# 1. 拉取仓库并安装依赖（需 Python 3.10+ 与 Node.js 22.12+）' },
@@ -593,7 +608,8 @@
         { type: 'blank', text: '' },
         { type: 'comment', text: '# 3. 启动本地网关与虚拟沙盒桌面客户端' },
         { type: 'cmd', text: 'mysky gateway --host 127.0.0.1 --port 8000 --provider mock' },
-        { type: 'cmd', text: 'cd desktop && npm install && MYSKY_VIRTUAL=1 npm start' }
+        { type: 'cmd', text: 'cd desktop && npm install && MYSKY_VIRTUAL=1 npm start' },
+        { type: 'comment', text: '# Win PowerShell: $env:MYSKY_VIRTUAL="1"; npm start' }
       ],
       hintKey: 'setup.hintSandbox'
     },

@@ -7,7 +7,7 @@
   <meta name="description" content="MySky adapts an open-source 9B vision backbone into a locally deployable full-duplex desktop agent with persistent WebSocket streaming, native silent/respond gating, compact atomic actions, and local SafetyGuard.">
   <meta name="theme-color" content="#fafbfc">
   <link rel="icon" href="mark.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="styles.css?v=20261225a">
+  <link rel="stylesheet" href="styles.css?v=20261226a">
 </head>
 <body>
   <!-- =========================================================
@@ -58,7 +58,7 @@
       <div class="container hero-inner">
         <div class="eyebrow">
           <span class="eyebrow-dot" aria-hidden="true"></span>
-          <span data-i18n="hero.eyebrow">ADAPTED 9B VISION BACKBONE · LOCAL FULL-DUPLEX · MIT OPEN SOURCE</span>
+          <span data-i18n="hero.eyebrow">9B LOCAL FULL-DUPLEX · MACOS / WINDOWS / LINUX · MIT OPEN SOURCE</span>
         </div>
 
         <h1 id="hero-title" class="hero-title">MySky</h1>
@@ -178,7 +178,14 @@
 
         <ul class="news-list">
           <li class="news-item featured">
-            <span class="news-date is-new" data-i18n="news.d1">2026-12</span>
+            <span class="news-date is-new" data-i18n="news.d0">2026-12</span>
+            <p class="news-body">
+              <strong class="news-lead" data-i18n="news.t0">Native Windows 10/11 Support (Preview):</strong>
+              <span class="news-text" data-i18n="news.b0">Shipped native DXGI capture, UIA independent green-cursor clicking, local UWP / password-field protection, and cross-platform on-device `Qwen3-ASR-0.6B` (`sherpa-onnx` INT8 on Windows/Linux, MLX on Apple Silicon) in `v0.1.142`.</span>
+            </p>
+          </li>
+          <li class="news-item">
+            <span class="news-date" data-i18n="news.d1">2026-12</span>
             <p class="news-body">
               <strong class="news-lead" data-i18n="news.t1">Native Standard vLLM Full-Duplex:</strong>
               <span class="news-text" data-i18n="news.b1">Shipped `profile=vllm_mysky` — run `MySky-9B-v2` full-duplex directly on standard `vllm serve` on a single GPU (KV prefix caching, batch eviction, instant stream cancellation), no longer requiring `vLLM-Omni`, AURA, or custom server patches (upstream `vllm-project/vllm` Recipe PR in progress).</span>
@@ -539,7 +546,7 @@ scroll -3
 hotkey cmd+l
 stop</code></pre>
               <div class="fc-foot" data-i18n="model.fcDslFoot">
-                Parsed strictly by src/mysky/skydive_dsl.py before SafetyGuard validation and Quartz/X11 dispatch.
+                Parsed strictly by src/mysky/skydive_dsl.py before SafetyGuard validation and Quartz / Win32 / X11 dispatch.
               </div>
             </div>
           </div>
@@ -777,7 +784,7 @@ stop</code></pre>
                   <th scope="row" data-i18n="compare.r4Dim">Interruption &amp; Anti-Loop</th>
                   <td data-i18n="compare.r4Cloud">External VAD/polling tricks misfire on noise; frequent repeat-click loops</td>
                   <td data-i18n="compare.r4Scratch">Audio overlap and weak GUI execution recovery</td>
-                  <td class="col-mysky" data-i18n="compare.r4Mysky">Local FireRedASR2-CTC + 5-layer audio gate + instant stream cancel + 4 local loop guards</td>
+                  <td class="col-mysky" data-i18n="compare.r4Mysky">Local Qwen3-ASR-0.6B + 5-layer audio gate + instant stream cancel + 4 local loop guards</td>
                 </tr>
                 <tr>
                   <th scope="row" data-i18n="compare.r5Dim">Privacy &amp; Local Safety</th>
@@ -815,17 +822,17 @@ stop</code></pre>
             <div class="ctrl-row" role="row">
               <span class="ctrl-keys" role="cell">
                 <kbd>Cmd</kbd><span class="kplus">+</span><kbd>Shift</kbd><span class="kplus">+</span><kbd>Esc</kbd>
-                <span class="ctrl-alt">Linux: Ctrl+Shift+Esc</span>
+                <span class="ctrl-alt" data-i18n="controls.r1Alt">Win: Alt+Shift+Esc · Linux: Ctrl+Shift+Esc</span>
               </span>
               <span class="ctrl-desc" role="cell" data-i18n="controls.r1Desc">Global emergency stop. Immediately halts active runs and bumps session revision.</span>
             </div>
 
             <div class="ctrl-row" role="row">
               <span class="ctrl-keys" role="cell">
-                <kbd>Cmd</kbd><span class="kplus">+</span><kbd>Shift</kbd><span class="kplus">+</span><kbd>M</kbd>
-                <span class="ctrl-alt">Linux: Ctrl+Shift+M</span>
+                <kbd data-i18n="controls.r2Key">Right Option</kbd>
+                <span class="ctrl-alt" data-i18n="controls.r2Alt">Win / Linux: F5 (customizable)</span>
               </span>
-              <span class="ctrl-desc" role="cell" data-i18n="controls.r2Desc">Global hotkey to mute or unmute microphone listening.</span>
+              <span class="ctrl-desc" role="cell" data-i18n="controls.r2Desc">Toggle microphone listening; macOS &amp; Windows support native single-modifier keys.</span>
             </div>
 
             <div class="ctrl-row" role="row">
@@ -852,7 +859,7 @@ stop</code></pre>
             <div class="ctrl-row" role="row">
               <span class="ctrl-keys" role="cell">
                 <kbd class="kbd-tag" data-i18n="controls.r6Key">Protected Windows</kbd>
-                <span class="ctrl-alt" data-i18n="controls.r6Alt">Settings · Keychain · Passwords · 1Password · Bitwarden</span>
+                <span class="ctrl-alt" data-i18n="controls.r6Alt">Settings · Keychain · UAC · 1Password · Bitwarden</span>
               </span>
               <span class="ctrl-desc" role="cell" data-i18n="controls.r6Desc">Auto-pauses whenever a sensitive app is focused, checked by both bundle ID and window title.</span>
             </div>
@@ -884,7 +891,7 @@ stop</code></pre>
           <ul class="qs-reqs">
             <li>
               <span class="req-dot"></span>
-              <span data-i18n="setup.req1">Python 3.10+ &amp; Node.js 22.12+ (macOS primary; Linux X11 &amp; headless sandbox)</span>
+              <span data-i18n="setup.req1">Python 3.10+ &amp; Node.js 22.12+ (macOS · Windows 10/11 Preview · Linux)</span>
             </li>
             <li>
               <span class="req-dot"></span>
@@ -892,7 +899,7 @@ stop</code></pre>
             </li>
             <li>
               <span class="req-dot"></span>
-              <span data-i18n="setup.req3">Grant Screen Recording, Accessibility, and Microphone permissions on macOS</span>
+              <span data-i18n="setup.req3">macOS: grant Screen Recording, Accessibility &amp; Mic; Windows: native DXGI + UIA out of the box</span>
             </li>
           </ul>
 
@@ -958,6 +965,6 @@ stop</code></pre>
     </div>
   </footer>
 
-  <script src="app.js?v=20261225a"></script>
+  <script src="app.js?v=20261226d"></script>
 </body>
 </html>
