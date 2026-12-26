@@ -1294,27 +1294,34 @@ def _acquire_uia_focused_element(
     wake_budget_s: float,
 ) -> tuple[Any | None, int | None, str]:
     """Fetch the focused UIA element, waking lazy Chromium/Electron trees when needed."""
-    _, elem = provider.focused_element()
-    ctype = provider.control_type(elem) if elem is not None else None
-    cls_low = provider.class_name(elem).strip().lower() if elem is not None else ""
-    if (elem is None or _is_win32_chrome_host(ctype, cls_low)) and wake_budget_s > 0.0:
-        _, wake_el = provider.element_from_handle(expected_hwnd)
-        if wake_el is not None:
-            provider.release(wake_el)
-        deadline = time.monotonic() + wake_budget_s
-        while time.monotonic() < deadline:
-            time.sleep(0.02)
-            _, next_el = provider.focused_element()
-            if next_el is None:
-                continue
-            if elem is not None:
+    elem: Any | None = None
+    try:
+        _, elem = provider.focused_element()
+        ctype = provider.control_type(elem) if elem is not None else None
+        cls_low = provider.class_name(elem).strip().lower() if elem is not None else ""
+        if (elem is None or _is_win32_chrome_host(ctype, cls_low)) and wake_budget_s > 0.0:
+            _, wake_el = provider.element_from_handle(expected_hwnd)
+            if wake_el is not None:
+                provider.release(wake_el)
+            deadline = time.monotonic() + wake_budget_s
+            while time.monotonic() < deadline:
+                time.sleep(0.02)
+                _, next_el = provider.focused_element()
+                if next_el is None:
+                    continue
+                if elem is not None:
+                    provider.release(elem)
+                elem = next_el
+                ctype = provider.control_type(elem)
+                cls_low = provider.class_name(elem).strip().lower()
+                if not _is_win32_chrome_host(ctype, cls_low):
+                    break
+        return elem, ctype, cls_low
+    except Exception:
+        if elem is not None:
+            with contextlib.suppress(Exception):
                 provider.release(elem)
-            elem = next_el
-            ctype = provider.control_type(elem)
-            cls_low = provider.class_name(elem).strip().lower()
-            if not _is_win32_chrome_host(ctype, cls_low):
-                break
-    return elem, ctype, cls_low
+        raise
 
 
 class Win32FocusedTextGuard:
@@ -1372,6 +1379,7 @@ class Win32FocusedTextGuard:
         if prov is None:
             return (False, "Refused Win32 text input: UI Automation focus check failed")
         self._release_pinned()
+        elem: Any | None = None
         try:
             if not prov.is_available():
                 return (False, "Refused Win32 text input: UI Automation unavailable")
@@ -1392,8 +1400,12 @@ class Win32FocusedTextGuard:
                     prov.release(elem)
                 return (False, reason)
             self._pinned_elem = elem
+            elem = None
             return (True, "ok")
         except Exception:
+            if elem is not None:
+                with contextlib.suppress(Exception):
+                    prov.release(elem)
             self._release_pinned()
             return (False, "Refused Win32 text input: UI Automation focus check failed")
 
