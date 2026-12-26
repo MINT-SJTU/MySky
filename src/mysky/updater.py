@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
 import errno
 import io
 import json
@@ -40,6 +41,7 @@ import pathlib
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -63,10 +65,147 @@ from .config import (
     validate_update_repo,
 )
 
+_fcntl: Any
 try:
-    import fcntl
+    import fcntl as _fcntl
 except ImportError:  # pragma: no cover - non-POSIX fallback
-    fcntl = None  # type: ignore[assignment]
+    _fcntl = None
+
+_msvcrt: Any
+try:
+    import msvcrt as _msvcrt
+except ImportError:  # pragma: no cover - non-Windows fallback
+    _msvcrt = None
+
+_winapi_mod: Any
+try:
+    import _winapi as _winapi_mod
+except ImportError:  # pragma: no cover - non-Windows fallback
+    _winapi_mod = None
+
+
+class _Win32Overlapped(ctypes.Structure):
+    _fields_ = [
+        ("Internal", ctypes.c_size_t),
+        ("InternalHigh", ctypes.c_size_t),
+        ("Offset", ctypes.c_ulong),
+        ("OffsetHigh", ctypes.c_ulong),
+        ("hEvent", ctypes.c_void_p),
+    ]
+
+
+_WIN32_LOCKFILE_FAIL_IMMEDIATELY = 0x00000001
+_WIN32_LOCKFILE_EXCLUSIVE_LOCK = 0x00000002
+_WIN32_ERROR_LOCK_VIOLATION = 33
+_WIN32_KERNEL32: Any = None
+
+
+def _get_win32_kernel32() -> Any:
+    global _WIN32_KERNEL32
+    if _WIN32_KERNEL32 is not None:
+        return _WIN32_KERNEL32
+    windll_cls = getattr(ctypes, "WinDLL", None)
+    if windll_cls is None:
+        return None
+    k32 = windll_cls("kernel32", use_last_error=True)
+    k32.LockFileEx.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.POINTER(_Win32Overlapped),
+    ]
+    k32.LockFileEx.restype = ctypes.c_int
+    k32.UnlockFileEx.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.POINTER(_Win32Overlapped),
+    ]
+    k32.UnlockFileEx.restype = ctypes.c_int
+    _WIN32_KERNEL32 = k32
+    return k32
+
+
+def _has_cross_process_fd_lock() -> bool:
+    if _fcntl is not None:
+        return True
+    return sys.platform == "win32" and _msvcrt is not None and _get_win32_kernel32() is not None
+
+
+def _acquire_fd_lock(fd: int, *, exclusive: bool, nonblocking: bool) -> None:
+    if _fcntl is not None:
+        flags = _fcntl.LOCK_EX if exclusive else _fcntl.LOCK_SH
+        if nonblocking:
+            flags |= _fcntl.LOCK_NB
+        _fcntl.flock(fd, flags)
+        return
+    if sys.platform == "win32" and _msvcrt is not None:
+        k32 = _get_win32_kernel32()
+        if k32 is None:
+            return
+        handle = _msvcrt.get_osfhandle(fd)
+        flags = 0
+        if exclusive:
+            flags |= _WIN32_LOCKFILE_EXCLUSIVE_LOCK
+        if nonblocking:
+            flags |= _WIN32_LOCKFILE_FAIL_IMMEDIATELY
+        ov = _Win32Overlapped()
+        ok = k32.LockFileEx(ctypes.c_void_p(handle), flags, 0, 1, 0, ctypes.byref(ov))
+        if not ok:
+            err = int(ctypes.get_last_error())
+            if err == _WIN32_ERROR_LOCK_VIOLATION:
+                raise BlockingIOError(errno.EAGAIN, "Repository lock is held by another process")
+            raise OSError(err, f"Win32 LockFileEx failed (err={err})")
+
+
+def _release_fd_lock(fd: int) -> None:
+    if _fcntl is not None:
+        _fcntl.flock(fd, _fcntl.LOCK_UN)
+        return
+    if sys.platform == "win32" and _msvcrt is not None:
+        k32 = _get_win32_kernel32()
+        if k32 is None:
+            return
+        handle = _msvcrt.get_osfhandle(fd)
+        ov = _Win32Overlapped()
+        k32.UnlockFileEx(ctypes.c_void_p(handle), 0, 1, 0, ctypes.byref(ov))
+
+
+def _is_win32_junction(path: pathlib.Path) -> bool:
+    is_junc = getattr(os.path, "isjunction", None)
+    if callable(is_junc):
+        try:
+            return bool(is_junc(path))
+        except OSError:
+            return False
+    return False
+
+
+def _unlink_staged_node_modules(staged_nm: pathlib.Path) -> None:
+    """Remove a staged `node_modules` symlink or Windows junction without following into live files."""
+    if _is_win32_junction(staged_nm):
+        with contextlib.suppress(OSError):
+            os.rmdir(staged_nm)
+        return
+    if staged_nm.is_symlink() or staged_nm.is_file():
+        with contextlib.suppress(OSError):
+            staged_nm.unlink(missing_ok=True)
+
+
+def _link_staged_node_modules(live_nm: pathlib.Path, staged_nm: pathlib.Path) -> None:
+    """Expose `live_nm` inside the isolated build stage using a symlink (POSIX) or NTFS junction (Windows)."""
+    if sys.platform == "win32":
+        create_junction = getattr(_winapi_mod, "CreateJunction", None)
+        if callable(create_junction):
+            create_junction(str(live_nm.resolve()), str(staged_nm))
+            return
+        os.symlink(live_nm, staged_nm, target_is_directory=True)
+        return
+    os.symlink(live_nm, staged_nm)
+
 
 logger = logging.getLogger(__name__)
 
@@ -139,6 +278,13 @@ _COMMON_SUBPROCESS_ENV_KEYS: frozenset[str] = frozenset(
         "APPDATA",
         "LOCALAPPDATA",
         "USERPROFILE",
+        "PATHEXT",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "WINDIR",
+        "OS",
+        "HOMEDRIVE",
+        "HOMEPATH",
     }
 )
 _GIT_SUBPROCESS_ENV_KEYS: frozenset[str] = _COMMON_SUBPROCESS_ENV_KEYS | frozenset(
@@ -453,6 +599,8 @@ def _run_git(
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout_s,
             env=_git_env(),
             check=False,
@@ -1022,17 +1170,18 @@ class UpdateManager:
             return
         self._state_dir.mkdir(parents=True, exist_ok=True)
         _chmod_best_effort(self._state_dir, 0o700)
-        if fcntl is None:
+        if not _has_cross_process_fd_lock():
             yield
             return
         fd = os.open(str(self._state_lock_path), os.O_CREAT | os.O_RDWR, 0o600)
         _chmod_best_effort(self._state_lock_path, 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            _acquire_fd_lock(fd, exclusive=True, nonblocking=False)
             try:
                 yield
             finally:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                with contextlib.suppress(OSError):
+                    _release_fd_lock(fd)
         finally:
             os.close(fd)
 
@@ -1079,11 +1228,11 @@ class UpdateManager:
             fd: int | None = None
             try:
                 lock_path.parent.mkdir(parents=True, exist_ok=True)
-                if fcntl is not None:
+                if _has_cross_process_fd_lock():
                     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
                     _chmod_best_effort(lock_path, 0o600)
                     try:
-                        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                        _acquire_fd_lock(fd, exclusive=False, nonblocking=True)
                     except OSError as exc:
                         if exc.errno in (errno.EACCES, errno.EAGAIN):
                             with contextlib.suppress(OSError):
@@ -1109,9 +1258,8 @@ class UpdateManager:
             self._task_lock_fd = None
             self._task_lock_rw = None
         if fd is not None:
-            if fcntl is not None:
-                with contextlib.suppress(OSError):
-                    fcntl.flock(fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                _release_fd_lock(fd)
             with contextlib.suppress(OSError):
                 os.close(fd)
         if rw is not None:
@@ -1131,11 +1279,11 @@ class UpdateManager:
         fd: int | None = None
         try:
             lock_path.parent.mkdir(parents=True, exist_ok=True)
-            if fcntl is not None:
+            if _has_cross_process_fd_lock():
                 fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
                 _chmod_best_effort(lock_path, 0o600)
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    _acquire_fd_lock(fd, exclusive=True, nonblocking=True)
                 except OSError as exc:
                     if exc.errno in (errno.EACCES, errno.EAGAIN):
                         yield False
@@ -1144,9 +1292,9 @@ class UpdateManager:
             try:
                 yield True
             finally:
-                if fcntl is not None and fd is not None:
+                if fd is not None:
                     with contextlib.suppress(OSError):
-                        fcntl.flock(fd, fcntl.LOCK_UN)
+                        _release_fd_lock(fd)
         finally:
             if fd is not None:
                 with contextlib.suppress(OSError):
@@ -1168,8 +1316,10 @@ class UpdateManager:
                 )
                 tmp_path = pathlib.Path(tmp_name)
                 try:
-                    with contextlib.suppress(OSError):
-                        os.fchmod(fd, 0o600)
+                    fchmod_fn = getattr(os, "fchmod", None)
+                    if callable(fchmod_fn):
+                        with contextlib.suppress(OSError):
+                            fchmod_fn(fd, 0o600)
                     with os.fdopen(fd, "wb") as fh:
                         fh.write(payload)
                         fh.flush()
@@ -1819,21 +1969,38 @@ class UpdateManager:
                 self._in_flight_checks.pop(key, None)
 
     def _resolve_npm_command(self, env: dict[str, str]) -> tuple[str, dict[str, str]]:
-        """Resolve `npm` reliably even under minimal macOS GUI/launchd PATH environments."""
+        """Resolve `npm` reliably even under minimal macOS GUI/launchd or Windows PATH environments."""
         configured = self._npm_executable
         resolved = shutil.which(configured, path=env.get("PATH"))
         if resolved is None and configured == "npm":
-            candidates = [
-                pathlib.Path.home() / ".local" / "bin" / "npm",
-                pathlib.Path("/opt/homebrew/bin/npm"),
-                pathlib.Path("/usr/local/bin/npm"),
-            ]
+            if sys.platform == "win32":
+                candidates: list[pathlib.Path] = [
+                    pathlib.Path.home() / ".local" / "bin" / "npm.cmd",
+                ]
+                for env_key, rel in (
+                    ("PROGRAMFILES", ("nodejs", "npm.cmd")),
+                    ("PROGRAMFILES(X86)", ("nodejs", "npm.cmd")),
+                    ("LOCALAPPDATA", ("Programs", "nodejs", "npm.cmd")),
+                    ("APPDATA", ("npm", "npm.cmd")),
+                ):
+                    base = os.environ.get(env_key, "").strip()
+                    if base:
+                        candidates.append(pathlib.Path(base, *rel))
+            else:
+                candidates = [
+                    pathlib.Path.home() / ".local" / "bin" / "npm",
+                    pathlib.Path("/opt/homebrew/bin/npm"),
+                    pathlib.Path("/usr/local/bin/npm"),
+                ]
             for candidate in candidates:
-                if candidate.is_file() and os.access(candidate, os.X_OK):
+                if candidate.is_file() and (
+                    sys.platform == "win32" or os.access(candidate, os.X_OK)
+                ):
                     resolved = str(candidate)
                     break
         npm_cmd = resolved or configured
-        cmd_dir = str(pathlib.Path(npm_cmd).parent) if os.path.sep in npm_cmd else ""
+        has_dir_sep = os.path.sep in npm_cmd or bool(os.path.altsep and os.path.altsep in npm_cmd)
+        cmd_dir = str(pathlib.Path(npm_cmd).parent) if has_dir_sep else ""
         if cmd_dir:
             current_path = env.get("PATH", "")
             parts = [p for p in current_path.split(os.pathsep) if p]
@@ -1850,6 +2017,8 @@ class UpdateManager:
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=180.0,
             env=env,
             check=False,
@@ -1879,13 +2048,15 @@ class UpdateManager:
             raise _DesktopBuildError("desktop_stage_missing_dir")
         live_nm = self._repo_root / "desktop" / "node_modules"
         staged_nm = staged_desktop / "node_modules"
-        if staged_nm.exists() or staged_nm.is_symlink():
-            if staged_nm.is_symlink() or staged_nm.is_file():
-                staged_nm.unlink()
-            else:
-                shutil.rmtree(staged_nm)
-        os.symlink(live_nm, staged_nm)
-        self._run_desktop_rebuild_sync(staged_desktop)
+        if _is_win32_junction(staged_nm) or staged_nm.is_symlink() or staged_nm.is_file():
+            _unlink_staged_node_modules(staged_nm)
+        elif staged_nm.exists():
+            shutil.rmtree(staged_nm)
+        _link_staged_node_modules(live_nm, staged_nm)
+        try:
+            self._run_desktop_rebuild_sync(staged_desktop)
+        finally:
+            _unlink_staged_node_modules(staged_nm)
 
         staged_dist = staged_desktop / "dist"
         expected_entries = [

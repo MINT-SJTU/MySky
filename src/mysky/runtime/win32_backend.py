@@ -41,6 +41,8 @@ _MOUSEEVENTF_LEFTDOWN = 0x0002
 _MOUSEEVENTF_LEFTUP = 0x0004
 _MOUSEEVENTF_RIGHTDOWN = 0x0008
 _MOUSEEVENTF_RIGHTUP = 0x0010
+_MOUSEEVENTF_MIDDLEDOWN = 0x0020
+_MOUSEEVENTF_MIDDLEUP = 0x0040
 _MOUSEEVENTF_WHEEL = 0x0800
 _MOUSEEVENTF_HWHEEL = 0x01000
 _MOUSEEVENTF_VIRTUALDESK = 0x4000
@@ -167,6 +169,7 @@ _WINDOWS_APP_ALIASES: dict[str, tuple[str, ...]] = {
     "文件资源管理器": ("explorer.exe",),
     "资源管理器": ("explorer.exe",),
     "terminal": ("wt.exe", "powershell.exe", "cmd.exe"),
+    "windows terminal": ("wt.exe", "powershell.exe", "cmd.exe"),
     "终端": ("wt.exe", "powershell.exe", "cmd.exe"),
     "powershell": ("powershell.exe",),
     "cmd": ("cmd.exe",),
@@ -182,9 +185,33 @@ _WINDOWS_APP_ALIASES: dict[str, tuple[str, ...]] = {
     "edge": ("msedge.exe",),
     "microsoft edge": ("msedge.exe",),
     "safari": ("msedge.exe", "chrome.exe"),
+    "browser": ("msedge.exe", "chrome.exe"),
+    "浏览器": ("msedge.exe", "chrome.exe"),
     "chrome": ("chrome.exe",),
     "google chrome": ("chrome.exe",),
+    "谷歌浏览器": ("chrome.exe",),
     "firefox": ("firefox.exe",),
+    "火狐": ("firefox.exe",),
+    "火狐浏览器": ("firefox.exe",),
+    "wechat": ("WeChat.exe", "Weixin.exe"),
+    "微信": ("WeChat.exe", "Weixin.exe"),
+    "feishu": ("Feishu.exe",),
+    "飞书": ("Feishu.exe",),
+    "lark": ("Lark.exe",),
+    "qq": ("QQ.exe",),
+    "vscode": ("Code.exe",),
+    "vs code": ("Code.exe",),
+    "visual studio code": ("Code.exe",),
+    "task manager": ("taskmgr.exe",),
+    "任务管理器": ("taskmgr.exe",),
+    "snipping tool": ("SnippingTool.exe",),
+    "截图工具": ("SnippingTool.exe",),
+    "word": ("WINWORD.EXE",),
+    "microsoft word": ("WINWORD.EXE",),
+    "excel": ("EXCEL.EXE",),
+    "microsoft excel": ("EXCEL.EXE",),
+    "powerpoint": ("POWERPNT.EXE",),
+    "microsoft powerpoint": ("POWERPNT.EXE",),
 }
 
 
@@ -279,6 +306,70 @@ def win32_is_available() -> bool:
 
 def _windll() -> Any:
     return _CTYPES_ANY.windll
+
+
+_SIGNATURES_CONFIGURED = False
+
+
+def _configure_win32_window_signatures() -> None:
+    """Declare 64-bit-safe argtypes/restype on frequently called user32/kernel32 window APIs."""
+    global _SIGNATURES_CONFIGURED
+    if _SIGNATURES_CONFIGURED or not win32_is_available():
+        return
+    windll = _windll()
+    user32 = windll.user32
+    kernel32 = windll.kernel32
+    with contextlib.suppress(Exception):
+        user32.GetForegroundWindow.argtypes = []
+        user32.GetForegroundWindow.restype = ctypes.c_void_p
+        user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+        user32.IsWindowVisible.restype = ctypes.c_int
+        user32.IsIconic.argtypes = [ctypes.c_void_p]
+        user32.IsIconic.restype = ctypes.c_int
+        user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        user32.ShowWindow.restype = ctypes.c_int
+        user32.GetWindowThreadProcessId.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_ulong),
+        ]
+        user32.GetWindowThreadProcessId.restype = ctypes.c_ulong
+        user32.GetWindowTextLengthW.argtypes = [ctypes.c_void_p]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+        user32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        user32.GetClassNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+        user32.GetClassNameW.restype = ctypes.c_int
+        user32.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(_RECT)]
+        user32.GetWindowRect.restype = ctypes.c_int
+        user32.AttachThreadInput.argtypes = [ctypes.c_ulong, ctypes.c_ulong, ctypes.c_int]
+        user32.AttachThreadInput.restype = ctypes.c_int
+        user32.BringWindowToTop.argtypes = [ctypes.c_void_p]
+        user32.BringWindowToTop.restype = ctypes.c_int
+        user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+        user32.SetForegroundWindow.restype = ctypes.c_int
+        user32.EnumWindows.argtypes = [ctypes.c_void_p, ctypes.c_ssize_t]
+        user32.EnumWindows.restype = ctypes.c_int
+        user32.EnumChildWindows.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ssize_t]
+        user32.EnumChildWindows.restype = ctypes.c_int
+        kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_wchar_p,
+            ctypes.POINTER(ctypes.c_ulong),
+        ]
+        kernel32.QueryFullProcessImageNameW.restype = ctypes.c_int
+        kernel32.GetExitCodeProcess.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_ulong),
+        ]
+        kernel32.GetExitCodeProcess.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        kernel32.GetCurrentThreadId.argtypes = []
+        kernel32.GetCurrentThreadId.restype = ctypes.c_ulong
+    _SIGNATURES_CONFIGURED = True
 
 
 def ensure_win32_dpi_awareness() -> bool:
@@ -496,9 +587,8 @@ def win32_grab_screen(bounds: tuple[int, int, int, int]) -> Image.Image:
 def _query_process_exe_name(pid: int) -> str:
     if pid <= 0 or not win32_is_available():
         return ""
+    _configure_win32_window_signatures()
     kernel32 = _windll().kernel32
-    kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
-    kernel32.OpenProcess.restype = ctypes.c_void_p
     handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, 0, int(pid))
     if not handle:
         return ""
@@ -514,6 +604,59 @@ def _query_process_exe_name(pid: int) -> str:
         return os.path.basename(full_path) if full_path else ""
     finally:
         kernel32.CloseHandle(ctypes.c_void_p(handle))
+
+
+_UWP_HOST_EXES: frozenset[str] = frozenset({"applicationframehost.exe"})
+
+
+def _resolve_uwp_hosted_process(hwnd: int, host_pid: int) -> tuple[int, str] | None:
+    """Resolve the true hosted UWP app `(pid, exe_name)` inside an `ApplicationFrameHost` window.
+
+    Windows 10/11 UWP apps (including System Settings -> `SystemSettings.exe` and Calculator ->
+    `CalculatorApp.exe`) run their top-level frame under `ApplicationFrameHost.exe` while the
+    actual UWP process owns a child `Windows.UI.Core.CoreWindow`. Resolving the hosted child
+    ensures protected-window matching (`systemsettings.exe`) works reliably across locales.
+    """
+    if not hwnd or host_pid <= 0 or not win32_is_available():
+        return None
+    _configure_win32_window_signatures()
+    user32 = _windll().user32
+    preferred: list[tuple[int, str]] = []
+    fallback: list[tuple[int, str]] = []
+    seen_pids: set[int] = {int(host_pid)}
+    enum_cb_t = _CTYPES_ANY.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_ssize_t)
+
+    def _child_cb(child_hwnd: Any, _lp: int) -> int:
+        try:
+            if not child_hwnd:
+                return 1
+            cpid = ctypes.c_ulong(0)
+            user32.GetWindowThreadProcessId(ctypes.c_void_p(child_hwnd), ctypes.byref(cpid))
+            cpid_int = int(cpid.value)
+            if cpid_int <= 0 or cpid_int in seen_pids:
+                return 1
+            seen_pids.add(cpid_int)
+            child_exe = _query_process_exe_name(cpid_int)
+            if not child_exe or child_exe.lower() in _UWP_HOST_EXES:
+                return 1
+            cbuf = ctypes.create_unicode_buffer(128)
+            ccopied = int(user32.GetClassNameW(ctypes.c_void_p(child_hwnd), cbuf, 128))
+            cls_name = cbuf.value.strip() if ccopied > 0 else ""
+            if cls_name == "Windows.UI.Core.CoreWindow":
+                preferred.append((cpid_int, child_exe))
+                return 0  # stop early once exact CoreWindow host is found
+            fallback.append((cpid_int, child_exe))
+        except Exception:
+            pass
+        return 1
+
+    with contextlib.suppress(Exception):
+        user32.EnumChildWindows(ctypes.c_void_p(hwnd), enum_cb_t(_child_cb), 0)
+    if preferred:
+        return preferred[0]
+    if fallback:
+        return fallback[0]
+    return None
 
 
 def parse_win32_window_identity(window_id: str) -> tuple[int, int] | None:
@@ -556,14 +699,8 @@ def win32_foreground_window() -> WindowInfo:
     if not win32_is_available():
         return WindowInfo(readable=False)
     ensure_win32_dpi_awareness()
+    _configure_win32_window_signatures()
     user32 = _windll().user32
-    user32.GetForegroundWindow.restype = ctypes.c_void_p
-    user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
-    user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
-    user32.GetWindowTextLengthW.argtypes = [ctypes.c_void_p]
-    user32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
-    user32.GetClassNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
-    user32.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(_RECT)]
 
     try:
         hwnd = user32.GetForegroundWindow()
@@ -589,6 +726,11 @@ def win32_foreground_window() -> WindowInfo:
         class_name = cbuf.value.strip() if ccopied > 0 else ""
 
         exe_name = _query_process_exe_name(pid_int)
+        effective_pid = pid_int
+        if exe_name.lower() in _UWP_HOST_EXES:
+            hosted = _resolve_uwp_hosted_process(int(hwnd), pid_int)
+            if hosted is not None:
+                effective_pid, exe_name = hosted
         exe_stem = os.path.splitext(exe_name)[0].strip() if exe_name else ""
         app_name = exe_stem or class_name
         if not app_name:
@@ -611,7 +753,7 @@ def win32_foreground_window() -> WindowInfo:
             title=title,
             app_name=app_name,
             owner_name=app_name,
-            window_id=f"win32:{pid_int}:{hwnd_int}",
+            window_id=f"win32:{effective_pid}:{hwnd_int}",
             bounds=bounds,
             bundle_id=exe_name.lower(),
             readable=True,
@@ -676,10 +818,12 @@ def win32_move_cursor(px: int, py: int) -> None:
     _windll().user32.SetCursorPos(int(px), int(py))
 
 
-def win32_mouse_button(button: Literal["left", "right"], *, down: bool) -> None:
+def win32_mouse_button(button: Literal["left", "right", "middle"], *, down: bool) -> None:
     ensure_win32_dpi_awareness()
     if button == "right":
         flag = _MOUSEEVENTF_RIGHTDOWN if down else _MOUSEEVENTF_RIGHTUP
+    elif button == "middle":
+        flag = _MOUSEEVENTF_MIDDLEDOWN if down else _MOUSEEVENTF_MIDDLEUP
     else:
         flag = _MOUSEEVENTF_LEFTDOWN if down else _MOUSEEVENTF_LEFTUP
     inp = _INPUT(type=_INPUT_MOUSE)
@@ -687,10 +831,12 @@ def win32_mouse_button(button: Literal["left", "right"], *, down: bool) -> None:
     _send_inputs([inp])
 
 
-def win32_mouse_click(button: Literal["left", "right"] = "left") -> None:
+def win32_mouse_click(button: Literal["left", "right", "middle"] = "left") -> None:
     ensure_win32_dpi_awareness()
     if button == "right":
         down_flag, up_flag = _MOUSEEVENTF_RIGHTDOWN, _MOUSEEVENTF_RIGHTUP
+    elif button == "middle":
+        down_flag, up_flag = _MOUSEEVENTF_MIDDLEDOWN, _MOUSEEVENTF_MIDDLEUP
     else:
         down_flag, up_flag = _MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP
     down_inp = _INPUT(type=_INPUT_MOUSE)
@@ -982,48 +1128,39 @@ def _list_visible_titled_windows() -> dict[int, tuple[str, str]]:
     """Return {hwnd: (title_lower, exe_name_lower)} for visible top-level non-shell windows."""
     if not win32_is_available():
         return {}
+    _configure_win32_window_signatures()
     user32 = _windll().user32
-    kernel32 = _windll().kernel32
     out: dict[int, tuple[str, str]] = {}
-    enum_proc_t = _CTYPES_ANY.WINFUNCTYPE(
-        _CTYPES_ANY.c_bool, _CTYPES_ANY.c_void_p, _CTYPES_ANY.c_void_p
-    )
+    enum_proc_t = _CTYPES_ANY.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_ssize_t)
 
-    def _cb(hwnd: Any, _lp: Any) -> bool:
+    def _cb(hwnd: Any, _lp: int) -> int:
         try:
-            if not hwnd or not user32.IsWindowVisible(hwnd):
-                return True
-            cls_buf = _CTYPES_ANY.create_unicode_buffer(128)
-            user32.GetClassNameW(hwnd, cls_buf, 128)
+            if not hwnd or not user32.IsWindowVisible(ctypes.c_void_p(hwnd)):
+                return 1
+            cls_buf = ctypes.create_unicode_buffer(128)
+            user32.GetClassNameW(ctypes.c_void_p(hwnd), cls_buf, 128)
             if cls_buf.value.strip().lower() in _SHELL_IGNORE_CLASSES:
-                return True
-            length = int(user32.GetWindowTextLengthW(hwnd))
+                return 1
+            length = int(user32.GetWindowTextLengthW(ctypes.c_void_p(hwnd)))
             if length <= 0:
-                return True
-            title_buf = _CTYPES_ANY.create_unicode_buffer(length + 1)
-            user32.GetWindowTextW(hwnd, title_buf, length + 1)
+                return 1
+            title_buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(ctypes.c_void_p(hwnd), title_buf, length + 1)
             title_low = title_buf.value.strip().lower()
             if not title_low or title_low in _SHELL_IGNORE_TITLES:
-                return True
-            pid = _CTYPES_ANY.c_ulong(0)
-            user32.GetWindowThreadProcessId(hwnd, _CTYPES_ANY.byref(pid))
-            exe_low = ""
-            if pid.value:
-                hproc = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
-                if hproc:
-                    try:
-                        exe_buf = _CTYPES_ANY.create_unicode_buffer(512)
-                        exe_len = _CTYPES_ANY.c_ulong(512)
-                        if kernel32.QueryFullProcessImageNameW(
-                            hproc, 0, exe_buf, _CTYPES_ANY.byref(exe_len)
-                        ):
-                            exe_low = os.path.basename(exe_buf.value).lower()
-                    finally:
-                        kernel32.CloseHandle(hproc)
-            out[int(hwnd)] = (title_low, exe_low)
+                return 1
+            pid = ctypes.c_ulong(0)
+            user32.GetWindowThreadProcessId(ctypes.c_void_p(hwnd), ctypes.byref(pid))
+            pid_int = int(pid.value)
+            exe_name = _query_process_exe_name(pid_int) if pid_int > 0 else ""
+            if exe_name.lower() in _UWP_HOST_EXES:
+                hosted = _resolve_uwp_hosted_process(int(hwnd), pid_int)
+                if hosted is not None:
+                    exe_name = hosted[1]
+            out[int(hwnd)] = (title_low, exe_name.lower())
         except Exception:
             pass
-        return True
+        return 1
 
     with contextlib.suppress(Exception):
         user32.EnumWindows(enum_proc_t(_cb), 0)
@@ -1034,30 +1171,31 @@ def _force_foreground_hwnd(hwnd: int) -> bool:
     """Activate `hwnd` reliably across Windows foreground lock timeouts."""
     if not win32_is_available() or not hwnd:
         return False
+    _configure_win32_window_signatures()
     user32 = _windll().user32
     kernel32 = _windll().kernel32
     try:
-        h = _CTYPES_ANY.c_void_p(hwnd)
+        h = ctypes.c_void_p(hwnd)
         if user32.IsIconic(h):
             user32.ShowWindow(h, 9)  # SW_RESTORE
         fg = user32.GetForegroundWindow()
         if fg and int(fg) == int(hwnd):
             return True
-        fg_tid = int(user32.GetWindowThreadProcessId(fg, None)) if fg else 0
+        fg_tid = int(user32.GetWindowThreadProcessId(ctypes.c_void_p(fg), None)) if fg else 0
         tgt_tid = int(user32.GetWindowThreadProcessId(h, None))
         cur_tid = int(kernel32.GetCurrentThreadId())
         if fg_tid and fg_tid != cur_tid:
-            user32.AttachThreadInput(cur_tid, fg_tid, True)
+            user32.AttachThreadInput(cur_tid, fg_tid, 1)
         if tgt_tid and tgt_tid != cur_tid:
-            user32.AttachThreadInput(cur_tid, tgt_tid, True)
+            user32.AttachThreadInput(cur_tid, tgt_tid, 1)
         try:
             user32.BringWindowToTop(h)
             user32.SetForegroundWindow(h)
         finally:
             if tgt_tid and tgt_tid != cur_tid:
-                user32.AttachThreadInput(cur_tid, tgt_tid, False)
+                user32.AttachThreadInput(cur_tid, tgt_tid, 0)
             if fg_tid and fg_tid != cur_tid:
-                user32.AttachThreadInput(cur_tid, fg_tid, False)
+                user32.AttachThreadInput(cur_tid, fg_tid, 0)
         return int(user32.GetForegroundWindow() or 0) == int(hwnd)
     except Exception:
         return False
@@ -1066,11 +1204,21 @@ def _force_foreground_hwnd(hwnd: int) -> bool:
 def _target_stem_keywords(target: str) -> tuple[str, ...]:
     stem = os.path.splitext(os.path.basename(target))[0].strip().lower()
     if stem == "calc":
-        return ("calc", "calculator", "计算器")
+        return ("calc", "calculator", "calculatorapp", "计算器")
     if stem == "notepad":
         return ("notepad", "记事本")
     if stem == "explorer":
         return ("explorer", "文件资源管理器", "file explorer")
+    if stem == "msedge":
+        return ("msedge", "edge")
+    if stem == "wt":
+        return ("windowsterminal", "terminal", "powershell", "cmd")
+    if stem == "code":
+        return ("code", "visual studio code")
+    if stem in {"wechat", "weixin"}:
+        return ("wechat", "weixin", "微信")
+    if stem == "feishu":
+        return ("feishu", "飞书")
     if stem:
         return (stem,)
     return ()

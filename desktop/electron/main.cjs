@@ -5,7 +5,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const net = require("node:net");
 const path = require("node:path");
-const { spawn } = require("node:child_process");
+const { spawn, spawnSync } = require("node:child_process");
 const electron = require("electron");
 const {
   HUD_HOVER_POLL_MS,
@@ -2137,14 +2137,34 @@ function registerIpcEndpoints() {
 }
 
 function stopDaemonChild() {
-  if (shell.daemonChild && !shell.daemonChild.killed && typeof shell.daemonChild.kill === "function") {
+  const child = shell.daemonChild;
+  shell.daemonChild = null;
+  if (!child || child.killed) return;
+  if (
+    process.platform === "win32" &&
+    Number.isInteger(child.pid) &&
+    child.pid > 0 &&
+    typeof spawnSync === "function"
+  ) {
+    // On Windows, venv launchers (e.g. `uv venv` `.venv/Scripts/python.exe`) spawn the real
+    // interpreter as a child process; terminating the whole tree prevents orphaned daemons.
     try {
-      shell.daemonChild.kill("SIGTERM");
+      spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true,
+        timeout: 3000,
+      });
+    } catch (_err) {
+      // Fall through to direct child.kill()
+    }
+  }
+  if (typeof child.kill === "function") {
+    try {
+      child.kill("SIGTERM");
     } catch (_err) {
       // Best-effort cleanup
     }
   }
-  shell.daemonChild = null;
 }
 
 app.on("did-become-active", () => {

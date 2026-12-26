@@ -199,7 +199,9 @@
 git clone https://github.com/MINT-SJTU/MySky.git
 cd MySky
 pip install -e ".[desktop,local-asr]"   # 如需运行测试与静态检查可改为 ".[desktop,local-asr,dev]"
-mysky setup-voice                       # 一键下载本机 FireRedASR2-CTC + Silero VAD + GTCRN 语音模型
+mysky setup-voice                       # Apple Silicon：Qwen3-ASR-0.6B MLX + Silero VAD + GTCRN
+# Windows / Linux（CPU ONNX）：
+# mysky setup-voice --asr-model firered_asr2
 cp .env.example .env
 ```
 
@@ -297,7 +299,7 @@ mysky gateway --host 127.0.0.1 --port 8000 --provider openai_compat
 | 触发方式 / 配置 | 默认态 | 本地行为 |
 | :--- | :--- | :--- |
 | `Cmd+Shift+Esc`（Linux `Ctrl+Shift+Esc` / Win `Alt+Shift+Esc`） | 始终生效 | 全局急停，立刻终止任务 |
-| `Cmd+Shift+M`（Linux `Ctrl+Shift+M`） | 始终生效 | 一键静音或恢复麦克风 |
+| 单键语音开关（macOS 默认右 `⌥` / Windows 与 Linux 默认 `F5`） | 默认开启（可自定义） | 一键开启或关闭语音；macOS 与 Windows 均原生支持单修饰键 |
 | `Esc` | 始终生效 | 运行中立即停手，空闲时收起面板 |
 | `Y` / `N` | `supervised` | 删除与高危操作本地二次确认 |
 | `「停一下」` / `"stop"` | 始终生效 | 口头喊停或中途改向立即生效 |

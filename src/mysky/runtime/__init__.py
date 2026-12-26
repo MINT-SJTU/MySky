@@ -18,8 +18,11 @@ from .macos_hotkey import (
     PRIMARY_MODIFIER_MASKS,
     SINGLE_MODIFIER_KEYS,
     SINGLE_MODIFIER_SPECS,
+    WIN32_MODIFIER_VK_SPECS,
+    WIN32_SINGLE_MODIFIER_KEYS,
     MacOSModifierHotkeyMonitor,
     SingleModifierTapDetector,
+    Win32SingleModifierAdapter,
 )
 from .virtual import VirtualButton, VirtualDesktopRuntime
 
@@ -27,6 +30,8 @@ __all__ = [
     "PRIMARY_MODIFIER_MASKS",
     "SINGLE_MODIFIER_KEYS",
     "SINGLE_MODIFIER_SPECS",
+    "WIN32_MODIFIER_VK_SPECS",
+    "WIN32_SINGLE_MODIFIER_KEYS",
     "AXActivationResult",
     "AttrResult",
     "DesktopRuntime",
@@ -37,6 +42,7 @@ __all__ = [
     "SingleModifierTapDetector",
     "VirtualButton",
     "VirtualDesktopRuntime",
+    "Win32SingleModifierAdapter",
     "WindowInfo",
     "activate_macos_ax_at_point",
     "doctor_checks",
