@@ -199,7 +199,9 @@ Requires **Python 3.10+** and **Node.js 22.12+** (24 recommended, matching Elect
 git clone https://github.com/MINT-SJTU/MySky.git
 cd MySky
 pip install -e ".[desktop,local-asr]"   # add ",dev" for tests & linters (e.g. ".[desktop,local-asr,dev]")
-mysky setup-voice                       # download on-device FireRedASR2-CTC + Silero VAD + GTCRN models
+mysky setup-voice                       # Apple Silicon: Qwen3-ASR-0.6B MLX + Silero VAD + GTCRN
+# Windows / Linux (CPU ONNX):
+# mysky setup-voice --asr-model firered_asr2
 cp .env.example .env
 ```
 
@@ -297,7 +299,7 @@ mysky gateway --host 127.0.0.1 --port 8000 --provider openai_compat
 | Trigger / Setting | Default | Local Behavior |
 | :--- | :--- | :--- |
 | `Cmd+Shift+Esc` (`Ctrl+Shift+Esc` / Win `Alt+Shift+Esc`) | Always on | Global emergency kill switch |
-| `Cmd+Shift+M` (`Ctrl+Shift+M`) | Always on | Mute or unmute microphone |
+| Single-key Voice Toggle (`Right Option` on macOS / `F5` on Windows & Linux) | On (customizable) | Toggle microphone; supports single modifiers natively on macOS and Windows |
 | `Esc` | Always on | Stop active run or collapse panel |
 | `Y` / `N` | `supervised` | Confirm or deny destructive actions locally |
 | `"stop"` / `「停一下」` | Always on | Spoken stop or immediate mid-task redirect |

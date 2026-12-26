@@ -2341,9 +2341,11 @@ class LocalDesktopRuntime(DesktopRuntime):
             win32_select_all()
             if not self._sleep_dispatch_settle(self._MACOS_REPLACE_SELECT_SETTLE_S):
                 raise DispatchAborted("cancelled", "cancelled")
+            self._recheck_before_input(None)
             win32_tap_backspace()
             if not self._sleep_dispatch_settle(self._MACOS_REPLACE_DELETE_SETTLE_S):
                 raise DispatchAborted("cancelled", "cancelled")
+            self._recheck_before_input(None)
         if self._is_dispatch_cancelled():
             raise DispatchAborted("cancelled", "cancelled")
         win32_type_text(action.text)
