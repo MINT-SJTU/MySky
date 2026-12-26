@@ -6647,3 +6647,18 @@ test("local ASR model normalization single source of truth and HUD model-only sw
   assert.ok(useHudVoiceSrc.includes("formatVoiceSettingsChangeToast"));
   assert.equal(useHudVoiceSrc.includes("const toAsrModel"), false);
 });
+
+test("Windows stopDaemonChild terminates entire process tree via taskkill and cleans up safely", () => {
+  const mainSrc = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../electron/main.cjs"),
+    "utf8",
+  );
+  assert.ok(
+    mainSrc.includes('spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"'),
+    "Windows stopDaemonChild should terminate child process tree via taskkill",
+  );
+  assert.ok(
+    mainSrc.includes("windowsHide: true"),
+    "Windows daemon/taskkill spawn calls should hide console windows",
+  );
+});

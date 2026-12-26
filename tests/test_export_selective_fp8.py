@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import pathlib
+import sys
 from types import ModuleType
 
 import pytest
@@ -100,9 +101,17 @@ def test_selective_fp8_directory_and_index_validation_fail_closed(tmp_path: path
         mod._validate_export_dirs(str(src), str(tmp_path))
 
     alias_dst = tmp_path / "alias_dst"
-    alias_dst.symlink_to(src, target_is_directory=True)
-    with pytest.raises(ValueError, match="symlink"):
-        mod._validate_export_dirs(str(src), str(alias_dst))
+    can_symlink = True
+    try:
+        alias_dst.symlink_to(src, target_is_directory=True)
+    except OSError as exc:
+        if sys.platform == "win32" and getattr(exc, "winerror", None) == 1314:
+            can_symlink = False
+        else:
+            raise
+    if can_symlink:
+        with pytest.raises(ValueError, match="symlink"):
+            mod._validate_export_dirs(str(src), str(alias_dst))
 
     # Missing config.json
     with pytest.raises(FileNotFoundError, match=r"config\.json"):
