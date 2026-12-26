@@ -59,6 +59,7 @@ _CWP_SKIPTRANSPARENT = 0x0004
 _GA_ROOT = 2
 _GWL_STYLE = -16
 _ES_PASSWORD = 0x0020
+_ES_READONLY = 0x0800
 _WHEEL_DELTA = 120
 
 _KEYEVENTF_EXTENDEDKEY = 0x0001
@@ -765,9 +766,15 @@ def _resolve_uwp_hosted_process(hwnd: int, host_pid: int) -> tuple[int, str] | N
                 return 1
             child_int = int(child_hwnd)
             _, cpid_int = _hwnd_tid_pid(user32, child_int)
-            if cpid_int <= 0 or cpid_int == host_pid_int:
+            if cpid_int == host_pid_int:
                 return 1
             cls = _hwnd_class(user32, child_int, 128)
+            if cpid_int <= 0:
+                if cls == "Windows.UI.Core.CoreWindow":
+                    unverified_core = True
+                else:
+                    unverified_other = True
+                return 1
             child_exe = exe_cache.get(cpid_int)
             if child_exe is None:
                 child_exe = _query_process_exe_name(cpid_int)
@@ -1124,10 +1131,12 @@ def _win32_focused_hwnd_for_foreground(
         if hosted is None or focus_pid != hosted[0]:
             raise RuntimeError("Focused Win32 control process does not match foreground window")
 
-    if _hwnd_class(user32, focus_hwnd, 64).lower() == "edit" and (
-        int(user32.GetWindowLongW(ctypes.c_void_p(focus_hwnd), _GWL_STYLE)) & _ES_PASSWORD
-    ):
-        raise RuntimeError("Refused Win32 text input on password edit control")
+    if _hwnd_class(user32, focus_hwnd, 64).lower() == "edit":
+        edit_style = int(user32.GetWindowLongW(ctypes.c_void_p(focus_hwnd), _GWL_STYLE))
+        if edit_style & _ES_PASSWORD:
+            raise RuntimeError("Refused Win32 text input on password edit control")
+        if edit_style & _ES_READONLY:
+            raise RuntimeError("Refused Win32 text input on read-only edit control")
 
     if not skip_uia:
         from .win32_uia import check_win32_focused_text_target
@@ -1190,8 +1199,7 @@ def _win32_post_text_wm_char(
             recheck()
 
     for idx, ch in enumerate(text):
-        if idx > 0:
-            _assert_focus()
+        _assert_focus()
         if ch == "\r":
             continue
         if ch in ("\n", "\t"):
@@ -1209,6 +1217,8 @@ def _win32_post_text_wm_char(
             continue
         raw = ch.encode("utf-16-le")
         for offset in range(0, len(raw), 2):
+            if offset > 0:
+                _assert_focus()
             unit = int.from_bytes(raw[offset : offset + 2], "little")
             if not user32.PostMessageW(ctypes.c_void_p(focus_hwnd), _WM_CHAR, unit, 1):
                 raise RuntimeError("PostMessageW(WM_CHAR) failed for focused Win32 control")

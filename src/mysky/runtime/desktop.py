@@ -2543,6 +2543,13 @@ class LocalDesktopRuntime(DesktopRuntime):
             and _win32_uia.check_win32_focused_text_target is _ORIG_CHECK_WIN32_FOCUSED_TEXT_TARGET
         )
 
+        def _check_not_interrupted() -> None:
+            if self._is_dispatch_cancelled():
+                raise DispatchAborted("cancelled", "cancelled")
+            self._recheck_before_input(None)
+            if self._is_dispatch_cancelled():
+                raise DispatchAborted("cancelled", "cancelled")
+
         def _verify_text_target(
             uia_guard: _win32_uia.Win32FocusedTextGuard | None, *, initial: bool
         ) -> None:
@@ -2580,15 +2587,20 @@ class LocalDesktopRuntime(DesktopRuntime):
                 uia_ok, uia_reason = uia_guard.acquire() if initial else uia_guard.verify_same()
                 if not uia_ok:
                     raise DispatchAborted("blocked", f"blocked: {uia_reason}")
+            _check_not_interrupted()
 
         def _dispatch_with_guard(uia_guard: _win32_uia.Win32FocusedTextGuard | None) -> str:
             _verify_text_target(uia_guard, initial=True)
             if action.replace:
+                if self._is_dispatch_cancelled():
+                    raise DispatchAborted("cancelled", "cancelled")
                 win32_select_all()
                 if not self._sleep_dispatch_settle(self._MACOS_REPLACE_SELECT_SETTLE_S):
                     raise DispatchAborted("cancelled", "cancelled")
                 self._recheck_before_input(None)
                 _verify_text_target(uia_guard, initial=False)
+                if self._is_dispatch_cancelled():
+                    raise DispatchAborted("cancelled", "cancelled")
                 win32_tap_backspace()
                 if not self._sleep_dispatch_settle(self._MACOS_REPLACE_DELETE_SETTLE_S):
                     raise DispatchAborted("cancelled", "cancelled")
@@ -2598,19 +2610,20 @@ class LocalDesktopRuntime(DesktopRuntime):
                 raise DispatchAborted("cancelled", "cancelled")
 
             def _mid_type_recheck() -> None:
-                if self._is_dispatch_cancelled():
-                    raise DispatchAborted("cancelled", "cancelled")
-                self._recheck_before_input(None)
+                _check_not_interrupted()
                 if uia_guard is not None:
                     uia_ok, uia_reason = uia_guard.verify_same()
                     if not uia_ok:
                         raise RuntimeError(uia_reason)
+                _check_not_interrupted()
 
             def _on_tab_reacquire() -> None:
+                _check_not_interrupted()
                 if uia_guard is not None:
                     uia_ok, uia_reason = uia_guard.acquire()
                     if not uia_ok:
                         raise RuntimeError(uia_reason)
+                _check_not_interrupted()
 
             try:
                 if win32_type_text is _ORIG_WIN32_TYPE_TEXT:
@@ -2624,6 +2637,8 @@ class LocalDesktopRuntime(DesktopRuntime):
                     )
                 else:
                     win32_type_text(action.text)
+            except DispatchAborted:
+                raise
             except RuntimeError as exc:
                 raise DispatchAborted("blocked", f"blocked: {exc}") from exc
             verb = "replace" if action.replace else "type"

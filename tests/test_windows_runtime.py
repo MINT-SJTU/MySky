@@ -2370,3 +2370,181 @@ def test_windows_uwp_corewindow_order_invariant_and_unverified_core_fail_closed(
     assert win32_foreground_window().readable is False
     monkeypatch.setattr(wb, "_resolve_child_hwnd_at_screen_point", lambda *_a: 1002)
     assert wb.win32_scroll_window_at_point(1000, 500, 400, 0, 1) is False
+
+    # 3. Child CoreWindow whose PID reads as 0 alongside readable Helper.exe MUST fail closed.
+    pids_zero = {1000: 100, 1001: 0, 1002: 102}
+    monkeypatch.setattr(wb, "_hwnd_tid_pid", lambda _u, h: (81, pids_zero[int(h)]))
+    assert win32_foreground_window().readable is False
+
+
+def test_windows_replace_stops_after_uia_ipc_cancel_preserves_abort_and_releases_com(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #9 Rev 4: stop/barge-in during UIA IPC halts Backspace/WM_CHAR; ES_READONLY & COM leaks."""
+    import ctypes
+    from types import SimpleNamespace
+
+    import mysky.runtime.win32_backend as wb
+    import mysky.runtime.win32_uia as uia_mod
+    from mysky.protocol import ActionKind, DesktopAction
+    from mysky.runtime.base import DispatchAborted, WindowInfo
+    from mysky.runtime.desktop import LocalDesktopRuntime
+
+    rt = LocalDesktopRuntime()
+    rt.system = "windows"
+    win = WindowInfo(
+        title="Editor",
+        app_name="Editor",
+        bundle_id="editor.exe",
+        window_id="win32:400:1000",
+        bounds=(0, 0, 1920, 1080),
+    )
+    state: dict[str, Any] = {
+        "cancelled": False,
+        "readonly": False,
+        "cancel_on_verify": False,
+        "cancel_on_mid": False,
+        "raise_on_validate": False,
+        "keys": [],
+        "chars": [],
+        "acquired": 0,
+        "released": 0,
+    }
+
+    def _fake_gui(_tid: int, ptr: Any) -> int:
+        ctypes.cast(ptr, ctypes.POINTER(wb._GUITHREADINFO)).contents.hwndFocus = 1001
+        return 1
+
+    def _fake_post(h: Any, msg: int, val: int, _lp: int) -> int:
+        state["chars"].append((int(h.value), msg, val))
+        return 1
+
+    fake_user32 = SimpleNamespace(
+        GetForegroundWindow=lambda: 1000,
+        IsWindowVisible=lambda _h: 1,
+        GetGUIThreadInfo=_fake_gui,
+        GetAncestor=lambda *_a: 1000,
+        GetWindowLongW=lambda *_a: wb._ES_READONLY if state["readonly"] else 0,
+        PostMessageW=_fake_post,
+        MapVirtualKeyW=lambda *_a: 1,
+    )
+    monkeypatch.setattr(wb, "_windll", lambda: SimpleNamespace(user32=fake_user32))
+    monkeypatch.setattr(wb, "_configure_win32_window_signatures", lambda: None)
+    monkeypatch.setattr(wb, "ensure_win32_dpi_awareness", lambda: True)
+    monkeypatch.setattr(wb, "_hwnd_tid_pid", lambda *_a: (401, 400))
+    monkeypatch.setattr(wb, "_hwnd_class", lambda *_a: "Edit")
+    monkeypatch.setattr(wb, "win32_is_available", lambda: True)
+    monkeypatch.setattr(uia_mod, "win32_is_available", lambda: True)
+    monkeypatch.setattr(uia_mod.sys, "platform", "win32")
+    monkeypatch.setattr(wb, "_send_inputs", lambda evs: state["keys"].append(len(evs)))
+
+    class _Provider:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def __enter__(self) -> _Provider:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            pass
+
+        def is_available(self) -> bool:
+            return True
+
+        def focused_element(self) -> tuple[int, Any | None]:
+            state["acquired"] += 1
+            if state["cancel_on_mid"] and state["chars"]:
+                state["cancelled"] = True
+            return (0, 5000 + state["acquired"])
+
+        def element_from_handle(self, _h: int) -> tuple[int, Any | None]:
+            return (0, None)
+
+        def class_name(self, _e: Any) -> str:
+            return "Edit"
+
+        def control_type(self, _e: Any) -> int | None:
+            if state["raise_on_validate"]:
+                raise OSError("synthetic COM SEH")
+            return uia_mod.UIA_EDIT
+
+        def is_password_status(self, _e: Any) -> uia_mod.UIABoolStatus:
+            return uia_mod.UIABoolStatus(value=False, failed=False)
+
+        def is_enabled_status(self, _e: Any) -> uia_mod.UIABoolStatus:
+            return uia_mod.UIABoolStatus(value=True, failed=False)
+
+        def native_window_handle(self, _e: Any) -> int:
+            return 1001
+
+        def root_window_handle(self, h: int) -> int:
+            return 1000 if h in (1000, 1001) else h
+
+        def is_same(self, _a: Any, _b: Any) -> bool:
+            if state["cancel_on_verify"] and len(state["keys"]) == 1:
+                state["cancelled"] = True
+            return True
+
+        def release(self, _e: Any) -> None:
+            state["released"] += 1
+
+    monkeypatch.setattr(uia_mod, "_Win32CTypesUIAProvider", _Provider)
+    action = DesktopAction(kind=ActionKind.TYPE_TEXT, text="测A", replace=True)
+
+    # 1. Cancel arriving while CompareElements runs after Ctrl+A halts before Backspace.
+    state.update(cancelled=False, cancel_on_verify=True, keys=[], chars=[], acquired=0, released=0)
+    with (
+        rt.pin_action_prep(
+            {"_expected_window": win, "_is_cancelled": lambda: bool(state["cancelled"])}
+        ),
+        pytest.raises(DispatchAborted) as exc_info,
+    ):
+        rt.dispatch(action, "cancel-verify")
+    assert exc_info.value.kind == "cancelled"
+    assert state["keys"] == [4] and state["chars"] == []
+    assert state["acquired"] == state["released"]
+
+    # 2. Cancel arriving during mid-type UIA lookup preserves kind="cancelled" and halts next char.
+    state.update(
+        cancelled=False,
+        cancel_on_verify=False,
+        cancel_on_mid=True,
+        keys=[],
+        chars=[],
+        acquired=0,
+        released=0,
+    )
+    with (
+        rt.pin_action_prep(
+            {"_expected_window": win, "_is_cancelled": lambda: bool(state["cancelled"])}
+        ),
+        pytest.raises(DispatchAborted) as exc_info,
+    ):
+        rt.dispatch(action, "cancel-mid")
+    assert exc_info.value.kind == "cancelled"
+    assert len(state["chars"]) == 1
+    assert state["acquired"] == state["released"]
+
+    # 3. Native ES_READONLY Edit is blocked with zero keys/chars.
+    state.update(
+        cancelled=False,
+        cancel_on_mid=False,
+        readonly=True,
+        keys=[],
+        chars=[],
+        acquired=0,
+        released=0,
+    )
+    with (
+        rt.pin_action_prep({"_expected_window": win}),
+        pytest.raises(DispatchAborted) as exc_info,
+    ):
+        rt.dispatch(action, "readonly")
+    assert exc_info.value.kind == "blocked"
+    assert state["keys"] == [] and state["chars"] == []
+
+    # 4. COM exception inside acquire() still releases the acquired UIA element (zero leak).
+    state.update(readonly=False, raise_on_validate=True, acquired=0, released=0)
+    ok_exc, _ = uia_mod.check_win32_focused_text_target(expected_hwnd=1000, wake_budget_s=0.0)
+    assert ok_exc is False
+    assert state["acquired"] == state["released"] == 1
