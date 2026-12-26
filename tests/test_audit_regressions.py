@@ -7901,3 +7901,172 @@ async def test_r4_chinese_protected_window_and_bundle_id_block_e2e() -> None:
         assert summary.steps == 0, (label, summary.steps)
         assert rt.dispatched == [], (label, rt.dispatched)
         assert len(planner.seen_turns) == 0, (label, planner.seen_turns)
+
+
+@pytest.mark.asyncio
+async def test_post_action_delayed_window_switch_reobserves_while_preserving_guards() -> None:
+    """A delayed new window triggered by the previous click/hotkey re-observes instead of aborting,
+    never dispatches the stale action onto the new window, and still blocks Step-1, protected, and churn swaps."""
+    from mysky.runtime.base import WindowInfo
+
+    cfg = AppSettings(safety=SafetySettings(mode="auto"))
+
+    win_a = WindowInfo(
+        title="monoid",
+        app_name="monoid",
+        owner_name="monoid",
+        window_id="win32:100:1001",
+        readable=True,
+        bundle_id="monoid.exe",
+    )
+    win_b = WindowInfo(
+        title="Document1 - Word",
+        app_name="WINWORD",
+        owner_name="WINWORD",
+        window_id="win32:200:2002",
+        readable=True,
+        bundle_id="winword.exe",
+    )
+    win_prot = WindowInfo(
+        title="1Password",
+        app_name="1Password",
+        owner_name="1Password",
+        window_id="win32:300:3003",
+        readable=True,
+        bundle_id="1password.exe",
+    )
+
+    class _DelayedSwitchRt(VirtualDesktopRuntime):
+        def __init__(self, initial: WindowInfo) -> None:
+            super().__init__(window_title=initial.title, window_id=initial.window_id)
+            self.current_win = initial
+            self.dispatched_on: list[tuple[ActionKind, str]] = []
+
+        def foreground_window(self) -> WindowInfo:
+            return self.current_win
+
+        def dispatch(self, action: DesktopAction, action_id: str) -> ExecutionReceipt:
+            self.dispatched_on.append((action.kind, self.current_win.window_id))
+            return super().dispatch(action, action_id)
+
+    # 1) Step 1 click succeeds on win_a; during Step 2 VLM planning win_b finishes activating.
+    #    Stale Step 2 hotkey MUST NOT dispatch on win_b; Step 3 re-observes win_b and completes.
+    rt1 = _DelayedSwitchRt(win_a)
+    seen_windows: list[str] = []
+
+    class _Step2DelayedWindowPlanner(VisionPlanner):
+        model_name = "delayed-switch"
+
+        def __init__(self) -> None:
+            self.turn = 0
+
+        async def plan(self, ctx: Any) -> PlannerResult:
+            self.turn += 1
+            seen_windows.append(ctx.frame.window_title)
+            if self.turn == 1:
+                act = DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500))
+            elif self.turn == 2:
+                # Newly clicked app finishes popping up while VLM is thinking on stale win_a frame.
+                rt1.current_win = win_b
+                act = DesktopAction(kind=ActionKind.HOTKEY, keys=("ctrl", "n"))
+            elif self.turn == 3:
+                act = DesktopAction(kind=ActionKind.TYPE_TEXT, text="150")
+            else:
+                act = DesktopAction(kind=ActionKind.DONE, reason="done")
+            return PlannerResult(action=act, latency_ms=2.0, model=self.model_name, raw_text="{}")
+
+    s1, t1, p1 = await _run_with_server(
+        create_gateway_app(cfg, planner=_Step2DelayedWindowPlanner())
+    )
+    try:
+        res1 = await asyncio.wait_for(
+            MySkyController(rt1, cfg).run_goal(
+                "delayed-window", gateway_url=f"ws://127.0.0.1:{p1}/ws/session"
+            ),
+            timeout=6.0,
+        )
+    finally:
+        s1.should_exit = True
+        await t1
+    assert res1.completed is True, res1
+    assert seen_windows == ["monoid", "monoid", "Document1 - Word", "Document1 - Word"]
+    assert rt1.dispatched_on == [
+        (ActionKind.CLICK, "win32:100:1001"),
+        (ActionKind.TYPE_TEXT, "win32:200:2002"),
+        (ActionKind.DONE, "win32:200:2002"),
+    ]
+    assert res1.receipts[1].blocked is True and "re-observing" in res1.receipts[1].detail
+
+    # 2) Switching to a protected window after Step 1 click STILL blocks immediately.
+    rt2 = _DelayedSwitchRt(win_a)
+
+    class _Step2ProtectedPlanner(VisionPlanner):
+        model_name = "delayed-protected"
+
+        def __init__(self) -> None:
+            self.turn = 0
+
+        async def plan(self, ctx: Any) -> PlannerResult:
+            self.turn += 1
+            if self.turn == 1:
+                act = DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500))
+            else:
+                rt2.current_win = win_prot
+                act = DesktopAction(kind=ActionKind.HOTKEY, keys=("ctrl", "n"))
+            return PlannerResult(action=act, latency_ms=2.0, model=self.model_name, raw_text="{}")
+
+    s2, t2, p2 = await _run_with_server(create_gateway_app(cfg, planner=_Step2ProtectedPlanner()))
+    try:
+        res2 = await asyncio.wait_for(
+            MySkyController(rt2, cfg).run_goal(
+                "delayed-protected", gateway_url=f"ws://127.0.0.1:{p2}/ws/session"
+            ),
+            timeout=6.0,
+        )
+    finally:
+        s2.should_exit = True
+        await t2
+    assert res2.completed is False and "protected foreground window" in res2.reason
+    assert rt2.dispatched_on == [(ActionKind.CLICK, "win32:100:1001")]
+
+    # 3) Continuous window churn exceeding _WINDOW_CHANGE_RETRIES fails closed with zero stale inputs.
+    rt3 = _DelayedSwitchRt(win_a)
+
+    class _Step2ChurnPlanner(VisionPlanner):
+        model_name = "delayed-churn"
+
+        def __init__(self) -> None:
+            self.turn = 0
+
+        async def plan(self, ctx: Any) -> PlannerResult:
+            self.turn += 1
+            if self.turn == 1:
+                act = DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500))
+            else:
+                rt3.current_win = WindowInfo(
+                    title=f"Win {self.turn}",
+                    app_name="app",
+                    owner_name="app",
+                    window_id=f"win32:{200 + self.turn}:{2000 + self.turn}",
+                    readable=True,
+                    bundle_id="app.exe",
+                )
+                act = DesktopAction(kind=ActionKind.HOTKEY, keys=("ctrl", "n"))
+            return PlannerResult(action=act, latency_ms=2.0, model=self.model_name, raw_text="{}")
+
+    s3, t3, p3 = await _run_with_server(create_gateway_app(cfg, planner=_Step2ChurnPlanner()))
+    try:
+        res3 = await asyncio.wait_for(
+            MySkyController(rt3, cfg).run_goal(
+                "delayed-churn", gateway_url=f"ws://127.0.0.1:{p3}/ws/session"
+            ),
+            timeout=6.0,
+        )
+    finally:
+        s3.should_exit = True
+        await t3
+    assert (
+        res3.completed is False
+        and "foreground window changed since screenshot capture" in res3.reason
+    )
+    assert rt3.dispatched_on == [(ActionKind.CLICK, "win32:100:1001")]

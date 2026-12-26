@@ -982,25 +982,20 @@ class LocalDesktopRuntime(DesktopRuntime):
         return type(self).foreground_window is LocalDesktopRuntime.foreground_window
 
     def _independent_cursor_enabled(self) -> bool:
-        if self.system == "darwin":
-            if self._independent_cursor_override is not None:
-                return self._independent_cursor_override
-            raw = os.environ.get("MYSKY_MACOS_INDEPENDENT_CURSOR", "").strip().lower()
-            return raw not in {"0", "false", "no", "off"}
-        if self.system == "windows":
-            if self._independent_cursor_override is not None:
-                return self._independent_cursor_override
-            raw = (
-                (
-                    os.environ.get("MYSKY_WINDOWS_INDEPENDENT_CURSOR")
-                    or os.environ.get("MYSKY_INDEPENDENT_CURSOR")
-                    or ""
-                )
-                .strip()
-                .lower()
+        if self.system not in {"darwin", "windows"}:
+            return False
+        if self._independent_cursor_override is not None:
+            return self._independent_cursor_override
+        raw = (
+            os.environ.get("MYSKY_MACOS_INDEPENDENT_CURSOR", "")
+            if self.system == "darwin"
+            else (
+                os.environ.get("MYSKY_WINDOWS_INDEPENDENT_CURSOR")
+                or os.environ.get("MYSKY_INDEPENDENT_CURSOR")
+                or ""
             )
-            return raw not in {"0", "false", "no", "off"}
-        return False
+        )
+        return raw.strip().lower() not in {"0", "false", "no", "off"}
 
     def uses_independent_cursor(self, action: DesktopAction | None = None) -> bool:
         if not self._independent_cursor_enabled():
@@ -1564,6 +1559,62 @@ class LocalDesktopRuntime(DesktopRuntime):
             and self._active_win32_dxgi() is not None
         )
 
+    def _capture_win32_dxgi_frame(
+        self,
+        dxgi: DxgiDesktopDuplicator,
+        frame_seq: int,
+        *,
+        max_width: int,
+        quality: int,
+        last_digest: str | None = None,
+        force: bool = True,
+        pre_capture_allow: Callable[[WindowInfo], bool] | None = None,
+    ) -> tuple[bool, FrameRecord | None]:
+        """Fast-path DXGI capture; returns `(handled, frame_or_none)`."""
+        win_before = self.foreground_window()
+        if pre_capture_allow is not None and not pre_capture_allow(win_before):
+            return True, None
+        try:
+            img, (nat_w, nat_h), epoch = dxgi.grab_for_encode(max_width=max_width)
+            digest = dxgi.get_cached_digest(epoch)
+            if digest is None:
+                digest = compute_frame_digest(img)
+                dxgi.set_cached_digest(epoch, digest)
+            if last_digest is not None and not force and digest == last_digest:
+                return True, None
+            win_after = self.foreground_window()
+            jpeg_bytes = dxgi.get_cached_jpeg(epoch, max_width, quality)
+            if jpeg_bytes is None:
+                jpeg_bytes, _ = encode_frame_jpeg(
+                    img, max_width=max_width, quality=quality, digest=digest
+                )
+                dxgi.set_cached_jpeg(epoch, max_width, quality, jpeg_bytes)
+            return True, FrameRecord(
+                frame_seq=frame_seq,
+                captured_ms=now_ms(),
+                width=nat_w,
+                height=nat_h,
+                jpeg_bytes=jpeg_bytes,
+                digest=digest,
+                window_title=win_after.title,
+                window_app=win_after.app_name,
+                window_owner=win_after.owner_name,
+                window_id=win_after.window_id,
+                window_readable=bool(win_before.readable and win_after.readable),
+                window_stable=bool(win_before == win_after),
+                pre_window_title=win_before.title,
+                pre_window_app=win_before.app_name,
+                pre_window_owner=win_before.owner_name,
+                pre_window_id=win_before.window_id,
+                pre_handoff_target_id=win_before.handoff_target_id,
+                handoff_target_id=win_after.handoff_target_id,
+                pre_window_bundle_id=win_before.bundle_id,
+                window_bundle_id=win_after.bundle_id,
+            )
+        except Exception as exc:
+            self._disable_win32_dxgi(exc)
+            return False, None
+
     def capture_frame(
         self,
         frame_seq: int,
@@ -1571,47 +1622,15 @@ class LocalDesktopRuntime(DesktopRuntime):
         max_width: int = 1280,
         quality: int = 80,
     ) -> FrameRecord:
-        if self._can_use_win32_dxgi_fast_frame():
-            dxgi = self._active_win32_dxgi()
-            if dxgi is not None:
-                try:
-                    win_before = self.foreground_window()
-                    img, (nat_w, nat_h), epoch = dxgi.grab_for_encode(max_width=max_width)
-                    win_after = self.foreground_window()
-                    digest = dxgi.get_cached_digest(epoch)
-                    if digest is None:
-                        digest = compute_frame_digest(img)
-                        dxgi.set_cached_digest(epoch, digest)
-                    jpeg_bytes = dxgi.get_cached_jpeg(epoch, max_width, quality)
-                    if jpeg_bytes is None:
-                        jpeg_bytes, _ = encode_frame_jpeg(
-                            img, max_width=max_width, quality=quality, digest=digest
-                        )
-                        dxgi.set_cached_jpeg(epoch, max_width, quality, jpeg_bytes)
-                    return FrameRecord(
-                        frame_seq=frame_seq,
-                        captured_ms=now_ms(),
-                        width=nat_w,
-                        height=nat_h,
-                        jpeg_bytes=jpeg_bytes,
-                        digest=digest,
-                        window_title=win_after.title,
-                        window_app=win_after.app_name,
-                        window_owner=win_after.owner_name,
-                        window_id=win_after.window_id,
-                        window_readable=bool(win_before.readable and win_after.readable),
-                        window_stable=bool(win_before == win_after),
-                        pre_window_title=win_before.title,
-                        pre_window_app=win_before.app_name,
-                        pre_window_owner=win_before.owner_name,
-                        pre_window_id=win_before.window_id,
-                        pre_handoff_target_id=win_before.handoff_target_id,
-                        handoff_target_id=win_after.handoff_target_id,
-                        pre_window_bundle_id=win_before.bundle_id,
-                        window_bundle_id=win_after.bundle_id,
-                    )
-                except Exception as exc:
-                    self._disable_win32_dxgi(exc)
+        if (
+            self._can_use_win32_dxgi_fast_frame()
+            and (dxgi := self._active_win32_dxgi()) is not None
+        ):
+            handled, frame = self._capture_win32_dxgi_frame(
+                dxgi, frame_seq, max_width=max_width, quality=quality
+            )
+            if handled and frame is not None:
+                return frame
         return super().capture_frame(frame_seq, max_width=max_width, quality=quality)
 
     def capture_if_changed(
@@ -1624,51 +1643,21 @@ class LocalDesktopRuntime(DesktopRuntime):
         quality: int = 80,
         pre_capture_allow: Callable[[WindowInfo], bool] | None = None,
     ) -> FrameRecord | None:
-        if self._can_use_win32_dxgi_fast_frame():
-            dxgi = self._active_win32_dxgi()
-            if dxgi is not None:
-                win_before = self.foreground_window()
-                if pre_capture_allow is not None and not pre_capture_allow(win_before):
-                    return None
-                try:
-                    img, (nat_w, nat_h), epoch = dxgi.grab_for_encode(max_width=max_width)
-                    digest = dxgi.get_cached_digest(epoch)
-                    if digest is None:
-                        digest = compute_frame_digest(img)
-                        dxgi.set_cached_digest(epoch, digest)
-                    if not force and digest == last_digest:
-                        return None
-                    win_after = self.foreground_window()
-                    jpeg_bytes = dxgi.get_cached_jpeg(epoch, max_width, quality)
-                    if jpeg_bytes is None:
-                        jpeg_bytes, _ = encode_frame_jpeg(
-                            img, max_width=max_width, quality=quality, digest=digest
-                        )
-                        dxgi.set_cached_jpeg(epoch, max_width, quality, jpeg_bytes)
-                    return FrameRecord(
-                        frame_seq=frame_seq,
-                        captured_ms=now_ms(),
-                        width=nat_w,
-                        height=nat_h,
-                        jpeg_bytes=jpeg_bytes,
-                        digest=digest,
-                        window_title=win_after.title,
-                        window_app=win_after.app_name,
-                        window_owner=win_after.owner_name,
-                        window_id=win_after.window_id,
-                        window_readable=bool(win_before.readable and win_after.readable),
-                        window_stable=bool(win_before == win_after),
-                        pre_window_title=win_before.title,
-                        pre_window_app=win_before.app_name,
-                        pre_window_owner=win_before.owner_name,
-                        pre_window_id=win_before.window_id,
-                        pre_handoff_target_id=win_before.handoff_target_id,
-                        handoff_target_id=win_after.handoff_target_id,
-                        pre_window_bundle_id=win_before.bundle_id,
-                        window_bundle_id=win_after.bundle_id,
-                    )
-                except Exception as exc:
-                    self._disable_win32_dxgi(exc)
+        if (
+            self._can_use_win32_dxgi_fast_frame()
+            and (dxgi := self._active_win32_dxgi()) is not None
+        ):
+            handled, frame = self._capture_win32_dxgi_frame(
+                dxgi,
+                frame_seq,
+                max_width=max_width,
+                quality=quality,
+                last_digest=last_digest,
+                force=force,
+                pre_capture_allow=pre_capture_allow,
+            )
+            if handled:
+                return frame
         return super().capture_if_changed(
             frame_seq,
             last_digest=last_digest,

@@ -312,73 +312,77 @@ def _download_atomic_file(
         raise
 
 
-def _install_firered_archive(
+def _install_tar_archive(
     models_dir: pathlib.Path,
     *,
+    dir_name: str,
+    url: str,
+    tag: str,
+    find_files: Callable[[pathlib.Path], Any | None],
+    is_complete: Callable[[Any], bool],
+    measure_bytes: Callable[[pathlib.Path, Any], int],
+    missing_msg: str,
+    incomplete_msg: str,
     force: bool,
     download_fn: DownloadFn,
+    extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    target_dir = models_dir / FIRERED_ASR2_DIR_NAME
-    existing = _model_files_in_dir(target_dir)
-    if not force and existing is not None and _has_complete_firered_files(*existing):
+    target_dir = models_dir / dir_name
+    meta = dict(extra or {})
+
+    def _result(status: str, files_obj: Any) -> dict[str, Any]:
         return {
-            "status": "skipped",
+            "status": status,
             "path": str(target_dir),
-            "model_bytes": existing[0].stat().st_size,
+            "model_bytes": measure_bytes(target_dir, files_obj),
+            **meta,
         }
+
+    existing = find_files(target_dir)
+    if not force and existing is not None and is_complete(existing):
+        return _result("skipped", existing)
 
     models_dir.mkdir(parents=True, exist_ok=True)
     fd, tmp_archive_name = tempfile.mkstemp(
-        prefix=".firered-asr2.", suffix=".tar.bz2.tmp", dir=str(models_dir)
+        prefix=f".{tag}.", suffix=".tar.bz2.tmp", dir=str(models_dir)
     )
     os.close(fd)
     tmp_archive = pathlib.Path(tmp_archive_name)
-    stage_dir = pathlib.Path(tempfile.mkdtemp(prefix=".firered-stage.", dir=str(models_dir)))
+    stage_dir = pathlib.Path(tempfile.mkdtemp(prefix=f".{tag}-stage.", dir=str(models_dir)))
     backup_dir: pathlib.Path | None = None
     try:
-        download_fn(FIRERED_ASR2_URL, tmp_archive)
+        download_fn(url, tmp_archive)
         _safe_extract_tar_bz2(tmp_archive, stage_dir)
 
-        extracted_dir = stage_dir / FIRERED_ASR2_DIR_NAME
+        extracted_dir = stage_dir / dir_name
         if not extracted_dir.is_dir():
-            # Allow archive whose root directory has a slightly different FireRed name or flat files.
-            direct = _model_files_in_dir(stage_dir)
-            if direct is not None:
+            if find_files(stage_dir) is not None:
                 extracted_dir = stage_dir
             else:
-                subdirs = [p for p in stage_dir.iterdir() if p.is_dir()]
-                found_sub = next((p for p in subdirs if _model_files_in_dir(p) is not None), None)
+                found_sub = next(
+                    (p for p in stage_dir.iterdir() if p.is_dir() and find_files(p) is not None),
+                    None,
+                )
                 if found_sub is None:
-                    raise ValueError("Extracted FireRedASR2 archive missing model.onnx/tokens.txt")
+                    raise ValueError(missing_msg)
                 extracted_dir = found_sub
 
-        files = _model_files_in_dir(extracted_dir)
-        if files is None or not _has_complete_firered_files(*files):
-            raise ValueError("Extracted FireRedASR2 model or tokens.txt failed completeness check")
+        files = find_files(extracted_dir)
+        if files is None or not is_complete(files):
+            raise ValueError(incomplete_msg)
 
         with _target_install_lock(target_dir):
-            existing_now = _model_files_in_dir(target_dir)
-            if (
-                not force
-                and existing_now is not None
-                and _has_complete_firered_files(*existing_now)
-            ):
-                return {
-                    "status": "skipped",
-                    "path": str(target_dir),
-                    "model_bytes": existing_now[0].stat().st_size,
-                }
+            existing_now = find_files(target_dir)
+            if not force and existing_now is not None and is_complete(existing_now):
+                return _result("skipped", existing_now)
             if target_dir.is_symlink() or target_dir.exists():
                 backup_dir = pathlib.Path(
-                    tempfile.mkdtemp(prefix=".firered-backup.", dir=str(models_dir))
+                    tempfile.mkdtemp(prefix=f".{tag}-backup.", dir=str(models_dir))
                 )
                 shutil.rmtree(backup_dir)
                 os.replace(target_dir, backup_dir)
             try:
-                if extracted_dir == stage_dir:
-                    os.replace(stage_dir, target_dir)
-                else:
-                    os.replace(extracted_dir, target_dir)
+                os.replace(extracted_dir, target_dir)
             except BaseException:
                 if backup_dir is not None and (backup_dir.is_symlink() or backup_dir.exists()):
                     if not target_dir.is_symlink() and not target_dir.exists():
@@ -389,18 +393,35 @@ def _install_firered_archive(
                 raise
             if backup_dir is not None and (backup_dir.is_symlink() or backup_dir.exists()):
                 _remove_path(backup_dir)
-            installed = _model_files_in_dir(target_dir)
+            installed = find_files(target_dir)
             assert installed is not None
-            return {
-                "status": "downloaded",
-                "path": str(target_dir),
-                "model_bytes": installed[0].stat().st_size,
-            }
+            return _result("downloaded", installed)
     finally:
         with contextlib.suppress(OSError):
             tmp_archive.unlink(missing_ok=True)
         if stage_dir.is_symlink() or stage_dir.exists():
             _remove_path(stage_dir)
+
+
+def _install_firered_archive(
+    models_dir: pathlib.Path,
+    *,
+    force: bool,
+    download_fn: DownloadFn,
+) -> dict[str, Any]:
+    return _install_tar_archive(
+        models_dir,
+        dir_name=FIRERED_ASR2_DIR_NAME,
+        url=FIRERED_ASR2_URL,
+        tag="firered",
+        find_files=_model_files_in_dir,
+        is_complete=lambda f: _has_complete_firered_files(*f),
+        measure_bytes=lambda _d, f: f[0].stat().st_size,
+        missing_msg="Extracted FireRedASR2 archive missing model.onnx/tokens.txt",
+        incomplete_msg="Extracted FireRedASR2 model or tokens.txt failed completeness check",
+        force=force,
+        download_fn=download_fn,
+    )
 
 
 def _qwen3_onnx_weights_bytes(target_dir: pathlib.Path) -> int:
@@ -420,93 +441,20 @@ def _install_qwen3_onnx_archive(
     force: bool,
     download_fn: DownloadFn,
 ) -> dict[str, Any]:
-    target_dir = models_dir / QWEN3_ASR_06B_ONNX_DIR_NAME
-    existing = _qwen3_onnx_files_in_dir(target_dir)
-    if not force and existing is not None and _has_complete_qwen3_onnx_files(*existing):
-        return {
-            "status": "skipped",
-            "path": str(target_dir),
-            "model_bytes": _qwen3_onnx_weights_bytes(target_dir),
-            "engine": "sherpa_onnx",
-        }
-
-    models_dir.mkdir(parents=True, exist_ok=True)
-    fd, tmp_archive_name = tempfile.mkstemp(
-        prefix=".qwen3-asr-06b-onnx.", suffix=".tar.bz2.tmp", dir=str(models_dir)
+    return _install_tar_archive(
+        models_dir,
+        dir_name=QWEN3_ASR_06B_ONNX_DIR_NAME,
+        url=QWEN3_ASR_06B_ONNX_URL,
+        tag="qwen3-onnx",
+        find_files=_qwen3_onnx_files_in_dir,
+        is_complete=lambda f: _has_complete_qwen3_onnx_files(*f),
+        measure_bytes=lambda d, _f: _qwen3_onnx_weights_bytes(d),
+        missing_msg="Extracted Qwen3-ASR ONNX archive missing conv_frontend/encoder/decoder/tokenizer",
+        incomplete_msg="Extracted Qwen3-ASR ONNX files failed completeness check",
+        force=force,
+        download_fn=download_fn,
+        extra={"engine": "sherpa_onnx"},
     )
-    os.close(fd)
-    tmp_archive = pathlib.Path(tmp_archive_name)
-    stage_dir = pathlib.Path(tempfile.mkdtemp(prefix=".qwen3-onnx-stage.", dir=str(models_dir)))
-    backup_dir: pathlib.Path | None = None
-    try:
-        download_fn(QWEN3_ASR_06B_ONNX_URL, tmp_archive)
-        _safe_extract_tar_bz2(tmp_archive, stage_dir)
-
-        extracted_dir = stage_dir / QWEN3_ASR_06B_ONNX_DIR_NAME
-        if not extracted_dir.is_dir():
-            direct = _qwen3_onnx_files_in_dir(stage_dir)
-            if direct is not None:
-                extracted_dir = stage_dir
-            else:
-                subdirs = [p for p in stage_dir.iterdir() if p.is_dir()]
-                found_sub = next(
-                    (p for p in subdirs if _qwen3_onnx_files_in_dir(p) is not None), None
-                )
-                if found_sub is None:
-                    raise ValueError(
-                        "Extracted Qwen3-ASR ONNX archive missing conv_frontend/encoder/decoder/tokenizer"
-                    )
-                extracted_dir = found_sub
-
-        files = _qwen3_onnx_files_in_dir(extracted_dir)
-        if files is None or not _has_complete_qwen3_onnx_files(*files):
-            raise ValueError("Extracted Qwen3-ASR ONNX files failed completeness check")
-
-        with _target_install_lock(target_dir):
-            existing_now = _qwen3_onnx_files_in_dir(target_dir)
-            if (
-                not force
-                and existing_now is not None
-                and _has_complete_qwen3_onnx_files(*existing_now)
-            ):
-                return {
-                    "status": "skipped",
-                    "path": str(target_dir),
-                    "model_bytes": _qwen3_onnx_weights_bytes(target_dir),
-                    "engine": "sherpa_onnx",
-                }
-            if target_dir.is_symlink() or target_dir.exists():
-                backup_dir = pathlib.Path(
-                    tempfile.mkdtemp(prefix=".qwen3-onnx-backup.", dir=str(models_dir))
-                )
-                shutil.rmtree(backup_dir)
-                os.replace(target_dir, backup_dir)
-            try:
-                if extracted_dir == stage_dir:
-                    os.replace(stage_dir, target_dir)
-                else:
-                    os.replace(extracted_dir, target_dir)
-            except BaseException:
-                if backup_dir is not None and (backup_dir.is_symlink() or backup_dir.exists()):
-                    if not target_dir.is_symlink() and not target_dir.exists():
-                        with contextlib.suppress(OSError):
-                            os.replace(backup_dir, target_dir)
-                    if target_dir.is_symlink() or target_dir.exists():
-                        _remove_path(backup_dir)
-                raise
-            if backup_dir is not None and (backup_dir.is_symlink() or backup_dir.exists()):
-                _remove_path(backup_dir)
-            return {
-                "status": "downloaded",
-                "path": str(target_dir),
-                "model_bytes": _qwen3_onnx_weights_bytes(target_dir),
-                "engine": "sherpa_onnx",
-            }
-    finally:
-        with contextlib.suppress(OSError):
-            tmp_archive.unlink(missing_ok=True)
-        if stage_dir.is_symlink() or stage_dir.exists():
-            _remove_path(stage_dir)
 
 
 def qwen3_asr_file_url(

@@ -394,6 +394,8 @@ class _GoalLoopState:
     last_static_wait_digest: str = ""
     wait_screen_changed: bool = False
     title_reobserve_count: int = 0
+    window_reobserve_eligible: bool = False
+    window_reobserve_count: int = 0
     force_reobserve: bool = False
     post_open_app_settle: bool = False
     last_frame_digest: str = ""
@@ -1343,6 +1345,16 @@ class MySkyController:
     _DISPATCH_STALE_RETRIES = 2
     _UNSTABLE_FRAME_RETRIES = 3
     _TITLE_CHANGE_RETRIES = 2
+    _WINDOW_CHANGE_RETRIES = 2
+    _WINDOW_TRANSITION_ACTIONS = frozenset(
+        {
+            ActionKind.CLICK,
+            ActionKind.DOUBLE_CLICK,
+            ActionKind.RIGHT_CLICK,
+            ActionKind.HOTKEY,
+            ActionKind.OPEN_APP,
+        }
+    )
     _POST_DISPATCH_SETTLE_S = 0.08
     _POST_DISPATCH_POLL_S = 0.005
     _FOCUS_HANDOFF_SETTLE_S = 0.65
@@ -3002,6 +3014,8 @@ class MySkyController:
         state.consecutive_static_waits = 0
         state.last_static_wait_digest = ""
         state.title_reobserve_count = 0
+        state.window_reobserve_count = 0
+        state.window_reobserve_eligible = False
         state.reobserve_identity = None
         state.force_reobserve = True
         state.guard.reset_loop_state()
@@ -3509,20 +3523,25 @@ class MySkyController:
         self,
         ws: Any,
         state: _GoalLoopState,
-        frame: FrameRecord,
+        frame: FrameRecord | None,
         action_id: str,
         *,
         reason: str,
+        wire_detail: str = "blocked:foreground_title_changed",
     ) -> None:
-        state.title_reobserve_count += 1
+        if frame is not None:
+            state.title_reobserve_count += 1
+            state.reobserve_identity = self._frame_window_identity(frame)
+        else:
+            state.window_reobserve_count += 1
+            state.reobserve_identity = None
         state.force_reobserve = True
-        state.reobserve_identity = self._frame_window_identity(frame)
         await self._emit_rejected_receipt(
             ws,
             state,
             action_id=action_id,
             reason=reason,
-            wire_detail="blocked:foreground_title_changed",
+            wire_detail=wire_detail,
             blocked=True,
             denied=False,
         )
@@ -3792,6 +3811,24 @@ class MySkyController:
                     ),
                 )
                 return _StepDispatchResult(reobserve=True)
+            if (
+                self.settings.safety.mode != "guide"
+                and state.window_reobserve_eligible
+                and state.window_reobserve_count < self._WINDOW_CHANGE_RETRIES
+                and bool(frame.window_id)
+                and bool(live_fg.window_id)
+            ):
+                await self._handle_reobserve_on_title_change(
+                    ws,
+                    state,
+                    None,
+                    action_id,
+                    reason=(
+                        "blocked: foreground window changed since screenshot capture; re-observing"
+                    ),
+                    wire_detail="blocked:foreground_changed",
+                )
+                return _StepDispatchResult(reobserve=True)
             live_err = "blocked: foreground window changed since screenshot capture"
         if live_err is not None:
             return _StepDispatchResult(
@@ -3945,6 +3982,18 @@ class MySkyController:
         utterance_id: str = "",
     ) -> None:
         state.title_reobserve_count = 0
+        state.window_reobserve_count = 0
+        if action.kind is not ActionKind.WAIT:
+            state.window_reobserve_eligible = bool(
+                receipt.ok
+                and (
+                    action.kind in self._WINDOW_TRANSITION_ACTIONS
+                    or (
+                        action.kind is ActionKind.TYPE_TEXT
+                        and ("\n" in action.text or "\r" in action.text)
+                    )
+                )
+            )
         if frame_digest:
             state.last_frame_digest = frame_digest
         if action.kind is ActionKind.OPEN_APP and receipt.ok:

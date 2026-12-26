@@ -20,7 +20,13 @@ from typing import Any
 
 from PIL import Image
 
-from .win32_backend import ensure_win32_dpi_awareness, win32_grab_screen, win32_is_available
+from .win32_backend import (
+    _POINT,
+    _RECT,
+    ensure_win32_dpi_awareness,
+    win32_grab_screen,
+    win32_is_available,
+)
 
 _CTYPES_ANY: Any = ctypes
 
@@ -76,19 +82,6 @@ class _GUID(ctypes.Structure):
 _IID_IDXGIFactory1 = _GUID.from_uuid_str("770aae78-f26f-4dba-a829-253c83d1b387")
 _IID_IDXGIOutput1 = _GUID.from_uuid_str("00cddea8-939b-4b83-a340-a685226666cc")
 _IID_ID3D11Texture2D = _GUID.from_uuid_str("6f15aaf2-d208-4e89-9ab4-489535d34f9c")
-
-
-class _RECT(ctypes.Structure):
-    _fields_ = [
-        ("left", ctypes.c_long),
-        ("top", ctypes.c_long),
-        ("right", ctypes.c_long),
-        ("bottom", ctypes.c_long),
-    ]
-
-
-class _POINT(ctypes.Structure):
-    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
 
 class _DXGI_OUTPUT_DESC(ctypes.Structure):
@@ -162,19 +155,24 @@ def _com_release(ptr: int | None) -> None:
             _vtable_fn(ptr, 2, ctypes.c_ulong)(ctypes.c_void_p(ptr))
 
 
+def _check_hr(hr: int, label: str, ok_ptr: Any = True) -> None:
+    if hr < 0 or not ok_ptr:
+        raise RuntimeError(f"{label} failed (hr=0x{hr & 0xFFFFFFFF:08X})")
+
+
+def _check_ptr(hr: int, label: str, ptr: ctypes.c_void_p) -> int:
+    _check_hr(hr, label, ptr.value)
+    return int(ptr.value or 0)
+
+
 def _com_query_interface(ptr: int, iid: _GUID) -> int:
     out = ctypes.c_void_p()
-    fn = _vtable_fn(
-        ptr,
-        0,
-        ctypes.c_long,
-        ctypes.POINTER(_GUID),
-        ctypes.POINTER(ctypes.c_void_p),
+    fn = _vtable_fn(ptr, 0, ctypes.c_long, ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p))
+    return _check_ptr(
+        int(fn(ctypes.c_void_p(ptr), ctypes.byref(iid), ctypes.byref(out))),
+        "COM QueryInterface",
+        out,
     )
-    hr = int(fn(ctypes.c_void_p(ptr), ctypes.byref(iid), ctypes.byref(out)))
-    if hr < 0 or not out.value:
-        raise RuntimeError(f"COM QueryInterface failed (hr=0x{hr & 0xFFFFFFFF:08X})")
-    return int(out.value)
 
 
 def dxgi_is_supported() -> bool:
@@ -221,27 +219,18 @@ class DxgiDesktopDuplicator:
             self._close_locked()
 
     def _close_mip_locked(self) -> None:
-        _com_release(self._staging_half)
-        self._staging_half = None
-        _com_release(self._gpu_mip_srv)
-        self._gpu_mip_srv = None
-        _com_release(self._gpu_mip_tex)
-        self._gpu_mip_tex = None
+        for attr in ("_staging_half", "_gpu_mip_srv", "_gpu_mip_tex"):
+            _com_release(getattr(self, attr))
+            setattr(self, attr, None)
         self._mip_spec = (0, 0, 0)
 
     def _close_locked(self) -> None:
         self._close_mip_locked()
-        _com_release(self._staging_full)
-        self._staging_full = None
+        for attr in ("_staging_full", "_dupl", "_context", "_device"):
+            _com_release(getattr(self, attr))
+            setattr(self, attr, None)
         self._staging_full_spec = (0, 0, 0)
-        _com_release(self._dupl)
-        self._dupl = None
-        _com_release(self._context)
-        self._context = None
-        _com_release(self._device)
-        self._device = None
-        # Drop cached surfaces on teardown/recovery so a recreated duplicator never serves
-        # stale pre-reset frames if the first AcquireNextFrame(0) hits WAIT_TIMEOUT.
+        # Drop cached surfaces on teardown/recovery so a recreated duplicator never serves stale frames.
         self._last_full_image = None
         self._last_encode_image = None
         self._cached_digest_epoch = -1
@@ -271,13 +260,12 @@ class DxgiDesktopDuplicator:
         hr = int(
             dxgi_dll.CreateDXGIFactory1(ctypes.byref(_IID_IDXGIFactory1), ctypes.byref(factory))
         )
-        if hr < 0 or not factory.value:
-            raise RuntimeError(f"CreateDXGIFactory1 failed (hr=0x{hr & 0xFFFFFFFF:08X})")
+        factory_ptr = _check_ptr(hr, "CreateDXGIFactory1", factory)
 
         found_outputs: list[tuple[bool, int, int, int, int, int, int, int]] = []
         try:
             enum_adapters1 = _vtable_fn(
-                int(factory.value),
+                factory_ptr,
                 12,
                 ctypes.c_long,
                 ctypes.c_uint,
@@ -393,32 +381,26 @@ class DxgiDesktopDuplicator:
                     ctypes.byref(ctx),
                 )
             )
-            if dhr < 0 or not dev.value or not ctx.value:
-                raise RuntimeError(f"D3D11CreateDevice failed (hr=0x{dhr & 0xFFFFFFFF:08X})")
+            _check_hr(dhr, "D3D11CreateDevice", dev.value and ctx.value)
+            dev_ptr, ctx_ptr = int(dev.value or 0), int(ctx.value or 0)
 
             output1 = _com_query_interface(sel_output, _IID_IDXGIOutput1)
             try:
                 dup_fn = _vtable_fn(
-                    output1,
-                    22,
-                    ctypes.c_long,
-                    ctypes.c_void_p,
-                    ctypes.POINTER(ctypes.c_void_p),
+                    output1, 22, ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
                 )
                 dupl = ctypes.c_void_p()
                 uhr = int(dup_fn(ctypes.c_void_p(output1), dev, ctypes.byref(dupl)))
                 if uhr < 0 or not dupl.value:
-                    _com_release(int(ctx.value))
-                    _com_release(int(dev.value))
-                    raise RuntimeError(
-                        f"IDXGIOutput1::DuplicateOutput failed (hr=0x{uhr & 0xFFFFFFFF:08X})"
-                    )
+                    _com_release(ctx_ptr)
+                    _com_release(dev_ptr)
+                dupl_ptr = _check_ptr(uhr, "IDXGIOutput1::DuplicateOutput", dupl)
             finally:
                 _com_release(output1)
 
-            self._device = int(dev.value)
-            self._context = int(ctx.value)
-            self._dupl = int(dupl.value)
+            self._device = dev_ptr
+            self._context = ctx_ptr
+            self._dupl = dupl_ptr
             self._bounds = (ox, oy, w, h)
             self._last_native_size = (w, h)
         finally:
@@ -439,37 +421,44 @@ class DxgiDesktopDuplicator:
         hr = int(
             create_tex(ctypes.c_void_p(self._device), ctypes.byref(desc), None, ctypes.byref(tex))
         )
-        if hr < 0 or not tex.value:
-            raise RuntimeError(f"CreateTexture2D failed (hr=0x{hr & 0xFFFFFFFF:08X})")
-        return int(tex.value)
+        _check_hr(hr, "CreateTexture2D", tex.value)
+        return int(tex.value or 0)
+
+    def _copy_subresource_locked(self, dst: int, src: int, src_sub: int) -> None:
+        assert self._context is not None
+        vp, cu = ctypes.c_void_p, ctypes.c_uint
+        _vtable_fn(self._context, 46, None, vp, cu, cu, cu, cu, vp, cu, vp)(
+            vp(self._context), vp(dst), 0, 0, 0, 0, vp(src), src_sub, None
+        )
+
+    @staticmethod
+    def _staging_desc(width: int, height: int, fmt: int) -> _D3D11_TEXTURE2D_DESC:
+        return _D3D11_TEXTURE2D_DESC(
+            Width=width,
+            Height=height,
+            MipLevels=1,
+            ArraySize=1,
+            Format=fmt,
+            SampleCount=1,
+            SampleQuality=0,
+            Usage=_D3D11_USAGE_STAGING,
+            BindFlags=0,
+            CPUAccessFlags=_D3D11_CPU_ACCESS_READ,
+            MiscFlags=0,
+        )
 
     def _ensure_full_staging_locked(self, width: int, height: int, fmt: int) -> int:
         if self._staging_full and self._staging_full_spec == (width, height, fmt):
             return self._staging_full
         _com_release(self._staging_full)
-        self._staging_full = self._create_tex2d_locked(
-            _D3D11_TEXTURE2D_DESC(
-                Width=width,
-                Height=height,
-                MipLevels=1,
-                ArraySize=1,
-                Format=fmt,
-                SampleCount=1,
-                SampleQuality=0,
-                Usage=_D3D11_USAGE_STAGING,
-                BindFlags=0,
-                CPUAccessFlags=_D3D11_CPU_ACCESS_READ,
-                MiscFlags=0,
-            )
-        )
+        self._staging_full = self._create_tex2d_locked(self._staging_desc(width, height, fmt))
         self._staging_full_spec = (width, height, fmt)
         return self._staging_full
 
     def _ensure_half_mip_pipeline_locked(
         self, width: int, height: int, fmt: int
     ) -> tuple[int, int, int, int, int]:
-        half_w = max(1, width // 2)
-        half_h = max(1, height // 2)
+        half_w, half_h = max(1, width // 2), max(1, height // 2)
         if (
             self._gpu_mip_tex
             and self._gpu_mip_srv
@@ -511,30 +500,16 @@ class DxgiDesktopDuplicator:
         )
         if hr < 0 or not srv.value:
             _com_release(gpu_tex)
-            raise RuntimeError(f"CreateShaderResourceView failed (hr=0x{hr & 0xFFFFFFFF:08X})")
+        srv_ptr = _check_ptr(hr, "CreateShaderResourceView", srv)
         try:
-            staging_half = self._create_tex2d_locked(
-                _D3D11_TEXTURE2D_DESC(
-                    Width=half_w,
-                    Height=half_h,
-                    MipLevels=1,
-                    ArraySize=1,
-                    Format=fmt,
-                    SampleCount=1,
-                    SampleQuality=0,
-                    Usage=_D3D11_USAGE_STAGING,
-                    BindFlags=0,
-                    CPUAccessFlags=_D3D11_CPU_ACCESS_READ,
-                    MiscFlags=0,
-                )
-            )
+            staging_half = self._create_tex2d_locked(self._staging_desc(half_w, half_h, fmt))
         except Exception:
-            _com_release(int(srv.value))
+            _com_release(srv_ptr)
             _com_release(gpu_tex)
             raise
 
         self._gpu_mip_tex = gpu_tex
-        self._gpu_mip_srv = int(srv.value)
+        self._gpu_mip_srv = srv_ptr
         self._staging_half = staging_half
         self._mip_spec = (width, height, fmt)
         return (self._gpu_mip_tex, self._gpu_mip_srv, self._staging_half, half_w, half_h)
@@ -565,8 +540,7 @@ class DxgiDesktopDuplicator:
                 ctypes.byref(mapped),
             )
         )
-        if hr < 0 or not mapped.pData:
-            raise RuntimeError(f"ID3D11DeviceContext::Map failed (hr=0x{hr & 0xFFFFFFFF:08X})")
+        _check_hr(hr, "ID3D11DeviceContext::Map", mapped.pData)
         try:
             pitch = int(mapped.RowPitch)
             view: Any = memoryview(
@@ -636,13 +610,12 @@ class DxgiDesktopDuplicator:
             if hr in _RECOVERABLE_DXGI_ERRORS and attempt == 0:
                 self._close_locked()
                 continue
-            if hr < 0:
-                raise RuntimeError(f"AcquireNextFrame failed (hr=0x{hr & 0xFFFFFFFF:08X})")
+            _check_hr(hr, "AcquireNextFrame")
 
             res_ptr = int(res.value) if res.value else 0
             frame_acquired = True
             try:
-                if info.LastPresentTime == 0:
+                if info.LastPresentTime == 0 or not res_ptr:
                     if res_ptr:
                         _com_release(res_ptr)
                         res_ptr = 0
@@ -652,29 +625,20 @@ class DxgiDesktopDuplicator:
                         return cached_img, self._last_native_size, self._frame_epoch
                     return self._seed_from_gdi_locked()
 
-                if not res_ptr:
-                    release_frame_fn(ctypes.c_void_p(self._dupl))
-                    frame_acquired = False
-                    if cached_img is not None:
-                        return cached_img, self._last_native_size, self._frame_epoch
-                    return self._seed_from_gdi_locked()
-
                 src_tex = _com_query_interface(res_ptr, _IID_ID3D11Texture2D)
                 use_half_mip = False
-                staging_ptr = 0
-                out_w = 0
-                out_h = 0
+                staging_ptr = out_w = out_h = gpu_tex = gpu_srv = 0
                 raw_mode = "BGRX"
-                gpu_tex = 0
-                gpu_srv = 0
                 try:
                     tex_desc = _D3D11_TEXTURE2D_DESC()
                     _vtable_fn(src_tex, 10, None, ctypes.POINTER(_D3D11_TEXTURE2D_DESC))(
                         ctypes.c_void_p(src_tex), ctypes.byref(tex_desc)
                     )
-                    nat_w = int(tex_desc.Width)
-                    nat_h = int(tex_desc.Height)
-                    fmt = int(tex_desc.Format)
+                    nat_w, nat_h, fmt = (
+                        int(tex_desc.Width),
+                        int(tex_desc.Height),
+                        int(tex_desc.Format),
+                    )
                     if fmt == _DXGI_FORMAT_B8G8R8A8_UNORM:
                         raw_mode = "BGRX"
                     elif fmt == _DXGI_FORMAT_R8G8B8A8_UNORM:
@@ -690,37 +654,11 @@ class DxgiDesktopDuplicator:
                         gpu_tex, gpu_srv, staging_ptr, out_w, out_h = (
                             self._ensure_half_mip_pipeline_locked(nat_w, nat_h, fmt)
                         )
-                        copy_sub = _vtable_fn(
-                            self._context,
-                            46,
-                            None,
-                            ctypes.c_void_p,
-                            ctypes.c_uint,
-                            ctypes.c_uint,
-                            ctypes.c_uint,
-                            ctypes.c_uint,
-                            ctypes.c_void_p,
-                            ctypes.c_uint,
-                            ctypes.c_void_p,
-                        )
-                        copy_sub(
-                            ctypes.c_void_p(self._context),
-                            ctypes.c_void_p(gpu_tex),
-                            0,
-                            0,
-                            0,
-                            0,
-                            ctypes.c_void_p(src_tex),
-                            0,
-                            None,
-                        )
+                        self._copy_subresource_locked(gpu_tex, src_tex, 0)
                     else:
                         staging_ptr = self._ensure_full_staging_locked(nat_w, nat_h, fmt)
                         out_w, out_h = nat_w, nat_h
-                        copy_res = _vtable_fn(
-                            self._context, 47, None, ctypes.c_void_p, ctypes.c_void_p
-                        )
-                        copy_res(
+                        _vtable_fn(self._context, 47, None, ctypes.c_void_p, ctypes.c_void_p)(
                             ctypes.c_void_p(self._context),
                             ctypes.c_void_p(staging_ptr),
                             ctypes.c_void_p(src_tex),
@@ -738,17 +676,7 @@ class DxgiDesktopDuplicator:
                     _vtable_fn(self._context, 54, None, ctypes.c_void_p)(
                         ctypes.c_void_p(self._context), ctypes.c_void_p(gpu_srv)
                     )
-                    copy_sub(
-                        ctypes.c_void_p(self._context),
-                        ctypes.c_void_p(staging_ptr),
-                        0,
-                        0,
-                        0,
-                        0,
-                        ctypes.c_void_p(gpu_tex),
-                        1,
-                        None,
-                    )
+                    self._copy_subresource_locked(staging_ptr, gpu_tex, 1)
 
                 img = self._map_texture_to_image_locked(staging_ptr, out_w, out_h, raw_mode)
                 self._frame_epoch += 1
