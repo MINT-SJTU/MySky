@@ -60,6 +60,13 @@ import {
   toDraft,
 } from "../src/settings/settingsHelpers.ts";
 import {
+  completeApplyUpdateWithAutoRelaunch,
+  decidePostUpdateRelaunch,
+  DEFAULT_AUTO_RELAUNCH_DELAY_MS,
+  isUpdateRestartRequired,
+  schedulePostUpdateAutoRelaunch,
+} from "../src/settings/updateAutoRelaunch.ts";
+import {
   BARGE_IN_DRAFT_HINT,
   BARGE_IN_VOICE_HINT,
   humanizeNoticeText,
@@ -5467,6 +5474,548 @@ test("issue #6: preload.cjs, SettingsApp.tsx, and HudApp.tsx auto-update wiring 
   assert.ok(hudTsx.includes("updateState:"));
   assert.ok(hudTsx.includes("currentVersion:"));
   assert.ok(hudTsx.includes("latestVersion:"));
+});
+
+test("post-update auto-relaunch decision & orchestration cover happy path, fallbacks, passive-check isolation, and leak-free cancellation", async () => {
+  // Deterministic fake timer harness that tracks active handles to prove zero timer leaks.
+  function createFakeTimers() {
+    let nextId = 1;
+    const active = new Map();
+    return {
+      active,
+      setTimer(fn, ms) {
+        const id = nextId++;
+        active.set(id, { fn, ms });
+        return id;
+      },
+      clearTimer(id) {
+        active.delete(id);
+      },
+      fireAll() {
+        const entries = Array.from(active.entries());
+        for (const [id, entry] of entries) {
+          if (!active.has(id)) continue;
+          active.delete(id);
+          entry.fn();
+        }
+      },
+    };
+  }
+
+  assert.equal(DEFAULT_AUTO_RELAUNCH_DELAY_MS >= 400 && DEFAULT_AUTO_RELAUNCH_DELAY_MS <= 600, true);
+
+  const restartSnap = { state: "restart_required", restart_required: true, message: "已更新至 v0.1.143" };
+  const flagOnlySnap = { state: "up_to_date", restart_required: true, message: "" };
+  const stateOnlySnap = { state: "restart_required", restart_required: false, message: "" };
+  const errorSnap = { state: "error", restart_required: true, message: "更新失败" };
+  const upToDateSnap = { state: "up_to_date", restart_required: false, message: "当前已是最新版本。" };
+
+  assert.equal(isUpdateRestartRequired(restartSnap), true);
+  assert.equal(isUpdateRestartRequired(flagOnlySnap), true);
+  assert.equal(isUpdateRestartRequired(stateOnlySnap), true);
+  assert.equal(isUpdateRestartRequired(errorSnap), false);
+  assert.equal(isUpdateRestartRequired(upToDateSnap), false);
+  assert.equal(isUpdateRestartRequired(null), false);
+
+  // 1. Pure decision matrix: only user_apply + restart_required + desktop bridge + clean/idle + active may auto-relaunch.
+  assert.deepEqual(
+    decidePostUpdateRelaunch({
+      trigger: "user_apply",
+      snapshot: restartSnap,
+      hasRelaunchBridge: true,
+      dirtyCount: 0,
+      settingsBusy: false,
+      mounted: true,
+      generationMatches: true,
+    }),
+    {
+      action: "auto_relaunch",
+      feedback: { ok: true, text: "更新已完成，正在自动重启生效…" },
+    },
+  );
+  assert.equal(
+    decidePostUpdateRelaunch({
+      trigger: "user_apply",
+      snapshot: stateOnlySnap,
+      hasRelaunchBridge: true,
+      dirtyCount: 0,
+      mounted: true,
+      generationMatches: true,
+    }).action,
+    "auto_relaunch",
+  );
+  // Passive refresh or manual check seeing historical restart_required must NEVER auto-relaunch.
+  for (const trigger of ["status_refresh", "manual_check"]) {
+    assert.deepEqual(
+      decidePostUpdateRelaunch({
+        trigger,
+        snapshot: restartSnap,
+        hasRelaunchBridge: true,
+        dirtyCount: 0,
+        mounted: true,
+        generationMatches: true,
+      }),
+      { action: "none", reason: "not_user_apply" },
+    );
+  }
+  assert.deepEqual(
+    decidePostUpdateRelaunch({
+      trigger: "user_apply",
+      snapshot: errorSnap,
+      hasRelaunchBridge: true,
+      dirtyCount: 0,
+      mounted: true,
+      generationMatches: true,
+    }),
+    { action: "none", reason: "not_restart_required" },
+  );
+  assert.deepEqual(
+    decidePostUpdateRelaunch({
+      trigger: "user_apply",
+      snapshot: restartSnap,
+      hasRelaunchBridge: true,
+      dirtyCount: 0,
+      mounted: false,
+      generationMatches: true,
+    }),
+    { action: "none", reason: "stale_or_unmounted" },
+  );
+  assert.deepEqual(
+    decidePostUpdateRelaunch({
+      trigger: "user_apply",
+      snapshot: restartSnap,
+      hasRelaunchBridge: true,
+      dirtyCount: 0,
+      mounted: true,
+      generationMatches: false,
+    }),
+    { action: "none", reason: "stale_or_unmounted" },
+  );
+
+  // 2. Happy path: user-initiated applyUpdate succeeds -> marks relaunch busy immediately, waits delay, then invokes relaunchApp().
+  {
+    const timers = createFakeTimers();
+    let updateBusy = "apply";
+    const feedbacks = [];
+    let relaunchCalls = 0;
+
+    const handle = completeApplyUpdateWithAutoRelaunch({
+      trigger: "user_apply",
+      snapshot: restartSnap,
+      delayMs: 500,
+      isActive: () => true,
+      getDirtyCount: () => 0,
+      isSettingsBusy: () => false,
+      getRelaunchApp: () => async () => {
+        relaunchCalls += 1;
+        return true;
+      },
+      setBusyRelaunching: () => {
+        updateBusy = "relaunch";
+      },
+      clearBusyRelaunching: () => {
+        updateBusy = null;
+      },
+      setFeedback: (fb) => feedbacks.push(fb),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+
+    assert.ok(handle, "expected armed auto-relaunch handle");
+    assert.equal(updateBusy, "relaunch");
+    assert.deepEqual(feedbacks, [{ ok: true, text: "更新已完成，正在自动重启生效…" }]);
+    assert.equal(relaunchCalls, 0, "must wait visible feedback window before invoking relaunchApp");
+    assert.equal(timers.active.size, 1);
+    assert.equal(Array.from(timers.active.values())[0].ms, 500);
+
+    timers.fireAll();
+    const outcome = await handle.done;
+    assert.equal(outcome, "relaunched");
+    assert.equal(relaunchCalls, 1);
+    assert.equal(updateBusy, "relaunch");
+    assert.equal(timers.active.size, 0);
+  }
+
+  // 3. Browser mode (no relaunchApp bridge) -> never schedules auto-relaunch, falls back to manual notice.
+  {
+    const timers = createFakeTimers();
+    let updateBusy = "apply";
+    const feedbacks = [];
+    const handle = completeApplyUpdateWithAutoRelaunch({
+      trigger: "user_apply",
+      snapshot: restartSnap,
+      isActive: () => true,
+      getDirtyCount: () => 0,
+      getRelaunchApp: () => undefined,
+      setBusyRelaunching: () => {
+        updateBusy = "relaunch";
+      },
+      clearBusyRelaunching: () => {
+        updateBusy = null;
+      },
+      setFeedback: (fb) => feedbacks.push(fb),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+    assert.equal(handle, null);
+    assert.equal(updateBusy, "apply", "apply finally block clears busy back to null without relaunch lock");
+    assert.equal(timers.active.size, 0);
+    assert.equal(feedbacks.length, 1);
+    assert.equal(feedbacks[0].ok, true);
+    assert.match(feedbacks[0].text, /浏览器模式/);
+  }
+
+  // 4. Dirty settings draft at completion -> never auto-relaunch, prompt user to save/reset.
+  {
+    const timers = createFakeTimers();
+    let updateBusy = "apply";
+    let relaunchCalls = 0;
+    const feedbacks = [];
+    const handle = completeApplyUpdateWithAutoRelaunch({
+      trigger: "user_apply",
+      snapshot: restartSnap,
+      isActive: () => true,
+      getDirtyCount: () => 2,
+      getRelaunchApp: () => async () => {
+        relaunchCalls += 1;
+        return true;
+      },
+      setBusyRelaunching: () => {
+        updateBusy = "relaunch";
+      },
+      clearBusyRelaunching: () => {
+        updateBusy = null;
+      },
+      setFeedback: (fb) => feedbacks.push(fb),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+    assert.equal(handle, null);
+    assert.equal(updateBusy, "apply");
+    assert.equal(relaunchCalls, 0);
+    assert.equal(timers.active.size, 0);
+    assert.equal(feedbacks.length, 1);
+    assert.equal(feedbacks[0].ok, false);
+    assert.match(feedbacks[0].text, /未保存的设置更改/);
+    assert.match(feedbacks[0].text, /立即重启生效/);
+  }
+
+  // 4b. Settings edited DURING the visible delay window -> aborts relaunch, clears busy, shows fallback.
+  {
+    const timers = createFakeTimers();
+    let dirtyCount = 0;
+    let updateBusy = "apply";
+    let relaunchCalls = 0;
+    const feedbacks = [];
+    const handle = completeApplyUpdateWithAutoRelaunch({
+      trigger: "user_apply",
+      snapshot: restartSnap,
+      isActive: () => true,
+      getDirtyCount: () => dirtyCount,
+      getRelaunchApp: () => async () => {
+        relaunchCalls += 1;
+        return true;
+      },
+      setBusyRelaunching: () => {
+        updateBusy = "relaunch";
+      },
+      clearBusyRelaunching: () => {
+        updateBusy = null;
+      },
+      setFeedback: (fb) => feedbacks.push(fb),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+    assert.ok(handle);
+    assert.equal(updateBusy, "relaunch");
+    dirtyCount = 1;
+    timers.fireAll();
+    const outcome = await handle.done;
+    assert.equal(outcome, "fallback_dirty");
+    assert.equal(relaunchCalls, 0);
+    assert.equal(updateBusy, null);
+    assert.equal(feedbacks.at(-1).ok, false);
+    assert.match(feedbacks.at(-1).text, /未保存的设置更改/);
+    assert.equal(timers.active.size, 0);
+  }
+
+  // 5. relaunchApp() returns false (e.g. task active) -> clears busy, restores manual button & error prompt.
+  {
+    const timers = createFakeTimers();
+    let updateBusy = "apply";
+    const feedbacks = [];
+    const handle = completeApplyUpdateWithAutoRelaunch({
+      trigger: "user_apply",
+      snapshot: restartSnap,
+      isActive: () => true,
+      getDirtyCount: () => 0,
+      getRelaunchApp: () => async () => false,
+      setBusyRelaunching: () => {
+        updateBusy = "relaunch";
+      },
+      clearBusyRelaunching: () => {
+        updateBusy = null;
+      },
+      setFeedback: (fb) => feedbacks.push(fb),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+    assert.ok(handle);
+    timers.fireAll();
+    const outcome = await handle.done;
+    assert.equal(outcome, "fallback_declined");
+    assert.equal(updateBusy, null);
+    assert.equal(feedbacks.at(-1).ok, false);
+    assert.match(feedbacks.at(-1).text, /立即重启生效/);
+    assert.equal(timers.active.size, 0);
+  }
+
+  // 6. relaunchApp() throws -> clears busy, restores manual button & error prompt.
+  {
+    const timers = createFakeTimers();
+    let updateBusy = "apply";
+    const feedbacks = [];
+    const handle = completeApplyUpdateWithAutoRelaunch({
+      trigger: "user_apply",
+      snapshot: restartSnap,
+      isActive: () => true,
+      getDirtyCount: () => 0,
+      getRelaunchApp: () => async () => {
+        throw new Error("IPC bridge closed");
+      },
+      setBusyRelaunching: () => {
+        updateBusy = "relaunch";
+      },
+      clearBusyRelaunching: () => {
+        updateBusy = null;
+      },
+      setFeedback: (fb) => feedbacks.push(fb),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+    assert.ok(handle);
+    timers.fireAll();
+    const outcome = await handle.done;
+    assert.equal(outcome, "fallback_error");
+    assert.equal(updateBusy, null);
+    assert.equal(feedbacks.at(-1).ok, false);
+    assert.match(feedbacks.at(-1).text, /自动重启失败/);
+    assert.match(feedbacks.at(-1).text, /立即重启生效/);
+    assert.equal(timers.active.size, 0);
+  }
+
+  // 7. Passive refresh / manual check receiving restart_required NEVER triggers auto-relaunch.
+  for (const trigger of ["status_refresh", "manual_check"]) {
+    const timers = createFakeTimers();
+    let relaunchCalls = 0;
+    let busyChanged = false;
+    const feedbacks = [];
+    const handle = completeApplyUpdateWithAutoRelaunch({
+      trigger,
+      snapshot: restartSnap,
+      isActive: () => true,
+      getDirtyCount: () => 0,
+      getRelaunchApp: () => async () => {
+        relaunchCalls += 1;
+        return true;
+      },
+      setBusyRelaunching: () => {
+        busyChanged = true;
+      },
+      clearBusyRelaunching: () => {
+        busyChanged = true;
+      },
+      setFeedback: (fb) => feedbacks.push(fb),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+    assert.equal(handle, null);
+    assert.equal(timers.active.size, 0);
+    assert.equal(relaunchCalls, 0);
+    assert.equal(busyChanged, false);
+    assert.deepEqual(feedbacks, []);
+  }
+
+  // 8. Unmount cancellation clears pending timer with zero leaks and never invokes relaunchApp().
+  {
+    const timers = createFakeTimers();
+    let relaunchCalls = 0;
+    let fallbackCalled = false;
+    const handle = schedulePostUpdateAutoRelaunch({
+      delayMs: 500,
+      isActive: () => true,
+      getDirtyCount: () => 0,
+      getRelaunchApp: () => async () => {
+        relaunchCalls += 1;
+        return true;
+      },
+      onFallback: () => {
+        fallbackCalled = true;
+      },
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+    assert.equal(timers.active.size, 1);
+    handle.cancel();
+    assert.equal(timers.active.size, 0, "cancel must clear pending timer immediately");
+    assert.equal(await handle.done, "cancelled");
+    timers.fireAll();
+    assert.equal(relaunchCalls, 0);
+    assert.equal(fallbackCalled, false);
+  }
+
+  // 9. Generation supersession before timer fires AND while relaunchApp() is in flight prevents stale actions.
+  {
+    const timers = createFakeTimers();
+    let gen = 1;
+    const myGen = 1;
+    let relaunchCalls = 0;
+    let fallbackCalled = false;
+    const handle = schedulePostUpdateAutoRelaunch({
+      delayMs: 500,
+      isActive: () => gen === myGen,
+      getDirtyCount: () => 0,
+      getRelaunchApp: () => async () => {
+        relaunchCalls += 1;
+        return true;
+      },
+      onFallback: () => {
+        fallbackCalled = true;
+      },
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+    gen = 2; // superseded by newer request generation
+    timers.fireAll();
+    assert.equal(await handle.done, "cancelled");
+    assert.equal(relaunchCalls, 0);
+    assert.equal(fallbackCalled, false);
+    assert.equal(timers.active.size, 0);
+  }
+
+  {
+    const timers = createFakeTimers();
+    let active = true;
+    let resolveRelaunch;
+    let fallbackCalled = false;
+    const handle = schedulePostUpdateAutoRelaunch({
+      delayMs: 500,
+      isActive: () => active,
+      getDirtyCount: () => 0,
+      getRelaunchApp: () => () =>
+        new Promise((resolve) => {
+          resolveRelaunch = resolve;
+        }),
+      onFallback: () => {
+        fallbackCalled = true;
+      },
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+    timers.fireAll();
+    active = false; // unmounted while relaunch IPC is in flight
+    resolveRelaunch(false);
+    assert.equal(await handle.done, "cancelled");
+    assert.equal(fallbackCalled, false, "unmounted component must not receive late fallback state updates");
+  }
+
+  // 10. Non-restart_required user_apply (e.g. already up_to_date) sets message and does NOT auto-relaunch.
+  {
+    const timers = createFakeTimers();
+    let relaunchCalls = 0;
+    let busyChanged = false;
+    const feedbacks = [];
+    const handle = completeApplyUpdateWithAutoRelaunch({
+      trigger: "user_apply",
+      snapshot: upToDateSnap,
+      isActive: () => true,
+      getDirtyCount: () => 0,
+      getRelaunchApp: () => async () => {
+        relaunchCalls += 1;
+        return true;
+      },
+      setBusyRelaunching: () => {
+        busyChanged = true;
+      },
+      clearBusyRelaunching: () => {
+        busyChanged = true;
+      },
+      setFeedback: (fb) => feedbacks.push(fb),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+    assert.equal(handle, null);
+    assert.equal(timers.active.size, 0);
+    assert.equal(relaunchCalls, 0);
+    assert.equal(busyChanged, false);
+    assert.deepEqual(feedbacks, [{ ok: true, text: "当前已是最新版本。" }]);
+  }
+
+  // 11. Settings busy (e.g. save in flight) at completion or during delay window falls back safely.
+  {
+    const timers = createFakeTimers();
+    let settingsBusy = false;
+    let updateBusy = "apply";
+    let relaunchCalls = 0;
+    const feedbacks = [];
+    const handle = completeApplyUpdateWithAutoRelaunch({
+      trigger: "user_apply",
+      snapshot: restartSnap,
+      isActive: () => true,
+      getDirtyCount: () => 0,
+      isSettingsBusy: () => settingsBusy,
+      getRelaunchApp: () => async () => {
+        relaunchCalls += 1;
+        return true;
+      },
+      setBusyRelaunching: () => {
+        updateBusy = "relaunch";
+      },
+      clearBusyRelaunching: () => {
+        updateBusy = null;
+      },
+      setFeedback: (fb) => feedbacks.push(fb),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+    assert.ok(handle);
+    settingsBusy = true;
+    timers.fireAll();
+    assert.equal(await handle.done, "fallback_settings_busy");
+    assert.equal(relaunchCalls, 0);
+    assert.equal(updateBusy, null);
+    assert.match(feedbacks.at(-1).text, /立即重启生效/);
+    assert.equal(timers.active.size, 0);
+  }
+
+  // 12. Static wiring audit of SettingsApp.tsx: auto-relaunch only wired in applyUpdate + cleaned up on unmount.
+  {
+    const settingsTsx = fs.readFileSync(
+      path.resolve(import.meta.dirname, "../src/settings/SettingsApp.tsx"),
+      "utf8",
+    );
+    assert.ok(settingsTsx.includes("completeApplyUpdateWithAutoRelaunch"));
+    assert.ok(settingsTsx.includes('trigger: "user_apply"'));
+    assert.ok(settingsTsx.includes("autoRelaunchHandleRef"));
+    assert.ok(settingsTsx.includes("cancelAutoRelaunch()"));
+    // Manual relaunch fallback button remains rendered on restartRequired and disabled only while busy/dirty.
+    assert.ok(settingsTsx.includes("{restartRequired && ("));
+    assert.ok(settingsTsx.includes("onClick={() => void relaunchForUpdate()}"));
+    // Verify refreshUpdateStatus and checkUpdates do not invoke completeApplyUpdateWithAutoRelaunch.
+    const applyStart = settingsTsx.indexOf("const applyUpdate = async () =>");
+    const relaunchStart = settingsTsx.indexOf("const relaunchForUpdate = async () =>");
+    const callPos = settingsTsx.indexOf("completeApplyUpdateWithAutoRelaunch(");
+    assert.ok(applyStart > 0 && relaunchStart > applyStart);
+    assert.ok(
+      callPos > applyStart && callPos < relaunchStart,
+      "completeApplyUpdateWithAutoRelaunch must only be invoked inside applyUpdate",
+    );
+    assert.equal(
+      settingsTsx.indexOf("completeApplyUpdateWithAutoRelaunch(", callPos + 1),
+      -1,
+      "completeApplyUpdateWithAutoRelaunch must not be invoked outside applyUpdate",
+    );
+  }
 });
 
 test("issue #1: hudPassthrough pure helpers cover rects, fallback, zoom, negative multi-display coords, and safety gates", () => {

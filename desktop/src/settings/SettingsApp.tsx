@@ -41,6 +41,10 @@ import {
   type DraftKey,
   type SettingsDraft,
 } from "./settingsHelpers";
+import {
+  completeApplyUpdateWithAutoRelaunch,
+  type AutoRelaunchHandle,
+} from "./updateAutoRelaunch";
 export { normalizeGatewayOrigin };
 
 type Notice = { ok: boolean; text: string };
@@ -198,6 +202,7 @@ function SettingsEditor({
   const healthCtrlRef = useRef<AbortController | null>(null);
   const updateCtrlRef = useRef<AbortController | null>(null);
   const updatePollTimerRef = useRef<number | null>(null);
+  const autoRelaunchHandleRef = useRef<AutoRelaunchHandle | null>(null);
   const unmountedRef = useRef<boolean>(false);
   const updateGenRef = useRef<number>(0);
 
@@ -205,6 +210,13 @@ function SettingsEditor({
     if (updatePollTimerRef.current !== null) {
       window.clearTimeout(updatePollTimerRef.current);
       updatePollTimerRef.current = null;
+    }
+  };
+
+  const cancelAutoRelaunch = () => {
+    if (autoRelaunchHandleRef.current !== null) {
+      autoRelaunchHandleRef.current.cancel();
+      autoRelaunchHandleRef.current = null;
     }
   };
 
@@ -465,12 +477,18 @@ function SettingsEditor({
 
   useEffect(() => {
     unmountedRef.current = false;
+    if (updateBusyRef.current !== null) {
+      updateBusyRef.current = null;
+      setUpdateBusy(null);
+    }
     const mountCtrl = new AbortController();
     refreshAudioCapabilities(mountCtrl.signal);
     refreshUpdateStatus(mountCtrl.signal);
     return () => {
       unmountedRef.current = true;
+      updateGenRef.current += 1;
       clearUpdatePollTimer();
+      cancelAutoRelaunch();
       mountCtrl.abort();
       healthCtrlRef.current?.abort();
       healthCtrlRef.current = null;
@@ -845,6 +863,7 @@ function SettingsEditor({
       return;
     }
     clearUpdatePollTimer();
+    cancelAutoRelaunch();
     updateCtrlRef.current?.abort();
     updateCtrlRef.current = null;
     const reqGen = ++updateGenRef.current;
@@ -860,7 +879,7 @@ function SettingsEditor({
       const data = (await res.json().catch(() => null)) as
         | (UpdateStatusSnapshot & { detail?: string; status?: UpdateStatusSnapshot })
         | null;
-      if (reqGen !== updateGenRef.current) return;
+      if (unmountedRef.current || reqGen !== updateGenRef.current) return;
       const snapshot =
         data && typeof data.state === "string"
           ? data
@@ -893,14 +912,14 @@ function SettingsEditor({
         setUpdateFeedback({ ok: true, text: snapshot?.message || "当前已是最新版本。" });
       }
     } catch (err) {
-      if (reqGen === updateGenRef.current) {
+      if (!unmountedRef.current && reqGen === updateGenRef.current) {
         setUpdateFeedback({
           ok: false,
           text: err instanceof Error ? err.message : "无法连接本地服务，检查更新失败。",
         });
       }
     } finally {
-      if (updateBusyRef.current === "check") {
+      if (!unmountedRef.current && reqGen === updateGenRef.current && updateBusyRef.current === "check") {
         updateBusyRef.current = null;
         setUpdateBusy(null);
       }
@@ -914,6 +933,7 @@ function SettingsEditor({
       return;
     }
     clearUpdatePollTimer();
+    cancelAutoRelaunch();
     updateCtrlRef.current?.abort();
     updateCtrlRef.current = null;
     const reqGen = ++updateGenRef.current;
@@ -928,7 +948,7 @@ function SettingsEditor({
       const data = (await res.json().catch(() => null)) as
         | (UpdateStatusSnapshot & { detail?: string; status?: UpdateStatusSnapshot })
         | null;
-      if (reqGen !== updateGenRef.current) return;
+      if (unmountedRef.current || reqGen !== updateGenRef.current) return;
       const snapshot =
         data && typeof data.state === "string"
           ? data
@@ -955,20 +975,46 @@ function SettingsEditor({
       }
       if (snapshot?.state === "error") {
         setUpdateFeedback(null);
-      } else if (snapshot?.restart_required || snapshot?.state === "restart_required") {
-        setUpdateFeedback({ ok: true, text: "更新已完成，点击「立即重启生效」启用新版本。" });
       } else {
-        setUpdateFeedback({ ok: true, text: snapshot?.message || "已同步最新版本。" });
+        const handle = completeApplyUpdateWithAutoRelaunch({
+          trigger: "user_apply",
+          snapshot,
+          isActive: () => !unmountedRef.current && reqGen === updateGenRef.current,
+          getDirtyCount: () => dirtyKeysRef.current.size,
+          isSettingsBusy: () => busyRef.current !== null,
+          getRelaunchApp: () => window.myskyDesktop?.relaunchApp,
+          setBusyRelaunching: () => {
+            updateBusyRef.current = "relaunch";
+            setUpdateBusy("relaunch");
+          },
+          clearBusyRelaunching: () => {
+            if (updateBusyRef.current === "relaunch") {
+              updateBusyRef.current = null;
+              setUpdateBusy(null);
+            }
+          },
+          setFeedback: (feedback) => setUpdateFeedback(feedback),
+          setTimer: (fn, ms) => window.setTimeout(fn, ms),
+          clearTimer: (timer) => window.clearTimeout(timer as number),
+        });
+        if (handle) {
+          autoRelaunchHandleRef.current = handle;
+          void handle.done.then(() => {
+            if (autoRelaunchHandleRef.current === handle) {
+              autoRelaunchHandleRef.current = null;
+            }
+          });
+        }
       }
     } catch (err) {
-      if (reqGen === updateGenRef.current) {
+      if (!unmountedRef.current && reqGen === updateGenRef.current) {
         setUpdateFeedback({
           ok: false,
           text: err instanceof Error ? err.message : "无法连接本地服务，更新失败。",
         });
       }
     } finally {
-      if (updateBusyRef.current === "apply") {
+      if (!unmountedRef.current && reqGen === updateGenRef.current && updateBusyRef.current === "apply") {
         updateBusyRef.current = null;
         setUpdateBusy(null);
       }
@@ -993,11 +1039,14 @@ function SettingsEditor({
       return;
     }
     clearUpdatePollTimer();
+    cancelAutoRelaunch();
+    const reqGen = ++updateGenRef.current;
     updateBusyRef.current = "relaunch";
     setUpdateBusy("relaunch");
     setUpdateFeedback({ ok: true, text: "正在重启 MySky…" });
     try {
       const ok = await relaunch();
+      if (unmountedRef.current || reqGen !== updateGenRef.current) return;
       if (!ok) {
         setUpdateFeedback({
           ok: false,
@@ -1007,6 +1056,7 @@ function SettingsEditor({
         setUpdateBusy(null);
       }
     } catch {
+      if (unmountedRef.current || reqGen !== updateGenRef.current) return;
       setUpdateFeedback({ ok: false, text: "重启失败，请手动重启 MySky。" });
       updateBusyRef.current = null;
       setUpdateBusy(null);
