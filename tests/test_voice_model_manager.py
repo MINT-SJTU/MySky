@@ -687,3 +687,116 @@ def test_inspect_local_voice_models_dual_engine_matches_runtime_readiness(
     assert by_id["qwen3_asr_06b"]["installed"] is True
     assert by_id["qwen3_asr_06b"]["supports_source_select"] is True
     assert by_id["qwen3_asr_06b"]["bytes_on_disk"] > 0
+    assert inv["silero_vad_ready"] is False
+    assert inv["gtcrn_denoiser_ready"] is False
+
+    # Completing missing shared VAD/GTCRN must reuse existing verified Torch weights
+    # and MUST NOT download the sherpa-onnx Qwen3-ASR archive or switch runtime engine.
+    requested_urls: list[str] = []
+
+    def _component_only_download(url: str, dest: pathlib.Path) -> None:
+        requested_urls.append(url)
+        if url == SILERO_VAD_URL:
+            dest.write_bytes(b"V" * 200_000)
+        elif url == GTCRN_DENOISER_URL:
+            dest.write_bytes(b"G" * 80_000)
+        else:
+            raise AssertionError(f"Unexpected ASR download during component repair: {url}")
+
+    summary = setup_local_voice_models(
+        models_dir=models_root,
+        asr_model="qwen3_asr_06b",
+        download_fn=_component_only_download,
+        reject_symlink_root=True,
+    )
+    assert requested_urls == [SILERO_VAD_URL, GTCRN_DENOISER_URL]
+    assert summary["artifacts"]["qwen3_asr_06b"]["status"] == "skipped"
+    assert summary["artifacts"]["qwen3_asr_06b"]["engine"] == "torch"
+    assert not (models_root / models_mod.QWEN3_ASR_06B_ONNX_DIR_NAME).exists()
+
+    inv_after = inspect_local_voice_models(models_root)
+    by_id_after = {m["id"]: m for m in inv_after["models"]}
+    assert by_id_after["qwen3_asr_06b"]["engine"] == "torch"
+    assert by_id_after["qwen3_asr_06b"]["installed"] is True
+    assert inv_after["silero_vad_ready"] is True
+    assert inv_after["gtcrn_denoiser_ready"] is True
+
+
+def test_safe_extract_tar_bz2_streaming_cancel_aborts_immediately_and_cleans_up(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Large bz2 archives cancel immediately during streaming decompression without waiting for a full scan."""
+    import os
+
+    archive_path = tmp_path / "large_firered.tar.bz2"
+    # Wrap incompressible pseudo-random bytes inside a valid protobuf field 99 so ONNX metadata
+    # validation passes while bz2 stays multi-MB and performs many 64 KiB reads.
+    rand_blob = os.urandom(6 * 1024 * 1024)
+    val = len(rand_blob)
+    varint_len = bytearray()
+    while True:
+        b = val & 0x7F
+        val >>= 7
+        varint_len.append(b | 0x80 if val else b)
+        if not val:
+            break
+    # Field 99 wire type 2 => (99 << 3) | 2 = 794 => varint [0x9A, 0x06]
+    payload = (
+        _make_firered_onnx_bytes(1_050_000) + bytes([0x9A, 0x06]) + bytes(varint_len) + rand_blob
+    )
+    archive_path.write_bytes(_build_firered_tar_bz2(payload))
+
+    # Cancel right after the first progress callback (during streaming bz2 read).
+    models_root = tmp_path / "models_cancel"
+    models_root.mkdir()
+    cancel_ev = threading.Event()
+    ext_started = threading.Event()
+
+    def _on_prog(ev: VoiceModelProgressEvent) -> None:
+        if ev.phase == "extracting":
+            ext_started.set()
+
+    def _copy_archive(url: str, dest: pathlib.Path) -> None:
+        assert url == FIRERED_ASR2_URL
+        dest.write_bytes(archive_path.read_bytes())
+
+    errors: list[BaseException] = []
+
+    def _run_install() -> None:
+        try:
+            setup_local_voice_models(
+                models_dir=models_root,
+                asr_model="firered_asr2",
+                download_fn=_copy_archive,
+                cancel_event=cancel_ev,
+                progress_cb=_on_prog,
+                skip_vad=True,
+                skip_denoiser=True,
+            )
+        except BaseException as exc:
+            errors.append(exc)
+
+    th = threading.Thread(target=_run_install, daemon=True)
+    th.start()
+    assert ext_started.wait(timeout=5.0), "extraction never started"
+    t0 = time.monotonic()
+    cancel_ev.set()
+    th.join(timeout=3.0)
+    elapsed = time.monotonic() - t0
+    assert not th.is_alive(), "streaming bz2 extraction did not abort promptly on cancel"
+    assert elapsed < 1.5, f"streaming bz2 extraction cancel took {elapsed:.2f}s"
+    assert len(errors) == 1 and isinstance(errors[0], VoiceModelDownloadCancelled)
+    assert list(models_root.iterdir()) == [], f"Leftover temp files: {list(models_root.iterdir())}"
+
+    # Uncancelled full install of the exact same archive succeeds cleanly with zero temp remnants.
+    models_ok = tmp_path / "models_ok"
+    models_ok.mkdir()
+    res = setup_local_voice_models(
+        models_dir=models_ok,
+        asr_model="firered_asr2",
+        download_fn=_copy_archive,
+        skip_vad=True,
+        skip_denoiser=True,
+    )
+    assert res["artifacts"]["firered_asr2"]["status"] == "downloaded"
+    assert [p.name for p in models_ok.iterdir()] == [FIRERED_ASR2_DIR_NAME]

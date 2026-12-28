@@ -589,6 +589,7 @@ export interface VoiceModelProgressView {
   phaseLabel: string;
   indeterminate: boolean;
   barPercent: number;
+  ariaPercent: number;
   percentText: string;
   bytesText: string;
   speedText: string;
@@ -609,6 +610,7 @@ export function describeVoiceModelProgress(
       phaseLabel: "",
       indeterminate: false,
       barPercent: 0,
+      ariaPercent: 0,
       percentText: "",
       bytesText: "",
       speedText: "",
@@ -627,6 +629,7 @@ export function describeVoiceModelProgress(
       phaseLabel: "",
       indeterminate: false,
       barPercent: 0,
+      ariaPercent: 0,
       percentText: "",
       bytesText: "",
       speedText: "",
@@ -666,11 +669,17 @@ export function describeVoiceModelProgress(
       : hasPercent
         ? Math.max(0, Math.min(100, Number(dl.percent)))
         : 0;
+  const ariaPercent =
+    dl.state === "completed"
+      ? 100
+      : hasPercent && !indeterminate
+        ? Math.min(99, Math.round(barPercent))
+        : 0;
   const percentText =
     dl.state === "completed"
       ? "100%"
       : hasPercent && !indeterminate
-        ? `${Math.round(barPercent)}%`
+        ? `${ariaPercent}%`
         : "";
 
   const hasTotal =
@@ -737,6 +746,7 @@ export function describeVoiceModelProgress(
     phaseLabel,
     indeterminate,
     barPercent,
+    ariaPercent,
     percentText,
     bytesText,
     speedText,

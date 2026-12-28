@@ -5523,6 +5523,11 @@ def test_ui_server_voice_models_rev2_stalled_cancel_symlink_lock409_status_and_e
             assert stalled_entered.wait(timeout=3.0)
             assert tc.get("/api/status", headers=hdrs).json()["voice_model_downloading"] is True
 
+            # POST /api/update/apply must be rejected with 409 while voice download is active.
+            r_upd_busy = tc.post("/api/update/apply", headers=hdrs)
+            assert r_upd_busy.status_code == 409
+            assert "语音模型" in r_upd_busy.json()["detail"]
+
             t0 = time.monotonic()
             rc = tc.post("/api/audio/models/cancel", headers=hdrs)
             assert rc.status_code == 200

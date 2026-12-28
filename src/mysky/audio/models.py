@@ -17,7 +17,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from urllib.parse import urljoin, urlsplit
 
 import httpx
@@ -702,6 +702,25 @@ def _download_with_tracking(
         tracker.finish_file(actual_size)
 
 
+class _CancellableFileReader:
+    """Bounded binary file reader that checks cancellation and tracks compressed bytes read."""
+
+    def __init__(self, raw_fh: Any, cancel_event: threading.Event | None) -> None:
+        self._raw = raw_fh
+        self._cancel_event = cancel_event
+        self.bytes_read = 0
+
+    def read(self, size: int = -1) -> bytes:
+        _check_cancelled(self._cancel_event)
+        chunk_cap = _DOWNLOAD_CHUNK_BYTES
+        req_size = chunk_cap if (size is None or size < 0 or size > chunk_cap) else size
+        data = self._raw.read(req_size)
+        if data:
+            self.bytes_read += len(data)
+        _check_cancelled(self._cancel_event)
+        return bytes(data)
+
+
 def _safe_extract_tar_bz2(
     archive_path: pathlib.Path,
     stage_dir: pathlib.Path,
@@ -711,68 +730,86 @@ def _safe_extract_tar_bz2(
     on_extract_progress: Callable[[int, int | None, str], None] | None = None,
     display_name: str = "",
 ) -> None:
-    """Safely extract `.tar.bz2` rejecting traversal, symlinks, special files, and tar bombs."""
+    """Safely stream-extract `.tar.bz2` rejecting traversal, symlinks, special files, and tar bombs.
+
+    Uses single-pass streaming (`r|bz2`) with a bounded cancellable reader so cancellation aborts
+    immediately even on large archives instead of blocking inside a full upfront `getmembers()` scan.
+    """
     _check_cancelled(cancel_event)
     stage_root = stage_dir.resolve()
     byte_limit = max(1, int(max_extract_bytes))
     safe_archive_label = display_name.strip() or archive_path.name
-    with tarfile.open(archive_path, mode="r:bz2") as tf:
-        members = tf.getmembers()
-        declared_total = 0
-        for member in members:
-            _check_cancelled(cancel_event)
-            raw_name = member.name
-            if not raw_name or raw_name.startswith(("/", "\\")):
-                raise ValueError(f"Unsafe absolute archive member: {raw_name!r}")
-            parts = pathlib.PurePosixPath(raw_name.replace("\\", "/")).parts
-            if any(part in {"..", ""} for part in parts):
-                raise ValueError(f"Unsafe path-traversal archive member: {raw_name!r}")
-            if member.issym() or member.islnk() or member.isdev() or member.isfifo():
-                raise ValueError(f"Unsupported special archive member: {raw_name!r}")
-            if not (member.isdir() or member.isreg()):
-                raise ValueError(f"Unsupported archive member type: {raw_name!r}")
-            target = (stage_root / pathlib.Path(*parts)).resolve()
-            if not target.is_relative_to(stage_root):
-                raise ValueError(f"Archive member escapes target directory: {raw_name!r}")
-            if member.isreg():
-                declared_total += max(0, int(member.size))
-                if declared_total > byte_limit:
-                    raise ValueError(
-                        f"Archive exceeds maximum allowed extracted size ({byte_limit} bytes)"
+    archive_size = 0
+    with contextlib.suppress(OSError):
+        archive_size = max(0, int(archive_path.stat().st_size))
+    total_for_cb = archive_size if archive_size > 0 else None
+    if on_extract_progress is not None:
+        on_extract_progress(0, total_for_cb, safe_archive_label)
+
+    declared_total = 0
+    extracted_total = 0
+    with archive_path.open("rb") as raw_fh:
+        reader = _CancellableFileReader(raw_fh, cancel_event)
+        with tarfile.open(fileobj=cast(Any, reader), mode="r|bz2") as tf:
+            for member in tf:
+                _check_cancelled(cancel_event)
+                raw_name = member.name
+                if not raw_name or raw_name.startswith(("/", "\\")):
+                    raise ValueError(f"Unsafe absolute archive member: {raw_name!r}")
+                parts = pathlib.PurePosixPath(raw_name.replace("\\", "/")).parts
+                if any(part in {"..", ""} for part in parts):
+                    raise ValueError(f"Unsafe path-traversal archive member: {raw_name!r}")
+                if member.issym() or member.islnk() or member.isdev() or member.isfifo():
+                    raise ValueError(f"Unsupported special archive member: {raw_name!r}")
+                if not (member.isdir() or member.isreg()):
+                    raise ValueError(f"Unsupported archive member type: {raw_name!r}")
+                target = (stage_root / pathlib.Path(*parts)).resolve()
+                if not target.is_relative_to(stage_root):
+                    raise ValueError(f"Archive member escapes target directory: {raw_name!r}")
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                elif member.isreg():
+                    declared_total += max(0, int(member.size))
+                    if declared_total > byte_limit:
+                        raise ValueError(
+                            f"Archive exceeds maximum allowed extracted size ({byte_limit} bytes)"
+                        )
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    src = tf.extractfile(member)
+                    if src is None:
+                        raise ValueError(f"Could not read regular archive member: {member.name!r}")
+                    with src, target.open("wb") as dst:
+                        while True:
+                            _check_cancelled(cancel_event)
+                            buf = src.read(_DOWNLOAD_CHUNK_BYTES)
+                            if not buf:
+                                break
+                            extracted_total += len(buf)
+                            if extracted_total > byte_limit:
+                                raise ValueError(
+                                    f"Archive exceeds maximum allowed extracted size ({byte_limit} bytes)"
+                                )
+                            dst.write(buf)
+                            if on_extract_progress is not None:
+                                prog_bytes = (
+                                    min(reader.bytes_read, archive_size)
+                                    if archive_size > 0
+                                    else extracted_total
+                                )
+                                on_extract_progress(prog_bytes, total_for_cb, member.name)
+                if on_extract_progress is not None:
+                    prog_bytes = (
+                        min(reader.bytes_read, archive_size)
+                        if archive_size > 0
+                        else extracted_total
                     )
-
-        total_for_cb = declared_total if declared_total > 0 else None
+                    on_extract_progress(prog_bytes, total_for_cb, member.name)
+        _check_cancelled(cancel_event)
         if on_extract_progress is not None:
-            on_extract_progress(0, total_for_cb, safe_archive_label)
-
-        extracted_total = 0
-        for member in members:
-            _check_cancelled(cancel_event)
-            parts = pathlib.PurePosixPath(member.name.replace("\\", "/")).parts
-            target = stage_root / pathlib.Path(*parts)
-            if member.isdir():
-                target.mkdir(parents=True, exist_ok=True)
-            elif member.isreg():
-                target.parent.mkdir(parents=True, exist_ok=True)
-                src = tf.extractfile(member)
-                if src is None:
-                    raise ValueError(f"Could not read regular archive member: {member.name!r}")
-                with src, target.open("wb") as dst:
-                    while True:
-                        _check_cancelled(cancel_event)
-                        buf = src.read(1024 * 256)
-                        if not buf:
-                            break
-                        extracted_total += len(buf)
-                        if extracted_total > byte_limit:
-                            raise ValueError(
-                                f"Archive exceeds maximum allowed extracted size ({byte_limit} bytes)"
-                            )
-                        dst.write(buf)
-                        if on_extract_progress is not None:
-                            on_extract_progress(extracted_total, total_for_cb, member.name)
-        if on_extract_progress is not None:
-            on_extract_progress(extracted_total, total_for_cb, safe_archive_label)
+            final_bytes = (
+                archive_size if archive_size > 0 else max(reader.bytes_read, extracted_total)
+            )
+            on_extract_progress(final_bytes, total_for_cb, safe_archive_label)
 
 
 def _download_atomic_file(
@@ -1480,24 +1517,35 @@ def setup_local_voice_models(
     if source not in ("huggingface", "modelscope"):
         raise ValueError(f"Unsupported source={source!r}; expected 'huggingface' or 'modelscope'")
 
-    selected_engine: Qwen3AsrEngine | None = None
-    if asr_model != "firered_asr2":
-        selected_engine = (
-            qwen3_engine
-            if qwen3_engine is not None
-            else resolve_qwen3_asr_engine(asr_model, for_install=True)
-        )
-        if selected_engine == "unsupported":
-            if asr_model == "qwen3_asr_17b":
-                raise RuntimeError(_MISSING_QWEN3_TORCH_MSG)
-            raise RuntimeError(_NON_APPLE_SILICON_QWEN3_MSG)
-
     target_root = _resolve_models_root(models_dir)
     if reject_symlink_root:
         if target_root.is_symlink():
             raise ValueError(_SYMLINK_MODELS_DIR_HINT)
         if target_root.exists() and not target_root.is_dir():
             raise ValueError(_NON_DIR_MODELS_ROOT_HINT)
+
+    selected_engine: Qwen3AsrEngine | None = None
+    if asr_model != "firered_asr2":
+        if qwen3_engine is not None:
+            selected_engine = qwen3_engine
+        else:
+            if not force and not target_root.is_symlink() and target_root.is_dir():
+                runtime_engine = resolve_qwen3_asr_engine(
+                    asr_model,
+                    model_dir=str(target_root),
+                    for_install=False,
+                )
+                if runtime_engine != "unsupported" and _is_model_installed(
+                    target_root, asr_model=asr_model, engine=runtime_engine
+                ):
+                    selected_engine = runtime_engine
+            if selected_engine is None:
+                selected_engine = resolve_qwen3_asr_engine(asr_model, for_install=True)
+        if selected_engine == "unsupported":
+            if asr_model == "qwen3_asr_17b":
+                raise RuntimeError(_MISSING_QWEN3_TORCH_MSG)
+            raise RuntimeError(_NON_APPLE_SILICON_QWEN3_MSG)
+
     target_root.mkdir(parents=True, exist_ok=True)
 
     need_vad = (not skip_vad) and (

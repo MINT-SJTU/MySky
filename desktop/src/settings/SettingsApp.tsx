@@ -1728,7 +1728,7 @@ function SettingsEditor({
                             aria-valuenow={
                               voiceProgress.indeterminate
                                 ? undefined
-                                : Math.round(voiceProgress.barPercent)
+                                : voiceProgress.ariaPercent
                             }
                           >
                             <div

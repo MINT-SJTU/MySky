@@ -216,7 +216,7 @@ function queryDaemonStatus(origin, token) {
       res.on("data", (chunk) => chunks.push(chunk));
       res.on("end", () => {
         if (res.statusCode !== 200) {
-          resolve(null);
+          resolve({ _httpStatus: res.statusCode });
           return;
         }
         try {
@@ -360,7 +360,12 @@ async function relaunchMySkyApp() {
   const pending = (async () => {
     try {
       const status = await queryDaemonStatus(shell.daemonOrigin, shell.uiToken);
-      if (status && (status.active === true || status.voice_model_downloading === true)) {
+      if (
+        status &&
+        (status.active === true ||
+          status.voice_model_downloading === true ||
+          Boolean(status._httpStatus))
+      ) {
         finishedEarly = true;
         shell.relaunchInFlight = null;
         return false;

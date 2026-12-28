@@ -7737,6 +7737,37 @@ test("voice model manager helpers format sizes, progress states, card states, an
   assert.equal(extView.speedText, "");
   assert.match(extView.summaryLine, /解压中 · 85% · 420\.0 MB \/ 840\.0 MB · 步骤 1\/3/);
 
+  const nearCompleteView = describeVoiceModelProgress(
+    {
+      ...detDl,
+      state: "verifying",
+      phase: "verifying",
+      percent: 99.9,
+      indeterminate: false,
+      speed_bps: 0,
+    },
+    "qwen3_asr_17b",
+  );
+  assert.equal(nearCompleteView.active, true);
+  assert.equal(nearCompleteView.percentText, "99%");
+  assert.equal(nearCompleteView.ariaPercent, 99);
+  assert.ok(!nearCompleteView.summaryLine.includes("100%"));
+
+  const completedView = describeVoiceModelProgress(
+    {
+      ...detDl,
+      state: "completed",
+      phase: "",
+      percent: 100,
+      indeterminate: false,
+      speed_bps: 0,
+      message: "模型下载并校验完成",
+    },
+    "qwen3_asr_17b",
+  );
+  assert.equal(completedView.percentText, "100%");
+  assert.equal(completedView.ariaPercent, 100);
+
   const cancelView = describeVoiceModelProgress(
     { ...indetDl, state: "cancelling", phase: "downloading", speed_bps: 0 },
     "firered_asr2",

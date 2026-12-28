@@ -1764,7 +1764,7 @@ class UiControlHub:
             self._updater = UpdateManager(
                 merged_upd,
                 state_dir=self._store.state_dir,
-                is_busy=self.is_active,
+                is_busy=lambda: self.is_active() or self._voice_models.is_active(),
             )
 
     @property
@@ -3891,6 +3891,14 @@ def _register_api_routes(app: FastAPI, ctx: _UiAppContext) -> None:
 
     @app.post("/api/update/apply")
     async def api_update_apply() -> Response:
+        if ctx.hub._voice_models.is_active():
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": "语音模型正在下载中，请等待完成或取消下载后再更新。",
+                    "status": ctx.hub.update_status_dict(),
+                },
+            )
         try:
             snap = await ctx.hub.updater.apply_update()
         except UpdateBusyError as exc:
