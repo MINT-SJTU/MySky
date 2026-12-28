@@ -1358,7 +1358,7 @@ function SettingsEditor({
     setUpdateBusy("relaunch");
     setUpdateFeedback({ ok: true, text: "正在重启 MySky…" });
     try {
-      const ok = await relaunch();
+      const ok = await relaunch({ mode: "manual" });
       if (unmountedRef.current || reqGen !== updateGenRef.current) return;
       if (!ok) {
         setUpdateFeedback({

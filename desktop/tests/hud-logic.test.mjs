@@ -5013,7 +5013,8 @@ test("issue #6: Electron main.cjs enforces app:relaunch, shell:open-external sec
     const handlers = {};
     const windows = [];
     let lastMenuItems = [];
-    let daemonStatus = { active: false };
+    let daemonStatus = { active: false, voice_model_downloading: false };
+    let daemonStatusBehavior = null;
     let boot;
 
     const electron = {
@@ -5134,6 +5135,20 @@ test("issue #6: Electron main.cjs enforces app:relaunch, shell:open-external sec
           };
         },
         get(u, _o, cb) {
+          if (String(u).endsWith("/api/status") && typeof daemonStatusBehavior === "function") {
+            const reqHandlers = {};
+            const reqObj = {
+              on(ev, fn) {
+                reqHandlers[ev] = fn;
+                return reqObj;
+              },
+              destroy() {
+                trace.push(["http.get.destroy"]);
+              },
+            };
+            queueMicrotask(() => daemonStatusBehavior(cb, reqHandlers));
+            return reqObj;
+          }
           const obj = String(u).endsWith("/api/status")
             ? daemonStatus
             : { ok: true, service: "mysky-ui", runtime: "virtual" };
@@ -5179,7 +5194,11 @@ test("issue #6: Electron main.cjs enforces app:relaunch, shell:open-external sec
       hudEv,
       getLastMenuItems: () => lastMenuItems,
       setDaemonStatus: (next) => {
+        daemonStatusBehavior = null;
         daemonStatus = next;
+      },
+      setDaemonStatusBehavior: (fn) => {
+        daemonStatusBehavior = fn;
       },
     };
   }
@@ -5271,6 +5290,141 @@ test("issue #6: Electron main.cjs enforces app:relaunch, shell:open-external sec
     const ok2 = await handlers["app:relaunch"](settingsEv);
     assert.equal(ok2, true);
     assert.equal(trace.filter((entry) => entry[0] === "app.relaunch").length, 1);
+  }
+
+  // 2b. Auto-relaunch (`{ mode: "auto" }`) is strictly fail-closed on timeout, disconnect,
+  //     non-200 HTTP, malformed/non-object JSON, or missing voice_model_downloading flag,
+  //     and only proceeds when daemon explicitly reports active=false & voice_model_downloading=false.
+  {
+    const { trace, handlers, windows, hudEv, getLastMenuItems, setDaemonStatus, setDaemonStatusBehavior } =
+      await bootMainHarness();
+    handlers["hud:show-menu"](hudEv, { recording: false, active: false });
+    getLastMenuItems().find((it) => it.label === "偏好设置…").click();
+    const settingsWin = windows[1];
+    const settingsEv = {
+      sender: settingsWin.webContents,
+      senderFrame: settingsWin.webContents.mainFrame,
+    };
+
+    // Timeout
+    setDaemonStatusBehavior((_cb, reqHandlers) => reqHandlers.timeout?.());
+    trace.length = 0;
+    assert.equal(await handlers["app:relaunch"](settingsEv, { mode: "auto" }), false);
+    assert.deepEqual(trace.filter((e) => e[0] !== "http.get.destroy"), []);
+
+    // Disconnect / socket error
+    setDaemonStatusBehavior((_cb, reqHandlers) => reqHandlers.error?.(new Error("ECONNREFUSED")));
+    trace.length = 0;
+    assert.equal(await handlers["app:relaunch"](settingsEv, { mode: "auto" }), false);
+    assert.deepEqual(trace, []);
+
+    // HTTP 503
+    setDaemonStatusBehavior((cb) =>
+      cb({
+        statusCode: 503,
+        on(k, fn) {
+          if (k === "data") fn(Buffer.from("unavailable"));
+          if (k === "end") fn();
+        },
+      }),
+    );
+    trace.length = 0;
+    assert.equal(await handlers["app:relaunch"](settingsEv, { mode: "auto" }), false);
+    assert.deepEqual(trace, []);
+
+    // Malformed JSON
+    setDaemonStatusBehavior((cb) =>
+      cb({
+        statusCode: 200,
+        on(k, fn) {
+          if (k === "data") fn(Buffer.from("{truncated"));
+          if (k === "end") fn();
+        },
+      }),
+    );
+    trace.length = 0;
+    assert.equal(await handlers["app:relaunch"](settingsEv, { mode: "auto" }), false);
+    assert.deepEqual(trace, []);
+
+    // Missing voice_model_downloading boolean (ambiguous payload)
+    setDaemonStatus({ active: false });
+    trace.length = 0;
+    assert.equal(await handlers["app:relaunch"](settingsEv, { mode: "auto" }), false);
+    assert.deepEqual(trace, []);
+
+    // Explicit busy (task or voice download)
+    setDaemonStatus({ active: false, voice_model_downloading: true });
+    trace.length = 0;
+    assert.equal(await handlers["app:relaunch"](settingsEv, { mode: "auto" }), false);
+    assert.deepEqual(trace, []);
+
+    // Explicit idle + no voice download -> auto-relaunch proceeds once
+    setDaemonStatus({ active: false, voice_model_downloading: false });
+    trace.length = 0;
+    assert.equal(await handlers["app:relaunch"](settingsEv, { mode: "auto" }), true);
+    assert.deepEqual(trace, [
+      ["http.request", "POST", "/api/stop", "tok-update"],
+      ["app.relaunch"],
+      ["app.quit"],
+    ]);
+  }
+
+  // 2c. Dedicated manual relaunch (`{ mode: "manual" }`) still blocks explicit active/downloading,
+  //     but allows user-initiated force-recovery when daemon status is unavailable (timeout/503/bad JSON).
+  for (const [label, setupBehavior] of [
+    ["timeout", (setBehavior) => setBehavior((_cb, reqHandlers) => reqHandlers.timeout?.())],
+    [
+      "disconnect",
+      (setBehavior) => setBehavior((_cb, reqHandlers) => reqHandlers.error?.(new Error("ECONNRESET"))),
+    ],
+    [
+      "http503",
+      (setBehavior) =>
+        setBehavior((cb) =>
+          cb({
+            statusCode: 503,
+            on(k, fn) {
+              if (k === "data") fn(Buffer.from("503"));
+              if (k === "end") fn();
+            },
+          }),
+        ),
+    ],
+    [
+      "bad_json",
+      (setBehavior) =>
+        setBehavior((cb) =>
+          cb({
+            statusCode: 200,
+            on(k, fn) {
+              if (k === "data") fn(Buffer.from("not-json"));
+              if (k === "end") fn();
+            },
+          }),
+        ),
+    ],
+  ]) {
+    const { trace, handlers, windows, hudEv, getLastMenuItems, setDaemonStatusBehavior } =
+      await bootMainHarness();
+    handlers["hud:show-menu"](hudEv, { recording: false, active: false });
+    getLastMenuItems().find((it) => it.label === "偏好设置…").click();
+    const settingsWin = windows[1];
+    const settingsEv = {
+      sender: settingsWin.webContents,
+      senderFrame: settingsWin.webContents.mainFrame,
+    };
+    setupBehavior(setDaemonStatusBehavior);
+    trace.length = 0;
+    const ok = await handlers["app:relaunch"](settingsEv, { mode: "manual" });
+    assert.equal(ok, true, `manual recovery should succeed on ${label}`);
+    assert.deepEqual(
+      trace.filter((e) => e[0] !== "http.get.destroy"),
+      [
+        ["http.request", "POST", "/api/stop", "tok-update"],
+        ["app.relaunch"],
+        ["app.quit"],
+      ],
+    );
   }
 
   // 3. hud:show-menu renders version / update_available / restart_required items and wires actions.
@@ -5451,7 +5605,11 @@ test("issue #6: preload.cjs, SettingsApp.tsx, and HudApp.tsx auto-update wiring 
     path.resolve(import.meta.dirname, "../electron/preload.cjs"),
     "utf8",
   );
-  assert.ok(preloadSrc.includes('relaunchApp: () => ipcRenderer.invoke("app:relaunch")'));
+  assert.ok(
+    preloadSrc.includes(
+      'relaunchApp: (opts) =>\n    ipcRenderer.invoke("app:relaunch", opts && opts.mode === "auto" ? { mode: "auto" } : undefined)',
+    ),
+  );
   assert.ok(
     preloadSrc.includes(
       'setSettingsDirty: (dirty) => ipcRenderer.send("settings:set-dirty", Boolean(dirty))',
@@ -5900,17 +6058,22 @@ test("post-update auto-relaunch decision & orchestration cover happy path, fallb
     assert.match(feedbacks[0].text, /立即重启生效/);
   }
 
-  // 5. relaunchApp() returns false (e.g. task active) -> clears busy, restores manual button & error prompt.
+  // 5. relaunchApp({ mode: "auto" }) returns false (e.g. task/download active or daemon status unavailable)
+  //    -> clears busy, restores manual button & clear prompt.
   {
     const timers = createFakeTimers();
     let updateBusy = "apply";
+    const relaunchArgs = [];
     const feedbacks = [];
     const handle = completeApplyUpdateWithAutoRelaunch({
       trigger: "user_apply",
       snapshot: restartSnap,
       isActive: () => true,
       getDirtyCount: () => 0,
-      getRelaunchApp: () => async () => false,
+      getRelaunchApp: () => async (opts) => {
+        relaunchArgs.push(opts);
+        return false;
+      },
       setBusyRelaunching: () => {
         updateBusy = "relaunch";
       },
@@ -5925,8 +6088,10 @@ test("post-update auto-relaunch decision & orchestration cover happy path, fallb
     timers.fireAll();
     const outcome = await handle.done;
     assert.equal(outcome, "fallback_declined");
+    assert.deepEqual(relaunchArgs, [{ mode: "auto" }]);
     assert.equal(updateBusy, null);
     assert.equal(feedbacks.at(-1).ok, false);
+    assert.match(feedbacks.at(-1).text, /暂无法确认后台状态/);
     assert.match(feedbacks.at(-1).text, /立即重启生效/);
     assert.equal(timers.active.size, 0);
   }

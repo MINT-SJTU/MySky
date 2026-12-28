@@ -14,7 +14,8 @@ contextBridge.exposeInMainWorld("myskyDesktop", {
   syncVoiceHotkey: (payload) => ipcRenderer.invoke("shell:sync-voice-hotkey", payload),
   setHotkeyCapture: (active) => ipcRenderer.invoke("settings:set-hotkey-capture", Boolean(active)),
   copyText: (text) => ipcRenderer.invoke("shell:copy-text", String(text ?? "")),
-  relaunchApp: () => ipcRenderer.invoke("app:relaunch"),
+  relaunchApp: (opts) =>
+    ipcRenderer.invoke("app:relaunch", opts && opts.mode === "auto" ? { mode: "auto" } : undefined),
   openExternalUrl: (url) => ipcRenderer.invoke("shell:open-external", String(url ?? "")),
   setHudLayout: (layout) => ipcRenderer.sendSync("hud:set-layout", layout),
   setHudLayoutAsync: (layout) => ipcRenderer.invoke("hud:set-layout-async", layout),

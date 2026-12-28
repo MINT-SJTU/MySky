@@ -387,7 +387,7 @@ export interface MySkyDesktopBridge {
   }) => Promise<VoiceHotkeyState>;
   setHotkeyCapture?: (active: boolean) => Promise<VoiceHotkeyState>;
   copyText?: (text: string) => Promise<boolean>;
-  relaunchApp?: () => Promise<boolean>;
+  relaunchApp?: (opts?: { mode?: "auto" | "manual" }) => Promise<boolean>;
   openExternalUrl?: (url: string) => Promise<boolean>;
   setHudLayout: (layout: HudLayout) => boolean;
   setHudLayoutAsync?: (layout: HudLayout) => Promise<boolean>;

@@ -32,6 +32,8 @@ export interface PostUpdateRelaunchInput extends RelaunchPreconditionState {
   snapshot: Pick<UpdateStatusSnapshot, "state" | "restart_required"> | null | undefined;
   active: boolean;
 }
+export type RelaunchMode = "auto" | "manual";
+export type RelaunchAppFn = (opts?: { mode?: RelaunchMode }) => Promise<boolean>;
 export interface AutoRelaunchGuards {
   delayMs?: number;
   isActive: () => boolean;
@@ -39,7 +41,7 @@ export interface AutoRelaunchGuards {
   isVoiceDownloadActive?: () => boolean;
   isVoiceDownloadStatusKnown?: () => boolean;
   isSettingsBusy?: () => boolean;
-  getRelaunchApp: () => (() => Promise<boolean>) | undefined;
+  getRelaunchApp: () => RelaunchAppFn | undefined;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
 }
@@ -59,7 +61,10 @@ export interface AutoRelaunchHandle {
 }
 
 const START_FEEDBACK: AutoRelaunchFeedback = { ok: true, text: "更新已完成，正在自动重启生效…" };
-const DECLINED_FEEDBACK: AutoRelaunchFeedback = { ok: false, text: "更新已完成，但自动重启未执行（当前可能有任务或语音模型下载正在执行，或存在未保存更改），请手动点击「立即重启生效」。" };
+const DECLINED_FEEDBACK: AutoRelaunchFeedback = {
+  ok: false,
+  text: "更新已完成，但自动重启未执行（当前可能有任务或语音模型正在下载，或暂无法确认后台状态），请稍后确认空闲再手动点击「立即重启生效」。",
+};
 const ERROR_FEEDBACK: AutoRelaunchFeedback = { ok: false, text: "更新已完成，但自动重启失败，请手动点击「立即重启生效」或手动重启 MySky。" };
 const BLOCKER_FEEDBACK: Record<RelaunchBlockerReason, AutoRelaunchFeedback> = {
   browser_mode: { ok: true, text: "更新已完成，当前运行在浏览器模式无法自动重启，请手动重启 MySky 应用以生效。" },
@@ -160,7 +165,7 @@ export function schedulePostUpdateAutoRelaunch(opts: ScheduleAutoRelaunchOptions
       const blocker = findAutoRelaunchBlocker(state);
       if (blocker) return fail(blocker.feedback, `fallback_${blocker.reason}`);
       try {
-        const ok = await relaunchApp!();
+        const ok = await relaunchApp!({ mode: "auto" });
         if (!canProceed()) return resolveDone("cancelled");
         if (!ok) return fail(DECLINED_FEEDBACK, "fallback_declined");
         resolveDone("relaunched");
