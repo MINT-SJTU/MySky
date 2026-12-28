@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import importlib.util
 import io
 import json
 import pathlib
+import socket
 import struct
 import tarfile
 import threading
-from collections.abc import Iterator
+import time
+from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
 import pytest
@@ -221,7 +224,9 @@ def test_progress_callback_monotonic_known_and_unknown_content_length(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # 1. Known Content-Length on tar.bz2 archive + VAD + GTCRN: monotonic bytes & percent + extracting/verifying phases.
+    # 1. Known Content-Length on tar.bz2 archive + VAD + GTCRN:
+    #    weighted monotonic percent across downloading -> extracting -> verifying -> VAD -> GTCRN,
+    #    strictly < 100% until manager completion, per-file real bytes, zero `.tmp` filename leakage.
     archive_bytes = _build_firered_tar_bz2()
     payloads = {
         FIRERED_ASR2_URL: _split_bytes(archive_bytes, 6),
@@ -248,14 +253,27 @@ def test_progress_callback_monotonic_known_and_unknown_content_length(
     assert len(ver_events) >= 1
     assert all(not e.indeterminate for e in dl_events)
     assert all(e.total_bytes is not None and e.percent is not None for e in dl_events)
-    dl_bytes_seq = [e.downloaded_bytes for e in dl_events]
-    dl_pct_seq = [float(e.percent or 0.0) for e in dl_events]
-    assert dl_bytes_seq == sorted(dl_bytes_seq)
-    assert dl_pct_seq == sorted(dl_pct_seq)
-    assert dl_pct_seq[-1] == 100.0
-    assert dl_bytes_seq[-1] == len(archive_bytes) + 120_000 + 60_000
+    # Full cross-phase percent must be strictly monotonic non-decreasing and never prematurely 100%.
+    all_pcts = [float(e.percent) for e in events_known if e.percent is not None]
+    assert all_pcts == sorted(all_pcts), f"Non-monotonic progress sequence: {all_pcts}"
+    assert all(p < 100.0 for p in all_pcts), f"Must not emit 100% prematurely: {all_pcts}"
+    assert all_pcts[-1] == 99.9
+    # Per-file byte accounting: each file reports its own bytes (not prior + current).
+    archive_dl = [e for e in dl_events if e.file_index == 1]
+    vad_dl = [e for e in dl_events if e.file_index == 2]
+    gtcrn_dl = [e for e in dl_events if e.file_index == 3]
+    assert [e.downloaded_bytes for e in archive_dl] == sorted(
+        e.downloaded_bytes for e in archive_dl
+    )
+    assert archive_dl[-1].downloaded_bytes == len(archive_bytes)
+    assert archive_dl[-1].total_bytes == len(archive_bytes)
+    assert vad_dl[-1].downloaded_bytes == 120_000 and vad_dl[-1].total_bytes == 120_000
+    assert gtcrn_dl[-1].downloaded_bytes == 60_000 and gtcrn_dl[-1].total_bytes == 60_000
     assert dl_events[-1].file_index == 3
     assert dl_events[-1].file_count == 3
+    # Extraction events must never leak `.tmp` temp archive names.
+    assert all(".tmp" not in e.current_file for e in ext_events)
+    assert all(".tmp" not in e.message for e in ext_events)
 
     # 2. Unknown Content-Length (server omits header): indeterminate=True, total_bytes=None, percent=None, real bytes increase.
     _patch_fake_httpx_client(monkeypatch, payloads, include_content_length=False)
@@ -277,7 +295,7 @@ def test_progress_callback_monotonic_known_and_unknown_content_length(
     assert unk_bytes_seq == sorted(unk_bytes_seq)
     assert unk_bytes_seq[-1] == len(archive_bytes)
 
-    # 3. Multi-shard Qwen3 MLX: reports file_index / file_count across metadata + shards.
+    # 3. Multi-shard Qwen3 MLX: metadata files <= 5%, shards dominate progress, full sequence monotonic < 100%.
     monkeypatch.setattr(asr_mod, "is_apple_silicon", lambda: True)
     qwen_payloads = _make_qwen3_payloads("qwen3_asr_06b")
     _patch_fake_httpx_client(monkeypatch, qwen_payloads, include_content_length=True)
@@ -290,11 +308,16 @@ def test_progress_callback_monotonic_known_and_unknown_content_length(
     )
     assert res3["ok"] is True
     qwen_dl = [e for e in events_qwen if e.phase == "downloading"]
+    meta_count = len(asr_mod.QWEN3_ASR_METADATA_FILES) + 1
+    meta_events = [e for e in qwen_dl if e.file_index <= meta_count]
+    assert meta_events
+    assert max(float(e.percent or 0.0) for e in meta_events) <= 5.0
     assert qwen_dl[-1].file_index == qwen_dl[-1].file_count
-    assert qwen_dl[-1].file_count == len(asr_mod.QWEN3_ASR_METADATA_FILES) + 1 + 2 + 2
-    qwen_pcts = [float(e.percent or 0.0) for e in qwen_dl]
-    assert qwen_pcts == sorted(qwen_pcts)
-    assert qwen_pcts[-1] == 100.0
+    assert qwen_dl[-1].file_count == meta_count + 2 + 2
+    all_qwen_pcts = [float(e.percent) for e in events_qwen if e.percent is not None]
+    assert all_qwen_pcts == sorted(all_qwen_pcts)
+    assert all(p < 100.0 for p in all_qwen_pcts)
+    assert all_qwen_pcts[-1] == 99.9
 
 
 def test_mid_stream_and_mid_extract_cancellation_cleans_all_temp_files(
@@ -476,10 +499,191 @@ def test_inspect_and_delete_local_voice_models_security_and_shared_preservation(
     assert not symlink_slot.is_symlink() and not symlink_slot.exists()
     assert victim_file.is_file() and victim_file.read_text(encoding="utf-8") == "precious data"
 
-    # Symlinked models_dir root itself is refused.
+    # Symlinked models_dir root itself is refused for delete and blocked in inspect/reject_symlink_root.
     root_symlink = tmp_path / "models_link"
     with contextlib.suppress(OSError):
         root_symlink.symlink_to(models_root, target_is_directory=True)
     if root_symlink.is_symlink():
+        inv_root_sym = inspect_local_voice_models(root_symlink)
+        assert inv_root_sym["silero_vad_ready"] is False
+        assert inv_root_sym["gtcrn_denoiser_ready"] is False
+        assert all(
+            m["installed"] is False and m["installable"] is False for m in inv_root_sym["models"]
+        )
+        assert all("符号链接" in m["install_hint"] for m in inv_root_sym["models"])
         with pytest.raises(ValueError, match="symlinked"):
             delete_local_voice_model("firered_asr2", root_symlink)
+        with pytest.raises(ValueError, match="符号链接"):
+            setup_local_voice_models(
+                models_dir=root_symlink,
+                asr_model="firered_asr2",
+                reject_symlink_root=True,
+            )
+        # CLI default (`reject_symlink_root=False`) preserves existing symlink behavior.
+        cli_res = setup_local_voice_models(
+            models_dir=root_symlink,
+            asr_model="firered_asr2",
+            skip_vad=True,
+            skip_denoiser=True,
+        )
+        assert cli_res["ok"] is True
+
+
+def test_async_stalled_stream_and_real_loopback_stall_cancel_quickly_with_zero_residue(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Stalled AsyncClient stream (simulates mid-body hang with 120s read timeout) cancels in < 1s.
+    stream_entered = threading.Event()
+
+    class _StalledAsyncResp:
+        def __init__(self) -> None:
+            self.status_code = 200
+            self.url = type("_Url", (), {"scheme": "https"})()
+            self.headers = {"content-length": "10485760"}
+
+        def raise_for_status(self) -> None:
+            return None
+
+        async def aiter_bytes(self, chunk_size: int = 65536) -> AsyncIterator[bytes]:
+            _ = chunk_size
+            yield b"first-chunk-bytes"
+            stream_entered.set()
+            await asyncio.sleep(60.0)
+
+        async def __aenter__(self) -> _StalledAsyncResp:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+    class _StalledAsyncClient:
+        def __init__(self, **kwargs: object) -> None:
+            _ = kwargs
+
+        async def __aenter__(self) -> _StalledAsyncClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        def stream(self, method: str, url: str) -> _StalledAsyncResp:
+            _ = method, url
+            return _StalledAsyncResp()
+
+    models_dir = tmp_path / "stalled_async"
+    models_dir.mkdir()
+    cancel_ev = threading.Event()
+    errors: list[BaseException] = []
+
+    with monkeypatch.context() as mp:
+        assert models_mod.httpx.Client is models_mod._ORIG_HTTPX_CLIENT
+        mp.setattr(models_mod.httpx, "AsyncClient", _StalledAsyncClient)
+
+        def _worker() -> None:
+            try:
+                setup_local_voice_models(
+                    models_dir=models_dir,
+                    asr_model="firered_asr2",
+                    cancel_event=cancel_ev,
+                )
+            except BaseException as exc:
+                errors.append(exc)
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        assert stream_entered.wait(timeout=3.0)
+        t0 = time.monotonic()
+        cancel_ev.set()
+        t.join(timeout=2.0)
+        elapsed = time.monotonic() - t0
+        assert not t.is_alive()
+        assert elapsed < 1.0, f"Expected cancellation in <1s, took {elapsed:.2f}s"
+        assert len(errors) == 1 and isinstance(errors[0], VoiceModelDownloadCancelled)
+        assert [p for p in models_dir.iterdir() if p.name.startswith(".")] == []
+
+    # 2. Real loopback TCP server that accepts and hangs forever during TLS handshake:
+    #    real httpx.AsyncClient must abort in < 1s on cancel_event without waiting for 15s connect timeout.
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(2)
+    port = srv.getsockname()[1]
+    accepted_conns: list[socket.socket] = []
+    accepted_ev = threading.Event()
+
+    def _accept_and_hang() -> None:
+        srv.settimeout(3.0)
+        with contextlib.suppress(OSError):
+            conn, _ = srv.accept()
+            accepted_conns.append(conn)
+            accepted_ev.set()
+
+    srv_thread = threading.Thread(target=_accept_and_hang, daemon=True)
+    srv_thread.start()
+    real_cancel = threading.Event()
+    real_dest = tmp_path / "real_hang.tmp"
+    real_errors: list[BaseException] = []
+    try:
+
+        def _real_worker() -> None:
+            try:
+                models_mod._default_download(
+                    f"https://127.0.0.1:{port}/stalled.tar.bz2",
+                    real_dest,
+                    cancel_event=real_cancel,
+                )
+            except BaseException as exc:
+                real_errors.append(exc)
+
+        rt = threading.Thread(target=_real_worker, daemon=True)
+        rt.start()
+        assert accepted_ev.wait(timeout=3.0)
+        t0 = time.monotonic()
+        real_cancel.set()
+        rt.join(timeout=2.0)
+        elapsed = time.monotonic() - t0
+        assert not rt.is_alive()
+        assert elapsed < 1.0, f"Real loopback stall cancel took {elapsed:.2f}s"
+        assert len(real_errors) == 1 and isinstance(real_errors[0], VoiceModelDownloadCancelled)
+    finally:
+        for conn in accepted_conns:
+            with contextlib.suppress(OSError):
+                conn.close()
+        with contextlib.suppress(OSError):
+            srv.close()
+        srv_thread.join(timeout=1.0)
+
+
+def test_inspect_local_voice_models_dual_engine_matches_runtime_readiness(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When both sherpa_onnx and torch are importable and only Torch 0.6B weights exist, inspect reports installed=True."""
+    models_root = tmp_path / "dual_engine"
+    torch_dir = models_root / asr_mod.qwen3_asr_torch_dir_name("qwen3_asr_06b")
+    torch_dir.mkdir(parents=True)
+    cfg = {
+        "model_type": "qwen3_asr",
+        "thinker_config": {
+            "text_config": {"hidden_size": 1024},
+            "audio_config": {"d_model": 896},
+        },
+    }
+    for fname in asr_mod.QWEN3_ASR_METADATA_FILES:
+        (torch_dir / fname).write_text(
+            json.dumps(cfg) if fname == "config.json" else "{}", encoding="utf-8"
+        )
+    (torch_dir / "model.safetensors").write_bytes(_make_minimal_safetensors(64))
+
+    monkeypatch.setattr(asr_mod, "is_apple_silicon", lambda: False)
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name: object() if name in {"sherpa_onnx", "torch", "qwen_asr"} else None,
+    )
+    inv = inspect_local_voice_models(models_root)
+    by_id = {m["id"]: m for m in inv["models"]}
+    assert by_id["qwen3_asr_06b"]["engine"] == "torch"
+    assert by_id["qwen3_asr_06b"]["installed"] is True
+    assert by_id["qwen3_asr_06b"]["supports_source_select"] is True
+    assert by_id["qwen3_asr_06b"]["bytes_on_disk"] > 0

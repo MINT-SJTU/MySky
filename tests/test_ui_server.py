@@ -5428,3 +5428,208 @@ def test_ui_server_voice_models_api_auth_download_cancel_delete_and_guards(
         # After exiting lifespan context, hub.close() must have cancelled & joined the worker.
         assert app_sd.state.mysky_ui_hub.voice_model_download_snapshot()["state"] == "cancelled"
         assert [p for p in shutdown_models_dir.iterdir() if p.name.startswith(".")] == []
+
+
+def test_ui_server_voice_models_rev2_stalled_cancel_symlink_lock409_status_and_error_scope(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Rev 2 fixes: fast stalled-stream cancel & immediate mirror switch, symlink 400, lock 409, status flag, error scoping."""
+    import asyncio
+    import contextlib
+    import importlib.util
+    import threading
+    import time
+    from collections.abc import AsyncIterator
+    from dataclasses import replace
+
+    from mysky.audio import FIRERED_ASR2_DIR_NAME
+    from mysky.audio import asr as asr_mod
+    from mysky.audio import enhancer as enh_mod
+    from mysky.audio import models as models_mod
+    from mysky.ui_server import UiControlHub
+
+    token = "voice-rev2-token"
+    hdrs = {UI_TOKEN_HEADER: token}
+    base_cfg = AppSettings()
+
+    # 1. Stalled AsyncClient stream: status exposes voice_model_downloading, cancel completes in < 1s,
+    #    immediate retry with modelscope does NOT 409, and shutdown cleans up with zero residue.
+    stalled_entered = threading.Event()
+    seen_urls: list[str] = []
+
+    class _StalledResp:
+        def __init__(self) -> None:
+            self.status_code = 200
+            self.url = type("_Url", (), {"scheme": "https"})()
+            self.headers = {"content-length": "5242880"}
+
+        def raise_for_status(self) -> None:
+            return None
+
+        async def aiter_bytes(self, chunk_size: int = 65536) -> AsyncIterator[bytes]:
+            _ = chunk_size
+            yield b"partial-data"
+            stalled_entered.set()
+            await asyncio.sleep(60.0)
+
+        async def __aenter__(self) -> _StalledResp:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+    class _StalledClient:
+        def __init__(self, **kwargs: object) -> None:
+            _ = kwargs
+
+        async def __aenter__(self) -> _StalledClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        def stream(self, method: str, url: str) -> _StalledResp:
+            _ = method
+            seen_urls.append(url)
+            return _StalledResp()
+
+    models_dir = tmp_path / "models_stalled"
+    models_dir.mkdir()
+    cfg_stalled = replace(
+        base_cfg,
+        audio=replace(base_cfg.audio, local_asr_model_dir=str(models_dir)),
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(asr_mod, "is_apple_silicon", lambda: True)
+        mp.setattr(enh_mod, "is_apple_silicon", lambda: True)
+        mp.setattr(models_mod.httpx, "AsyncClient", _StalledClient)
+        app = create_ui_app(
+            cfg_stalled,
+            virtual_runtime=True,
+            state_dir=tmp_path / "state_stalled",
+            ui_token=token,
+            auto_update_background=False,
+        )
+        with TestClient(app) as tc:
+            assert tc.get("/api/status", headers=hdrs).json()["voice_model_downloading"] is False
+
+            r1 = tc.post(
+                "/api/audio/models/download",
+                headers=hdrs,
+                json={"asr_model": "qwen3_asr_06b", "source": "huggingface"},
+            )
+            assert r1.status_code == 200
+            assert stalled_entered.wait(timeout=3.0)
+            assert tc.get("/api/status", headers=hdrs).json()["voice_model_downloading"] is True
+
+            t0 = time.monotonic()
+            rc = tc.post("/api/audio/models/cancel", headers=hdrs)
+            assert rc.status_code == 200
+            for _ in range(100):
+                if (
+                    tc.get("/api/audio/models", headers=hdrs).json()["download"]["state"]
+                    == "cancelled"
+                ):
+                    break
+                time.sleep(0.02)
+            assert time.monotonic() - t0 < 1.5
+            assert (
+                tc.get("/api/audio/models", headers=hdrs).json()["download"]["state"] == "cancelled"
+            )
+            assert tc.get("/api/status", headers=hdrs).json()["voice_model_downloading"] is False
+            assert [p for p in models_dir.iterdir() if p.name.startswith(".")] == []
+
+            # Immediately switching to modelscope must succeed (no 409 stuck worker).
+            stalled_entered.clear()
+            r2 = tc.post(
+                "/api/audio/models/download",
+                headers=hdrs,
+                json={"asr_model": "qwen3_asr_06b", "source": "modelscope"},
+            )
+            assert r2.status_code == 200
+            assert stalled_entered.wait(timeout=3.0)
+            assert any("modelscope.cn" in u for u in seen_urls)
+        # Exiting lifespan while stalled must actively abort & leave zero temp residue.
+        assert app.state.mysky_ui_hub.voice_model_download_snapshot()["state"] == "cancelled"
+        assert [p for p in models_dir.iterdir() if p.name.startswith(".")] == []
+
+    # 2. Symlinked models_dir returns installable=False and POST download returns 400 with zero writes.
+    real_target = tmp_path / "real_target_dir"
+    real_target.mkdir()
+    marker = real_target / "marker.txt"
+    marker.write_text("do-not-touch", encoding="utf-8")
+    sym_root = tmp_path / "symlink_models_root"
+    sym_created = False
+    with contextlib.suppress(OSError):
+        sym_root.symlink_to(real_target, target_is_directory=True)
+        sym_created = sym_root.is_symlink()
+    if sym_created:
+        cfg_sym = replace(
+            base_cfg,
+            audio=replace(base_cfg.audio, local_asr_model_dir=str(sym_root)),
+        )
+        app_sym = create_ui_app(
+            cfg_sym,
+            virtual_runtime=True,
+            state_dir=tmp_path / "state_sym",
+            ui_token=token,
+            auto_update_background=False,
+        )
+        with TestClient(app_sym) as tc_sym:
+            inv_sym = tc_sym.get("/api/audio/models", headers=hdrs).json()
+            assert all(m["installable"] is False for m in inv_sym["models"])
+            r_sym = tc_sym.post(
+                "/api/audio/models/download",
+                headers=hdrs,
+                json={"asr_model": "firered_asr2"},
+            )
+            assert r_sym.status_code == 400
+            assert "符号链接" in r_sym.json()["detail"]
+            assert marker.read_text(encoding="utf-8") == "do-not-touch"
+            assert list(real_target.iterdir()) == [marker]
+
+    # 3. DELETE lock contention (BlockingIOError) returns 409 (not 500), and deleting a non-selected
+    #    model preserves the selected model's _local_asr_load_error.
+    lock_dir = tmp_path / "models_lock"
+    (lock_dir / FIRERED_ASR2_DIR_NAME).mkdir(parents=True)
+    (lock_dir / FIRERED_ASR2_DIR_NAME / "dummy.bin").write_bytes(b"abc")
+    cfg_lock = replace(
+        base_cfg,
+        audio=replace(
+            base_cfg.audio,
+            local_asr_model="qwen3_asr_06b",
+            local_asr_model_dir=str(lock_dir),
+        ),
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(asr_mod, "is_apple_silicon", lambda: False)
+        mp.setattr(enh_mod, "is_apple_silicon", lambda: False)
+        mp.setattr(importlib.util, "find_spec", lambda _name: None)
+        app_lock = create_ui_app(
+            cfg_lock,
+            virtual_runtime=True,
+            state_dir=tmp_path / "state_lock",
+            ui_token=token,
+            auto_update_background=False,
+        )
+        hub_lock: UiControlHub = app_lock.state.mysky_ui_hub
+        hub_lock._local_asr_load_error = (("fp",), "本机 Qwen3 加载错误应保留")
+        with TestClient(app_lock) as tc_lock:
+
+            @contextlib.contextmanager
+            def _busy_lock(*_args: object, **_kwargs: object) -> Any:
+                raise BlockingIOError("busy")
+                yield
+
+            with mp.context() as mp2:
+                mp2.setattr(models_mod, "_target_install_lock", _busy_lock)
+                r_busy = tc_lock.delete("/api/audio/models/firered_asr2", headers=hdrs)
+                assert r_busy.status_code == 409
+                assert "占用" in r_busy.json()["detail"]
+
+            # Delete non-selected firered_asr2 cleanly; selected qwen3_asr_06b load error must stay intact.
+            r_ok_del = tc_lock.delete("/api/audio/models/firered_asr2", headers=hdrs)
+            assert r_ok_del.status_code == 200
+            assert r_ok_del.json()["deleted"] is True
+            assert hub_lock._local_asr_load_error == (("fp",), "本机 Qwen3 加载错误应保留")

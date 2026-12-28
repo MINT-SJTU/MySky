@@ -7677,11 +7677,27 @@ test("voice model manager helpers format sizes, progress states, card states, an
   assert.equal(detView.visible, true); // Active download remains visible even when viewing another dropdown item.
   assert.equal(detView.indeterminate, false);
   assert.equal(detView.barPercent, 42.3);
-  assert.match(detView.summaryLine, /下载中/);
-  assert.match(detView.summaryLine, /42%/);
-  assert.match(detView.summaryLine, /512\.0 MB \/ 1\.17 GB/);
+  assert.match(detView.summaryLine, /总进度 42%/);
+  assert.match(detView.summaryLine, /当前文件 512\.0 MB \/ 1\.17 GB/);
   assert.match(detView.summaryLine, /12\.4 MB\/s/);
-  assert.match(detView.summaryLine, /分片 2\/4/);
+  assert.match(detView.summaryLine, /步骤 2\/4/);
+
+  const singleDl = {
+    ...baseOverview.download,
+    state: "downloading",
+    asr_model: "firered_asr2",
+    phase: "downloading",
+    percent: 78,
+    indeterminate: false,
+    downloaded_bytes: 390 * 1024 * 1024,
+    total_bytes: 500 * 1024 * 1024,
+    file_index: 1,
+    file_count: 1,
+    current_file: "firered.tar.bz2",
+    speed_bps: 10 * 1024 * 1024,
+  };
+  const singleView = describeVoiceModelProgress(singleDl, "firered_asr2");
+  assert.match(singleView.summaryLine, /^下载中 · 78% · 390\.0 MB \/ 500\.0 MB · 10\.0 MB\/s$/);
 
   const indetDl = {
     ...baseOverview.download,
@@ -7703,11 +7719,23 @@ test("voice model manager helpers format sizes, progress states, card states, an
   assert.match(indetView.summaryLine, /已下载 80\.0 MB/);
 
   const extView = describeVoiceModelProgress(
-    { ...indetDl, state: "extracting", phase: "extracting", percent: 60, indeterminate: false, speed_bps: 0 },
+    {
+      ...indetDl,
+      state: "extracting",
+      phase: "extracting",
+      percent: 85,
+      indeterminate: false,
+      downloaded_bytes: 420 * 1024 * 1024,
+      total_bytes: 840 * 1024 * 1024,
+      file_index: 1,
+      file_count: 3,
+      speed_bps: 0,
+    },
     "firered_asr2",
   );
   assert.equal(extView.phaseLabel, "解压中");
   assert.equal(extView.speedText, "");
+  assert.match(extView.summaryLine, /解压中 · 85% · 420\.0 MB \/ 840\.0 MB · 步骤 1\/3/);
 
   const cancelView = describeVoiceModelProgress(
     { ...indetDl, state: "cancelling", phase: "downloading", speed_bps: 0 },

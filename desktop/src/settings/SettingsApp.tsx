@@ -182,6 +182,9 @@ function SettingsEditor({
   const [deleteConfirmModel, setDeleteConfirmModel] = useState<LocalAsrModel | null>(null);
   const [voiceModelFeedback, setVoiceModelFeedback] = useState<Notice | null>(null);
   const [voiceModelPollTick, setVoiceModelPollTick] = useState(0);
+  const [pageVisible, setPageVisible] = useState<boolean>(() =>
+    typeof document !== "undefined" ? !document.hidden : true,
+  );
   const [notice, setNotice] = useState<Notice | null>(null);
   const [confirmRetryExhausted, setConfirmRetryExhausted] = useState(false);
   const [probeMsg, setProbeMsg] = useState<Notice | null>(null);
@@ -489,7 +492,7 @@ function SettingsEditor({
           }
           if (wasActive && !nowActive && data.download.state === "completed") {
             setDeleteConfirmModel(null);
-            setVoiceModelFeedback({ ok: true, text: data.download.message || "模型下载并校验完成" });
+            setVoiceModelFeedback(null);
           }
         }
       })
@@ -596,17 +599,37 @@ function SettingsEditor({
   }, [http, uiToken]);
 
   useEffect(() => {
+    const onVisibility = () => {
+      const visible = !document.hidden;
+      setPageVisible(visible);
+      if (!visible) {
+        clearVoiceModelsPollTimer();
+      } else if (!unmountedRef.current) {
+        refreshVoiceModels();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [http, uiToken]);
+
+  useEffect(() => {
     clearVoiceModelsPollTimer();
-    if (!isVoiceModelDownloadActive(voiceModelsOverview?.download)) {
+    if (!pageVisible) {
       return;
     }
+    const dlActive = isVoiceModelDownloadActive(voiceModelsOverview?.download);
+    if (!dlActive && voiceModelsOverview !== null) {
+      return;
+    }
+    const delayMs = dlActive ? 400 : 1500;
     voiceModelsPollTimerRef.current = window.setTimeout(() => {
       voiceModelsPollTimerRef.current = null;
       refreshVoiceModels();
-    }, 400);
+    }, delayMs);
     return () => clearVoiceModelsPollTimer();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [voiceModelsOverview?.download, voiceModelPollTick, http, uiToken]);
+  }, [voiceModelsOverview, voiceModelPollTick, pageVisible, http, uiToken]);
 
   useEffect(() => {
     clearUpdatePollTimer();
@@ -968,9 +991,10 @@ function SettingsEditor({
     if (isVoiceModelDownloadActive(voiceModelsOverview?.download)) return;
     const targetModel = draftRef.current.local_asr_model;
     const selectedInfo = voiceModelsOverview?.models.find((m) => m.id === targetModel) ?? null;
-    const source: VoiceModelDownloadSource = selectedInfo?.supports_source_select
-      ? voiceModelSource
-      : "huggingface";
+    const source: VoiceModelDownloadSource =
+      !selectedInfo?.installed && selectedInfo?.supports_source_select
+        ? voiceModelSource
+        : "huggingface";
     voiceModelActionBusyRef.current = "download";
     setVoiceModelActionBusy("download");
     setDeleteConfirmModel(null);
@@ -1064,6 +1088,9 @@ function SettingsEditor({
 
   const deleteVoiceModel = async (targetModel: LocalAsrModel) => {
     if (busyRef.current || voiceModelActionBusyRef.current) return;
+    clearVoiceModelsPollTimer();
+    voiceModelsCtrlRef.current?.abort();
+    voiceModelsCtrlRef.current = null;
     voiceModelActionBusyRef.current = "delete";
     setVoiceModelActionBusy("delete");
     setVoiceModelFeedback(null);
@@ -1512,6 +1539,7 @@ function SettingsEditor({
                     const nextChannel = e.target.value as VoiceChannel;
                     if (nextChannel === "off") {
                       stopHotkeyRecording({ clearHint: true });
+                      setDeleteConfirmModel(null);
                     }
                     update({ voice_channel: nextChannel });
                   }}
@@ -1566,20 +1594,21 @@ function SettingsEditor({
                       <div className="voice-model-actions">
                         {voiceModelCard.needsDownload && !voiceDownloadActive && (
                           <>
-                            {selectedVoiceModelInfo?.supports_source_select && (
-                              <select
-                                className="pref-select voice-source-select"
-                                aria-label="模型下载源"
-                                value={voiceModelSource}
-                                disabled={Boolean(voiceModelActionBusy)}
-                                onChange={(e) =>
-                                  setVoiceModelSource(normalizeVoiceModelSource(e.target.value))
-                                }
-                              >
-                                <option value="huggingface">HuggingFace</option>
-                                <option value="modelscope">ModelScope 国内镜像</option>
-                              </select>
-                            )}
+                            {!selectedVoiceModelInfo?.installed &&
+                              selectedVoiceModelInfo?.supports_source_select && (
+                                <select
+                                  className="pref-select voice-source-select"
+                                  aria-label="模型下载源"
+                                  value={voiceModelSource}
+                                  disabled={Boolean(voiceModelActionBusy)}
+                                  onChange={(e) =>
+                                    setVoiceModelSource(normalizeVoiceModelSource(e.target.value))
+                                  }
+                                >
+                                  <option value="huggingface">HuggingFace</option>
+                                  <option value="modelscope">ModelScope 国内镜像</option>
+                                </select>
+                              )}
                             <button
                               type="button"
                               className="btn primary voice-model-btn"
@@ -1731,16 +1760,21 @@ function SettingsEditor({
                       </div>
                     )}
 
-                    {voiceModelFeedback && (
-                      <span
-                        key={`${voiceModelFeedback.ok}-${voiceModelFeedback.text}`}
-                        role="status"
-                        className={`status-feedback ${voiceModelFeedback.ok ? "ok" : "error"}`}
-                      >
-                        <i aria-hidden="true" />
-                        <span>{voiceModelFeedback.text}</span>
-                      </span>
-                    )}
+                    {voiceModelFeedback &&
+                      !(
+                        voiceModelFeedback.ok &&
+                        voiceProgress.visible &&
+                        activeVoiceDownload?.state === "completed"
+                      ) && (
+                        <span
+                          key={`${voiceModelFeedback.ok}-${voiceModelFeedback.text}`}
+                          role="status"
+                          className={`status-feedback ${voiceModelFeedback.ok ? "ok" : "error"}`}
+                        >
+                          <i aria-hidden="true" />
+                          <span>{voiceModelFeedback.text}</span>
+                        </span>
+                      )}
                   </div>
                   <SwitchRow
                     className="conditional"

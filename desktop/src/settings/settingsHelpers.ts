@@ -686,14 +686,38 @@ export function describeVoiceModelProgress(
         ? `已下载 ${formatBytes(dl.downloaded_bytes)}`
         : "";
   const speedText = dl.state === "downloading" ? formatSpeedBps(dl.speed_bps) : "";
-  const fileText =
-    dl.file_count > 1 && dl.file_index > 0 ? `分片 ${dl.file_index}/${dl.file_count}` : "";
+  const isMultiStep = dl.file_count > 1 && dl.file_index > 0;
+  const fileText = isMultiStep ? `步骤 ${dl.file_index}/${dl.file_count}` : "";
 
-  const parts: string[] = [phaseLabel];
-  if (percentText && active) parts.push(percentText);
-  if (bytesText && (active || dl.state === "completed")) parts.push(bytesText);
-  if (speedText) parts.push(speedText);
-  if (fileText && active) parts.push(fileText);
+  const parts: string[] = [];
+  if (dl.state === "downloading") {
+    if (isMultiStep) {
+      if (percentText) {
+        parts.push(`总进度 ${percentText}`);
+      } else {
+        parts.push(phaseLabel);
+      }
+      if (bytesText) parts.push(`当前文件 ${bytesText}`);
+      if (speedText) parts.push(speedText);
+      parts.push(fileText);
+    } else {
+      parts.push(phaseLabel);
+      if (percentText) parts.push(percentText);
+      if (bytesText) parts.push(bytesText);
+      if (speedText) parts.push(speedText);
+    }
+  } else if (dl.state === "extracting") {
+    parts.push(phaseLabel);
+    if (percentText) parts.push(percentText);
+    if (bytesText) parts.push(bytesText);
+    if (fileText) parts.push(fileText);
+  } else if (dl.state === "verifying") {
+    parts.push(phaseLabel);
+    if (percentText) parts.push(percentText);
+    if (fileText) parts.push(fileText);
+  } else {
+    parts.push(phaseLabel);
+  }
 
   const summaryLine =
     dl.state === "error"

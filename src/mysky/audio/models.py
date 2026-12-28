@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
 import json
@@ -100,6 +101,20 @@ _INSTALL_LOCK_TIMEOUT_S = 2.5
 _PROGRESS_THROTTLE_S = 0.1
 _PROGRESS_THROTTLE_BYTES = 256 * 1024
 _DOWNLOAD_CHUNK_BYTES = 64 * 1024
+_ORIG_HTTPX_CLIENT = httpx.Client
+_SYMLINK_MODELS_DIR_HINT = (
+    "模型缓存目录为符号链接，已禁用界面下载与删除；请改用普通目录或通过命令行手动管理。"
+)
+_NON_DIR_MODELS_ROOT_HINT = (
+    "模型缓存路径不是有效目录，已禁用界面下载与删除；请检查 MYSKY_LOCAL_ASR_MODEL_DIR 配置。"
+)
+_WEIGHT_QWEN_META = 2.0
+_WEIGHT_QWEN_SHARDS = 90.0
+_WEIGHT_TAR_DOWNLOAD = 78.0
+_WEIGHT_TAR_EXTRACT = 14.0
+_WEIGHT_VERIFY = 2.0
+_WEIGHT_SHARED_COMPONENT = 3.0
+_MAX_IN_PROGRESS_PERCENT = 99.9
 _INPROC_INSTALL_LOCKS_GUARD = threading.Lock()
 _INPROC_INSTALL_LOCKS: dict[str, threading.Lock] = {}
 
@@ -110,7 +125,7 @@ def _check_cancelled(cancel_event: threading.Event | None) -> None:
 
 
 class _ProgressTracker:
-    """Throttled, monotonic real-byte progress aggregator for single- and multi-file installs."""
+    """Throttled, monotonic weighted-stage progress aggregator with per-file real bytes."""
 
     def __init__(
         self,
@@ -118,6 +133,7 @@ class _ProgressTracker:
         asr_model: LocalAsrModel,
         progress_cb: ProgressCallback | None,
         total_files: int = 1,
+        total_weight: float = 100.0,
         throttle_s: float | None = None,
         throttle_bytes: int | None = None,
     ) -> None:
@@ -127,12 +143,15 @@ class _ProgressTracker:
         eff_throttle_bytes = _PROGRESS_THROTTLE_BYTES if throttle_bytes is None else throttle_bytes
         self._throttle_s = max(0.0, float(eff_throttle_s))
         self._throttle_bytes = max(1, int(eff_throttle_bytes))
-        self._prior_bytes = 0
         self._file_index = 0
         self._file_count = max(1, int(total_files))
         self._current_file = ""
         self._current_file_bytes = 0
         self._current_file_total: int | None = None
+        self._total_weight = max(1e-6, float(total_weight))
+        self._completed_weight = 0.0
+        self._active_base_weight = 0.0
+        self._active_stage_weight = 0.0
         self._last_emit_ts = 0.0
         self._last_emit_bytes = -1
         self._last_phase = ""
@@ -142,13 +161,36 @@ class _ProgressTracker:
     def set_file_count(self, count: int) -> None:
         self._file_count = max(1, int(count), self._file_index)
 
-    def next_file(self, filename: str) -> None:
+    def _compute_weighted_percent(self, fraction: float) -> float:
+        clamped_frac = min(1.0, max(0.0, float(fraction)))
+        eff_weight = self._active_base_weight + (self._active_stage_weight * clamped_frac)
+        raw_pct = (eff_weight / self._total_weight) * _MAX_IN_PROGRESS_PERCENT
+        pct = round(min(_MAX_IN_PROGRESS_PERCENT, max(self._max_percent, raw_pct)), 1)
+        self._max_percent = pct
+        return pct
+
+    def next_file(self, filename: str, *, weight: float = 1.0) -> None:
         self._file_index += 1
         if self._file_index > self._file_count:
             self._file_count = self._file_index
         self._current_file = filename
         self._current_file_bytes = 0
         self._current_file_total = None
+        self._active_base_weight = self._completed_weight
+        self._active_stage_weight = max(0.0, float(weight))
+        self._last_emit_bytes = -1
+
+    def begin_stage(self, *, weight: float) -> None:
+        self._active_base_weight = self._completed_weight
+        self._active_stage_weight = max(0.0, float(weight))
+        self._last_emit_bytes = -1
+
+    def finish_stage(self) -> None:
+        self._completed_weight = min(
+            self._total_weight, self._active_base_weight + self._active_stage_weight
+        )
+        self._active_base_weight = self._completed_weight
+        self._active_stage_weight = 0.0
 
     def _should_emit(self, phase: str, cur_bytes: int, *, force: bool) -> bool:
         if self._progress_cb is None:
@@ -180,9 +222,8 @@ class _ProgressTracker:
         clean_total = int(file_total) if (file_total is not None and int(file_total) > 0) else None
         self._current_file_bytes = clean_dl
         self._current_file_total = clean_total
-        cum_downloaded = self._prior_bytes + clean_dl
         is_complete = clean_total is not None and clean_dl >= clean_total
-        if not self._should_emit("downloading", cum_downloaded, force=force or is_complete):
+        if not self._should_emit("downloading", clean_dl, force=force or is_complete):
             return
         if clean_total is None:
             indeterminate = True
@@ -190,20 +231,13 @@ class _ProgressTracker:
             percent: float | None = None
         else:
             indeterminate = False
-            total_bytes = max(cum_downloaded, self._prior_bytes + clean_total)
-            frac = min(1.0, max(0.0, clean_dl / clean_total))
-            if self._file_count <= 1:
-                raw_pct = frac * 100.0
-            else:
-                raw_pct = ((max(0, self._file_index - 1) + frac) / self._file_count) * 100.0
-            pct = round(min(100.0, max(self._max_percent, raw_pct)), 1)
-            self._max_percent = pct
-            percent = pct
+            total_bytes = max(clean_dl, clean_total)
+            percent = self._compute_weighted_percent(clean_dl / total_bytes)
         self._emit(
             VoiceModelProgressEvent(
                 asr_model=self._asr_model,
                 phase="downloading",
-                downloaded_bytes=cum_downloaded,
+                downloaded_bytes=clean_dl,
                 total_bytes=total_bytes,
                 percent=percent,
                 indeterminate=indeterminate,
@@ -212,7 +246,7 @@ class _ProgressTracker:
                 current_file=self._current_file,
                 message=f"正在下载 {self._current_file}" if self._current_file else "正在下载模型…",
             ),
-            cum_downloaded,
+            clean_dl,
         )
 
     def finish_file(self, actual_bytes: int) -> None:
@@ -220,14 +254,14 @@ class _ProgressTracker:
         if self._progress_cb is not None and (
             self._last_file_index != self._file_index
             or self._last_phase != "downloading"
-            or (self._prior_bytes + clean_actual) > self._last_emit_bytes
+            or clean_actual > self._last_emit_bytes
         ):
             self.on_download_chunk(
                 clean_actual,
                 self._current_file_total,
                 force=True,
             )
-        self._prior_bytes += clean_actual
+        self.finish_stage()
         self._current_file_bytes = 0
         self._current_file_total = None
 
@@ -255,7 +289,7 @@ class _ProgressTracker:
         else:
             indeterminate = False
             total_bytes = max(clean_ext, clean_total)
-            percent = round(min(100.0, max(0.0, clean_ext * 100.0 / total_bytes)), 1)
+            percent = self._compute_weighted_percent(clean_ext / total_bytes)
         clean_member = (
             pathlib.PurePosixPath(member_name.replace("\\", "/")).name or self._current_file
         )
@@ -275,25 +309,32 @@ class _ProgressTracker:
             clean_ext,
         )
 
-    def on_verify(self, current_file: str, message: str = "正在校验模型完整性…") -> None:
-        if self._progress_cb is None:
-            return
-        total = self._prior_bytes if self._prior_bytes > 0 else None
-        self._emit(
-            VoiceModelProgressEvent(
-                asr_model=self._asr_model,
-                phase="verifying",
-                downloaded_bytes=self._prior_bytes,
-                total_bytes=total,
-                percent=100.0 if total is not None else None,
-                indeterminate=total is None,
-                file_index=self._file_index,
-                file_count=self._file_count,
-                current_file=current_file,
-                message=message,
-            ),
-            self._prior_bytes,
-        )
+    def on_verify(
+        self,
+        current_file: str,
+        *,
+        weight: float = _WEIGHT_VERIFY,
+        message: str = "正在校验模型完整性…",
+    ) -> None:
+        self.begin_stage(weight=weight)
+        if self._progress_cb is not None:
+            percent = self._compute_weighted_percent(1.0)
+            self._emit(
+                VoiceModelProgressEvent(
+                    asr_model=self._asr_model,
+                    phase="verifying",
+                    downloaded_bytes=0,
+                    total_bytes=None,
+                    percent=percent,
+                    indeterminate=False,
+                    file_index=self._file_index,
+                    file_count=self._file_count,
+                    current_file=current_file,
+                    message=message,
+                ),
+                0,
+            )
+        self.finish_stage()
 
 
 def _remove_path(path: pathlib.Path) -> None:
@@ -405,7 +446,98 @@ def _validate_https_download_url(url: str, *, label: str = "model URL") -> str:
     return url
 
 
-def _default_download(
+def _parse_content_length(headers: Any) -> int | None:
+    raw_len = headers.get("content-length") if headers is not None else None
+    if raw_len is None:
+        return None
+    with contextlib.suppress(ValueError, TypeError):
+        parsed_len = int(str(raw_len).strip())
+        if parsed_len > 0:
+            return parsed_len
+    return None
+
+
+async def _default_download_async(
+    url: str,
+    dest_tmp: pathlib.Path,
+    *,
+    cancel_event: threading.Event | None = None,
+    on_progress: Callable[[int, int | None], None] | None = None,
+) -> None:
+    _check_cancelled(cancel_event)
+    initial_url = _validate_https_download_url(url, label="model URL")
+    timeout = httpx.Timeout(connect=15.0, read=120.0, write=30.0, pool=15.0)
+
+    async def _do_stream() -> None:
+        current_url = initial_url
+        async with httpx.AsyncClient(follow_redirects=False, timeout=timeout) as client:
+            for _hop in range(_MAX_DOWNLOAD_REDIRECTS + 1):
+                _check_cancelled(cancel_event)
+                async with client.stream("GET", current_url) as resp:
+                    status_code = getattr(resp, "status_code", 200)
+                    headers = getattr(resp, "headers", None)
+                    if status_code in {301, 302, 303, 307, 308}:
+                        location = str(
+                            headers.get("location", "") if headers is not None else ""
+                        ).strip()
+                        if not location:
+                            raise ValueError(
+                                f"Redirect response ({status_code}) missing Location header"
+                            )
+                        base_url = str(getattr(resp, "url", "") or current_url)
+                        next_url = urljoin(base_url, location)
+                        current_url = _validate_https_download_url(
+                            next_url, label="redirect target"
+                        )
+                        continue
+                    resp.raise_for_status()
+                    final_scheme = str(getattr(resp.url, "scheme", "") or "").lower()
+                    if final_scheme != "https":
+                        raise ValueError(f"Refusing non-HTTPS redirect target: {final_scheme!r}")
+                    total_bytes = _parse_content_length(headers)
+                    _check_cancelled(cancel_event)
+                    if on_progress is not None:
+                        on_progress(0, total_bytes)
+                    written = 0
+                    with dest_tmp.open("wb") as fh:
+                        async for chunk in resp.aiter_bytes(chunk_size=_DOWNLOAD_CHUNK_BYTES):
+                            _check_cancelled(cancel_event)
+                            if chunk:
+                                fh.write(chunk)
+                                written += len(chunk)
+                                if on_progress is not None:
+                                    on_progress(written, total_bytes)
+                        _check_cancelled(cancel_event)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    if on_progress is not None:
+                        on_progress(written, total_bytes)
+                    return
+            raise ValueError(f"Too many redirects (> {_MAX_DOWNLOAD_REDIRECTS}) downloading model")
+
+    dl_task = asyncio.create_task(_do_stream())
+    watcher: asyncio.Task[None] | None = None
+    if cancel_event is not None:
+
+        async def _watch_cancel() -> None:
+            while not cancel_event.is_set():
+                await asyncio.sleep(0.05)
+            dl_task.cancel()
+
+        watcher = asyncio.create_task(_watch_cancel())
+    try:
+        await dl_task
+    except asyncio.CancelledError:
+        if cancel_event is not None and cancel_event.is_set():
+            raise VoiceModelDownloadCancelled("模型下载已取消") from None
+        raise
+    finally:
+        if watcher is not None:
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
+
+
+def _default_download_sync(
     url: str,
     dest_tmp: pathlib.Path,
     *,
@@ -415,54 +547,127 @@ def _default_download(
     _check_cancelled(cancel_event)
     current_url = _validate_https_download_url(url, label="model URL")
     timeout = httpx.Timeout(connect=15.0, read=120.0, write=30.0, pool=15.0)
-    with httpx.Client(follow_redirects=False, timeout=timeout) as client:
-        for _hop in range(_MAX_DOWNLOAD_REDIRECTS + 1):
-            _check_cancelled(cancel_event)
-            with client.stream("GET", current_url) as resp:
-                status_code = getattr(resp, "status_code", 200)
-                headers = getattr(resp, "headers", None)
-                if status_code in {301, 302, 303, 307, 308}:
-                    location = str(
-                        headers.get("location", "") if headers is not None else ""
-                    ).strip()
-                    if not location:
-                        raise ValueError(
-                            f"Redirect response ({status_code}) missing Location header"
-                        )
-                    base_url = str(getattr(resp, "url", "") or current_url)
-                    next_url = urljoin(base_url, location)
-                    current_url = _validate_https_download_url(next_url, label="redirect target")
-                    continue
-                resp.raise_for_status()
-                final_scheme = str(getattr(resp.url, "scheme", "") or "").lower()
-                if final_scheme != "https":
-                    raise ValueError(f"Refusing non-HTTPS redirect target: {final_scheme!r}")
-                total_bytes: int | None = None
-                raw_len = headers.get("content-length") if headers is not None else None
-                if raw_len is not None:
-                    with contextlib.suppress(ValueError, TypeError):
-                        parsed_len = int(str(raw_len).strip())
-                        if parsed_len > 0:
-                            total_bytes = parsed_len
+    active_handles: list[Any] = []
+    handles_lock = threading.Lock()
+    done_event = threading.Event()
+    watcher: threading.Thread | None = None
+
+    def _close_active_handles() -> None:
+        with handles_lock:
+            to_close = list(reversed(active_handles))
+        for handle in to_close:
+            close_fn = getattr(handle, "close", None)
+            if callable(close_fn):
+                with contextlib.suppress(Exception):
+                    close_fn()
+
+    if cancel_event is not None:
+
+        def _watch_sync_cancel() -> None:
+            while not done_event.is_set():
+                if cancel_event.is_set():
+                    _close_active_handles()
+                    return
+                done_event.wait(0.05)
+
+        watcher = threading.Thread(target=_watch_sync_cancel, daemon=True)
+        watcher.start()
+
+    try:
+        with httpx.Client(follow_redirects=False, timeout=timeout) as client:
+            with handles_lock:
+                active_handles.append(client)
+            for _hop in range(_MAX_DOWNLOAD_REDIRECTS + 1):
                 _check_cancelled(cancel_event)
-                if on_progress is not None:
-                    on_progress(0, total_bytes)
-                written = 0
-                with dest_tmp.open("wb") as fh:
-                    for chunk in resp.iter_bytes(chunk_size=_DOWNLOAD_CHUNK_BYTES):
+                with client.stream("GET", current_url) as resp:
+                    with handles_lock:
+                        active_handles.append(resp)
+                    try:
+                        status_code = getattr(resp, "status_code", 200)
+                        headers = getattr(resp, "headers", None)
+                        if status_code in {301, 302, 303, 307, 308}:
+                            location = str(
+                                headers.get("location", "") if headers is not None else ""
+                            ).strip()
+                            if not location:
+                                raise ValueError(
+                                    f"Redirect response ({status_code}) missing Location header"
+                                )
+                            base_url = str(getattr(resp, "url", "") or current_url)
+                            next_url = urljoin(base_url, location)
+                            current_url = _validate_https_download_url(
+                                next_url, label="redirect target"
+                            )
+                            continue
+                        resp.raise_for_status()
+                        final_scheme = str(getattr(resp.url, "scheme", "") or "").lower()
+                        if final_scheme != "https":
+                            raise ValueError(
+                                f"Refusing non-HTTPS redirect target: {final_scheme!r}"
+                            )
+                        total_bytes = _parse_content_length(headers)
                         _check_cancelled(cancel_event)
-                        if chunk:
-                            fh.write(chunk)
-                            written += len(chunk)
-                            if on_progress is not None:
-                                on_progress(written, total_bytes)
-                    _check_cancelled(cancel_event)
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                if on_progress is not None:
-                    on_progress(written, total_bytes)
-                return
-        raise ValueError(f"Too many redirects (> {_MAX_DOWNLOAD_REDIRECTS}) downloading model")
+                        if on_progress is not None:
+                            on_progress(0, total_bytes)
+                        written = 0
+                        with dest_tmp.open("wb") as fh:
+                            for chunk in resp.iter_bytes(chunk_size=_DOWNLOAD_CHUNK_BYTES):
+                                _check_cancelled(cancel_event)
+                                if chunk:
+                                    fh.write(chunk)
+                                    written += len(chunk)
+                                    if on_progress is not None:
+                                        on_progress(written, total_bytes)
+                            _check_cancelled(cancel_event)
+                            fh.flush()
+                            os.fsync(fh.fileno())
+                        if on_progress is not None:
+                            on_progress(written, total_bytes)
+                        return
+                    finally:
+                        with handles_lock, contextlib.suppress(ValueError):
+                            active_handles.remove(resp)
+            raise ValueError(f"Too many redirects (> {_MAX_DOWNLOAD_REDIRECTS}) downloading model")
+    except Exception:
+        if cancel_event is not None and cancel_event.is_set():
+            _close_active_handles()
+            raise VoiceModelDownloadCancelled("模型下载已取消") from None
+        raise
+    finally:
+        done_event.set()
+        if watcher is not None:
+            watcher.join(timeout=0.5)
+
+
+def _default_download(
+    url: str,
+    dest_tmp: pathlib.Path,
+    *,
+    cancel_event: threading.Event | None = None,
+    on_progress: Callable[[int, int | None], None] | None = None,
+) -> None:
+    _check_cancelled(cancel_event)
+    if httpx.Client is _ORIG_HTTPX_CLIENT:
+        has_running_loop = False
+        with contextlib.suppress(RuntimeError):
+            asyncio.get_running_loop()
+            has_running_loop = True
+        if not has_running_loop:
+            asyncio.run(
+                _default_download_async(
+                    url,
+                    dest_tmp,
+                    cancel_event=cancel_event,
+                    on_progress=on_progress,
+                )
+            )
+            return
+    _default_download_sync(
+        url,
+        dest_tmp,
+        cancel_event=cancel_event,
+        on_progress=on_progress,
+    )
 
 
 def _download_with_tracking(
@@ -473,10 +678,11 @@ def _download_with_tracking(
     download_fn: DownloadFn | None,
     cancel_event: threading.Event | None,
     tracker: _ProgressTracker | None,
+    weight: float = 1.0,
 ) -> None:
     _check_cancelled(cancel_event)
     if tracker is not None:
-        tracker.next_file(filename)
+        tracker.next_file(filename, weight=weight)
     if download_fn is None:
         _default_download(
             url,
@@ -503,11 +709,13 @@ def _safe_extract_tar_bz2(
     max_extract_bytes: int = _MAX_ARCHIVE_EXTRACT_BYTES,
     cancel_event: threading.Event | None = None,
     on_extract_progress: Callable[[int, int | None, str], None] | None = None,
+    display_name: str = "",
 ) -> None:
     """Safely extract `.tar.bz2` rejecting traversal, symlinks, special files, and tar bombs."""
     _check_cancelled(cancel_event)
     stage_root = stage_dir.resolve()
     byte_limit = max(1, int(max_extract_bytes))
+    safe_archive_label = display_name.strip() or archive_path.name
     with tarfile.open(archive_path, mode="r:bz2") as tf:
         members = tf.getmembers()
         declared_total = 0
@@ -535,7 +743,7 @@ def _safe_extract_tar_bz2(
 
         total_for_cb = declared_total if declared_total > 0 else None
         if on_extract_progress is not None:
-            on_extract_progress(0, total_for_cb, archive_path.name)
+            on_extract_progress(0, total_for_cb, safe_archive_label)
 
         extracted_total = 0
         for member in members:
@@ -564,7 +772,7 @@ def _safe_extract_tar_bz2(
                         if on_extract_progress is not None:
                             on_extract_progress(extracted_total, total_for_cb, member.name)
         if on_extract_progress is not None:
-            on_extract_progress(extracted_total, total_for_cb, archive_path.name)
+            on_extract_progress(extracted_total, total_for_cb, safe_archive_label)
 
 
 def _download_atomic_file(
@@ -576,6 +784,7 @@ def _download_atomic_file(
     download_fn: DownloadFn | None,
     cancel_event: threading.Event | None = None,
     tracker: _ProgressTracker | None = None,
+    weight: float = _WEIGHT_SHARED_COMPONENT,
 ) -> dict[str, Any]:
     _check_cancelled(cancel_event)
     if not force and _valid_model_file(dest, min_bytes):
@@ -596,6 +805,7 @@ def _download_atomic_file(
             download_fn=download_fn,
             cancel_event=cancel_event,
             tracker=tracker,
+            weight=weight,
         )
         _check_cancelled(cancel_event)
         if not _valid_model_file(tmp_path, min_bytes):
@@ -666,17 +876,23 @@ def _install_tar_archive(
             download_fn=download_fn,
             cancel_event=cancel_event,
             tracker=tracker,
+            weight=_WEIGHT_TAR_DOWNLOAD,
         )
         _check_cancelled(cancel_event)
+        if tracker is not None:
+            tracker.begin_stage(weight=_WEIGHT_TAR_EXTRACT)
         _safe_extract_tar_bz2(
             tmp_archive,
             stage_dir,
             cancel_event=cancel_event,
             on_extract_progress=tracker.on_extract if tracker is not None else None,
+            display_name=archive_filename,
         )
+        if tracker is not None:
+            tracker.finish_stage()
         _check_cancelled(cancel_event)
         if tracker is not None:
-            tracker.on_verify(dir_name)
+            tracker.on_verify(dir_name, weight=_WEIGHT_VERIFY)
 
         extracted_dir = stage_dir / dir_name
         if not extracted_dir.is_dir():
@@ -868,6 +1084,7 @@ def _install_qwen3_asr_model(
             if has_index
             else QWEN3_ASR_METADATA_FILES
         )
+        meta_unit_weight = _WEIGHT_QWEN_META / max(1, len(meta_files))
         if tracker is not None:
             tracker.set_file_count(len(meta_files) + 1 + max(0, int(extra_files_after)))
         for fname in meta_files:
@@ -880,6 +1097,7 @@ def _install_qwen3_asr_model(
                 download_fn=download_fn,
                 cancel_event=cancel_event,
                 tracker=tracker,
+                weight=meta_unit_weight,
             )
             if not dst.is_file() or dst.stat().st_size <= 0:
                 raise ValueError(f"Downloaded {fname} is empty or missing")
@@ -900,6 +1118,7 @@ def _install_qwen3_asr_model(
         else:
             shard_names = ["model.safetensors"]
 
+        shard_unit_weight = _WEIGHT_QWEN_SHARDS / max(1, len(shard_names))
         if tracker is not None:
             tracker.set_file_count(
                 len(meta_files) + len(shard_names) + max(0, int(extra_files_after))
@@ -915,11 +1134,12 @@ def _install_qwen3_asr_model(
                 download_fn=download_fn,
                 cancel_event=cancel_event,
                 tracker=tracker,
+                weight=shard_unit_weight,
             )
 
         _check_cancelled(cancel_event)
         if tracker is not None:
-            tracker.on_verify(dir_name)
+            tracker.on_verify(dir_name, weight=_WEIGHT_VERIFY)
         ok_dir, detail = _inspect_qwen3_asr_dir(stage_dir, model=model)
         if not ok_dir:
             raise ValueError(f"Downloaded Qwen3-ASR files failed completeness check: {detail}")
@@ -1049,25 +1269,79 @@ def inspect_local_voice_models(
 ) -> dict[str, Any]:
     """Read-only inventory of all whitelisted local ASR models and shared VAD/GTCRN artifacts."""
     target_root = _resolve_models_root(models_dir)
+    is_symlink_root = False
+    is_non_dir_root = False
     root_exists = False
     with contextlib.suppress(OSError):
-        root_exists = not target_root.is_symlink() and target_root.is_dir()
+        is_symlink_root = target_root.is_symlink()
+    if not is_symlink_root:
+        with contextlib.suppress(OSError):
+            if target_root.exists():
+                if target_root.is_dir():
+                    root_exists = True
+                else:
+                    is_non_dir_root = True
+
+    if is_symlink_root or is_non_dir_root:
+        blocked_hint = _SYMLINK_MODELS_DIR_HINT if is_symlink_root else _NON_DIR_MODELS_ROOT_HINT
+        blocked_models: list[dict[str, Any]] = []
+        for model_id in LOCAL_ASR_MODELS:
+            blocked_engine: Qwen3AsrEngine = (
+                "sherpa_onnx"
+                if model_id == "firered_asr2"
+                else resolve_qwen3_asr_engine(model_id, model_dir="", for_install=True)
+            )
+            blocked_models.append(
+                {
+                    "id": model_id,
+                    "engine": blocked_engine,
+                    "installed": False,
+                    "installable": False,
+                    "install_hint": blocked_hint,
+                    "bytes_on_disk": 0,
+                    "supports_source_select": False,
+                }
+            )
+        return {
+            "models": blocked_models,
+            "silero_vad_ready": False,
+            "gtcrn_denoiser_ready": False,
+        }
 
     models_out: list[dict[str, Any]] = []
     for model_id in LOCAL_ASR_MODELS:
         engine: Qwen3AsrEngine
         installable: bool
         install_hint = ""
+        installed = False
         if model_id == "firered_asr2":
             engine = "sherpa_onnx"
             installable = True
             supports_source_select = False
+            if root_exists:
+                installed = _is_model_installed(target_root, asr_model=model_id, engine=engine)
         else:
-            engine = resolve_qwen3_asr_engine(
-                model_id,
-                model_dir=str(target_root) if root_exists else "",
-                for_install=True,
-            )
+            runtime_matched = False
+            if root_exists:
+                runtime_engine = resolve_qwen3_asr_engine(
+                    model_id,
+                    model_dir=str(target_root),
+                    for_install=False,
+                )
+                if runtime_engine != "unsupported" and _is_model_installed(
+                    target_root, asr_model=model_id, engine=runtime_engine
+                ):
+                    engine = runtime_engine
+                    installed = True
+                    runtime_matched = True
+            if not runtime_matched:
+                engine = resolve_qwen3_asr_engine(
+                    model_id,
+                    model_dir=str(target_root) if root_exists else "",
+                    for_install=True,
+                )
+                if root_exists:
+                    installed = _is_model_installed(target_root, asr_model=model_id, engine=engine)
             installable = engine != "unsupported"
             if not installable:
                 install_hint = (
@@ -1077,11 +1351,6 @@ def inspect_local_voice_models(
                 )
             supports_source_select = engine in ("mlx", "torch")
 
-        installed = (
-            _is_model_installed(target_root, asr_model=model_id, engine=engine)
-            if root_exists
-            else False
-        )
         bytes_on_disk = 0
         if root_exists:
             for dir_name in _known_model_dir_names(model_id):
@@ -1194,6 +1463,7 @@ def setup_local_voice_models(
     qwen3_engine: Qwen3AsrEngine | None = None,
     cancel_event: threading.Event | None = None,
     progress_cb: ProgressCallback | None = None,
+    reject_symlink_root: bool = False,
 ) -> dict[str, Any]:
     """Download and verify MySky's selected on-device voice bundle.
 
@@ -1223,6 +1493,11 @@ def setup_local_voice_models(
             raise RuntimeError(_NON_APPLE_SILICON_QWEN3_MSG)
 
     target_root = _resolve_models_root(models_dir)
+    if reject_symlink_root:
+        if target_root.is_symlink():
+            raise ValueError(_SYMLINK_MODELS_DIR_HINT)
+        if target_root.exists() and not target_root.is_dir():
+            raise ValueError(_NON_DIR_MODELS_ROOT_HINT)
     target_root.mkdir(parents=True, exist_ok=True)
 
     need_vad = (not skip_vad) and (
@@ -1239,12 +1514,24 @@ def setup_local_voice_models(
         asr_model=asr_model,
         engine=selected_engine if selected_engine is not None else "sherpa_onnx",
     )
+    if asr_needs_download:
+        if asr_model == "firered_asr2" or selected_engine == "sherpa_onnx":
+            asr_weight = _WEIGHT_TAR_DOWNLOAD + _WEIGHT_TAR_EXTRACT + _WEIGHT_VERIFY
+        else:
+            asr_weight = _WEIGHT_QWEN_META + _WEIGHT_QWEN_SHARDS + _WEIGHT_VERIFY
+        shared_unit_weight = _WEIGHT_SHARED_COMPONENT
+        total_weight = asr_weight + (extra_files * shared_unit_weight)
+    else:
+        shared_unit_weight = 1.0
+        total_weight = float(max(1, extra_files))
+
     initial_total_files = max(1, (1 if asr_needs_download else 0) + extra_files)
     tracker = (
         _ProgressTracker(
             asr_model=asr_model,
             progress_cb=progress_cb,
             total_files=initial_total_files,
+            total_weight=total_weight,
         )
         if progress_cb is not None
         else None
@@ -1292,6 +1579,7 @@ def setup_local_voice_models(
             download_fn=download_fn,
             cancel_event=cancel_event,
             tracker=tracker,
+            weight=shared_unit_weight,
         )
     _check_cancelled(cancel_event)
     if skip_denoiser:
@@ -1305,6 +1593,7 @@ def setup_local_voice_models(
             download_fn=download_fn,
             cancel_event=cancel_event,
             tracker=tracker,
+            weight=shared_unit_weight,
         )
     return {
         "ok": True,
