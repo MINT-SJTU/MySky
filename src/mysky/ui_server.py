@@ -36,7 +36,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -49,20 +49,28 @@ from .audio import (
     AudioGatePipeline,
     AudioPipelineMeta,
     AudioStreamSession,
+    DownloadFn,
+    DownloadSource,
+    VoiceModelDownloadCancelled,
+    VoiceModelProgressEvent,
     build_audio_gate_pipeline,
     build_local_asr_backend,
     coerce_denoise_mode,
     coerce_local_asr_model,
     coerce_voice_sensitivity,
+    delete_local_voice_model,
     extract_utterance_enhancer,
+    inspect_local_voice_models,
     local_asr_model_fingerprint,
     public_local_audio_capabilities,
+    setup_local_voice_models,
 )
 from .audio.pipeline import MIN_PARTIAL_INTERVAL_MS
 from .client.controller import MySkyController
 from .config import (
     ALLOWED_AUTO_UPDATE_INTERVAL_HOURS,
     DEFAULT_LOCAL_ASR_MODEL,
+    LOCAL_ASR_MODELS,
     AppSettings,
     AudioSettings,
     DenoiseMode,
@@ -830,6 +838,304 @@ class VoiceHotkeyCaptureRequest(BaseModel):
         return value
 
 
+class VoiceModelDownloadRequest(BaseModel):
+    """Request payload for starting a local voice model download."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    asr_model: str
+    source: str = "huggingface"
+
+
+VoiceModelDownloadState = Literal[
+    "idle",
+    "downloading",
+    "extracting",
+    "verifying",
+    "cancelling",
+    "completed",
+    "cancelled",
+    "error",
+]
+
+
+class VoiceModelBusyError(RuntimeError):
+    """Raised when a voice model operation conflicts with an active download."""
+
+
+class VoiceModelInUseError(RuntimeError):
+    """Raised when deleting a voice model currently used by an active audio session."""
+
+
+def _sanitize_voice_model_download_error(exc: Exception) -> str:
+    """Return a clean user-facing download error without leaking raw paths or URLs."""
+    if isinstance(exc, httpx.TimeoutException):
+        return "下载超时，请检查网络或切换下载源后重试。"
+    if isinstance(exc, httpx.ConnectError):
+        return "无法连接模型服务器，请检查网络或切换国内镜像源后重试。"
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = getattr(exc.response, "status_code", 0)
+        return f"模型服务器返回错误（HTTP {code}），请稍后重试或切换下载源。"
+    if isinstance(exc, httpx.HTTPError):
+        return f"下载连接异常（{type(exc).__name__}），请稍后重试。"
+    if isinstance(exc, BlockingIOError):
+        return "另一进程正在更新该模型目录，请稍后重试。"
+    raw = str(exc).strip()
+    if (
+        raw
+        and raw.startswith(_LOCAL_ASR_SAFE_PREFIXES)
+        and "/" not in raw.replace("~/.cache/mysky/models/", "")
+        and "\\" not in raw
+    ):
+        return raw
+    return f"模型下载失败（{type(exc).__name__}）"
+
+
+def _idle_voice_download_state() -> dict[str, Any]:
+    return {
+        "state": "idle",
+        "asr_model": None,
+        "source": None,
+        "phase": "",
+        "percent": None,
+        "indeterminate": False,
+        "downloaded_bytes": 0,
+        "total_bytes": None,
+        "file_index": 0,
+        "file_count": 0,
+        "current_file": "",
+        "speed_bps": 0.0,
+        "message": "",
+        "error": "",
+    }
+
+
+class VoiceModelDownloadManager:
+    """Thread-safe single-flight manager for local voice model downloads and cancellation."""
+
+    def __init__(
+        self,
+        *,
+        models_dir_getter: Callable[[], str],
+        download_fn: DownloadFn | None = None,
+        on_completed: Callable[[LocalAsrModel], None] | None = None,
+    ) -> None:
+        self._models_dir_getter = models_dir_getter
+        self._download_fn = download_fn
+        self._on_completed = on_completed
+        self._lock = threading.Lock()
+        self._state: dict[str, Any] = _idle_voice_download_state()
+        self._thread: threading.Thread | None = None
+        self._cancel_event: threading.Event | None = None
+        self._active_model: LocalAsrModel | None = None
+        self._closed = False
+        self._speed_samples: collections.deque[tuple[float, int]] = collections.deque(maxlen=24)
+
+    def _is_active_locked(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def is_active(self) -> bool:
+        with self._lock:
+            return self._is_active_locked()
+
+    def active_model(self) -> LocalAsrModel | None:
+        with self._lock:
+            return self._active_model if self._is_active_locked() else None
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._state)
+
+    def start(self, asr_model: str, source: str = "huggingface") -> dict[str, Any]:
+        if asr_model not in LOCAL_ASR_MODELS:
+            raise ValueError(f"不支持的语音模型：{asr_model}")
+        if source not in ("huggingface", "modelscope"):
+            raise ValueError(f"不支持的下载源：{source}")
+        typed_model: LocalAsrModel = asr_model
+        typed_source = cast(DownloadSource, source)
+        models_dir = self._models_dir_getter()
+        inventory = inspect_local_voice_models(models_dir)
+        model_info = next((m for m in inventory["models"] if m["id"] == typed_model), None)
+        if model_info is None or not model_info.get("installable", False):
+            hint = str((model_info or {}).get("install_hint") or "当前平台不支持安装该语音模型")
+            raise ValueError(hint)
+
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("服务正在关闭，无法启动模型下载")
+            if self._is_active_locked():
+                raise VoiceModelBusyError("已有语音模型正在下载中，请等待完成或先取消当前下载。")
+            cancel_event = threading.Event()
+            self._cancel_event = cancel_event
+            self._active_model = typed_model
+            self._speed_samples.clear()
+            now = time.monotonic()
+            self._speed_samples.append((now, 0))
+            self._state = {
+                "state": "downloading",
+                "asr_model": typed_model,
+                "source": typed_source,
+                "phase": "downloading",
+                "percent": None,
+                "indeterminate": True,
+                "downloaded_bytes": 0,
+                "total_bytes": None,
+                "file_index": 0,
+                "file_count": 0,
+                "current_file": "",
+                "speed_bps": 0.0,
+                "message": "正在准备下载模型…",
+                "error": "",
+            }
+            thread = threading.Thread(
+                target=self._run_download,
+                args=(typed_model, typed_source, cancel_event, models_dir),
+                name=f"mysky-voice-dl-{typed_model}",
+                daemon=True,
+            )
+            self._thread = thread
+            snap = dict(self._state)
+            thread.start()
+            return snap
+
+    def _compute_speed_locked(self, now: float, downloaded_bytes: int) -> float:
+        self._speed_samples.append((now, downloaded_bytes))
+        while len(self._speed_samples) > 2 and (now - self._speed_samples[0][0]) > 2.5:
+            self._speed_samples.popleft()
+        t0, b0 = self._speed_samples[0]
+        dt = now - t0
+        db = downloaded_bytes - b0
+        if dt >= 0.05 and db > 0:
+            return round(db / dt, 1)
+        return 0.0
+
+    def _run_download(
+        self,
+        asr_model: LocalAsrModel,
+        source: DownloadSource,
+        cancel_event: threading.Event,
+        models_dir: str,
+    ) -> None:
+        def _on_progress(ev: VoiceModelProgressEvent) -> None:
+            now = time.monotonic()
+            with self._lock:
+                if self._cancel_event is not cancel_event:
+                    return
+                if ev.phase == "downloading" and not cancel_event.is_set():
+                    speed_bps = self._compute_speed_locked(now, ev.downloaded_bytes)
+                else:
+                    speed_bps = 0.0
+                next_state: VoiceModelDownloadState = (
+                    "cancelling" if cancel_event.is_set() else ev.phase
+                )
+                self._state.update(
+                    {
+                        "state": next_state,
+                        "phase": ev.phase,
+                        "percent": ev.percent,
+                        "indeterminate": ev.indeterminate,
+                        "downloaded_bytes": ev.downloaded_bytes,
+                        "total_bytes": ev.total_bytes,
+                        "file_index": ev.file_index,
+                        "file_count": ev.file_count,
+                        "current_file": ev.current_file,
+                        "speed_bps": speed_bps,
+                        "message": (
+                            "正在取消下载并清理临时文件…" if cancel_event.is_set() else ev.message
+                        ),
+                        "error": "",
+                    }
+                )
+
+        completed_ok = False
+        try:
+            setup_local_voice_models(
+                models_dir=models_dir,
+                asr_model=asr_model,
+                source=source,
+                download_fn=self._download_fn,
+                cancel_event=cancel_event,
+                progress_cb=_on_progress,
+            )
+            completed_ok = True
+            with self._lock:
+                if self._cancel_event is cancel_event:
+                    self._state.update(
+                        {
+                            "state": "completed",
+                            "phase": "",
+                            "percent": 100.0,
+                            "indeterminate": False,
+                            "speed_bps": 0.0,
+                            "message": "模型下载并校验完成",
+                            "error": "",
+                        }
+                    )
+                    self._active_model = None
+                    self._cancel_event = None
+                    self._thread = None
+        except VoiceModelDownloadCancelled:
+            with self._lock:
+                if self._cancel_event is cancel_event:
+                    self._state.update(
+                        {
+                            "state": "cancelled",
+                            "phase": "",
+                            "speed_bps": 0.0,
+                            "message": "已取消下载并清理临时文件",
+                            "error": "",
+                        }
+                    )
+                    self._active_model = None
+                    self._cancel_event = None
+                    self._thread = None
+        except Exception as exc:
+            err_msg = _sanitize_voice_model_download_error(exc)
+            with self._lock:
+                if self._cancel_event is cancel_event:
+                    self._state.update(
+                        {
+                            "state": "error",
+                            "phase": "",
+                            "speed_bps": 0.0,
+                            "message": err_msg,
+                            "error": err_msg,
+                        }
+                    )
+                    self._active_model = None
+                    self._cancel_event = None
+                    self._thread = None
+        if completed_ok and self._on_completed is not None:
+            with contextlib.suppress(Exception):
+                self._on_completed(asr_model)
+
+    def cancel(self) -> tuple[bool, dict[str, Any]]:
+        with self._lock:
+            if not self._is_active_locked() or self._cancel_event is None:
+                return False, dict(self._state)
+            self._cancel_event.set()
+            if self._state["state"] in {"downloading", "extracting", "verifying"}:
+                self._state["state"] = "cancelling"
+                self._state["speed_bps"] = 0.0
+                self._state["message"] = "正在取消下载并清理临时文件…"
+            return True, dict(self._state)
+
+    def reset_if_terminal_for(self, asr_model: LocalAsrModel) -> None:
+        with self._lock:
+            if not self._is_active_locked() and self._state.get("asr_model") == asr_model:
+                self._state = _idle_voice_download_state()
+
+    def shutdown(self, timeout_s: float = 2.5) -> None:
+        with self._lock:
+            self._closed = True
+            ev = self._cancel_event
+            thread = self._thread
+        if ev is not None:
+            ev.set()
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=max(0.1, float(timeout_s)))
+
+
 class UiSettingsStore:
     """Thread-safe, cross-process locked JSON persistence with fresh disk-stat reads."""
 
@@ -1303,6 +1609,7 @@ class UiControlHub:
         local_asr: ASRBackend | None = None,
         update_manager: UpdateManager | None = None,
         auto_update_background: bool | None = None,
+        voice_model_download_fn: DownloadFn | None = None,
     ) -> None:
         self._base_settings = base_settings
         self._store = store
@@ -1312,7 +1619,13 @@ class UiControlHub:
         self._local_asr: ASRBackend | None = None
         self._local_asr_model_loaded: LocalAsrModel | None = None
         self._local_asr_refs: dict[int, int] = {}
+        self._active_audio_sessions: dict[str, LocalAsrModel] = {}
         self._retired_local_asrs: dict[int, ASRBackend] = {}
+        self._voice_models = VoiceModelDownloadManager(
+            models_dir_getter=lambda: self.audio_settings.local_asr_model_dir,
+            download_fn=voice_model_download_fn,
+            on_completed=self._on_voice_model_download_completed,
+        )
         self._local_asr_load_lock = asyncio.Lock()
         self._local_asr_gen: int = 0
         self._pending_local_asr_prewarm: bool = False
@@ -2041,6 +2354,95 @@ class UiControlHub:
             return
         close_task = self._schedule_local_asr_close(to_close)
         await asyncio.shield(close_task)
+
+    def register_active_audio_session(self, session_id: str, model: LocalAsrModel) -> None:
+        if session_id:
+            self._active_audio_sessions[session_id] = model
+
+    def unregister_active_audio_session(self, session_id: str) -> None:
+        if session_id:
+            self._active_audio_sessions.pop(session_id, None)
+
+    def is_audio_session_using_model(self, model: LocalAsrModel) -> bool:
+        return model in self._active_audio_sessions.values()
+
+    def voice_model_download_snapshot(self) -> dict[str, Any]:
+        return self._voice_models.snapshot()
+
+    def start_voice_model_download(
+        self,
+        asr_model: str,
+        source: str = "huggingface",
+    ) -> dict[str, Any]:
+        return self._voice_models.start(asr_model, source)
+
+    def cancel_voice_model_download(self) -> tuple[bool, dict[str, Any]]:
+        return self._voice_models.cancel()
+
+    def _on_voice_model_download_completed(self, asr_model: LocalAsrModel) -> None:
+        if self._closed:
+            return
+        loop = self._event_loop
+        if loop is None or loop.is_closed():
+            self._local_asr_load_error = None
+            return
+
+        def _after_complete_on_loop() -> None:
+            if self._closed:
+                return
+            self._local_asr_load_error = None
+            live = self._store.get()
+            if (
+                live.voice_channel == "local"
+                and coerce_local_asr_model(live.local_asr_model, DEFAULT_LOCAL_ASR_MODEL)
+                == asr_model
+            ):
+                self.prewarm_local_asr_background()
+
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(_after_complete_on_loop)
+
+    async def delete_voice_model(self, asr_model: str) -> dict[str, Any]:
+        """Safely unload cached ASR backend handles (if idle) and delete the model directory."""
+        if asr_model not in LOCAL_ASR_MODELS:
+            raise ValueError(f"不支持的语音模型：{asr_model}")
+        typed_model: LocalAsrModel = asr_model
+        if self._voice_models.active_model() == typed_model:
+            raise VoiceModelBusyError("该语音模型正在下载中，请先取消下载后再删除。")
+        if self.is_audio_session_using_model(typed_model):
+            raise VoiceModelInUseError("当前语音识别正在使用该模型，请先关闭语音后再删除。")
+
+        if (
+            self._prewarm_model == typed_model
+            and self._prewarm_task is not None
+            and not self._prewarm_task.done()
+        ):
+            self._local_asr_gen += 1
+            self._prewarm_task.cancel()
+            with contextlib.suppress(BaseException):
+                await asyncio.shield(self._prewarm_task)
+
+        async with self._local_asr_load_lock:
+            if self._voice_models.active_model() == typed_model:
+                raise VoiceModelBusyError("该语音模型正在下载中，请先取消下载后再删除。")
+            if self.is_audio_session_using_model(typed_model):
+                raise VoiceModelInUseError("当前语音识别正在使用该模型，请先关闭语音后再删除。")
+            if self._local_asr is not None and self._local_asr_model_loaded == typed_model:
+                if self._local_asr_refs.get(id(self._local_asr), 0) > 0:
+                    raise VoiceModelInUseError("当前语音识别正在使用该模型，请先关闭语音后再删除。")
+                self._local_asr_gen += 1
+                old_to_close = self._retire_active_local_asr_sync()
+                if old_to_close is not None:
+                    close_task = self._schedule_local_asr_close(old_to_close)
+                    await asyncio.shield(close_task)
+            while self._draining_close_tasks:
+                pending = list(self._draining_close_tasks)
+                await asyncio.gather(*(asyncio.shield(t) for t in pending), return_exceptions=True)
+            self._local_asr_load_error = None
+            models_dir = self.audio_settings.local_asr_model_dir
+            result = await asyncio.to_thread(delete_local_voice_model, typed_model, models_dir)
+            self._voice_models.reset_if_terminal_for(typed_model)
+            return result
 
     async def get_local_asr(self, model: LocalAsrModel | None = None) -> ASRBackend:
         """Return the cached on-device ASR backend, loading the selected model on first use."""
@@ -3067,6 +3469,7 @@ class UiControlHub:
     async def close(self) -> None:
         self._closed = True
         self._hotkey_monitor.stop()
+        await asyncio.to_thread(self._voice_models.shutdown, 2.5)
         for htask in list(self._hotkey_tasks):
             if not htask.done():
                 htask.cancel()
@@ -3288,18 +3691,38 @@ async def _probe_gateway_impl(store: UiSettingsStore, req: GatewayProbeRequest) 
         return {"ok": False, "latency_ms": latency_ms, "error": _sanitize_error_detail(exc)}
 
 
+def _build_health_audio_capabilities(ctx: _UiAppContext) -> dict[str, Any]:
+    audio_caps = public_local_audio_capabilities(ctx.hub.audio_settings)
+    if audio_caps.get("local_asr_ready"):
+        load_err = ctx.hub.local_asr_load_error(audio_caps.get("local_asr_model"))
+        if load_err:
+            audio_caps = {
+                **audio_caps,
+                "local_asr_ready": False,
+                "local_asr_hint": load_err,
+            }
+    return audio_caps
+
+
+def _build_audio_models_overview(ctx: _UiAppContext) -> dict[str, Any]:
+    audio_cfg = ctx.hub.audio_settings
+    inventory = inspect_local_voice_models(audio_cfg.local_asr_model_dir)
+    audio_caps = _build_health_audio_capabilities(ctx)
+    return {
+        "ok": True,
+        "selected_model": audio_cfg.local_asr_model,
+        "models": inventory["models"],
+        "silero_vad_ready": inventory["silero_vad_ready"],
+        "gtcrn_denoiser_ready": inventory["gtcrn_denoiser_ready"],
+        "download": ctx.hub.voice_model_download_snapshot(),
+        "audio_capabilities": audio_caps,
+    }
+
+
 def _register_api_routes(app: FastAPI, ctx: _UiAppContext) -> None:
     @app.get("/api/health")
     async def api_health() -> dict[str, Any]:
-        audio_caps = public_local_audio_capabilities(ctx.hub.audio_settings)
-        if audio_caps.get("local_asr_ready"):
-            load_err = ctx.hub.local_asr_load_error(audio_caps.get("local_asr_model"))
-            if load_err:
-                audio_caps = {
-                    **audio_caps,
-                    "local_asr_ready": False,
-                    "local_asr_hint": load_err,
-                }
+        audio_caps = _build_health_audio_capabilities(ctx)
         build = ctx.hub.build_info
         return {
             "ok": True,
@@ -3316,6 +3739,63 @@ def _register_api_routes(app: FastAPI, ctx: _UiAppContext) -> None:
             "gtcrn_denoiser_ready": audio_caps["gtcrn_denoiser_ready"],
             "update": ctx.hub.update_status_dict(),
         }
+
+    @app.get("/api/audio/models")
+    async def api_get_audio_models() -> dict[str, Any]:
+        return _build_audio_models_overview(ctx)
+
+    @app.post("/api/audio/models/download")
+    async def api_start_audio_model_download(req: VoiceModelDownloadRequest) -> Response:
+        try:
+            snap = ctx.hub.start_voice_model_download(req.asr_model, req.source)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except VoiceModelBusyError as exc:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": str(exc),
+                    "download": ctx.hub.voice_model_download_snapshot(),
+                },
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        return JSONResponse({"ok": True, "download": snap})
+
+    @app.post("/api/audio/models/cancel")
+    async def api_cancel_audio_model_download() -> dict[str, Any]:
+        cancelling, snap = ctx.hub.cancel_voice_model_download()
+        return {"ok": True, "cancelling": cancelling, "download": snap}
+
+    @app.delete("/api/audio/models/{asr_model}")
+    async def api_delete_audio_model(asr_model: str) -> Response:
+        try:
+            res = await ctx.hub.delete_voice_model(asr_model)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (VoiceModelBusyError, VoiceModelInUseError) as exc:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": str(exc),
+                    "download": ctx.hub.voice_model_download_snapshot(),
+                },
+            )
+        except OSError as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"删除本地模型失败（{type(exc).__name__}），请确认文件未被占用后重试。",
+            ) from exc
+        overview = _build_audio_models_overview(ctx)
+        return JSONResponse(
+            {
+                **overview,
+                "asr_model": res["asr_model"],
+                "deleted": res["deleted"],
+                "freed_bytes": res["freed_bytes"],
+                "remaining_installed": res["remaining_installed"],
+            }
+        )
 
     @app.get("/api/update/status")
     async def api_update_status() -> dict[str, Any]:
@@ -3708,6 +4188,7 @@ async def _run_local_asr_loop(
         return
 
     runner: AudioStreamSession | None = None
+    ctx.hub.register_active_audio_session(session_tag, active_asr_model)
     try:
         gate, gate_meta = _build_ui_audio_gate(ctx, defer_utterance_enhance=True)
         utt_origin_run: dict[str, int | None] = {}
@@ -3824,6 +4305,7 @@ async def _run_local_asr_loop(
             if runner is not None:
                 await runner.close()
         finally:
+            ctx.hub.unregister_active_audio_session(session_tag)
             await ctx.hub.release_local_asr(local_asr)
 
 
@@ -3960,6 +4442,7 @@ def create_ui_app(
     local_asr: ASRBackend | None = None,
     update_manager: UpdateManager | None = None,
     auto_update_background: bool | None = None,
+    voice_model_download_fn: DownloadFn | None = None,
 ) -> FastAPI:
     """Create the local FastAPI + WebSocket UI daemon app for the MySky desktop shell."""
     base_cfg = settings or AppSettings.from_env()
@@ -3982,6 +4465,7 @@ def create_ui_app(
         local_asr=local_asr,
         update_manager=update_manager,
         auto_update_background=auto_update_background,
+        voice_model_download_fn=voice_model_download_fn,
     )
     ctx = _UiAppContext(
         store=store,

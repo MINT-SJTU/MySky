@@ -12,6 +12,9 @@ import type {
   VoiceChannel,
   VoiceDenoiseMode,
   VoiceHotkeyState,
+  VoiceModelDownloadSnapshot,
+  VoiceModelDownloadSource,
+  VoiceModelsOverview,
   VoiceSensitivity,
 } from "../shared/types";
 import {
@@ -26,15 +29,22 @@ import {
   describeLocalAudioCapabilities,
   describeUpdateState,
   describeVoiceDenoiseMode,
+  describeVoiceModelCardState,
+  describeVoiceModelProgress,
   describeVoiceSensitivity,
+  formatBytes,
   formatShortCommit,
   formatUpdateTimestamp,
   formatUpdateVersion,
+  getVoiceModelDisplayName,
   isSafeExternalHttpsUrl,
+  isVoiceModelDownloadActive,
+  nextDeleteConfirmState,
   normalizeGatewayOrigin,
   normalizeLocalAsrModel,
   normalizeUpdateChannel,
   normalizeUpdateIntervalHours,
+  normalizeVoiceModelSource,
   rebaseDraftOnRemote,
   shouldApplyRemoteSnapshot,
   toDraft,
@@ -163,6 +173,14 @@ function SettingsEditor({
   const [updatePollTick, setUpdatePollTick] = useState(0);
   const [updateBusy, setUpdateBusy] = useState<"check" | "apply" | "relaunch" | null>(null);
   const [updateFeedback, setUpdateFeedback] = useState<Notice | null>(null);
+  const [voiceModelsOverview, setVoiceModelsOverview] = useState<VoiceModelsOverview | null>(null);
+  const [voiceModelSource, setVoiceModelSource] = useState<VoiceModelDownloadSource>("huggingface");
+  const [voiceModelActionBusy, setVoiceModelActionBusy] = useState<
+    "download" | "cancel" | "delete" | null
+  >(null);
+  const [deleteConfirmModel, setDeleteConfirmModel] = useState<LocalAsrModel | null>(null);
+  const [voiceModelFeedback, setVoiceModelFeedback] = useState<Notice | null>(null);
+  const [voiceModelPollTick, setVoiceModelPollTick] = useState(0);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [confirmRetryExhausted, setConfirmRetryExhausted] = useState(false);
   const [probeMsg, setProbeMsg] = useState<Notice | null>(null);
@@ -203,6 +221,10 @@ function SettingsEditor({
   const updateCtrlRef = useRef<AbortController | null>(null);
   const updatePollTimerRef = useRef<number | null>(null);
   const autoRelaunchHandleRef = useRef<AutoRelaunchHandle | null>(null);
+  const voiceModelsCtrlRef = useRef<AbortController | null>(null);
+  const voiceModelsPollTimerRef = useRef<number | null>(null);
+  const voiceModelActionBusyRef = useRef(voiceModelActionBusy);
+  const prevVoiceDownloadActiveRef = useRef<boolean>(false);
   const unmountedRef = useRef<boolean>(false);
   const updateGenRef = useRef<number>(0);
 
@@ -220,12 +242,20 @@ function SettingsEditor({
     }
   };
 
+  const clearVoiceModelsPollTimer = () => {
+    if (voiceModelsPollTimerRef.current !== null) {
+      window.clearTimeout(voiceModelsPollTimerRef.current);
+      voiceModelsPollTimerRef.current = null;
+    }
+  };
+
   savedRef.current = saved;
   baseDraftRef.current = baseDraft;
   draftRef.current = draft;
   dirtyKeysRef.current = dirtyKeys;
   busyRef.current = busy;
   updateBusyRef.current = updateBusy;
+  voiceModelActionBusyRef.current = voiceModelActionBusy;
   recordingHotkeyRef.current = recordingHotkey;
 
   const stopHotkeyRecording = (opts?: { clearHint?: boolean }) => {
@@ -415,6 +445,64 @@ function SettingsEditor({
       });
   };
 
+  // Fetch `/api/audio/models` (single-flight) for local model inventory + live download progress.
+  const refreshVoiceModels = (parentSignal?: AbortSignal) => {
+    if (unmountedRef.current) return;
+    clearVoiceModelsPollTimer();
+    voiceModelsCtrlRef.current?.abort();
+    const ctrl = new AbortController();
+    voiceModelsCtrlRef.current = ctrl;
+    const timer = window.setTimeout(() => ctrl.abort(), 4500);
+    const onParentAbort = () => ctrl.abort();
+    parentSignal?.addEventListener("abort", onParentAbort, { once: true });
+    let applied = false;
+    void fetch(`${http}/api/audio/models`, {
+      cache: "no-store",
+      signal: ctrl.signal,
+      headers: buildUiAuthHeaders(uiToken),
+    })
+      .then(async (res) => {
+        if (!res.ok || unmountedRef.current || ctrl.signal.aborted || voiceModelsCtrlRef.current !== ctrl) {
+          return;
+        }
+        const data = (await res.json()) as VoiceModelsOverview;
+        if (
+          !unmountedRef.current &&
+          !ctrl.signal.aborted &&
+          voiceModelsCtrlRef.current === ctrl &&
+          data &&
+          Array.isArray(data.models) &&
+          data.download
+        ) {
+          applied = true;
+          const wasActive = prevVoiceDownloadActiveRef.current;
+          const nowActive = isVoiceModelDownloadActive(data.download);
+          prevVoiceDownloadActiveRef.current = nowActive;
+          setVoiceModelsOverview(data);
+          if (data.audio_capabilities) {
+            setAudioCapabilities(data.audio_capabilities);
+          }
+          if (wasActive && !nowActive && data.download.state === "completed") {
+            setDeleteConfirmModel(null);
+            setVoiceModelFeedback({ ok: true, text: data.download.message || "模型下载并校验完成" });
+          }
+        }
+      })
+      .catch(() => {
+        // Ignore transient /api/audio/models errors; polling or next focus will recover.
+      })
+      .finally(() => {
+        window.clearTimeout(timer);
+        parentSignal?.removeEventListener("abort", onParentAbort);
+        if (voiceModelsCtrlRef.current === ctrl) {
+          voiceModelsCtrlRef.current = null;
+          if (!unmountedRef.current && !applied && !parentSignal?.aborted) {
+            setVoiceModelPollTick((t) => t + 1);
+          }
+        }
+      });
+  };
+
   // Fetch `/api/update/status` independently (single-flight) so slow update metadata never
   // blocks `/api/settings`, and passive focus refreshes never overwrite active check/apply actions.
   const refreshUpdateStatus = (parentSignal?: AbortSignal) => {
@@ -483,20 +571,37 @@ function SettingsEditor({
     }
     const mountCtrl = new AbortController();
     refreshAudioCapabilities(mountCtrl.signal);
+    refreshVoiceModels(mountCtrl.signal);
     refreshUpdateStatus(mountCtrl.signal);
     return () => {
       unmountedRef.current = true;
       updateGenRef.current += 1;
       clearUpdatePollTimer();
       cancelAutoRelaunch();
+      clearVoiceModelsPollTimer();
       mountCtrl.abort();
       healthCtrlRef.current?.abort();
       healthCtrlRef.current = null;
+      voiceModelsCtrlRef.current?.abort();
+      voiceModelsCtrlRef.current = null;
       updateCtrlRef.current?.abort();
       updateCtrlRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [http, uiToken]);
+
+  useEffect(() => {
+    clearVoiceModelsPollTimer();
+    if (!isVoiceModelDownloadActive(voiceModelsOverview?.download)) {
+      return;
+    }
+    voiceModelsPollTimerRef.current = window.setTimeout(() => {
+      voiceModelsPollTimerRef.current = null;
+      refreshVoiceModels();
+    }, 400);
+    return () => clearVoiceModelsPollTimer();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [voiceModelsOverview?.download, voiceModelPollTick, http, uiToken]);
 
   useEffect(() => {
     clearUpdatePollTimer();
@@ -563,6 +668,7 @@ function SettingsEditor({
       const reqGen = ++fetchGenRef.current;
       inFlightGetGenRef.current = reqGen;
       refreshAudioCapabilities();
+      refreshVoiceModels();
       refreshUpdateStatus();
       void window.myskyDesktop
         ?.getVoiceHotkeyState?.()
@@ -842,12 +948,170 @@ function SettingsEditor({
         setNotice({ ok: true, text: "已保存并生效" });
       }
       refreshAudioCapabilities();
+      refreshVoiceModels();
       refreshUpdateStatus();
     } catch (err) {
       setNotice({ ok: false, text: err instanceof Error ? err.message : "无法连接本地服务。" });
     } finally {
       busyRef.current = null;
       setBusy(null);
+    }
+  };
+
+  const startVoiceModelDownload = async () => {
+    if (busyRef.current || voiceModelActionBusyRef.current) return;
+    if (isVoiceModelDownloadActive(voiceModelsOverview?.download)) return;
+    const targetModel = draftRef.current.local_asr_model;
+    const selectedInfo = voiceModelsOverview?.models.find((m) => m.id === targetModel) ?? null;
+    const source: VoiceModelDownloadSource = selectedInfo?.supports_source_select
+      ? voiceModelSource
+      : "huggingface";
+    voiceModelActionBusyRef.current = "download";
+    setVoiceModelActionBusy("download");
+    setDeleteConfirmModel(null);
+    setVoiceModelFeedback(null);
+    try {
+      const res = await fetch(`${http}/api/audio/models/download`, {
+        method: "POST",
+        headers: buildUiAuthHeaders(uiToken, { "Content-Type": "application/json" }),
+        body: JSON.stringify({ asr_model: targetModel, source }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        detail?: string;
+        download?: VoiceModelDownloadSnapshot;
+      } | null;
+      if (!res.ok) {
+        setVoiceModelFeedback({
+          ok: false,
+          text: data?.detail || `启动模型下载失败（HTTP ${res.status}）。`,
+        });
+        if (res.status === 409) {
+          refreshVoiceModels();
+        }
+        return;
+      }
+      if (data?.download) {
+        prevVoiceDownloadActiveRef.current = isVoiceModelDownloadActive(data.download);
+        setVoiceModelsOverview((prev) =>
+          prev
+            ? { ...prev, download: data.download as VoiceModelDownloadSnapshot }
+            : prev,
+        );
+      }
+      refreshVoiceModels();
+    } catch (err) {
+      setVoiceModelFeedback({
+        ok: false,
+        text: err instanceof Error ? err.message : "无法连接本地服务，启动下载失败。",
+      });
+    } finally {
+      if (voiceModelActionBusyRef.current === "download") {
+        voiceModelActionBusyRef.current = null;
+        setVoiceModelActionBusy(null);
+      }
+    }
+  };
+
+  const cancelVoiceModelDownload = async () => {
+    if (voiceModelActionBusyRef.current === "cancel") return;
+    voiceModelActionBusyRef.current = "cancel";
+    setVoiceModelActionBusy("cancel");
+    setVoiceModelFeedback(null);
+    try {
+      const res = await fetch(`${http}/api/audio/models/cancel`, {
+        method: "POST",
+        headers: buildUiAuthHeaders(uiToken),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        detail?: string;
+        download?: VoiceModelDownloadSnapshot;
+      } | null;
+      if (!res.ok) {
+        setVoiceModelFeedback({
+          ok: false,
+          text: data?.detail || `取消下载失败（HTTP ${res.status}）。`,
+        });
+        return;
+      }
+      if (data?.download) {
+        prevVoiceDownloadActiveRef.current = isVoiceModelDownloadActive(data.download);
+        setVoiceModelsOverview((prev) =>
+          prev
+            ? { ...prev, download: data.download as VoiceModelDownloadSnapshot }
+            : prev,
+        );
+      }
+      refreshVoiceModels();
+    } catch (err) {
+      setVoiceModelFeedback({
+        ok: false,
+        text: err instanceof Error ? err.message : "无法连接本地服务，取消下载失败。",
+      });
+    } finally {
+      if (voiceModelActionBusyRef.current === "cancel") {
+        voiceModelActionBusyRef.current = null;
+        setVoiceModelActionBusy(null);
+      }
+    }
+  };
+
+  const deleteVoiceModel = async (targetModel: LocalAsrModel) => {
+    if (busyRef.current || voiceModelActionBusyRef.current) return;
+    voiceModelActionBusyRef.current = "delete";
+    setVoiceModelActionBusy("delete");
+    setVoiceModelFeedback(null);
+    try {
+      const res = await fetch(`${http}/api/audio/models/${encodeURIComponent(targetModel)}`, {
+        method: "DELETE",
+        headers: buildUiAuthHeaders(uiToken),
+      });
+      const data = (await res.json().catch(() => null)) as
+        | (VoiceModelsOverview & {
+            detail?: string;
+            deleted?: boolean;
+            freed_bytes?: number;
+          })
+        | null;
+      if (!res.ok) {
+        setDeleteConfirmModel(null);
+        setVoiceModelFeedback({
+          ok: false,
+          text: data?.detail || `删除本地模型失败（HTTP ${res.status}）。`,
+        });
+        return;
+      }
+      setDeleteConfirmModel(nextDeleteConfirmState(deleteConfirmModel, { type: "done" }));
+      if (data && Array.isArray(data.models) && data.download) {
+        prevVoiceDownloadActiveRef.current = isVoiceModelDownloadActive(data.download);
+        setVoiceModelsOverview(data);
+        if (data.audio_capabilities) {
+          setAudioCapabilities(data.audio_capabilities);
+        }
+      } else {
+        refreshVoiceModels();
+        refreshAudioCapabilities();
+      }
+      const freed = typeof data?.freed_bytes === "number" ? data.freed_bytes : 0;
+      setVoiceModelFeedback({
+        ok: true,
+        text:
+          freed > 0
+            ? `已删除本地模型，释放 ${formatBytes(freed)} 空间。`
+            : "已清理本地模型文件。",
+      });
+    } catch (err) {
+      setDeleteConfirmModel(null);
+      setVoiceModelFeedback({
+        ok: false,
+        text: err instanceof Error ? err.message : "无法连接本地服务，删除失败。",
+      });
+    } finally {
+      if (voiceModelActionBusyRef.current === "delete") {
+        voiceModelActionBusyRef.current = null;
+        setVoiceModelActionBusy(null);
+      }
     }
   };
 
@@ -981,7 +1245,10 @@ function SettingsEditor({
           snapshot,
           isActive: () => !unmountedRef.current && reqGen === updateGenRef.current,
           getDirtyCount: () => dirtyKeysRef.current.size,
-          isSettingsBusy: () => busyRef.current !== null,
+          isSettingsBusy: () =>
+            busyRef.current !== null ||
+            voiceModelActionBusyRef.current !== null ||
+            prevVoiceDownloadActiveRef.current,
           getRelaunchApp: () => window.myskyDesktop?.relaunchApp,
           setBusyRelaunching: () => {
             updateBusyRef.current = "relaunch";
@@ -1096,6 +1363,18 @@ function SettingsEditor({
     draft.voice_denoise_mode,
     draft.local_asr_model,
   );
+  const selectedVoiceModelInfo =
+    voiceModelsOverview?.models.find((m) => m.id === draft.local_asr_model) ?? null;
+  const voiceModelCard = describeVoiceModelCardState(selectedVoiceModelInfo, voiceModelsOverview);
+  const activeVoiceDownload = voiceModelsOverview?.download ?? null;
+  const voiceDownloadActive = isVoiceModelDownloadActive(activeVoiceDownload);
+  const voiceProgress = describeVoiceModelProgress(activeVoiceDownload, draft.local_asr_model);
+  const downloadingOtherModel = Boolean(
+    voiceDownloadActive &&
+      activeVoiceDownload?.asr_model &&
+      activeVoiceDownload.asr_model !== draft.local_asr_model,
+  );
+  const showInlineDeleteConfirm = deleteConfirmModel === draft.local_asr_model;
   const updateDesc = updateStatus
     ? describeUpdateState(updateStatus)
     : updateStatusLoaded
@@ -1235,18 +1514,214 @@ function SettingsEditor({
                       className="pref-select"
                       aria-label="本地语音模型"
                       value={draft.local_asr_model}
-                      onChange={(e) =>
-                        update({
-                          local_asr_model: normalizeLocalAsrModel(
-                            e.target.value as LocalAsrModel,
-                          ),
-                        })
-                      }
+                      onChange={(e) => {
+                        const nextModel = normalizeLocalAsrModel(e.target.value as LocalAsrModel);
+                        setDeleteConfirmModel((prev) =>
+                          nextDeleteConfirmState(prev, { type: "model_changed", model: nextModel }),
+                        );
+                        setVoiceModelFeedback(null);
+                        update({ local_asr_model: nextModel });
+                      }}
                     >
                       <option value="qwen3_asr_06b">Qwen3-ASR-0.6B（默认 · 推荐）</option>
                       <option value="qwen3_asr_17b">Qwen3-ASR-1.7B（高精备选）</option>
                       <option value="firered_asr2">FireRedASR2-CTC（小红书 · CPU 备选）</option>
                     </select>
+                  </div>
+                  <div className="pref-row conditional voice-model-panel">
+                    <div className="voice-model-head">
+                      <div className="voice-model-status">
+                        <span
+                          className={`pref-badge${
+                            voiceModelCard.statusTone === "ok" ? "" : ` ${voiceModelCard.statusTone}`
+                          }`}
+                        >
+                          {voiceModelCard.statusLabel}
+                        </span>
+                        {downloadingOtherModel && activeVoiceDownload?.asr_model && (
+                          <span className="voice-model-sub">
+                            正在下载 {getVoiceModelDisplayName(activeVoiceDownload.asr_model)}…
+                          </span>
+                        )}
+                      </div>
+                      <div className="voice-model-actions">
+                        {voiceModelCard.needsDownload && !voiceDownloadActive && (
+                          <>
+                            {selectedVoiceModelInfo?.supports_source_select && (
+                              <select
+                                className="pref-select voice-source-select"
+                                aria-label="模型下载源"
+                                value={voiceModelSource}
+                                disabled={Boolean(voiceModelActionBusy)}
+                                onChange={(e) =>
+                                  setVoiceModelSource(normalizeVoiceModelSource(e.target.value))
+                                }
+                              >
+                                <option value="huggingface">HuggingFace</option>
+                                <option value="modelscope">ModelScope 国内镜像</option>
+                              </select>
+                            )}
+                            <button
+                              type="button"
+                              className="btn primary voice-model-btn"
+                              disabled={Boolean(voiceModelActionBusy)}
+                              onClick={() => void startVoiceModelDownload()}
+                            >
+                              {voiceModelActionBusy === "download" && (
+                                <span className="btn-spinner dark" aria-hidden="true" />
+                              )}
+                              <span>
+                                {voiceModelActionBusy === "download"
+                                  ? "准备中…"
+                                  : voiceModelCard.downloadButtonLabel}
+                              </span>
+                            </button>
+                          </>
+                        )}
+                        {voiceModelCard.canDelete && !voiceDownloadActive && (
+                          <>
+                            {showInlineDeleteConfirm ? (
+                              <>
+                                <button
+                                  type="button"
+                                  className="btn danger voice-model-btn"
+                                  disabled={Boolean(voiceModelActionBusy)}
+                                  onClick={() => void deleteVoiceModel(draft.local_asr_model)}
+                                >
+                                  {voiceModelActionBusy === "delete" && (
+                                    <span className="btn-spinner" aria-hidden="true" />
+                                  )}
+                                  <span>
+                                    {voiceModelActionBusy === "delete"
+                                      ? "删除中…"
+                                      : selectedVoiceModelInfo && selectedVoiceModelInfo.bytes_on_disk > 0
+                                        ? `确认删除 (释放 ${formatBytes(selectedVoiceModelInfo.bytes_on_disk)})`
+                                        : "确认删除"}
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn subtle voice-model-btn"
+                                  disabled={Boolean(voiceModelActionBusy)}
+                                  onClick={() =>
+                                    setDeleteConfirmModel((prev) =>
+                                      nextDeleteConfirmState(prev, { type: "cancel" }),
+                                    )
+                                  }
+                                >
+                                  取消
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn subtle voice-model-btn"
+                                disabled={Boolean(voiceModelActionBusy)}
+                                onClick={() => {
+                                  setVoiceModelFeedback(null);
+                                  setDeleteConfirmModel((prev) =>
+                                    nextDeleteConfirmState(prev, {
+                                      type: "arm",
+                                      model: draft.local_asr_model,
+                                    }),
+                                  );
+                                }}
+                              >
+                                删除本地模型
+                              </button>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    {voiceModelCard.installHint && (
+                      <div className="pref-hint-warn">{voiceModelCard.installHint}</div>
+                    )}
+
+                    {voiceProgress.visible && activeVoiceDownload && (
+                      <div className="voice-progress-card" role="status" aria-live="polite">
+                        <div className="voice-progress-head">
+                          <span className="voice-progress-title">
+                            {activeVoiceDownload.asr_model
+                              ? getVoiceModelDisplayName(activeVoiceDownload.asr_model)
+                              : getVoiceModelDisplayName(draft.local_asr_model)}
+                          </span>
+                          <span
+                            className={`pref-badge pref-badge-rec${
+                              voiceProgress.tone === "ok" ? "" : ` ${voiceProgress.tone}`
+                            }`}
+                          >
+                            {voiceProgress.phaseLabel}
+                          </span>
+                          {voiceProgress.active && (
+                            <button
+                              type="button"
+                              className="btn subtle voice-cancel-btn"
+                              disabled={
+                                voiceModelActionBusy === "cancel" ||
+                                activeVoiceDownload.state === "cancelling"
+                              }
+                              onClick={() => void cancelVoiceModelDownload()}
+                            >
+                              {activeVoiceDownload.state === "cancelling" ||
+                              voiceModelActionBusy === "cancel"
+                                ? "正在取消…"
+                                : "取消下载"}
+                            </button>
+                          )}
+                        </div>
+                        {(voiceProgress.active || activeVoiceDownload.state === "completed") && (
+                          <div
+                            className="voice-progress-track"
+                            role="progressbar"
+                            aria-valuemin={0}
+                            aria-valuemax={100}
+                            aria-valuenow={
+                              voiceProgress.indeterminate
+                                ? undefined
+                                : Math.round(voiceProgress.barPercent)
+                            }
+                          >
+                            <div
+                              className={`voice-progress-fill${
+                                voiceProgress.indeterminate ? " is-indeterminate" : ""
+                              }${activeVoiceDownload.state === "completed" ? " is-ok" : ""}`}
+                              style={
+                                voiceProgress.indeterminate
+                                  ? undefined
+                                  : { width: `${voiceProgress.barPercent}%` }
+                              }
+                            />
+                          </div>
+                        )}
+                        <div className="voice-progress-meta">
+                          <span
+                            className={`voice-progress-summary${
+                              activeVoiceDownload.state === "error" ? " is-error" : ""
+                            }`}
+                          >
+                            {voiceProgress.summaryLine}
+                          </span>
+                          {voiceProgress.detailLine && (
+                            <span className="voice-progress-file" title={voiceProgress.detailLine}>
+                              {voiceProgress.detailLine}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {voiceModelFeedback && (
+                      <span
+                        key={`${voiceModelFeedback.ok}-${voiceModelFeedback.text}`}
+                        role="status"
+                        className={`status-feedback ${voiceModelFeedback.ok ? "ok" : "error"}`}
+                      >
+                        <i aria-hidden="true" />
+                        <span>{voiceModelFeedback.text}</span>
+                      </span>
+                    )}
                   </div>
                   <SwitchRow
                     className="conditional"

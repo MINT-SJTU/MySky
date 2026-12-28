@@ -45,15 +45,23 @@ import {
   DEFAULT_VOICE_HOTKEY_OTHER as SETTINGS_DEFAULT_VOICE_HOTKEY_OTHER,
   describeLocalAudioCapabilities,
   describeUpdateState,
+  describeVoiceModelCardState,
+  describeVoiceModelProgress,
+  formatBytes,
   formatShortCommit,
+  formatSpeedBps,
   formatUpdateTimestamp,
   formatUpdateVersion,
   getDefaultVoiceHotkey as settingsGetDefaultVoiceHotkey,
+  getVoiceModelDisplayName,
   isSafeExternalHttpsUrl,
+  isVoiceModelDownloadActive,
+  nextDeleteConfirmState,
   normalizeLocalAsrModel as settingsNormalizeLocalAsrModel,
   normalizeUpdateChannel,
   normalizeUpdateIntervalHours,
   normalizeVoiceChannel,
+  normalizeVoiceModelSource,
   rebaseDraftOnRemote,
   SAFETY_KEYS,
   shouldApplyRemoteSnapshot,
@@ -7365,4 +7373,199 @@ test("Windows emergency stop shortcut prefers Alt+Shift+Escape and falls back wi
   });
   const macRegs = mac.shortcutOps.filter((op) => op[0] === "register").map((op) => op[1]);
   assert.equal(macRegs[0], "CommandOrControl+Shift+Escape");
+});
+
+test("voice model manager helpers format sizes, progress states, card states, and inline delete confirm", () => {
+  // 1. Byte & speed formatters handle edge values and units accurately.
+  assert.equal(formatBytes(0), "0 B");
+  assert.equal(formatBytes(-5), "0 B");
+  assert.equal(formatBytes(Number.NaN), "0 B");
+  assert.equal(formatBytes(512), "512 B");
+  assert.equal(formatBytes(15 * 1024), "15.0 KB");
+  assert.equal(formatBytes(250 * 1024), "250 KB");
+  assert.equal(formatBytes(12.4 * 1024 * 1024), "12.4 MB");
+  assert.equal(formatBytes(1.21 * 1024 * 1024 * 1024), "1.21 GB");
+  assert.equal(formatSpeedBps(0), "");
+  assert.equal(formatSpeedBps(12.4 * 1024 * 1024), "12.4 MB/s");
+  assert.equal(normalizeVoiceModelSource("modelscope"), "modelscope");
+  assert.equal(normalizeVoiceModelSource("other"), "huggingface");
+  assert.equal(getVoiceModelDisplayName("qwen3_asr_06b"), "Qwen3-ASR-0.6B");
+  assert.equal(getVoiceModelDisplayName("qwen3_asr_17b"), "Qwen3-ASR-1.7B");
+  assert.equal(getVoiceModelDisplayName("firered_asr2"), "FireRedASR2-CTC");
+
+  // 2. Card state covers installed, missing, installed-without-shared-components, and unsupported platform.
+  const baseOverview = {
+    ok: true,
+    selected_model: "qwen3_asr_06b",
+    models: [],
+    silero_vad_ready: true,
+    gtcrn_denoiser_ready: true,
+    download: {
+      state: "idle",
+      asr_model: null,
+      source: null,
+      phase: "",
+      percent: null,
+      indeterminate: false,
+      downloaded_bytes: 0,
+      total_bytes: null,
+      file_index: 0,
+      file_count: 0,
+      current_file: "",
+      speed_bps: 0,
+      message: "",
+      error: "",
+    },
+  };
+
+  const installedCard = describeVoiceModelCardState(
+    {
+      id: "qwen3_asr_06b",
+      engine: "mlx",
+      installed: true,
+      installable: true,
+      bytes_on_disk: Math.round(1.21 * 1024 * 1024 * 1024),
+      supports_source_select: true,
+    },
+    baseOverview,
+  );
+  assert.equal(installedCard.statusLabel, "已下载 · 1.21 GB");
+  assert.equal(installedCard.statusTone, "ok");
+  assert.equal(installedCard.needsDownload, false);
+  assert.equal(installedCard.canDelete, true);
+
+  const missingSharedCard = describeVoiceModelCardState(
+    {
+      id: "qwen3_asr_06b",
+      engine: "mlx",
+      installed: true,
+      installable: true,
+      bytes_on_disk: 500 * 1024 * 1024,
+      supports_source_select: true,
+    },
+    { ...baseOverview, silero_vad_ready: false },
+  );
+  assert.equal(missingSharedCard.needsDownload, true);
+  assert.equal(missingSharedCard.downloadButtonLabel, "补全语音组件");
+  assert.equal(missingSharedCard.canDelete, true);
+
+  const notDownloadedCard = describeVoiceModelCardState(
+    {
+      id: "firered_asr2",
+      engine: "sherpa_onnx",
+      installed: false,
+      installable: true,
+      bytes_on_disk: 0,
+      supports_source_select: false,
+    },
+    baseOverview,
+  );
+  assert.equal(notDownloadedCard.statusLabel, "尚未下载到本地");
+  assert.equal(notDownloadedCard.statusTone, "warn");
+  assert.equal(notDownloadedCard.needsDownload, true);
+  assert.equal(notDownloadedCard.canDelete, false);
+
+  const unsupportedCard = describeVoiceModelCardState(
+    {
+      id: "qwen3_asr_17b",
+      engine: "unsupported",
+      installed: false,
+      installable: false,
+      install_hint: "需要安装 local-asr-torch",
+      bytes_on_disk: 0,
+      supports_source_select: false,
+    },
+    baseOverview,
+  );
+  assert.equal(unsupportedCard.statusTone, "error");
+  assert.equal(unsupportedCard.needsDownload, false);
+  assert.equal(unsupportedCard.installHint, "需要安装 local-asr-torch");
+
+  // 3. Progress bar view model: determinate, indeterminate, extracting, verifying, cancelling, cancelled, error.
+  assert.equal(isVoiceModelDownloadActive(baseOverview.download), false);
+  assert.equal(describeVoiceModelProgress(baseOverview.download, "qwen3_asr_06b").visible, false);
+
+  const detDl = {
+    ...baseOverview.download,
+    state: "downloading",
+    asr_model: "qwen3_asr_17b",
+    phase: "downloading",
+    percent: 42.3,
+    indeterminate: false,
+    downloaded_bytes: 512 * 1024 * 1024,
+    total_bytes: 1200 * 1024 * 1024,
+    file_index: 2,
+    file_count: 4,
+    current_file: "model-00001-of-00002.safetensors",
+    speed_bps: 12.4 * 1024 * 1024,
+  };
+  assert.equal(isVoiceModelDownloadActive(detDl), true);
+  const detView = describeVoiceModelProgress(detDl, "qwen3_asr_06b");
+  assert.equal(detView.visible, true); // Active download remains visible even when viewing another dropdown item.
+  assert.equal(detView.indeterminate, false);
+  assert.equal(detView.barPercent, 42.3);
+  assert.match(detView.summaryLine, /下载中/);
+  assert.match(detView.summaryLine, /42%/);
+  assert.match(detView.summaryLine, /512\.0 MB \/ 1\.17 GB/);
+  assert.match(detView.summaryLine, /12\.4 MB\/s/);
+  assert.match(detView.summaryLine, /分片 2\/4/);
+
+  const indetDl = {
+    ...baseOverview.download,
+    state: "downloading",
+    asr_model: "firered_asr2",
+    phase: "downloading",
+    percent: null,
+    indeterminate: true,
+    downloaded_bytes: 80 * 1024 * 1024,
+    total_bytes: null,
+    file_index: 1,
+    file_count: 1,
+    current_file: "firered.tar.bz2",
+    speed_bps: 5 * 1024 * 1024,
+  };
+  const indetView = describeVoiceModelProgress(indetDl, "firered_asr2");
+  assert.equal(indetView.indeterminate, true);
+  assert.equal(indetView.percentText, "");
+  assert.match(indetView.summaryLine, /已下载 80\.0 MB/);
+
+  const extView = describeVoiceModelProgress(
+    { ...indetDl, state: "extracting", phase: "extracting", percent: 60, indeterminate: false, speed_bps: 0 },
+    "firered_asr2",
+  );
+  assert.equal(extView.phaseLabel, "解压中");
+  assert.equal(extView.speedText, "");
+
+  const cancelView = describeVoiceModelProgress(
+    { ...indetDl, state: "cancelling", phase: "downloading", speed_bps: 0 },
+    "firered_asr2",
+  );
+  assert.equal(cancelView.active, true);
+  assert.equal(cancelView.indeterminate, true);
+  assert.equal(cancelView.phaseLabel, "正在取消");
+
+  const cancelledView = describeVoiceModelProgress(
+    { ...baseOverview.download, state: "cancelled", asr_model: "firered_asr2", message: "已取消下载并清理临时文件" },
+    "firered_asr2",
+  );
+  assert.equal(cancelledView.visible, true);
+  assert.equal(cancelledView.active, false);
+  assert.equal(cancelledView.phaseLabel, "已取消");
+  assert.equal(
+    describeVoiceModelProgress(
+      { ...baseOverview.download, state: "cancelled", asr_model: "firered_asr2" },
+      "qwen3_asr_06b",
+    ).visible,
+    false,
+  );
+
+  // 4. Inline delete confirmation state machine prevents accidental cross-model deletion.
+  let confirmState = nextDeleteConfirmState(null, { type: "arm", model: "qwen3_asr_06b" });
+  assert.equal(confirmState, "qwen3_asr_06b");
+  confirmState = nextDeleteConfirmState(confirmState, { type: "model_changed", model: "qwen3_asr_17b" });
+  assert.equal(confirmState, null);
+  confirmState = nextDeleteConfirmState("firered_asr2", { type: "cancel" });
+  assert.equal(confirmState, null);
+  confirmState = nextDeleteConfirmState("firered_asr2", { type: "done" });
+  assert.equal(confirmState, null);
 });

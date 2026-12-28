@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from typing import Any, Literal
 from urllib.parse import urljoin, urlsplit
 
@@ -68,11 +69,231 @@ GTCRN_DENOISER_URL = (
 )
 
 DownloadFn = Callable[[str, pathlib.Path], None]
+VoiceModelProgressPhase = Literal["downloading", "extracting", "verifying"]
+
+
+class VoiceModelDownloadCancelled(RuntimeError):
+    """Raised when an in-progress local voice model download/extraction is cancelled."""
+
+
+@dataclass(frozen=True)
+class VoiceModelProgressEvent:
+    """Structured real-byte progress event emitted during voice model setup."""
+
+    asr_model: LocalAsrModel
+    phase: VoiceModelProgressPhase
+    downloaded_bytes: int
+    total_bytes: int | None
+    percent: float | None
+    indeterminate: bool
+    file_index: int
+    file_count: int
+    current_file: str
+    message: str = ""
+
+
+ProgressCallback = Callable[[VoiceModelProgressEvent], None]
+
 _MAX_ARCHIVE_EXTRACT_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB safety cap against tar bombs
 _MAX_DOWNLOAD_REDIRECTS = 10
 _INSTALL_LOCK_TIMEOUT_S = 2.5
+_PROGRESS_THROTTLE_S = 0.1
+_PROGRESS_THROTTLE_BYTES = 256 * 1024
+_DOWNLOAD_CHUNK_BYTES = 64 * 1024
 _INPROC_INSTALL_LOCKS_GUARD = threading.Lock()
 _INPROC_INSTALL_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _check_cancelled(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise VoiceModelDownloadCancelled("模型下载已取消")
+
+
+class _ProgressTracker:
+    """Throttled, monotonic real-byte progress aggregator for single- and multi-file installs."""
+
+    def __init__(
+        self,
+        *,
+        asr_model: LocalAsrModel,
+        progress_cb: ProgressCallback | None,
+        total_files: int = 1,
+        throttle_s: float | None = None,
+        throttle_bytes: int | None = None,
+    ) -> None:
+        self._asr_model: LocalAsrModel = asr_model
+        self._progress_cb = progress_cb
+        eff_throttle_s = _PROGRESS_THROTTLE_S if throttle_s is None else throttle_s
+        eff_throttle_bytes = _PROGRESS_THROTTLE_BYTES if throttle_bytes is None else throttle_bytes
+        self._throttle_s = max(0.0, float(eff_throttle_s))
+        self._throttle_bytes = max(1, int(eff_throttle_bytes))
+        self._prior_bytes = 0
+        self._file_index = 0
+        self._file_count = max(1, int(total_files))
+        self._current_file = ""
+        self._current_file_bytes = 0
+        self._current_file_total: int | None = None
+        self._last_emit_ts = 0.0
+        self._last_emit_bytes = -1
+        self._last_phase = ""
+        self._last_file_index = -1
+        self._max_percent = 0.0
+
+    def set_file_count(self, count: int) -> None:
+        self._file_count = max(1, int(count), self._file_index)
+
+    def next_file(self, filename: str) -> None:
+        self._file_index += 1
+        if self._file_index > self._file_count:
+            self._file_count = self._file_index
+        self._current_file = filename
+        self._current_file_bytes = 0
+        self._current_file_total = None
+
+    def _should_emit(self, phase: str, cur_bytes: int, *, force: bool) -> bool:
+        if self._progress_cb is None:
+            return False
+        if force or phase != self._last_phase or self._file_index != self._last_file_index:
+            return True
+        now = time.monotonic()
+        if (now - self._last_emit_ts) >= self._throttle_s:
+            return True
+        return (cur_bytes - self._last_emit_bytes) >= self._throttle_bytes
+
+    def _emit(self, event: VoiceModelProgressEvent, cur_bytes: int) -> None:
+        if self._progress_cb is None:
+            return
+        self._last_emit_ts = time.monotonic()
+        self._last_emit_bytes = cur_bytes
+        self._last_phase = event.phase
+        self._last_file_index = event.file_index
+        self._progress_cb(event)
+
+    def on_download_chunk(
+        self,
+        file_downloaded: int,
+        file_total: int | None,
+        *,
+        force: bool = False,
+    ) -> None:
+        clean_dl = max(0, int(file_downloaded))
+        clean_total = int(file_total) if (file_total is not None and int(file_total) > 0) else None
+        self._current_file_bytes = clean_dl
+        self._current_file_total = clean_total
+        cum_downloaded = self._prior_bytes + clean_dl
+        is_complete = clean_total is not None and clean_dl >= clean_total
+        if not self._should_emit("downloading", cum_downloaded, force=force or is_complete):
+            return
+        if clean_total is None:
+            indeterminate = True
+            total_bytes: int | None = None
+            percent: float | None = None
+        else:
+            indeterminate = False
+            total_bytes = max(cum_downloaded, self._prior_bytes + clean_total)
+            frac = min(1.0, max(0.0, clean_dl / clean_total))
+            if self._file_count <= 1:
+                raw_pct = frac * 100.0
+            else:
+                raw_pct = ((max(0, self._file_index - 1) + frac) / self._file_count) * 100.0
+            pct = round(min(100.0, max(self._max_percent, raw_pct)), 1)
+            self._max_percent = pct
+            percent = pct
+        self._emit(
+            VoiceModelProgressEvent(
+                asr_model=self._asr_model,
+                phase="downloading",
+                downloaded_bytes=cum_downloaded,
+                total_bytes=total_bytes,
+                percent=percent,
+                indeterminate=indeterminate,
+                file_index=self._file_index,
+                file_count=self._file_count,
+                current_file=self._current_file,
+                message=f"正在下载 {self._current_file}" if self._current_file else "正在下载模型…",
+            ),
+            cum_downloaded,
+        )
+
+    def finish_file(self, actual_bytes: int) -> None:
+        clean_actual = max(0, int(actual_bytes))
+        if self._progress_cb is not None and (
+            self._last_file_index != self._file_index
+            or self._last_phase != "downloading"
+            or (self._prior_bytes + clean_actual) > self._last_emit_bytes
+        ):
+            self.on_download_chunk(
+                clean_actual,
+                self._current_file_total,
+                force=True,
+            )
+        self._prior_bytes += clean_actual
+        self._current_file_bytes = 0
+        self._current_file_total = None
+
+    def on_extract(
+        self,
+        extracted_bytes: int,
+        total_extract_bytes: int | None,
+        member_name: str,
+        *,
+        force: bool = False,
+    ) -> None:
+        clean_ext = max(0, int(extracted_bytes))
+        clean_total = (
+            int(total_extract_bytes)
+            if (total_extract_bytes is not None and int(total_extract_bytes) > 0)
+            else None
+        )
+        is_complete = clean_total is not None and clean_ext >= clean_total
+        if not self._should_emit("extracting", clean_ext, force=force or is_complete):
+            return
+        if clean_total is None:
+            indeterminate = True
+            total_bytes: int | None = None
+            percent: float | None = None
+        else:
+            indeterminate = False
+            total_bytes = max(clean_ext, clean_total)
+            percent = round(min(100.0, max(0.0, clean_ext * 100.0 / total_bytes)), 1)
+        clean_member = (
+            pathlib.PurePosixPath(member_name.replace("\\", "/")).name or self._current_file
+        )
+        self._emit(
+            VoiceModelProgressEvent(
+                asr_model=self._asr_model,
+                phase="extracting",
+                downloaded_bytes=clean_ext,
+                total_bytes=total_bytes,
+                percent=percent,
+                indeterminate=indeterminate,
+                file_index=self._file_index,
+                file_count=self._file_count,
+                current_file=clean_member,
+                message=f"正在解压 {clean_member}" if clean_member else "正在解压模型归档…",
+            ),
+            clean_ext,
+        )
+
+    def on_verify(self, current_file: str, message: str = "正在校验模型完整性…") -> None:
+        if self._progress_cb is None:
+            return
+        total = self._prior_bytes if self._prior_bytes > 0 else None
+        self._emit(
+            VoiceModelProgressEvent(
+                asr_model=self._asr_model,
+                phase="verifying",
+                downloaded_bytes=self._prior_bytes,
+                total_bytes=total,
+                percent=100.0 if total is not None else None,
+                indeterminate=total is None,
+                file_index=self._file_index,
+                file_count=self._file_count,
+                current_file=current_file,
+                message=message,
+            ),
+            self._prior_bytes,
+        )
 
 
 def _remove_path(path: pathlib.Path) -> None:
@@ -184,15 +405,23 @@ def _validate_https_download_url(url: str, *, label: str = "model URL") -> str:
     return url
 
 
-def _default_download(url: str, dest_tmp: pathlib.Path) -> None:
+def _default_download(
+    url: str,
+    dest_tmp: pathlib.Path,
+    *,
+    cancel_event: threading.Event | None = None,
+    on_progress: Callable[[int, int | None], None] | None = None,
+) -> None:
+    _check_cancelled(cancel_event)
     current_url = _validate_https_download_url(url, label="model URL")
     timeout = httpx.Timeout(connect=15.0, read=120.0, write=30.0, pool=15.0)
     with httpx.Client(follow_redirects=False, timeout=timeout) as client:
         for _hop in range(_MAX_DOWNLOAD_REDIRECTS + 1):
+            _check_cancelled(cancel_event)
             with client.stream("GET", current_url) as resp:
                 status_code = getattr(resp, "status_code", 200)
+                headers = getattr(resp, "headers", None)
                 if status_code in {301, 302, 303, 307, 308}:
-                    headers = getattr(resp, "headers", None)
                     location = str(
                         headers.get("location", "") if headers is not None else ""
                     ).strip()
@@ -208,14 +437,63 @@ def _default_download(url: str, dest_tmp: pathlib.Path) -> None:
                 final_scheme = str(getattr(resp.url, "scheme", "") or "").lower()
                 if final_scheme != "https":
                     raise ValueError(f"Refusing non-HTTPS redirect target: {final_scheme!r}")
+                total_bytes: int | None = None
+                raw_len = headers.get("content-length") if headers is not None else None
+                if raw_len is not None:
+                    with contextlib.suppress(ValueError, TypeError):
+                        parsed_len = int(str(raw_len).strip())
+                        if parsed_len > 0:
+                            total_bytes = parsed_len
+                _check_cancelled(cancel_event)
+                if on_progress is not None:
+                    on_progress(0, total_bytes)
+                written = 0
                 with dest_tmp.open("wb") as fh:
-                    for chunk in resp.iter_bytes(chunk_size=1024 * 256):
+                    for chunk in resp.iter_bytes(chunk_size=_DOWNLOAD_CHUNK_BYTES):
+                        _check_cancelled(cancel_event)
                         if chunk:
                             fh.write(chunk)
+                            written += len(chunk)
+                            if on_progress is not None:
+                                on_progress(written, total_bytes)
+                    _check_cancelled(cancel_event)
                     fh.flush()
                     os.fsync(fh.fileno())
+                if on_progress is not None:
+                    on_progress(written, total_bytes)
                 return
         raise ValueError(f"Too many redirects (> {_MAX_DOWNLOAD_REDIRECTS}) downloading model")
+
+
+def _download_with_tracking(
+    url: str,
+    dest_tmp: pathlib.Path,
+    *,
+    filename: str,
+    download_fn: DownloadFn | None,
+    cancel_event: threading.Event | None,
+    tracker: _ProgressTracker | None,
+) -> None:
+    _check_cancelled(cancel_event)
+    if tracker is not None:
+        tracker.next_file(filename)
+    if download_fn is None:
+        _default_download(
+            url,
+            dest_tmp,
+            cancel_event=cancel_event,
+            on_progress=tracker.on_download_chunk if tracker is not None else None,
+        )
+    else:
+        download_fn(url, dest_tmp)
+        _check_cancelled(cancel_event)
+        if tracker is not None:
+            size_now = dest_tmp.stat().st_size if dest_tmp.exists() else 0
+            tracker.on_download_chunk(size_now, size_now if size_now > 0 else None, force=True)
+    _check_cancelled(cancel_event)
+    if tracker is not None:
+        actual_size = dest_tmp.stat().st_size if dest_tmp.exists() else 0
+        tracker.finish_file(actual_size)
 
 
 def _safe_extract_tar_bz2(
@@ -223,14 +501,18 @@ def _safe_extract_tar_bz2(
     stage_dir: pathlib.Path,
     *,
     max_extract_bytes: int = _MAX_ARCHIVE_EXTRACT_BYTES,
+    cancel_event: threading.Event | None = None,
+    on_extract_progress: Callable[[int, int | None, str], None] | None = None,
 ) -> None:
     """Safely extract `.tar.bz2` rejecting traversal, symlinks, special files, and tar bombs."""
+    _check_cancelled(cancel_event)
     stage_root = stage_dir.resolve()
     byte_limit = max(1, int(max_extract_bytes))
     with tarfile.open(archive_path, mode="r:bz2") as tf:
         members = tf.getmembers()
         declared_total = 0
         for member in members:
+            _check_cancelled(cancel_event)
             raw_name = member.name
             if not raw_name or raw_name.startswith(("/", "\\")):
                 raise ValueError(f"Unsafe absolute archive member: {raw_name!r}")
@@ -251,8 +533,13 @@ def _safe_extract_tar_bz2(
                         f"Archive exceeds maximum allowed extracted size ({byte_limit} bytes)"
                     )
 
+        total_for_cb = declared_total if declared_total > 0 else None
+        if on_extract_progress is not None:
+            on_extract_progress(0, total_for_cb, archive_path.name)
+
         extracted_total = 0
         for member in members:
+            _check_cancelled(cancel_event)
             parts = pathlib.PurePosixPath(member.name.replace("\\", "/")).parts
             target = stage_root / pathlib.Path(*parts)
             if member.isdir():
@@ -264,6 +551,7 @@ def _safe_extract_tar_bz2(
                     raise ValueError(f"Could not read regular archive member: {member.name!r}")
                 with src, target.open("wb") as dst:
                     while True:
+                        _check_cancelled(cancel_event)
                         buf = src.read(1024 * 256)
                         if not buf:
                             break
@@ -273,6 +561,10 @@ def _safe_extract_tar_bz2(
                                 f"Archive exceeds maximum allowed extracted size ({byte_limit} bytes)"
                             )
                         dst.write(buf)
+                        if on_extract_progress is not None:
+                            on_extract_progress(extracted_total, total_for_cb, member.name)
+        if on_extract_progress is not None:
+            on_extract_progress(extracted_total, total_for_cb, archive_path.name)
 
 
 def _download_atomic_file(
@@ -281,8 +573,11 @@ def _download_atomic_file(
     *,
     min_bytes: int,
     force: bool,
-    download_fn: DownloadFn,
+    download_fn: DownloadFn | None,
+    cancel_event: threading.Event | None = None,
+    tracker: _ProgressTracker | None = None,
 ) -> dict[str, Any]:
+    _check_cancelled(cancel_event)
     if not force and _valid_model_file(dest, min_bytes):
         return {
             "status": "skipped",
@@ -294,12 +589,21 @@ def _download_atomic_file(
     os.close(fd)
     tmp_path = pathlib.Path(tmp_name)
     try:
-        download_fn(url, tmp_path)
+        _download_with_tracking(
+            url,
+            tmp_path,
+            filename=dest.name,
+            download_fn=download_fn,
+            cancel_event=cancel_event,
+            tracker=tracker,
+        )
+        _check_cancelled(cancel_event)
         if not _valid_model_file(tmp_path, min_bytes):
             size = tmp_path.stat().st_size if tmp_path.exists() else 0
             raise ValueError(
                 f"Downloaded {dest.name} is too small ({size} bytes < {min_bytes} bytes)"
             )
+        _check_cancelled(cancel_event)
         os.replace(tmp_path, dest)
         return {
             "status": "downloaded",
@@ -324,9 +628,12 @@ def _install_tar_archive(
     missing_msg: str,
     incomplete_msg: str,
     force: bool,
-    download_fn: DownloadFn,
+    download_fn: DownloadFn | None,
     extra: dict[str, Any] | None = None,
+    cancel_event: threading.Event | None = None,
+    tracker: _ProgressTracker | None = None,
 ) -> dict[str, Any]:
+    _check_cancelled(cancel_event)
     target_dir = models_dir / dir_name
     meta = dict(extra or {})
 
@@ -350,9 +657,26 @@ def _install_tar_archive(
     tmp_archive = pathlib.Path(tmp_archive_name)
     stage_dir = pathlib.Path(tempfile.mkdtemp(prefix=f".{tag}-stage.", dir=str(models_dir)))
     backup_dir: pathlib.Path | None = None
+    archive_filename = pathlib.PurePosixPath(urlsplit(url).path).name or f"{dir_name}.tar.bz2"
     try:
-        download_fn(url, tmp_archive)
-        _safe_extract_tar_bz2(tmp_archive, stage_dir)
+        _download_with_tracking(
+            url,
+            tmp_archive,
+            filename=archive_filename,
+            download_fn=download_fn,
+            cancel_event=cancel_event,
+            tracker=tracker,
+        )
+        _check_cancelled(cancel_event)
+        _safe_extract_tar_bz2(
+            tmp_archive,
+            stage_dir,
+            cancel_event=cancel_event,
+            on_extract_progress=tracker.on_extract if tracker is not None else None,
+        )
+        _check_cancelled(cancel_event)
+        if tracker is not None:
+            tracker.on_verify(dir_name)
 
         extracted_dir = stage_dir / dir_name
         if not extracted_dir.is_dir():
@@ -371,7 +695,9 @@ def _install_tar_archive(
         if files is None or not is_complete(files):
             raise ValueError(incomplete_msg)
 
+        _check_cancelled(cancel_event)
         with _target_install_lock(target_dir):
+            _check_cancelled(cancel_event)
             existing_now = find_files(target_dir)
             if not force and existing_now is not None and is_complete(existing_now):
                 return _result("skipped", existing_now)
@@ -407,7 +733,9 @@ def _install_firered_archive(
     models_dir: pathlib.Path,
     *,
     force: bool,
-    download_fn: DownloadFn,
+    download_fn: DownloadFn | None,
+    cancel_event: threading.Event | None = None,
+    tracker: _ProgressTracker | None = None,
 ) -> dict[str, Any]:
     return _install_tar_archive(
         models_dir,
@@ -421,6 +749,8 @@ def _install_firered_archive(
         incomplete_msg="Extracted FireRedASR2 model or tokens.txt failed completeness check",
         force=force,
         download_fn=download_fn,
+        cancel_event=cancel_event,
+        tracker=tracker,
     )
 
 
@@ -439,7 +769,9 @@ def _install_qwen3_onnx_archive(
     models_dir: pathlib.Path,
     *,
     force: bool,
-    download_fn: DownloadFn,
+    download_fn: DownloadFn | None,
+    cancel_event: threading.Event | None = None,
+    tracker: _ProgressTracker | None = None,
 ) -> dict[str, Any]:
     return _install_tar_archive(
         models_dir,
@@ -454,6 +786,8 @@ def _install_qwen3_onnx_archive(
         force=force,
         download_fn=download_fn,
         extra={"engine": "sherpa_onnx"},
+        cancel_event=cancel_event,
+        tracker=tracker,
     )
 
 
@@ -500,9 +834,13 @@ def _install_qwen3_asr_model(
     model: LocalAsrModel,
     source: DownloadSource,
     force: bool,
-    download_fn: DownloadFn,
+    download_fn: DownloadFn | None,
     engine: Literal["mlx", "torch"] = "mlx",
+    cancel_event: threading.Event | None = None,
+    tracker: _ProgressTracker | None = None,
+    extra_files_after: int = 0,
 ) -> dict[str, Any]:
+    _check_cancelled(cancel_event)
     if engine == "torch":
         repo_id = qwen3_asr_torch_repo_id(model)
         dir_name = qwen3_asr_torch_dir_name(model)
@@ -530,9 +868,19 @@ def _install_qwen3_asr_model(
             if has_index
             else QWEN3_ASR_METADATA_FILES
         )
+        if tracker is not None:
+            tracker.set_file_count(len(meta_files) + 1 + max(0, int(extra_files_after)))
         for fname in meta_files:
+            _check_cancelled(cancel_event)
             dst = stage_dir / fname
-            download_fn(qwen3_asr_file_url(model, fname, source=source, repo_id=repo_id), dst)
+            _download_with_tracking(
+                qwen3_asr_file_url(model, fname, source=source, repo_id=repo_id),
+                dst,
+                filename=fname,
+                download_fn=download_fn,
+                cancel_event=cancel_event,
+                tracker=tracker,
+            )
             if not dst.is_file() or dst.stat().st_size <= 0:
                 raise ValueError(f"Downloaded {fname} is empty or missing")
 
@@ -552,17 +900,33 @@ def _install_qwen3_asr_model(
         else:
             shard_names = ["model.safetensors"]
 
-        for shard_name in shard_names:
-            shard_dst = stage_dir / shard_name
-            download_fn(
-                qwen3_asr_file_url(model, shard_name, source=source, repo_id=repo_id), shard_dst
+        if tracker is not None:
+            tracker.set_file_count(
+                len(meta_files) + len(shard_names) + max(0, int(extra_files_after))
             )
 
+        for shard_name in shard_names:
+            _check_cancelled(cancel_event)
+            shard_dst = stage_dir / shard_name
+            _download_with_tracking(
+                qwen3_asr_file_url(model, shard_name, source=source, repo_id=repo_id),
+                shard_dst,
+                filename=shard_name,
+                download_fn=download_fn,
+                cancel_event=cancel_event,
+                tracker=tracker,
+            )
+
+        _check_cancelled(cancel_event)
+        if tracker is not None:
+            tracker.on_verify(dir_name)
         ok_dir, detail = _inspect_qwen3_asr_dir(stage_dir, model=model)
         if not ok_dir:
             raise ValueError(f"Downloaded Qwen3-ASR files failed completeness check: {detail}")
 
+        _check_cancelled(cancel_event)
         with _target_install_lock(target_dir):
+            _check_cancelled(cancel_event)
             if not force and _has_complete_qwen3_asr_dir(target_dir, model=model):
                 return {
                     "status": "skipped",
@@ -599,6 +963,225 @@ def _install_qwen3_asr_model(
             _remove_path(stage_dir)
 
 
+def _resolve_models_root(models_dir: str | pathlib.Path = "") -> pathlib.Path:
+    return (
+        pathlib.Path(models_dir).expanduser()
+        if str(models_dir).strip()
+        else _default_model_cache_root()
+    )
+
+
+def _known_model_dir_names(asr_model: LocalAsrModel) -> tuple[str, ...]:
+    if asr_model == "firered_asr2":
+        return (FIRERED_ASR2_DIR_NAME,)
+    if asr_model == "qwen3_asr_17b":
+        return (
+            qwen3_asr_dir_name("qwen3_asr_17b"),
+            qwen3_asr_torch_dir_name("qwen3_asr_17b"),
+        )
+    return (
+        qwen3_asr_dir_name("qwen3_asr_06b"),
+        QWEN3_ASR_06B_ONNX_DIR_NAME,
+        qwen3_asr_torch_dir_name("qwen3_asr_06b"),
+    )
+
+
+def _dir_bytes_no_symlink(path: pathlib.Path) -> int:
+    """Measure regular-file bytes under `path` without ever following symlinks."""
+    try:
+        st = path.lstat()
+    except OSError:
+        return 0
+    if stat.S_ISLNK(st.st_mode):
+        return 0
+    if stat.S_ISREG(st.st_mode):
+        return max(0, int(st.st_size))
+    if not stat.S_ISDIR(st.st_mode):
+        return 0
+    total = 0
+    stack: list[pathlib.Path] = [path]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(pathlib.Path(entry.path))
+                        elif entry.is_file(follow_symlinks=False):
+                            total += max(0, int(entry.stat(follow_symlinks=False).st_size))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total
+
+
+def _is_model_installed(
+    target_root: pathlib.Path,
+    *,
+    asr_model: LocalAsrModel,
+    engine: Qwen3AsrEngine,
+) -> bool:
+    if asr_model == "firered_asr2":
+        files = _model_files_in_dir(target_root / FIRERED_ASR2_DIR_NAME)
+        return bool(files is not None and _has_complete_firered_files(*files))
+    if engine == "mlx":
+        return _has_complete_qwen3_asr_dir(
+            target_root / qwen3_asr_dir_name(asr_model), model=asr_model
+        )
+    if engine == "sherpa_onnx":
+        if asr_model != "qwen3_asr_06b":
+            return False
+        onnx_files = _qwen3_onnx_files_in_dir(target_root / QWEN3_ASR_06B_ONNX_DIR_NAME)
+        return bool(onnx_files is not None and _has_complete_qwen3_onnx_files(*onnx_files))
+    if engine == "torch":
+        return _has_complete_qwen3_asr_dir(
+            target_root / qwen3_asr_torch_dir_name(asr_model), model=asr_model
+        )
+    return False
+
+
+def inspect_local_voice_models(
+    models_dir: str | pathlib.Path = "",
+) -> dict[str, Any]:
+    """Read-only inventory of all whitelisted local ASR models and shared VAD/GTCRN artifacts."""
+    target_root = _resolve_models_root(models_dir)
+    root_exists = False
+    with contextlib.suppress(OSError):
+        root_exists = not target_root.is_symlink() and target_root.is_dir()
+
+    models_out: list[dict[str, Any]] = []
+    for model_id in LOCAL_ASR_MODELS:
+        engine: Qwen3AsrEngine
+        installable: bool
+        install_hint = ""
+        if model_id == "firered_asr2":
+            engine = "sherpa_onnx"
+            installable = True
+            supports_source_select = False
+        else:
+            engine = resolve_qwen3_asr_engine(
+                model_id,
+                model_dir=str(target_root) if root_exists else "",
+                for_install=True,
+            )
+            installable = engine != "unsupported"
+            if not installable:
+                install_hint = (
+                    _MISSING_QWEN3_TORCH_MSG
+                    if model_id == "qwen3_asr_17b"
+                    else _NON_APPLE_SILICON_QWEN3_MSG
+                )
+            supports_source_select = engine in ("mlx", "torch")
+
+        installed = (
+            _is_model_installed(target_root, asr_model=model_id, engine=engine)
+            if root_exists
+            else False
+        )
+        bytes_on_disk = 0
+        if root_exists:
+            for dir_name in _known_model_dir_names(model_id):
+                bytes_on_disk += _dir_bytes_no_symlink(target_root / dir_name)
+
+        models_out.append(
+            {
+                "id": model_id,
+                "engine": engine,
+                "installed": installed,
+                "installable": installable,
+                "install_hint": install_hint,
+                "bytes_on_disk": bytes_on_disk,
+                "supports_source_select": supports_source_select,
+            }
+        )
+
+    silero_vad_ready = (
+        _valid_model_file(target_root / SILERO_VAD_FILENAME, _MIN_VAD_MODEL_BYTES)
+        if root_exists
+        else False
+    )
+    gtcrn_denoiser_ready = (
+        _valid_model_file(target_root / GTCRN_DENOISER_FILENAME, _MIN_DENOISER_MODEL_BYTES)
+        if root_exists
+        else False
+    )
+    return {
+        "models": models_out,
+        "silero_vad_ready": silero_vad_ready,
+        "gtcrn_denoiser_ready": gtcrn_denoiser_ready,
+    }
+
+
+def delete_local_voice_model(
+    asr_model: str,
+    models_dir: str | pathlib.Path = "",
+) -> dict[str, Any]:
+    """Safely delete a whitelisted local ASR model's directory while keeping shared VAD/GTCRN."""
+    if asr_model not in LOCAL_ASR_MODELS:
+        raise ValueError(
+            f"Unsupported asr_model={asr_model!r}; expected one of {', '.join(LOCAL_ASR_MODELS)}"
+        )
+    typed_model: LocalAsrModel = asr_model
+    target_root = _resolve_models_root(models_dir)
+    if target_root.is_symlink():
+        raise ValueError("Refusing to delete models inside a symlinked models directory")
+
+    deleted = False
+    freed_bytes = 0
+
+    if target_root.exists():
+        if not target_root.is_dir():
+            raise ValueError("models_dir is not a directory")
+        resolved_root = target_root.resolve()
+        for dir_name in _known_model_dir_names(typed_model):
+            if not dir_name or "/" in dir_name or "\\" in dir_name or dir_name in {".", ".."}:
+                raise ValueError(f"Unsafe model directory name: {dir_name!r}")
+            candidate = target_root / dir_name
+            if not candidate.is_symlink() and not candidate.exists():
+                continue
+            with _target_install_lock(candidate):
+                if candidate.is_symlink():
+                    if candidate.parent.resolve() != resolved_root:
+                        raise ValueError(
+                            f"Refusing to unlink path outside models directory: {dir_name!r}"
+                        )
+                    candidate.unlink(missing_ok=True)
+                    deleted = True
+                    continue
+                if not candidate.exists():
+                    continue
+                resolved_candidate = candidate.resolve()
+                if (
+                    not resolved_candidate.is_relative_to(resolved_root)
+                    or resolved_candidate == resolved_root
+                    or resolved_candidate.parent != resolved_root
+                ):
+                    raise ValueError(
+                        f"Refusing to delete path outside models directory: {dir_name!r}"
+                    )
+                size = _dir_bytes_no_symlink(candidate)
+                if candidate.is_dir():
+                    shutil.rmtree(candidate)
+                else:
+                    candidate.unlink()
+                deleted = True
+                freed_bytes += size
+
+    inventory = inspect_local_voice_models(target_root)
+    remaining_installed = [m["id"] for m in inventory["models"] if m["installed"]]
+    return {
+        "ok": True,
+        "asr_model": typed_model,
+        "deleted": deleted,
+        "freed_bytes": freed_bytes,
+        "remaining_installed": remaining_installed,
+    }
+
+
 def setup_local_voice_models(
     *,
     models_dir: str | pathlib.Path = "",
@@ -609,6 +1192,8 @@ def setup_local_voice_models(
     force: bool = False,
     download_fn: DownloadFn | None = None,
     qwen3_engine: Qwen3AsrEngine | None = None,
+    cancel_event: threading.Event | None = None,
+    progress_cb: ProgressCallback | None = None,
 ) -> dict[str, Any]:
     """Download and verify MySky's selected on-device voice bundle.
 
@@ -617,6 +1202,7 @@ def setup_local_voice_models(
     on Apple Silicon or official PyTorch/CUDA (`Qwen/Qwen3-ASR-1.7B`) when `qwen-asr` + `torch`
     are installed. Optional `firered_asr2` is NEVER downloaded unless explicitly selected.
     """
+    _check_cancelled(cancel_event)
     if asr_model not in LOCAL_ASR_MODELS:
         raise ValueError(
             f"Unsupported asr_model={asr_model!r}; expected one of {', '.join(LOCAL_ASR_MODELS)}"
@@ -636,26 +1222,50 @@ def setup_local_voice_models(
                 raise RuntimeError(_MISSING_QWEN3_TORCH_MSG)
             raise RuntimeError(_NON_APPLE_SILICON_QWEN3_MSG)
 
-    target_root = (
-        pathlib.Path(models_dir).expanduser()
-        if str(models_dir).strip()
-        else _default_model_cache_root()
-    )
+    target_root = _resolve_models_root(models_dir)
     target_root.mkdir(parents=True, exist_ok=True)
-    downloader = download_fn if download_fn is not None else _default_download
+
+    need_vad = (not skip_vad) and (
+        force or not _valid_model_file(target_root / SILERO_VAD_FILENAME, _MIN_VAD_MODEL_BYTES)
+    )
+    need_denoiser = (not skip_denoiser) and (
+        force
+        or not _valid_model_file(target_root / GTCRN_DENOISER_FILENAME, _MIN_DENOISER_MODEL_BYTES)
+    )
+    extra_files = (1 if need_vad else 0) + (1 if need_denoiser else 0)
+
+    asr_needs_download = force or not _is_model_installed(
+        target_root,
+        asr_model=asr_model,
+        engine=selected_engine if selected_engine is not None else "sherpa_onnx",
+    )
+    initial_total_files = max(1, (1 if asr_needs_download else 0) + extra_files)
+    tracker = (
+        _ProgressTracker(
+            asr_model=asr_model,
+            progress_cb=progress_cb,
+            total_files=initial_total_files,
+        )
+        if progress_cb is not None
+        else None
+    )
 
     artifacts: dict[str, Any] = {}
     if asr_model == "firered_asr2":
         artifacts["firered_asr2"] = _install_firered_archive(
             target_root,
             force=force,
-            download_fn=downloader,
+            download_fn=download_fn,
+            cancel_event=cancel_event,
+            tracker=tracker,
         )
     elif selected_engine == "sherpa_onnx":
         artifacts[asr_model] = _install_qwen3_onnx_archive(
             target_root,
             force=force,
-            download_fn=downloader,
+            download_fn=download_fn,
+            cancel_event=cancel_event,
+            tracker=tracker,
         )
     else:
         assert selected_engine in ("mlx", "torch")
@@ -664,9 +1274,13 @@ def setup_local_voice_models(
             model=asr_model,
             source=source,
             force=force,
-            download_fn=downloader,
+            download_fn=download_fn,
             engine=selected_engine,
+            cancel_event=cancel_event,
+            tracker=tracker,
+            extra_files_after=extra_files,
         )
+    _check_cancelled(cancel_event)
     if skip_vad:
         artifacts["silero_vad"] = {"status": "disabled"}
     else:
@@ -675,8 +1289,11 @@ def setup_local_voice_models(
             target_root / SILERO_VAD_FILENAME,
             min_bytes=_MIN_VAD_MODEL_BYTES,
             force=force,
-            download_fn=downloader,
+            download_fn=download_fn,
+            cancel_event=cancel_event,
+            tracker=tracker,
         )
+    _check_cancelled(cancel_event)
     if skip_denoiser:
         artifacts["gtcrn_denoiser"] = {"status": "disabled"}
     else:
@@ -685,7 +1302,9 @@ def setup_local_voice_models(
             target_root / GTCRN_DENOISER_FILENAME,
             min_bytes=_MIN_DENOISER_MODEL_BYTES,
             force=force,
-            download_fn=downloader,
+            download_fn=download_fn,
+            cancel_event=cancel_event,
+            tracker=tracker,
         )
     return {
         "ok": True,

@@ -3,6 +3,7 @@ import {
   normalizeLocalAsrModel,
   type AudioCapabilities,
   type LocalAsrModel,
+  type LocalVoiceModelInfo,
   type SafetyMode,
   type UiSettings,
   type UiSettingsPatch,
@@ -11,6 +12,9 @@ import {
   type UpdateStatusSnapshot,
   type VoiceChannel,
   type VoiceDenoiseMode,
+  type VoiceModelDownloadSnapshot,
+  type VoiceModelDownloadSource,
+  type VoiceModelsOverview,
   type VoiceSensitivity,
   type WorkMode,
 } from "../shared/types.ts";
@@ -467,4 +471,272 @@ export function describeUpdateState(status: UpdateStatusSnapshot | null | undefi
     badgeTone: "info",
     summary: status.message || "尚未检查更新",
   };
+}
+
+export function normalizeVoiceModelSource(raw: unknown): VoiceModelDownloadSource {
+  return raw === "modelscope" ? "modelscope" : "huggingface";
+}
+
+export function getVoiceModelDisplayName(model: LocalAsrModel): string {
+  if (model === "qwen3_asr_17b") return "Qwen3-ASR-1.7B";
+  if (model === "firered_asr2") return "FireRedASR2-CTC";
+  return "Qwen3-ASR-0.6B";
+}
+
+export function formatBytes(rawBytes: number | null | undefined): string {
+  if (typeof rawBytes !== "number" || !Number.isFinite(rawBytes) || rawBytes <= 0) {
+    return "0 B";
+  }
+  const KB = 1024;
+  const MB = KB * 1024;
+  const GB = MB * 1024;
+  if (rawBytes < KB) return `${Math.round(rawBytes)} B`;
+  if (rawBytes < MB) {
+    const val = rawBytes / KB;
+    return val >= 100 ? `${Math.round(val)} KB` : `${val.toFixed(1)} KB`;
+  }
+  if (rawBytes < GB) {
+    return `${(rawBytes / MB).toFixed(1)} MB`;
+  }
+  return `${(rawBytes / GB).toFixed(2)} GB`;
+}
+
+export function formatSpeedBps(rawBps: number | null | undefined): string {
+  if (typeof rawBps !== "number" || !Number.isFinite(rawBps) || rawBps <= 0) {
+    return "";
+  }
+  return `${formatBytes(rawBps)}/s`;
+}
+
+export function isVoiceModelDownloadActive(
+  dl: VoiceModelDownloadSnapshot | null | undefined,
+): boolean {
+  if (!dl) return false;
+  return (
+    dl.state === "downloading" ||
+    dl.state === "extracting" ||
+    dl.state === "verifying" ||
+    dl.state === "cancelling"
+  );
+}
+
+export interface VoiceModelCardState {
+  statusLabel: string;
+  statusTone: UpdateBadgeTone;
+  needsSharedComponents: boolean;
+  needsDownload: boolean;
+  canDelete: boolean;
+  downloadButtonLabel: string;
+  installHint: string;
+}
+
+export function describeVoiceModelCardState(
+  modelInfo: LocalVoiceModelInfo | null | undefined,
+  overview: VoiceModelsOverview | null | undefined,
+): VoiceModelCardState {
+  if (!modelInfo || !overview) {
+    return {
+      statusLabel: "读取中",
+      statusTone: "info",
+      needsSharedComponents: false,
+      needsDownload: false,
+      canDelete: false,
+      downloadButtonLabel: "下载模型",
+      installHint: "",
+    };
+  }
+  const needsSharedComponents = !overview.silero_vad_ready || !overview.gtcrn_denoiser_ready;
+  if (!modelInfo.installable) {
+    return {
+      statusLabel: "当前平台暂不支持",
+      statusTone: "error",
+      needsSharedComponents,
+      needsDownload: false,
+      canDelete: modelInfo.bytes_on_disk > 0,
+      downloadButtonLabel: "下载模型",
+      installHint: modelInfo.install_hint || "当前平台暂不支持下载该语音模型",
+    };
+  }
+  if (modelInfo.installed) {
+    const sizeText = modelInfo.bytes_on_disk > 0 ? ` · ${formatBytes(modelInfo.bytes_on_disk)}` : "";
+    return {
+      statusLabel: `已下载${sizeText}`,
+      statusTone: "ok",
+      needsSharedComponents,
+      needsDownload: needsSharedComponents,
+      canDelete: true,
+      downloadButtonLabel: "补全语音组件",
+      installHint: needsSharedComponents
+        ? "模型已就绪，但缺少 VAD 或 GTCRN 降噪组件，可点击补全。"
+        : "",
+    };
+  }
+  return {
+    statusLabel: "尚未下载到本地",
+    statusTone: "warn",
+    needsSharedComponents,
+    needsDownload: true,
+    canDelete: modelInfo.bytes_on_disk > 0,
+    downloadButtonLabel: "下载模型",
+    installHint: modelInfo.install_hint || "",
+  };
+}
+
+export interface VoiceModelProgressView {
+  visible: boolean;
+  active: boolean;
+  tone: UpdateBadgeTone;
+  phaseLabel: string;
+  indeterminate: boolean;
+  barPercent: number;
+  percentText: string;
+  bytesText: string;
+  speedText: string;
+  fileText: string;
+  summaryLine: string;
+  detailLine: string;
+}
+
+export function describeVoiceModelProgress(
+  dl: VoiceModelDownloadSnapshot | null | undefined,
+  selectedModel?: LocalAsrModel,
+): VoiceModelProgressView {
+  if (!dl || dl.state === "idle") {
+    return {
+      visible: false,
+      active: false,
+      tone: "info",
+      phaseLabel: "",
+      indeterminate: false,
+      barPercent: 0,
+      percentText: "",
+      bytesText: "",
+      speedText: "",
+      fileText: "",
+      summaryLine: "",
+      detailLine: "",
+    };
+  }
+  const active = isVoiceModelDownloadActive(dl);
+  const visible = active || !selectedModel || !dl.asr_model || dl.asr_model === selectedModel;
+  if (!visible) {
+    return {
+      visible: false,
+      active: false,
+      tone: "info",
+      phaseLabel: "",
+      indeterminate: false,
+      barPercent: 0,
+      percentText: "",
+      bytesText: "",
+      speedText: "",
+      fileText: "",
+      summaryLine: "",
+      detailLine: "",
+    };
+  }
+
+  let phaseLabel = "下载中";
+  let tone: UpdateBadgeTone = "info";
+  if (dl.state === "cancelling") {
+    phaseLabel = "正在取消";
+    tone = "warn";
+  } else if (dl.state === "extracting") {
+    phaseLabel = "解压中";
+  } else if (dl.state === "verifying") {
+    phaseLabel = "校验中";
+  } else if (dl.state === "completed") {
+    phaseLabel = "已完成";
+    tone = "ok";
+  } else if (dl.state === "cancelled") {
+    phaseLabel = "已取消";
+    tone = "warn";
+  } else if (dl.state === "error") {
+    phaseLabel = "下载失败";
+    tone = "error";
+  }
+
+  const hasPercent =
+    typeof dl.percent === "number" && Number.isFinite(dl.percent) && !dl.indeterminate;
+  const indeterminate =
+    active && (dl.state === "cancelling" || dl.indeterminate || !hasPercent);
+  const barPercent =
+    dl.state === "completed"
+      ? 100
+      : hasPercent
+        ? Math.max(0, Math.min(100, Number(dl.percent)))
+        : 0;
+  const percentText =
+    dl.state === "completed"
+      ? "100%"
+      : hasPercent && !indeterminate
+        ? `${Math.round(barPercent)}%`
+        : "";
+
+  const hasTotal =
+    typeof dl.total_bytes === "number" && Number.isFinite(dl.total_bytes) && dl.total_bytes > 0;
+  const hasDownloaded =
+    typeof dl.downloaded_bytes === "number" &&
+    Number.isFinite(dl.downloaded_bytes) &&
+    dl.downloaded_bytes > 0;
+  const bytesText =
+    hasTotal && !dl.indeterminate
+      ? `${formatBytes(dl.downloaded_bytes)} / ${formatBytes(dl.total_bytes)}`
+      : hasDownloaded
+        ? `已下载 ${formatBytes(dl.downloaded_bytes)}`
+        : "";
+  const speedText = dl.state === "downloading" ? formatSpeedBps(dl.speed_bps) : "";
+  const fileText =
+    dl.file_count > 1 && dl.file_index > 0 ? `分片 ${dl.file_index}/${dl.file_count}` : "";
+
+  const parts: string[] = [phaseLabel];
+  if (percentText && active) parts.push(percentText);
+  if (bytesText && (active || dl.state === "completed")) parts.push(bytesText);
+  if (speedText) parts.push(speedText);
+  if (fileText && active) parts.push(fileText);
+
+  const summaryLine =
+    dl.state === "error"
+      ? dl.error || dl.message || "模型下载失败，请稍后重试。"
+      : dl.state === "cancelled"
+        ? dl.message || "已取消下载并清理临时文件"
+        : dl.state === "completed"
+          ? dl.message || "模型下载并校验完成"
+          : parts.join(" · ");
+
+  const detailLine = active && dl.current_file ? dl.current_file : "";
+
+  return {
+    visible: true,
+    active,
+    tone,
+    phaseLabel,
+    indeterminate,
+    barPercent,
+    percentText,
+    bytesText,
+    speedText,
+    fileText,
+    summaryLine,
+    detailLine,
+  };
+}
+
+export type DeleteConfirmAction =
+  | { type: "arm"; model: LocalAsrModel }
+  | { type: "cancel" }
+  | { type: "model_changed"; model: LocalAsrModel }
+  | { type: "done" };
+
+export function nextDeleteConfirmState(
+  current: LocalAsrModel | null,
+  action: DeleteConfirmAction,
+): LocalAsrModel | null {
+  if (action.type === "arm") {
+    return action.model;
+  }
+  if (action.type === "model_changed") {
+    return current === action.model ? current : null;
+  }
+  return null;
 }

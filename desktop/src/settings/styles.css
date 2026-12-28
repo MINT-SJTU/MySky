@@ -494,6 +494,135 @@ label.pref-row.is-disabled:hover {
   font-size: 12px;
 }
 
+/* Local voice model download, progress bar, and deletion panel */
+.pref-row.voice-model-panel {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 9px;
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.voice-model-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+
+.voice-model-status {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.voice-model-sub {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.voice-model-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.voice-source-select {
+  padding: 5px 9px;
+  font-size: 12px;
+}
+
+.voice-model-btn {
+  padding: 5.5px 12px;
+  font-size: 12px;
+}
+
+.voice-progress-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(0, 0, 0, 0.22);
+}
+
+.voice-progress-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.voice-progress-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.voice-cancel-btn {
+  margin-left: auto;
+  padding: 4px 10px;
+  font-size: 11.5px;
+}
+
+.voice-progress-track {
+  position: relative;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.11);
+  overflow: hidden;
+}
+
+.voice-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #60a5fa 0%, #34d399 100%);
+  transition: width 180ms ease-out;
+}
+
+.voice-progress-fill.is-ok {
+  background: var(--green);
+}
+
+.voice-progress-fill.is-indeterminate {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 38%;
+  transition: none;
+  animation: voiceProgressSlide 1.35s ease-in-out infinite;
+}
+
+.voice-progress-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.voice-progress-summary {
+  line-height: 1.4;
+}
+
+.voice-progress-summary.is-error {
+  color: #fecaca;
+}
+
+.voice-progress-file {
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.5);
+}
+
 .pref-select {
   border-radius: 9px;
   border: 1px solid var(--border);
@@ -974,6 +1103,17 @@ footer {
   background: #ffffff;
 }
 
+.btn.danger {
+  background: rgba(255, 107, 99, 0.16);
+  border-color: rgba(255, 107, 99, 0.38);
+  color: #fecaca;
+}
+
+.btn.danger:hover:not(:disabled) {
+  background: rgba(255, 107, 99, 0.24);
+  border-color: rgba(255, 107, 99, 0.56);
+}
+
 .btn.primary:disabled,
 .btn:disabled {
   opacity: 0.38;
@@ -1045,6 +1185,15 @@ footer {
   }
 }
 
+@keyframes voiceProgressSlide {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(275%);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .mode-card,
   .mode-card::after,
@@ -1056,12 +1205,14 @@ footer {
   .field input,
   .pref-select,
   .hotkey-recorder,
+  .voice-progress-fill,
   .btn,
   .window-controls button {
     transition-duration: 1ms;
   }
   .pref-row.conditional,
   .hotkey-recorder.is-recording,
+  .voice-progress-fill.is-indeterminate,
   .footer-status.is-dirty,
   .status-feedback,
   .status-feedback.ok i {
