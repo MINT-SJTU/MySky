@@ -140,6 +140,7 @@ export interface HudStatus {
   run_id?: number;
   status_seq?: number;
   client_req_id?: string | null;
+  voice_model_downloading?: boolean;
   readonly action_format?: ActionFormat;
   readonly video_stream_fps?: number;
   readonly act_while_speaking?: boolean;
@@ -312,6 +313,7 @@ export interface HudLayout {
 export interface HudMenuState {
   recording: boolean;
   active: boolean;
+  voiceModelDownloading?: boolean;
   updateState?: UpdateStateKind;
   currentVersion?: string;
   latestVersion?: string | null;

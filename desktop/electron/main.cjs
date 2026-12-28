@@ -360,7 +360,7 @@ async function relaunchMySkyApp() {
   const pending = (async () => {
     try {
       const status = await queryDaemonStatus(shell.daemonOrigin, shell.uiToken);
-      if (status && status.active === true) {
+      if (status && (status.active === true || status.voice_model_downloading === true)) {
         finishedEarly = true;
         shell.relaunchInFlight = null;
         return false;
@@ -1946,6 +1946,7 @@ function registerIpcEndpoints() {
     if (!isAuthorizedIpc(event, shell.hud)) return;
     const recordingNow = Boolean(state && state.recording);
     const activeNow = Boolean(state && state.active);
+    const voiceModelDownloadingNow = Boolean(state && state.voiceModelDownloading);
     const updateState =
       state && typeof state.updateState === "string" ? state.updateState.trim() : "";
     const currentVersionLabel = formatMenuVersion(state && state.currentVersion);
@@ -1989,6 +1990,11 @@ function registerIpcEndpoints() {
       if (activeNow) {
         items.push({
           label: "重启生效（请先停止当前任务）",
+          enabled: false,
+        });
+      } else if (voiceModelDownloadingNow) {
+        items.push({
+          label: "重启生效（请先等待或取消语音模型下载）",
           enabled: false,
         });
       } else if (shell.settingsDirty && shell.settings && !shell.settings.isDestroyed()) {

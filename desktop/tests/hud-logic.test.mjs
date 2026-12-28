@@ -71,6 +71,7 @@ import {
   completeApplyUpdateWithAutoRelaunch,
   decidePostUpdateRelaunch,
   DEFAULT_AUTO_RELAUNCH_DELAY_MS,
+  findAutoRelaunchBlocker,
   isUpdateRestartRequired,
   schedulePostUpdateAutoRelaunch,
 } from "../src/settings/updateAutoRelaunch.ts";
@@ -5251,7 +5252,13 @@ test("issue #6: Electron main.cjs enforces app:relaunch, shell:open-external sec
     assert.equal(blocked, false);
     assert.deepEqual(trace, []);
 
-    setDaemonStatus({ active: false });
+    setDaemonStatus({ active: false, voice_model_downloading: true });
+    trace.length = 0;
+    const blockedByVoiceDl = await handlers["app:relaunch"](settingsEv);
+    assert.equal(blockedByVoiceDl, false);
+    assert.deepEqual(trace, []);
+
+    setDaemonStatus({ active: false, voice_model_downloading: false });
     trace.length = 0;
     const ok = await handlers["app:relaunch"](settingsEv);
     assert.equal(ok, true);
@@ -5345,6 +5352,24 @@ test("issue #6: Electron main.cjs enforces app:relaunch, shell:open-external sec
     assert.equal(disabledRestart.label, "重启生效（请先停止当前任务）");
     assert.equal(disabledRestart.enabled, false);
     assert.equal(disabledRestart.click, undefined);
+
+    // 3d-2. When a voice model download is active, HUD menu disables restart item too.
+    trace.length = 0;
+    handlers["hud:show-menu"](hudEv, {
+      recording: false,
+      active: false,
+      voiceModelDownloading: true,
+      updateState: "restart_required",
+      currentVersion: "0.1.108",
+      latestVersion: "0.1.109",
+    });
+    const voiceDlRestart = getLastMenuItems().find((it) =>
+      it.label?.startsWith("重启生效"),
+    );
+    assert.ok(voiceDlRestart);
+    assert.equal(voiceDlRestart.label, "重启生效（请先等待或取消语音模型下载）");
+    assert.equal(voiceDlRestart.enabled, false);
+    assert.equal(voiceDlRestart.click, undefined);
 
     // 3e. When Settings has unsaved edits, idle HUD menu disables restart and app:relaunch blocks.
     const settingsWin = windows[1];
@@ -5464,7 +5489,11 @@ test("issue #6: preload.cjs, SettingsApp.tsx, and HudApp.tsx auto-update wiring 
   assert.ok(settingsTsx.includes("updatePollTimerRef"));
   assert.ok(settingsTsx.includes("updateConfigDirty"));
   assert.ok(settingsTsx.includes("updateStatus.message || updateStatus.error"));
-  assert.ok(settingsTsx.includes("disabled={Boolean(busy) || Boolean(updateBusy) || dirty}"));
+  assert.ok(
+    settingsTsx.includes(
+      "Boolean(busy) ||\n                        Boolean(updateBusy) ||\n                        dirty ||\n                        voiceDownloadActive ||\n                        voiceModelActionBusy !== null",
+    ),
+  );
   assert.ok(settingsTsx.includes("检查更新"));
   assert.ok(settingsTsx.includes("立即更新"));
   assert.ok(settingsTsx.includes("立即重启生效"));
@@ -5479,6 +5508,7 @@ test("issue #6: preload.cjs, SettingsApp.tsx, and HudApp.tsx auto-update wiring 
     "utf8",
   );
   assert.ok(hudTsx.includes("/api/update/status"));
+  assert.ok(hudTsx.includes("voiceModelDownloading: Boolean(status?.voice_model_downloading)"));
   assert.ok(hudTsx.includes("updateState:"));
   assert.ok(hudTsx.includes("currentVersion:"));
   assert.ok(hudTsx.includes("latestVersion:"));
@@ -5525,16 +5555,46 @@ test("post-update auto-relaunch decision & orchestration cover happy path, fallb
   assert.equal(isUpdateRestartRequired(upToDateSnap), false);
   assert.equal(isUpdateRestartRequired(null), false);
 
-  // 1. Pure decision matrix: only user_apply + restart_required + desktop bridge + clean/idle + active may auto-relaunch.
+  // 1. Pure decision matrix: only user_apply + restart_required + desktop bridge + clean/idle + known non-downloading + active may auto-relaunch.
+  assert.equal(
+    findAutoRelaunchBlocker({
+      hasRelaunchBridge: true,
+      dirtyCount: 0,
+      voiceDownloadActive: false,
+      voiceDownloadStatusKnown: true,
+      settingsBusy: false,
+    }),
+    null,
+  );
+  assert.equal(
+    findAutoRelaunchBlocker({
+      hasRelaunchBridge: true,
+      dirtyCount: 0,
+      voiceDownloadActive: true,
+      voiceDownloadStatusKnown: false,
+    })?.reason,
+    "voice_download_active",
+  );
+  assert.equal(
+    findAutoRelaunchBlocker({
+      hasRelaunchBridge: true,
+      dirtyCount: 0,
+      voiceDownloadActive: false,
+      voiceDownloadStatusKnown: false,
+    })?.reason,
+    "voice_download_unknown",
+  );
+
   assert.deepEqual(
     decidePostUpdateRelaunch({
       trigger: "user_apply",
       snapshot: restartSnap,
       hasRelaunchBridge: true,
       dirtyCount: 0,
+      voiceDownloadActive: false,
+      voiceDownloadStatusKnown: true,
       settingsBusy: false,
-      mounted: true,
-      generationMatches: true,
+      active: true,
     }),
     {
       action: "auto_relaunch",
@@ -5547,8 +5607,9 @@ test("post-update auto-relaunch decision & orchestration cover happy path, fallb
       snapshot: stateOnlySnap,
       hasRelaunchBridge: true,
       dirtyCount: 0,
-      mounted: true,
-      generationMatches: true,
+      voiceDownloadActive: false,
+      voiceDownloadStatusKnown: true,
+      active: true,
     }).action,
     "auto_relaunch",
   );
@@ -5560,8 +5621,7 @@ test("post-update auto-relaunch decision & orchestration cover happy path, fallb
         snapshot: restartSnap,
         hasRelaunchBridge: true,
         dirtyCount: 0,
-        mounted: true,
-        generationMatches: true,
+        active: true,
       }),
       { action: "none", reason: "not_user_apply" },
     );
@@ -5572,8 +5632,7 @@ test("post-update auto-relaunch decision & orchestration cover happy path, fallb
       snapshot: errorSnap,
       hasRelaunchBridge: true,
       dirtyCount: 0,
-      mounted: true,
-      generationMatches: true,
+      active: true,
     }),
     { action: "none", reason: "not_restart_required" },
   );
@@ -5583,19 +5642,7 @@ test("post-update auto-relaunch decision & orchestration cover happy path, fallb
       snapshot: restartSnap,
       hasRelaunchBridge: true,
       dirtyCount: 0,
-      mounted: false,
-      generationMatches: true,
-    }),
-    { action: "none", reason: "stale_or_unmounted" },
-  );
-  assert.deepEqual(
-    decidePostUpdateRelaunch({
-      trigger: "user_apply",
-      snapshot: restartSnap,
-      hasRelaunchBridge: true,
-      dirtyCount: 0,
-      mounted: true,
-      generationMatches: false,
+      active: false,
     }),
     { action: "none", reason: "stale_or_unmounted" },
   );
@@ -5739,12 +5786,118 @@ test("post-update auto-relaunch decision & orchestration cover happy path, fallb
     dirtyCount = 1;
     timers.fireAll();
     const outcome = await handle.done;
-    assert.equal(outcome, "fallback_dirty");
+    assert.equal(outcome, "fallback_dirty_settings");
     assert.equal(relaunchCalls, 0);
     assert.equal(updateBusy, null);
     assert.equal(feedbacks.at(-1).ok, false);
     assert.match(feedbacks.at(-1).text, /未保存的设置更改/);
     assert.equal(timers.active.size, 0);
+  }
+
+  // 4c. Active voice model download (at completion OR starting during delay window) blocks auto-relaunch cleanly.
+  {
+    const timers = createFakeTimers();
+    let relaunchCalls = 0;
+    const feedbacks = [];
+    const handle = completeApplyUpdateWithAutoRelaunch({
+      trigger: "user_apply",
+      snapshot: restartSnap,
+      isActive: () => true,
+      getDirtyCount: () => 0,
+      isVoiceDownloadActive: () => true,
+      isVoiceDownloadStatusKnown: () => true,
+      getRelaunchApp: () => async () => {
+        relaunchCalls += 1;
+        return true;
+      },
+      setBusyRelaunching: () => {},
+      clearBusyRelaunching: () => {},
+      setFeedback: (fb) => feedbacks.push(fb),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+    assert.equal(handle, null);
+    assert.equal(relaunchCalls, 0);
+    assert.equal(timers.active.size, 0);
+    assert.equal(feedbacks.length, 1);
+    assert.equal(feedbacks[0].ok, false);
+    assert.match(feedbacks[0].text, /语音模型正在下载或变更中/);
+    assert.match(feedbacks[0].text, /立即重启生效/);
+  }
+
+  {
+    const timers = createFakeTimers();
+    let voiceDownloading = false;
+    let updateBusy = "apply";
+    let relaunchCalls = 0;
+    const feedbacks = [];
+    const handle = completeApplyUpdateWithAutoRelaunch({
+      trigger: "user_apply",
+      snapshot: restartSnap,
+      isActive: () => true,
+      getDirtyCount: () => 0,
+      isVoiceDownloadActive: () => voiceDownloading,
+      isVoiceDownloadStatusKnown: () => true,
+      getRelaunchApp: () => async () => {
+        relaunchCalls += 1;
+        return true;
+      },
+      setBusyRelaunching: () => {
+        updateBusy = "relaunch";
+      },
+      clearBusyRelaunching: () => {
+        updateBusy = null;
+      },
+      setFeedback: (fb) => feedbacks.push(fb),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+    assert.ok(handle);
+    voiceDownloading = true;
+    timers.fireAll();
+    assert.equal(await handle.done, "fallback_voice_download_active");
+    assert.equal(relaunchCalls, 0);
+    assert.equal(updateBusy, null);
+    assert.equal(feedbacks.at(-1).ok, false);
+    assert.match(feedbacks.at(-1).text, /语音模型正在下载或变更中/);
+    assert.equal(timers.active.size, 0);
+  }
+
+  // 4d. Unknown voice model download status (e.g. initial /api/audio/models returned 503) falls back safely to manual.
+  {
+    const timers = createFakeTimers();
+    let updateBusy = "apply";
+    let relaunchCalls = 0;
+    const feedbacks = [];
+    const handle = completeApplyUpdateWithAutoRelaunch({
+      trigger: "user_apply",
+      snapshot: restartSnap,
+      isActive: () => true,
+      getDirtyCount: () => 0,
+      isVoiceDownloadActive: () => false,
+      isVoiceDownloadStatusKnown: () => false,
+      getRelaunchApp: () => async () => {
+        relaunchCalls += 1;
+        return true;
+      },
+      setBusyRelaunching: () => {
+        updateBusy = "relaunch";
+      },
+      clearBusyRelaunching: () => {
+        updateBusy = null;
+      },
+      setFeedback: (fb) => feedbacks.push(fb),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+    assert.equal(handle, null);
+    assert.equal(updateBusy, "apply");
+    assert.equal(relaunchCalls, 0);
+    assert.equal(timers.active.size, 0);
+    assert.equal(feedbacks.length, 1);
+    assert.equal(feedbacks[0].ok, false);
+    assert.match(feedbacks[0].text, /暂无法确认语音模型下载状态/);
+    assert.match(feedbacks[0].text, /立即重启生效/);
   }
 
   // 5. relaunchApp() returns false (e.g. task active) -> clears busy, restores manual button & error prompt.
@@ -6003,10 +6156,30 @@ test("post-update auto-relaunch decision & orchestration cover happy path, fallb
       "utf8",
     );
     assert.ok(settingsTsx.includes("completeApplyUpdateWithAutoRelaunch"));
+    assert.ok(settingsTsx.includes("const restartRequired = isUpdateRestartRequired(updateStatus);"));
     assert.ok(settingsTsx.includes('trigger: "user_apply"'));
     assert.ok(settingsTsx.includes("autoRelaunchHandleRef"));
     assert.ok(settingsTsx.includes("cancelAutoRelaunch()"));
-    // Manual relaunch fallback button remains rendered on restartRequired and disabled only while busy/dirty.
+    assert.ok(settingsTsx.includes("voiceModelsLoadedRef.current = voiceModelsOverview !== null;"));
+    assert.ok(
+      settingsTsx.includes(
+        "voiceDownloadActiveRef.current = isVoiceModelDownloadActive(voiceModelsOverview?.download);",
+      ),
+    );
+    assert.ok(settingsTsx.includes("isVoiceDownloadActive:"));
+    assert.ok(settingsTsx.includes("isVoiceDownloadStatusKnown: () => voiceModelsLoadedRef.current"));
+    assert.ok(
+      settingsTsx.includes("语音模型正在下载或变更中，请等待完成或取消后再重启。"),
+    );
+    assert.ok(
+      settingsTsx.includes("语音模型正在下载或变更中，请等待完成或取消后再更新或重启。"),
+    );
+    assert.ok(
+      settingsTsx.includes(
+        "!voiceDownloadActive &&\n      voiceModelActionBusy === null",
+      ),
+    );
+    // Manual relaunch fallback button remains rendered on restartRequired and guarded by voice download / dirty / busy.
     assert.ok(settingsTsx.includes("{restartRequired && ("));
     assert.ok(settingsTsx.includes("onClick={() => void relaunchForUpdate()}"));
     // Verify refreshUpdateStatus and checkUpdates do not invoke completeApplyUpdateWithAutoRelaunch.

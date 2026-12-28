@@ -53,6 +53,7 @@ import {
 } from "./settingsHelpers";
 import {
   completeApplyUpdateWithAutoRelaunch,
+  isUpdateRestartRequired,
   type AutoRelaunchHandle,
 } from "./updateAutoRelaunch";
 export { normalizeGatewayOrigin };
@@ -221,6 +222,8 @@ function SettingsEditor({
   const updateCtrlRef = useRef<AbortController | null>(null);
   const updatePollTimerRef = useRef<number | null>(null);
   const autoRelaunchHandleRef = useRef<AutoRelaunchHandle | null>(null);
+  const voiceModelsLoadedRef = useRef<boolean>(false);
+  const voiceDownloadActiveRef = useRef<boolean>(false);
   const voiceModelsCtrlRef = useRef<AbortController | null>(null);
   const voiceModelsPollTimerRef = useRef<number | null>(null);
   const voiceModelActionBusyRef = useRef(voiceModelActionBusy);
@@ -255,6 +258,8 @@ function SettingsEditor({
   dirtyKeysRef.current = dirtyKeys;
   busyRef.current = busy;
   updateBusyRef.current = updateBusy;
+  voiceModelsLoadedRef.current = voiceModelsOverview !== null;
+  voiceDownloadActiveRef.current = isVoiceModelDownloadActive(voiceModelsOverview?.download);
   voiceModelActionBusyRef.current = voiceModelActionBusy;
   recordingHotkeyRef.current = recordingHotkey;
 
@@ -1192,6 +1197,13 @@ function SettingsEditor({
 
   const applyUpdate = async () => {
     if (busyRef.current || updateBusyRef.current) return;
+    if (voiceDownloadActiveRef.current || voiceModelActionBusyRef.current !== null) {
+      setUpdateFeedback({
+        ok: false,
+        text: "语音模型正在下载或变更中，请等待完成或取消后再更新或重启。",
+      });
+      return;
+    }
     if (hasUnsavedUpdateConfig()) {
       setUpdateFeedback({ ok: false, text: "更新检查设置尚未保存，请先保存后再立即更新。" });
       return;
@@ -1245,10 +1257,10 @@ function SettingsEditor({
           snapshot,
           isActive: () => !unmountedRef.current && reqGen === updateGenRef.current,
           getDirtyCount: () => dirtyKeysRef.current.size,
-          isSettingsBusy: () =>
-            busyRef.current !== null ||
-            voiceModelActionBusyRef.current !== null ||
-            prevVoiceDownloadActiveRef.current,
+          isVoiceDownloadActive: () =>
+            voiceDownloadActiveRef.current || voiceModelActionBusyRef.current !== null,
+          isVoiceDownloadStatusKnown: () => voiceModelsLoadedRef.current,
+          isSettingsBusy: () => busyRef.current !== null,
           getRelaunchApp: () => window.myskyDesktop?.relaunchApp,
           setBusyRelaunching: () => {
             updateBusyRef.current = "relaunch";
@@ -1290,6 +1302,13 @@ function SettingsEditor({
 
   const relaunchForUpdate = async () => {
     if (busyRef.current || updateBusyRef.current) return;
+    if (voiceDownloadActiveRef.current || voiceModelActionBusyRef.current !== null) {
+      setUpdateFeedback({
+        ok: false,
+        text: "语音模型正在下载或变更中，请等待完成或取消后再重启。",
+      });
+      return;
+    }
     if (dirtyKeysRef.current.size > 0) {
       setUpdateFeedback({
         ok: false,
@@ -1317,7 +1336,7 @@ function SettingsEditor({
       if (!ok) {
         setUpdateFeedback({
           ok: false,
-          text: "当前可能有任务正在执行或重启未完成，请先停止任务再手动重启 MySky。",
+          text: "当前可能有任务或语音模型下载正在执行，或重启未完成，请先停止后再手动重启 MySky。",
         });
         updateBusyRef.current = null;
         setUpdateBusy(null);
@@ -1380,9 +1399,7 @@ function SettingsEditor({
     : updateStatusLoaded
       ? { badgeText: "待检查", badgeTone: "info" as const, summary: "尚未获取版本状态" }
       : describeUpdateState(null);
-  const restartRequired = Boolean(
-    updateStatus && (updateStatus.restart_required || updateStatus.state === "restart_required"),
-  );
+  const restartRequired = isUpdateRestartRequired(updateStatus);
   const updateAvailable = Boolean(
     updateStatus &&
       !restartRequired &&
@@ -1424,6 +1441,8 @@ function SettingsEditor({
       !busy &&
       !updateBusy &&
       !updateConfigDirty &&
+      !voiceDownloadActive &&
+      voiceModelActionBusy === null &&
       updateStatus?.state !== "updating" &&
       !updateStatus?.dirty_working_tree &&
       updateStatus?.can_auto_apply,
@@ -2117,6 +2136,16 @@ function SettingsEditor({
                 </div>
               )}
 
+              {(updateAvailable || restartRequired) &&
+                (voiceDownloadActive || voiceModelActionBusy !== null) && (
+                  <div className="pref-row pref-alert conditional" role="status">
+                    <span className="pref-alert-dot" aria-hidden="true" />
+                    <span className="pref-alert-text">
+                      语音模型正在下载或变更中，请等待完成或取消后再更新或重启。
+                    </span>
+                  </div>
+                )}
+
               {updateAvailable && !updateStatus?.dirty_working_tree && !updateStatus?.can_auto_apply && (
                 <div className="pref-row pref-alert conditional" role="status">
                   <span className="pref-alert-dot" aria-hidden="true" />
@@ -2175,7 +2204,13 @@ function SettingsEditor({
                     <button
                       type="button"
                       className="btn primary"
-                      disabled={Boolean(busy) || Boolean(updateBusy) || dirty}
+                      disabled={
+                        Boolean(busy) ||
+                        Boolean(updateBusy) ||
+                        dirty ||
+                        voiceDownloadActive ||
+                        voiceModelActionBusy !== null
+                      }
                       onClick={() => void relaunchForUpdate()}
                     >
                       {updateBusy === "relaunch" && (

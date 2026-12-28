@@ -1258,6 +1258,7 @@ export function HudApp() {
     window.myskyDesktop?.showHudMenu({
       recording: Boolean(settings?.record_session),
       active: canStopTask,
+      voiceModelDownloading: Boolean(status?.voice_model_downloading),
       ...(upd
         ? {
             updateState: upd.restart_required ? "restart_required" : upd.state,
