@@ -563,3 +563,68 @@ def test_pointer_moves_and_menubar_noise_stay_unchanged() -> None:
     ImageDraw.Draw(mb_b).rectangle((900, 0, 1279, 30), fill="#242424")
     ImageDraw.Draw(mb_b).text((950, 7), "CPU 18.7%  12:34:57", font=bar_font, fill="white")
     assert FrameVisual.from_frame(_frame(mb_a)).changed(_frame(mb_b)) is False
+
+
+@pytest.mark.parametrize("size", [16, 18])
+@pytest.mark.parametrize("filled", [False, True])
+@pytest.mark.parametrize("outlined", [False, True])
+@pytest.mark.parametrize("uncheck", [False, True])
+def test_cursor_moving_onto_checkbox_and_toggling_is_detected(
+    size: int, filled: bool, outlined: bool, uncheck: bool
+) -> None:
+    """Moving a cursor onto a 16/18px checkbox and toggling it must not be swallowed as pointer-only."""
+
+    def _draw_cursor(draw: ImageDraw.ImageDraw, x: int, y: int) -> None:
+        if outlined:
+            pts = [
+                (x, y),
+                (x, y + 17),
+                (x + 4, y + 12),
+                (x + 7, y + 18),
+                (x + 9, y + 17),
+                (x + 6, y + 11),
+                (x + 12, y + 11),
+            ]
+            draw.polygon(pts, fill="black", outline="white")
+        else:
+            draw.polygon([(x, y), (x, y + 17), (x + 5, y + 12), (x + 14, y + 12)], fill="black")
+
+    def _draw_checked(draw: ImageDraw.ImageDraw, cx: int, cy: int) -> None:
+        box = (cx, cy, cx + size - 1, cy + size - 1)
+        if filled:
+            draw.rectangle(box, fill="#1166DD")
+        else:
+            draw.rectangle(box, outline="#646464", width=1)
+        draw.line(
+            [
+                (cx + 2, cy + size // 2),
+                (cx + size // 2 - 1, cy + size - 4),
+                (cx + size - 3, cy + 3),
+            ],
+            width=2,
+            fill="white" if filled else "black",
+        )
+
+    detected = 0
+    for shift in range(10):
+        cx, cy = 512 + shift, 360 + shift
+        box = (cx, cy, cx + size - 1, cy + size - 1)
+        im_a = Image.new("RGB", (1280, 720), "white")
+        da = ImageDraw.Draw(im_a)
+        if uncheck:
+            _draw_checked(da, cx, cy)
+        else:
+            da.rectangle(box, outline="#646464", width=1)
+        _draw_cursor(da, 200 + shift, 200 + shift)
+
+        im_b = Image.new("RGB", (1280, 720), "white")
+        db = ImageDraw.Draw(im_b)
+        if uncheck:
+            db.rectangle(box, outline="#646464", width=1)
+        else:
+            _draw_checked(db, cx, cy)
+        _draw_cursor(db, cx + size // 2, cy + size // 2)
+
+        if FrameVisual.from_frame(_frame(im_a)).changed(_frame(im_b)) is True:
+            detected += 1
+    assert detected == 10

@@ -103,7 +103,9 @@ def _is_pointer_change(
     """Detect a rigid cursor moving between two spots or a single arrow cursor entering the frame."""
     if len(components) == 2:
         (ax0, ay0, ax1, ay1, a_pos, a_neg), (bx0, by0, bx1, by1, b_pos, b_neg) = components
-        if ax1 - ax0 + 1 > 6 or ay1 - ay0 + 1 > 7 or bx1 - bx0 + 1 > 6 or by1 - by0 + 1 > 7:
+        aw, ah = ax1 - ax0 + 1, ay1 - ay0 + 1
+        bw, bh = bx1 - bx0 + 1, by1 - by0 + 1
+        if aw > 5 or ah > 6 or bw > 5 or bh > 6:
             return False
         # Require >= 4.5 cells (~18px at 720p) center separation so split strokes of one glyph do not match.
         center_dx2 = abs((ax0 + ax1) - (bx0 + bx1))
@@ -112,9 +114,13 @@ def _is_pointer_change(
             return False
         a_mass = a_pos + a_neg
         b_mass = b_pos + b_neg
+        # A rigid cursor moving onto a toggled control gains both footprint area and mass at that end.
+        heavy_area, light_area = (aw * ah, bw * bh) if a_mass >= b_mass else (bw * bh, aw * ah)
+        if heavy_area * 2 > light_area * 3 and max(a_mass, b_mass) * 4 > min(a_mass, b_mass) * 5:
+            return False
         return (
             min(a_pos, a_neg) * 4 < max(a_pos, a_neg) or min(b_pos, b_neg) * 4 < max(b_pos, b_neg)
-        ) and min(a_mass, b_mass) * 3 >= max(a_mass, b_mass)
+        ) and min(a_mass, b_mass) * 9 >= max(a_mass, b_mass) * 4
     if len(components) == 1:
         x0, y0, x1, y1, pos_mass, neg_mass = components[0]
         width = x1 - x0 + 1
