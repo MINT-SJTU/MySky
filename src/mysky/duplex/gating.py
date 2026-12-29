@@ -87,7 +87,7 @@ def strip_duplex_control_tags(
         raise PlannerError("Unclosed think block")
     if post_respond:
         remainder = text[start:].lstrip(" \n")
-        if not remainder or remainder.strip() in {"<|im_end|>", "<|endoftext|>"}:
+        if remainder.strip() in {"", "<|im_end|>", "<|endoftext|>"}:
             raise PlannerError("Empty payload after post-respond think block")
         return "<|respond|>" + remainder
     if preserve_framing:

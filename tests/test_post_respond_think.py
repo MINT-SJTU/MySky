@@ -203,6 +203,9 @@ async def test_v32_planner_enabled_strips_post_respond_think_without_history_lea
         # 7. Empty payload after stripping post-respond <think>
         ("<|respond|><think>only thought</think>", "Empty payload"),
         ("<|respond|><think>only thought</think>\n   ", "Empty payload"),
+        ("<|respond|><think>only thought</think>\t", "Empty payload"),
+        ("<|respond|><think>only thought</think>\r\n", "Empty payload"),
+        ("<|respond|><think>only thought</think>\u00a0", "Empty payload"),
         ("<|respond|><think>only thought</think><|im_end|>", "Empty payload"),
         # 8. Reserved token or control character smuggled inside post-respond <think>
         (
