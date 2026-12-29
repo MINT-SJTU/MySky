@@ -548,7 +548,6 @@ def _apply_v32_plan_decision(
     if ctrl == "hangup":
         session.v32_pending_confirm = None
         session.v32_open_live_utterances.clear()
-        session.held_pointer = None
         _drop_v32_speech(session)
         return res
     if ctrl == "confirm_cancel":
@@ -591,10 +590,10 @@ def _apply_v32_plan_decision(
         session.v32_pending_confirm = _create_v32_confirm_view(
             session, ctx.frame, action, res.raw_text, ts_ms=ts_ms
         )
+        session.held_pointer = None
     elif action.kind is ActionKind.DONE:
         session.v32_pending_confirm = None
         session.v32_open_live_utterances.clear()
-        session.held_pointer = None
     return res
 
 
@@ -882,8 +881,6 @@ async def _run_plan_task(
                     if v32
                     else res
                 )
-                if effective_res.action.kind is ActionKind.DONE:
-                    session.held_pointer = None
                 payload, inc_step = _build_plan_payload(
                     session, ctx, effective_res, v32=v32, ts_ms=commit_ms
                 )
@@ -1350,6 +1347,7 @@ async def _handle_goal_resume(ws: WebSocket, session: SessionState, msg: dict[st
         return
     await _cancel_active_partial(session)
     _clear_partial_utterance_state(session)
+    _sync_session_held_pointer(session, msg)
     session.barge_in_paused = False
     await _send_ws_json(
         ws,
@@ -1442,6 +1440,7 @@ async def _handle_goal_steer(
     _clear_partial_utterance_state(
         session, finalized_uid=raw_uid.strip() if isinstance(raw_uid, str) else ""
     )
+    _sync_session_held_pointer(session, msg)
     _record_platform_os(session, msg)
     session.barge_in_paused = False
     session.steer_history_floor = len(session.history)
@@ -1639,7 +1638,14 @@ def _record_action_receipt(
             card is not None
             and isinstance(raw_cid, str)
             and raw_cid == card.card_id
-            and (denied_val or (msg.get("approved") is True and ok_val and not blocked_val))
+            and (
+                denied_val
+                or (
+                    msg.get("approved") is True
+                    and not blocked_val
+                    and (ok_val or entry["detail"] == "hold_released_for_confirm")
+                )
+            )
         ):
             session.v32_pending_confirm = None
     if msg.get("ok") is True and not blocked_val and not denied_val:

@@ -60,6 +60,8 @@ WIRE_REJECTION_CODES: frozenset[str] = frozenset(
         "denied",
         "dropped:wait_timeout",
         "dropped:static_wait_settled",
+        "hold_released_for_confirm",
+        "pointer_release_failed",
     }
 )
 

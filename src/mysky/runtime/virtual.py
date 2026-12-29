@@ -18,7 +18,7 @@ from ..protocol import (
     MouseButton,
     truncate_ax_tree,
 )
-from .base import HELD_POINTER_CONFLICT_ACTIONS, DesktopRuntime, WindowInfo
+from .base import DesktopRuntime, PointerLease, PointerStuck, WindowInfo
 from .macos_ax import clean_ax_label, format_ax_line, normalize_ax_rect
 
 
@@ -57,9 +57,10 @@ class VirtualDesktopRuntime(DesktopRuntime):
     pointer_px: tuple[int, int] = (640, 360)
     alert_banner: str = ""
     drag_path: list[tuple[str, str, int, int]] = field(default_factory=list)
-    _held_pointer: HeldPointer | None = field(default=None, init=False, repr=False)
+    _pointer_lease: PointerLease = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
+        self._pointer_lease = PointerLease(os_up=self._virtual_mouse_up)
         if not self.buttons:
             self.buttons = [
                 VirtualButton("CONFIRM", 540, 310, 740, 410, (37, 99, 235)),
@@ -83,15 +84,21 @@ class VirtualDesktopRuntime(DesktopRuntime):
 
     @property
     def held_pointer(self) -> HeldPointer | None:
-        return self._held_pointer
+        return self._pointer_lease.held
+
+    def set_max_hold_s(self, seconds: float) -> None:
+        self._pointer_lease.max_hold_s = float(seconds)
+
+    def _virtual_mouse_down(self, _button: MouseButton, px: tuple[int, int]) -> None:
+        self.pointer_px = px
+
+    def _virtual_mouse_up(self, button: MouseButton, px: tuple[int, int]) -> None:
+        held = self._pointer_lease.held
+        nx, ny = (held.x, held.y) if held is not None else px
+        self.drag_path.append(("release", button, nx, ny))
 
     def release_held_pointer(self) -> bool:
-        held = self._held_pointer
-        if held is None:
-            return False
-        self._held_pointer = None
-        self.drag_path.append(("release", held.button, held.x, held.y))
-        return True
+        return self._pointer_lease.release_all()
 
     def capture_ax_tree(
         self,
@@ -180,7 +187,7 @@ class VirtualDesktopRuntime(DesktopRuntime):
                 draw.text((ax + 16, ay - 8), alabel, fill=(250, 204, 21))
 
         px, py = self.pointer_px
-        if self._held_pointer is not None:
+        if self.held_pointer is not None:
             draw.ellipse([px - 8, py - 8, px + 8, py + 8], outline=(249, 115, 22), width=2)
             draw.ellipse([px - 5, py - 5, px + 5, py + 5], fill=(249, 115, 22))
         else:
@@ -190,19 +197,18 @@ class VirtualDesktopRuntime(DesktopRuntime):
     def dispatch(self, action: DesktopAction, action_id: str) -> ExecutionReceipt:
         t0 = time.perf_counter()
         changed = False
-        detail = action.kind.value
+        try:
+            action = self._pointer_lease.prepare_action(action)
+        except PointerStuck:
+            return ExecutionReceipt(
+                action_id=action_id,
+                ok=False,
+                detail="pointer_release_failed",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                screen_changed=False,
+            )
         eff_kind = action.kind
-        if self._held_pointer is not None:
-            if eff_kind is ActionKind.MOVE:
-                eff_kind = ActionKind.DRAG_MOVE
-            elif eff_kind is ActionKind.NOOP and action.reason == "skydive_release":
-                eff_kind = ActionKind.RELEASE
-            elif eff_kind in HELD_POINTER_CONFLICT_ACTIONS or eff_kind in {
-                ActionKind.DONE,
-                ActionKind.ASK,
-            }:
-                self.release_held_pointer()
-
+        detail = eff_kind.value
         if eff_kind in {
             ActionKind.CLICK,
             ActionKind.DOUBLE_CLICK,
@@ -233,22 +239,23 @@ class VirtualDesktopRuntime(DesktopRuntime):
             assert action.target is not None
             btn: MouseButton = action.button or "left"
             sx, sy = action.target.to_device_px(self.width, self.height)
-            self.pointer_px = (sx, sy)
+            cur_gen = self._pointer_lease.press(
+                btn, action.target, (sx, sy), self._virtual_mouse_down
+            )
             self.drag_path.append(("drag_start", btn, action.target.x, action.target.y))
-            land = action.target
             if action.end_target is not None:
                 ex, ey = action.end_target.to_device_px(self.width, self.height)
                 self.pointer_px = (ex, ey)
+                self._pointer_lease.touch(cur_gen, action.end_target, (ex, ey))
                 self.drag_path.append(("drag_move", btn, action.end_target.x, action.end_target.y))
-                land = action.end_target
                 detail = f"drag_start {btn} ({sx}, {sy}) -> ({ex}, {ey})"
             else:
                 detail = f"drag_start {btn} ({sx}, {sy})"
-            self._held_pointer = HeldPointer(button=btn, x=land.x, y=land.y)
             changed = True
         elif eff_kind is ActionKind.DRAG_MOVE:
             assert action.target is not None
-            if self._held_pointer is None:
+            held, _, cur_gen = self._pointer_lease.snapshot()
+            if held is None:
                 return ExecutionReceipt(
                     action_id=action_id,
                     ok=False,
@@ -256,28 +263,35 @@ class VirtualDesktopRuntime(DesktopRuntime):
                     latency_ms=(time.perf_counter() - t0) * 1000.0,
                     screen_changed=False,
                 )
-            btn = self._held_pointer.button
             px, py = action.target.to_device_px(self.width, self.height)
             self.pointer_px = (px, py)
-            self._held_pointer = HeldPointer(button=btn, x=action.target.x, y=action.target.y)
-            self.drag_path.append(("drag_move", btn, action.target.x, action.target.y))
+            self._pointer_lease.touch(cur_gen, action.target, (px, py))
+            self.drag_path.append(("drag_move", held.button, action.target.x, action.target.y))
             changed = True
-            detail = f"drag_move {btn} ({px}, {py})"
+            detail = f"drag_move {held.button} ({px}, {py})"
         elif eff_kind is ActionKind.RELEASE:
-            if self._held_pointer is None:
-                changed = False
+            held, _, cur_gen = self._pointer_lease.snapshot(allow_stuck=True)
+            if held is None:
                 detail = "release noop"
             else:
-                held = self._held_pointer
-                land_x, land_y = held.x, held.y
-                if action.target is not None:
+                if action.target is not None and not self._pointer_lease.stuck:
                     px, py = action.target.to_device_px(self.width, self.height)
                     self.pointer_px = (px, py)
-                    land_x, land_y = action.target.x, action.target.y
-                    self.drag_path.append(("drag_move", held.button, land_x, land_y))
+                    self._pointer_lease.touch(cur_gen, action.target, (px, py))
+                    self.drag_path.append(
+                        ("drag_move", held.button, action.target.x, action.target.y)
+                    )
                 px, py = self.pointer_px
-                self._held_pointer = None
-                self.drag_path.append(("release", held.button, land_x, land_y))
+                try:
+                    self._pointer_lease.release_all(target_px=(px, py))
+                except PointerStuck:
+                    return ExecutionReceipt(
+                        action_id=action_id,
+                        ok=False,
+                        detail="pointer_release_failed",
+                        latency_ms=(time.perf_counter() - t0) * 1000.0,
+                        screen_changed=False,
+                    )
                 changed = True
                 detail = f"released {held.button} at ({px}, {py})"
         elif eff_kind is ActionKind.SCROLL:

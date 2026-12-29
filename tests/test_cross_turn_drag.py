@@ -25,7 +25,7 @@ from mysky.duplex.v32_stream import (
     parse_v32_stream_output,
     render_v32_observation,
 )
-from mysky.gateway.server import create_gateway_app
+from mysky.gateway.server import SessionState, _record_action_receipt, create_gateway_app
 from mysky.protocol import (
     ActionKind,
     DesktopAction,
@@ -33,7 +33,7 @@ from mysky.protocol import (
     NormCoord,
     ProtocolError,
 )
-from mysky.runtime.base import WindowInfo
+from mysky.runtime.base import DispatchAborted, PointerStuck, WindowInfo
 from mysky.runtime.desktop import LocalDesktopRuntime
 from mysky.runtime.virtual import VirtualDesktopRuntime
 from mysky.skydive_dsl import (
@@ -945,3 +945,302 @@ def test_linux_x11_cross_turn_drag_dispatch_and_error_auto_release(
     assert calls[-1] == ["xdotool", "mouseup", "1"]
     with contextlib.suppress(Exception):
         assert rt.release_held_pointer() is False
+
+
+def test_pointer_lease_retry_stuck_recovery_late_down_timeout_and_inflight_cancel_race(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+    import threading
+    import time
+
+    # 1. Transient failure auto-retries; persistent failure marks stuck & blocks MOVE/CLICK until recovery.
+    rt = LocalDesktopRuntime(independent_cursor=False)
+    rt.system = "linux"
+    rt.screen_bounds = lambda: (0, 0, 1001, 1001)  # type: ignore[method-assign]
+    rt.pointer_position = lambda: (100, 100)  # type: ignore[method-assign]
+    rt._pointer_lease._retry_delay_s = 0.0
+
+    up_fail_budget = [1]
+    down_state = [False]
+    ops: list[str] = []
+
+    def _fake_x11(cmd: list[str], **kw: Any) -> Any:
+        op = cmd[1]
+        ops.append(op)
+        if op == "mousedown":
+            down_state[0] = True
+            return SimpleNamespace(returncode=0)
+        if op == "mouseup":
+            if up_fail_budget[0] > 0:
+                up_fail_budget[0] -= 1
+                if kw.get("check"):
+                    raise subprocess.CalledProcessError(1, cmd)
+                return SimpleNamespace(returncode=1)
+            down_state[0] = False
+            return SimpleNamespace(returncode=0)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr("mysky.runtime.desktop.subprocess.run", _fake_x11)
+    assert rt.dispatch(DesktopAction(ActionKind.DRAG_START, target=NormCoord(100, 100)), "s1").ok
+    assert rt.release_held_pointer() is True
+    assert rt.held_pointer is None and down_state[0] is False
+    assert ops == ["mousedown", "mouseup", "mouseup"]
+
+    # Persistent failure (all 3 retries fail) -> keeps held_pointer, sets stuck, blocks MOVE, recovers later!
+    ops.clear()
+    up_fail_budget[0] = 10
+    assert rt.dispatch(DesktopAction(ActionKind.DRAG_START, target=NormCoord(100, 100)), "s2").ok
+    with pytest.raises(PointerStuck):
+        rt.release_held_pointer()
+    assert rt.held_pointer == HeldPointer("left", 100, 100)
+    assert rt._pointer_lease.stuck is True and down_state[0] is True
+    r_blk = rt.dispatch(DesktopAction(ActionKind.MOVE, target=NormCoord(300, 300)), "s3")
+    assert r_blk.ok is False and r_blk.detail == "pointer_release_failed"
+    assert "mousemove" not in ops
+    # OS recovers -> next release_held_pointer retries and clears stuck state cleanly.
+    up_fail_budget[0] = 0
+    assert rt.release_held_pointer() is True
+    assert rt.held_pointer is None and rt._pointer_lease.stuck is False and down_state[0] is False
+
+    # 2. Ambiguous `mousedown` timeout rolls back with verified `mouseup`.
+    def _timeout_down(cmd: list[str], **_kw: Any) -> Any:
+        if cmd[1] == "mousedown":
+            down_state[0] = True
+            raise subprocess.TimeoutExpired(cmd, 5)
+        if cmd[1] == "mouseup":
+            down_state[0] = False
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr("mysky.runtime.desktop.subprocess.run", _timeout_down)
+    r_to = rt.dispatch(DesktopAction(ActionKind.DRAG_START, target=NormCoord(100, 100)), "s4")
+    assert r_to.ok is False and rt.held_pointer is None and down_state[0] is False
+
+    # 3. Slow in-flight `os_down` + concurrent `release_held_pointer()` bumps `gen` and self-releases on return.
+    started_down = threading.Event()
+    unblock_down = threading.Event()
+    race_events: list[str] = []
+
+    def _slow_btn(_btn: Any, _pt: tuple[int, int], *, down: bool, check: bool = True) -> None:
+        _ = check
+        if down:
+            race_events.append("down")
+            started_down.set()
+            unblock_down.wait(2.0)
+        else:
+            race_events.append("up")
+
+    rt._os_mouse_button = _slow_btn  # type: ignore[method-assign]
+    rt._os_move_for_drag_start = lambda _pt: None  # type: ignore[method-assign]
+    result_box: list[Any] = []
+    worker = threading.Thread(
+        target=lambda: result_box.append(
+            rt.dispatch(DesktopAction(ActionKind.DRAG_START, target=NormCoord(100, 100)), "s5")
+        )
+    )
+    worker.start()
+    assert started_down.wait(2.0)
+    assert rt.release_held_pointer() is False  # bumps gen while os_down is still in flight
+    unblock_down.set()
+    worker.join(2.0)
+    assert race_events == ["down", "up"]
+    assert rt.held_pointer is None
+    assert result_box and result_box[0].ok is False
+
+    # 4. macOS RELEASE cancelled mid-interpolation posts LeftMouseUp at last dragged pixel (not start!).
+    posted: list[tuple[str, tuple[float, float], int]] = []
+    quartz = SimpleNamespace(
+        kCGMouseButtonLeft=0,
+        kCGMouseButtonRight=1,
+        kCGMouseButtonCenter=2,
+        kCGHIDEventTap=0,
+        kCGEventMouseMoved="mouse_moved",
+        kCGEventLeftMouseDown="left_down",
+        kCGEventLeftMouseDragged="left_drag",
+        kCGEventLeftMouseUp="left_up",
+        CGEventCreateMouseEvent=lambda _s, typ, pt, b: (typ, pt, b),
+        CGEventPost=lambda _tap, ev: posted.append(ev),
+        CGWarpMouseCursorPosition=lambda _pt: 0,
+        CGAssociateMouseAndMouseCursorPosition=lambda _yes: 0,
+    )
+    rt_mac = LocalDesktopRuntime(independent_cursor=False)
+    rt_mac.system = "darwin"
+    rt_mac.screen_bounds = lambda: (0, 0, 1001, 1001)  # type: ignore[method-assign]
+    cancel_calls = [0]
+
+    def _cancel_step3() -> bool:
+        cancel_calls[0] += 1
+        return cancel_calls[0] >= 3
+
+    with patch.dict(sys.modules, {"Quartz": quartz}):
+        rt_mac.dispatch(DesktopAction(ActionKind.DRAG_START, target=NormCoord(100, 100)), "mc1")
+        posted.clear()
+        with (
+            rt_mac.pin_action_prep({"_is_cancelled": _cancel_step3}),
+            pytest.raises(DispatchAborted) as exc_info,
+        ):
+            rt_mac.dispatch(DesktopAction(ActionKind.RELEASE, target=NormCoord(500, 100)), "mc2")
+    assert exc_info.value.kind == "cancelled"
+    assert rt_mac.held_pointer is None
+    last_drag = [ev[1] for ev in posted if ev[0] == "left_drag"][-1]
+    last_up = [ev[1] for ev in posted if ev[0] == "left_up"][-1]
+    assert last_up == last_drag and last_up != (100.0, 100.0)
+
+    # 5. Independent daemon Timer watchdog releases automatically without controller polling.
+    dev_wd = VirtualDesktopRuntime()
+    dev_wd.set_max_hold_s(0.05)
+    dev_wd.dispatch(DesktopAction(ActionKind.DRAG_START, target=NormCoord(400, 300)), "wd1")
+    assert dev_wd.held_pointer == HeldPointer("left", 400, 300)
+    time.sleep(0.15)
+    assert dev_wd.held_pointer is None
+    assert dev_wd.drag_path[-1] == ("release", "left", 400, 300)
+
+
+async def test_rev2_stuck_stop_confirm_approve_live_blocked_and_early_barge_in_wake() -> None:
+    from mysky.client.controller import _GoalLoopState
+
+    # 1. Persistent PointerStuck on `stop` MUST return completed=False, reason="pointer_release_failed".
+    class _StuckUpRuntime(VirtualDesktopRuntime):
+        def __post_init__(self) -> None:
+            super().__post_init__()
+            self._pointer_lease._retry_delay_s = 0.0
+
+        def _virtual_mouse_up(self, button: Any, px: tuple[int, int]) -> None:
+            raise OSError("persistent mouse-up hardware fault")
+
+    dev_stuck = _StuckUpRuntime()
+    res_stuck, _, _ = await _run_v32_e2e(
+        [
+            ("<|respond|>move 500,320\ndrag", 248046),
+            ("<|respond|>stop", 248046),
+        ],
+        runtime=dev_stuck,
+    )
+    assert res_stuck.completed is False and res_stuck.reason == "pointer_release_failed"
+    assert dev_stuck.held_pointer == HeldPointer("left", 500, 320)
+
+    # 2. Approved confirm on held DRAG_MOVE returns `hold_released_for_confirm` & clears gateway card.
+    dev_b = VirtualDesktopRuntime()
+    dev_b.dispatch(DesktopAction(ActionKind.DRAG_START, target=NormCoord(500, 320)), "pre-b")
+    cfg_b = AppSettings(duplex=_V32_SETTINGS, safety=SafetySettings(mode="autonomous", max_steps=5))
+    ctl_b = MySkyController(dev_b, cfg_b, confirm_callback=lambda _a, _r: True)
+    tok_b = ctl_b._start_run_token(asyncio.get_running_loop())
+    assert tok_b.guard is not None
+    st_b = _GoalLoopState(goal="drop", token=tok_b, guard=tok_b.guard, platform_os="darwin")
+    eff_b = ctl_b._resolve_effective_action(
+        DesktopAction(ActionKind.MOVE, target=NormCoord(700, 320))
+    )
+
+    class _NoopWs:
+        async def send(self, _raw: str) -> None:
+            return
+
+    disp_b = await ctl_b._evaluate_and_dispatch_action(
+        _NoopWs(), st_b, 2, dev_b.capture_frame(2), "act-b", eff_b, ("card-0001", "Drop file?")
+    )
+    assert disp_b.receipt is not None
+    assert disp_b.receipt.ok is False and disp_b.receipt.detail == "hold_released_for_confirm"
+    assert disp_b.approved_card_id == "card-0001"
+    gw_sess = SessionState("s-confirm-clear")
+    gw_sess.v32_pending_confirm = PendingConfirmView(
+        "card-0001",
+        "Editor",
+        "confirm 60000 700,320 : Drop?",
+        "Drop?",
+        expires_at_ms=9_999_999_999_999,
+    )
+    _record_action_receipt(
+        gw_sess,
+        {
+            "action_id": "act-b",
+            **disp_b.receipt.to_dict(),
+            "action": {"kind": "drag_move", "x": 700, "y": 320},
+            "card_id": "card-0001",
+            "approved": True,
+            "held_pointer": None,
+        },
+        v32=True,
+    )
+    assert gw_sess.v32_pending_confirm is None
+
+    # 3. Mode: live speculative BLOCKED inside `_safe_dispatch_sync` (human takeover) releases & yields!
+    class _LiveTakeoverRaceRuntime(VirtualDesktopRuntime):
+        def __init__(self) -> None:
+            super().__init__()
+            self.armed = False
+            self.in_dispatch = False
+
+        def resolve_action_bounds(self, action: DesktopAction) -> tuple[int, int, int, int] | None:
+            if self.armed and action.kind is ActionKind.DRAG_MOVE:
+                self.in_dispatch = True
+            return super().resolve_action_bounds(action)
+
+        def pointer_position(self) -> tuple[int, int]:
+            if self.in_dispatch:
+                return (5, 5)
+            return super().pointer_position()
+
+    dev_race = _LiveTakeoverRaceRuntime()
+    cfg_race = AppSettings(
+        duplex=_V32_SETTINGS,
+        safety=SafetySettings(mode="autonomous", max_steps=6, takeover_mouse_threshold_px=40),
+    )
+    started_race = asyncio.Event()
+    held_at_trace: list[HeldPointer | None] = []
+
+    def _on_step_race(step: int, act: DesktopAction, _rec: Any) -> None:
+        if step == 1 and act.kind is ActionKind.DRAG_START:
+            started_race.set()
+
+    def _on_trace_race(ev: dict[str, Any]) -> None:
+        if ev.get("kind") == "step.partial_hold" and ev.get("reason") == "safety_held":
+            held_at_trace.append(dev_race.held_pointer)
+
+    async def _race_handler(req: httpx.Request) -> httpx.Response:
+        txt = _prompt_text(json.loads(req.content))
+        if "Mode: live" in txt:
+            return _sse("<|respond|>move 300,320", rid="live-race")
+        return _sse("<|respond|>move 500,320\ndrag", rid="start-race")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_race_handler)) as hc:
+        app = create_gateway_app(cfg_race, planner=VllmDuplexPlanner(_V32_SETTINGS, client=hc))
+        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error"))
+        srv_task = asyncio.create_task(server.serve())
+        try:
+            while not server.started:
+                await asyncio.sleep(0.01)
+            port = server.servers[0].sockets[0].getsockname()[1]
+            ctl_race = MySkyController(
+                dev_race, cfg_race, on_step=_on_step_race, on_trace=_on_trace_race
+            )
+            run_task = asyncio.create_task(
+                ctl_race.run_goal("Drag", gateway_url=f"ws://127.0.0.1:{port}/ws/session")
+            )
+            await asyncio.wait_for(started_race.wait(), 3.0)
+            assert ctl_race.barge_in() and ctl_race.hold_barge_in()
+            dev_race.armed = True
+            assert ctl_race.partial_steer("往左拖", utterance_id="u-race")
+            summary_race = await asyncio.wait_for(run_task, 4.0)
+        finally:
+            server.should_exit = True
+            await srv_task
+    assert summary_race.completed is False and "takeover" in summary_race.reason.lower()
+    assert held_at_trace == [None] and dev_race.held_pointer is None
+
+    # 4. `_wait_during_barge_in` early wake before deadline MUST continue instead of returning timeout.
+    dev_bi = VirtualDesktopRuntime()
+    ctl_bi = MySkyController(dev_bi, AppSettings())
+    tok_bi = ctl_bi._start_run_token(asyncio.get_running_loop())
+    assert tok_bi.guard is not None
+    tok_bi.request_barge_in()
+    st_bi = _GoalLoopState(goal="g", token=tok_bi, guard=tok_bi.guard, platform_os="darwin")
+    calls_bi = 0
+
+    async def _early_wake(*_a: Any, **_kw: Any) -> tuple[str, int, str | None]:
+        nonlocal calls_bi
+        calls_bi += 1
+        return ("timeout", 0, None) if calls_bi == 1 else ("cancelled", 0, None)
+
+    ctl_bi._dequeue_ws_msg = _early_wake  # type: ignore[method-assign]
+    outcome_bi, _ = await ctl_bi._wait_during_barge_in(st_bi, timeout_s=20.0)
+    assert outcome_bi == "cancelled" and calls_bi == 2

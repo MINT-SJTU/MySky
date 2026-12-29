@@ -5,10 +5,12 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import io
+import logging
 import threading
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 from PIL import Image
@@ -20,9 +22,12 @@ from ..protocol import (
     ExecutionReceipt,
     FrameRecord,
     HeldPointer,
+    MouseButton,
     NormCoord,
     now_ms,
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 # Module-level thread-local stores eliminate lazy per-instance TLS init races across worker threads.
 _PINNED_BOUNDS_TLS = threading.local()
@@ -36,6 +41,190 @@ class DispatchAborted(RuntimeError):
         super().__init__(reason)
         self.kind = kind
         self.reason = reason
+
+
+class PointerStuck(RuntimeError):
+    """Raised when OS mouse-up fails after retries and the physical button may remain pressed."""
+
+
+def _normalize_held_action(action: DesktopAction) -> DesktopAction:
+    if action.kind is ActionKind.MOVE:
+        return replace(action, kind=ActionKind.DRAG_MOVE)
+    if action.kind is ActionKind.NOOP and action.reason == "skydive_release":
+        return DesktopAction(kind=ActionKind.RELEASE, risk=action.risk, label=action.label)
+    return action
+
+
+class PointerLease:
+    """Single-source cross-turn mouse-hold lease shared across real and virtual runtimes."""
+
+    def __init__(
+        self,
+        os_up: Callable[[MouseButton, tuple[int, int]], None],
+        *,
+        max_hold_s: float = 15.0,
+        retry_attempts: int = 3,
+        retry_delay_s: float = 0.025,
+    ) -> None:
+        self._os_up = os_up
+        self._lock = threading.RLock()
+        self._gen = 0
+        self._held: HeldPointer | None = None
+        self._px: tuple[int, int] | None = None
+        self._timer: threading.Timer | None = None
+        self._stuck = False
+        self.max_hold_s = max_hold_s
+        self._retry_attempts = max(1, retry_attempts)
+        self._retry_delay_s = max(0.0, retry_delay_s)
+
+    @property
+    def held(self) -> HeldPointer | None:
+        with self._lock:
+            return self._held
+
+    @property
+    def stuck(self) -> bool:
+        with self._lock:
+            return self._stuck
+
+    def snapshot(
+        self, *, allow_stuck: bool = False
+    ) -> tuple[HeldPointer | None, tuple[int, int] | None, int]:
+        with self._lock:
+            if self._stuck and not allow_stuck:
+                raise PointerStuck("pointer_release_failed")
+            return self._held, self._px, self._gen
+
+    def _arm_watchdog_locked(self, expected_gen: int | None) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        if expected_gen is None or float(self.max_hold_s) <= 0.0:
+            return
+        timer = threading.Timer(float(self.max_hold_s), self._on_timeout, args=(expected_gen,))
+        timer.daemon = True
+        self._timer = timer
+        timer.start()
+
+    def _on_timeout(self, expected_gen: int) -> None:
+        with self._lock:
+            if self._gen == expected_gen and self._held is not None:
+                self.release_all(suppress_stuck=True)
+
+    def _run_os_up(self, button: MouseButton, px: tuple[int, int]) -> None:
+        last_exc: Exception | None = None
+        for attempt in range(self._retry_attempts):
+            try:
+                self._os_up(button, px)
+                return
+            except Exception as exc:
+                last_exc = exc
+                if attempt + 1 < self._retry_attempts and self._retry_delay_s > 0.0:
+                    time.sleep(self._retry_delay_s)
+        raise PointerStuck(
+            f"pointer_release_failed:{type(last_exc).__name__ if last_exc else 'unknown'}"
+        ) from last_exc
+
+    def _rollback_press_locked(
+        self, button: MouseButton, coord: NormCoord, px: tuple[int, int]
+    ) -> None:
+        self._gen += 1
+        self._arm_watchdog_locked(None)
+        try:
+            self._run_os_up(button, px)
+        except PointerStuck:
+            self._held = HeldPointer(button=button, x=coord.x, y=coord.y)
+            self._px = px
+            self._stuck = True
+            raise
+
+    def press(
+        self,
+        button: MouseButton,
+        coord: NormCoord,
+        px: tuple[int, int],
+        os_down: Callable[[MouseButton, tuple[int, int]], None],
+        *,
+        abort_check: Callable[[], bool] | None = None,
+    ) -> int:
+        with self._lock:
+            if self._stuck or self._held is not None:
+                self.release_all()
+            if abort_check is not None and abort_check():
+                raise DispatchAborted("cancelled", "cancelled")
+            my_gen = self._gen
+        try:
+            os_down(button, px)
+        except BaseException:
+            with self._lock:
+                self._rollback_press_locked(button, coord, px)
+            raise
+        with self._lock:
+            if self._gen != my_gen or (abort_check is not None and abort_check()):
+                self._rollback_press_locked(button, coord, px)
+                raise DispatchAborted("cancelled", "cancelled")
+            self._gen += 1
+            self._held = HeldPointer(button=button, x=coord.x, y=coord.y)
+            self._px = px
+            self._stuck = False
+            self._arm_watchdog_locked(self._gen)
+            return self._gen
+
+    def record_step(self, px: tuple[int, int]) -> None:
+        with self._lock:
+            if self._held is not None:
+                self._px = px
+
+    def touch(self, expected_gen: int, coord: NormCoord, px: tuple[int, int]) -> None:
+        with self._lock:
+            if self._stuck:
+                raise PointerStuck("pointer_release_failed")
+            if self._gen != expected_gen or self._held is None:
+                raise RuntimeError("no_held_pointer")
+            self._gen += 1
+            self._held = HeldPointer(button=self._held.button, x=coord.x, y=coord.y)
+            self._px = px
+            self._arm_watchdog_locked(self._gen)
+
+    def prepare_action(self, action: DesktopAction) -> DesktopAction:
+        """Recover stuck state, promote held `MOVE`/`skydive_release`, and release conflicts."""
+        with self._lock:
+            if self._stuck and action.kind is not ActionKind.RELEASE:
+                self.release_all()
+            if self._held is not None:
+                action = _normalize_held_action(action)
+                if action.kind in HELD_POINTER_CONFLICT_ACTIONS or action.kind in {
+                    ActionKind.DONE,
+                    ActionKind.ASK,
+                }:
+                    self.release_all()
+        return action
+
+    def release_all(
+        self,
+        *,
+        target_px: tuple[int, int] | None = None,
+        suppress_stuck: bool = False,
+    ) -> bool:
+        with self._lock:
+            self._gen += 1
+            self._arm_watchdog_locked(None)
+            held = self._held
+            if held is None:
+                return False
+            try:
+                release_px = target_px if target_px is not None else (self._px or (0, 0))
+                self._run_os_up(held.button, release_px)
+            except PointerStuck:
+                self._stuck = True
+                if suppress_stuck:
+                    _LOGGER.warning("OS mouse-up failed after %d attempts", self._retry_attempts)
+                    return False
+                raise
+            self._held = None
+            self._px = None
+            self._stuck = False
+            return True
 
 
 _POINTER_TARGET_ACTIONS = frozenset(
@@ -283,6 +472,14 @@ class DesktopRuntime(ABC):
     def held_pointer(self) -> HeldPointer | None:
         """Return the active cross-turn held mouse button & normalized coordinate, or None."""
         return None
+
+    def set_max_hold_s(self, seconds: float) -> None:
+        """Configure the independent watchdog timeout for cross-turn pointer holds."""
+        _ = seconds
+
+    def resolve_held_action(self, action: DesktopAction) -> DesktopAction:
+        """Single-source normalization of held `MOVE` -> `DRAG_MOVE` and `skydive_release`."""
+        return _normalize_held_action(action) if self.held_pointer is not None else action
 
     def release_held_pointer(self) -> bool:
         """Idempotently release any active cross-turn held mouse button. Returns True iff released."""
