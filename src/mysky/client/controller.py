@@ -42,7 +42,7 @@ from ..protocol import (
     truncate_ax_tree,
 )
 from ..runtime import DesktopRuntime, register_macos_main_loop
-from ..runtime.base import DispatchAborted, WindowInfo
+from ..runtime.base import HELD_POINTER_CONFLICT_ACTIONS, DispatchAborted, WindowInfo
 from ..safety import SafetyGuard
 from ..skydive_dsl import desktop_action_to_skydive_program, parse_skydive_program
 from ..visual import FrameVisual, has_loading_animation
@@ -420,6 +420,7 @@ class _GoalLoopState:
     ws_wire_seq: int = 0
     ws_reader_closed: bool = False
     ws_reader_exc: Exception | None = None
+    held_pointer_activity_mono: float = 0.0
 
     @property
     def revision(self) -> int:
@@ -907,6 +908,7 @@ class MySkyController:
         state.wait_screen_changed = False
         state.consecutive_static_waits = 0
         state.last_static_wait = FrameVisual()
+        self._release_held_pointer_sync(state)
         next_rev = self._bump_token_revision(state.token)
         await ws.send(json.dumps(self._build_goal_set_payload(state)))
         if send_barge_in and state.supports_live_steering and state.token.is_barge_in_active():
@@ -1228,7 +1230,60 @@ class MySkyController:
         except Exception:
             return
 
+    def _held_pointer_wire(self) -> dict[str, Any] | None:
+        held = self.runtime.held_pointer
+        return held.to_dict() if held is not None else None
+
+    def _release_held_pointer_sync(self, state: _GoalLoopState | None = None) -> bool:
+        released = False
+        with contextlib.suppress(Exception):
+            released = bool(self.runtime.release_held_pointer())
+        if state is not None:
+            state.held_pointer_activity_mono = 0.0
+        return released
+
+    async def _release_held_pointer_async(self, state: _GoalLoopState | None = None) -> bool:
+        if self.runtime.held_pointer is None:
+            if state is not None:
+                state.held_pointer_activity_mono = 0.0
+            return False
+        released = False
+        with contextlib.suppress(Exception):
+            released = bool(await asyncio.to_thread(self.runtime.release_held_pointer))
+        if state is not None:
+            state.held_pointer_activity_mono = 0.0
+        return released
+
+    def _remaining_held_pointer_s(self, state: _GoalLoopState) -> float | None:
+        if self.runtime.held_pointer is None or state.held_pointer_activity_mono <= 0.0:
+            return None
+        return max(
+            0.0,
+            self._MAX_HELD_POINTER_S - (time.monotonic() - state.held_pointer_activity_mono),
+        )
+
+    async def _enforce_held_pointer_timeout(self, state: _GoalLoopState) -> bool:
+        if self.runtime.held_pointer is None:
+            state.held_pointer_activity_mono = 0.0
+            return False
+        now = time.monotonic()
+        if state.held_pointer_activity_mono <= 0.0:
+            state.held_pointer_activity_mono = now
+            return False
+        if (now - state.held_pointer_activity_mono) >= self._MAX_HELD_POINTER_S:
+            return await self._release_held_pointer_async(state)
+        return False
+
+    def _resolve_effective_action(self, action: DesktopAction) -> DesktopAction:
+        if self.runtime.held_pointer is not None:
+            if action.kind is ActionKind.MOVE:
+                return replace(action, kind=ActionKind.DRAG_MOVE)
+            if action.kind is ActionKind.NOOP and action.reason == "skydive_release":
+                return DesktopAction(kind=ActionKind.RELEASE, risk=action.risk, label=action.label)
+        return action
+
     async def _cancel_run(self, ws: Any, state: _GoalLoopState, steps: int) -> ControllerRunSummary:
+        await self._release_held_pointer_async(state)
         await self._send_cancel_best_effort(ws, state.revision, send_lock=state.ws_send_lock)
         return state.fail(steps, "cancelled")
 
@@ -1299,7 +1354,11 @@ class MySkyController:
                 "detail": reason,
             }
         )
-        wire_payload: dict[str, Any] = {"type": "action.receipt", **wire_receipt.to_dict()}
+        wire_payload: dict[str, Any] = {
+            "type": "action.receipt",
+            **wire_receipt.to_dict(),
+            "held_pointer": self._held_pointer_wire(),
+        }
         if card_id:
             wire_payload["card_id"] = card_id
         await self._ws_send_json(ws, state, wire_payload)
@@ -1316,6 +1375,7 @@ class MySkyController:
         denied: bool = False,
         card_id: str = "",
     ) -> ControllerRunSummary:
+        await self._release_held_pointer_async(state)
         await self._emit_rejected_receipt(
             ws,
             state,
@@ -1391,6 +1451,7 @@ class MySkyController:
     )
     _BARGE_IN_AUTO_RESUME_S = 20.0
     _STREAMING_INIT_IDLE_TIMEOUT_S = 20.0
+    _MAX_HELD_POINTER_S = 15.0
     _STEER_ACK_TIMEOUT_S = 5.0
     _PARTIAL_TURN_TIMEOUT_S = 10.0
     _MAX_SPECULATIVE_UTTERANCES = 16
@@ -2126,6 +2187,7 @@ class MySkyController:
                     and not self._is_dispatch_preempted(token, partial_epoch=partial_epoch)
                     and guard.detect_human_takeover(post_ptr)
                 ):
+                    self._release_held_pointer_sync()
                     return (
                         _DispatchOutcome.DISPATCHED,
                         receipt,
@@ -2144,6 +2206,7 @@ class MySkyController:
                     )
                     is not None
                 ):
+                    self._release_held_pointer_sync()
                     return (
                         _DispatchOutcome.DISPATCHED,
                         receipt,
@@ -2173,6 +2236,7 @@ class MySkyController:
                     _cb: Callable[[DesktopAction, str], bool] = base_confirm,
                     _tok: _RunToken = token,
                 ) -> bool:
+                    self._release_held_pointer_sync()
                     _tok.set_awaiting_confirmation(True)
                     try:
                         return bool(_cb(action, reason))
@@ -2236,6 +2300,8 @@ class MySkyController:
             payload["action_seq"] = frame.action_seq
         if frame.ax_tree and trigger != "stream" and self.ax_tree_enabled:
             payload["ax_tree"] = frame.ax_tree
+        if trigger != "stream":
+            payload["held_pointer"] = self._held_pointer_wire()
         return payload
 
     def _parse_proposal_msg(
@@ -2292,10 +2358,15 @@ class MySkyController:
         ControllerRunSummary | None,
     ]:
         """Enforce gateway-attached v32 confirmation cards across both normal and live paths."""
-        if confirm is None or action.kind in READ_ONLY_ACTIONS or action.kind is ActionKind.MOVE:
+        if (
+            confirm is None
+            or action.kind in READ_ONLY_ACTIONS
+            or (action.kind is ActionKind.MOVE and self.runtime.held_pointer is None)
+        ):
             return "ok", None
         if speculative:
             return "hold", None
+        await self._release_held_pointer_async(state)
         card_id, raw_reason = confirm
         confirm_reason = raw_reason or "Confirmation required for pending confirmation card"
         reject_reason = ""
@@ -2365,7 +2436,11 @@ class MySkyController:
             blocked=False,
             denied=False,
         )
-        payload: dict[str, Any] = {"type": "action.receipt", **wire_receipt.to_dict()}
+        payload: dict[str, Any] = {
+            "type": "action.receipt",
+            **wire_receipt.to_dict(),
+            "held_pointer": self._held_pointer_wire(),
+        }
         action_raw = msg.get("action")
         if isinstance(action_raw, dict):
             with contextlib.suppress(ProtocolError):
@@ -2453,6 +2528,7 @@ class MySkyController:
         while True:
             if token.is_cancelled():
                 return "cancelled", ""
+            await self._enforce_held_pointer_timeout(state)
             if token.has_protection_reset() and ws is not None:
                 async with state.ws_send_lock:
                     await self._send_protection_reset_locked(ws, state, send_barge_in=True)
@@ -2486,6 +2562,9 @@ class MySkyController:
                 if remaining <= 0.0:
                     return "timeout", ""
                 wait_timeout = remaining
+            rem_held = self._remaining_held_pointer_s(state)
+            if rem_held is not None:
+                wait_timeout = rem_held if wait_timeout is None else min(wait_timeout, rem_held)
 
             kind, _wire_seq, raw_msg = await self._dequeue_ws_msg(
                 state, wait_on_steer=True, timeout=wait_timeout
@@ -2520,6 +2599,10 @@ class MySkyController:
             if kind == "timeout":
                 if token.is_cancelled():
                     return "cancelled", ""
+                if await self._enforce_held_pointer_timeout(state) and (
+                    token.is_barge_in_held() or asyncio.get_running_loop().time() < deadline
+                ):
+                    continue
                 exit_reason = self._barge_in_exit_reason(token)
                 if exit_reason is not None:
                     return exit_reason, ""
@@ -2671,7 +2754,10 @@ class MySkyController:
             return await self._cancel_run(ws, state, state.steps_done)
         if state.token.is_partial_aborted(expected_epoch):
             return None
-        if not frame.window_stable or self._frame_window_violation(state.guard, frame) is not None:
+        frame_err = self._frame_window_violation(state.guard, frame)
+        if not frame.window_stable or frame_err is not None:
+            if frame_err == self._PROTECTED_FOREGROUND:
+                await self._release_held_pointer_async(state)
             self._emit_trace(
                 {
                     "kind": "step.partial_hold",
@@ -2699,6 +2785,7 @@ class MySkyController:
 
         if state.token.is_partial_aborted(expected_epoch):
             return None
+        await self._enforce_held_pointer_timeout(state)
         push_err = await self._ws_send_frame_push(
             ws, state, frame, trigger="active", expected_revision=state.revision
         )
@@ -2717,6 +2804,7 @@ class MySkyController:
             return None
 
         sent_partial_to_gw = True
+        await self._enforce_held_pointer_timeout(state)
         await self._ws_send_json(
             ws,
             state,
@@ -2728,6 +2816,7 @@ class MySkyController:
                 "text": p_text,
                 "frame_seq": frame.frame_seq,
                 "platform_os": state.platform_os,
+                "held_pointer": self._held_pointer_wire(),
             },
         )
         reply, reply_status = await self._recv_partial_wire_msg(
@@ -2778,10 +2867,13 @@ class MySkyController:
         action_id, action, confirm_card = proposal
         ctrl = v32_control(action)
         if ctrl == "hangup":
+            await self._release_held_pointer_async(state)
             await self._send_cancel_best_effort(ws, state.revision, send_lock=state.ws_send_lock)
             state.token.cancel()
             return state.fail(state.steps_done, "skydive_hangup")
         if ctrl in {"confirm", "confirm_cancel"}:
+            if ctrl == "confirm":
+                await self._release_held_pointer_async(state)
             self._emit_proposal_trace(
                 step=spec_step,
                 reply=reply,
@@ -2792,6 +2884,8 @@ class MySkyController:
                 utterance_id=uid,
             )
             return None
+        await self._enforce_held_pointer_timeout(state)
+        action = self._resolve_effective_action(action)
         gate_status, _ = await self._gate_confirm(
             ws,
             state,
@@ -2829,10 +2923,13 @@ class MySkyController:
         require_wid = self.runtime.requires_stable_window_id()
         live_err = self._validate_live_window(state.guard, live_fg, require_window_id=require_wid)
         if live_err is None and state.guard.detect_human_takeover(live_ptr):
+            await self._release_held_pointer_async(state)
             return state.fail(state.steps_done, "Human pointer takeover detected; yielding control")
         if live_err is None and not self._matches_captured_window(live_fg, frame):
             live_err = "blocked: foreground window changed since screenshot capture"
         if live_err is not None:
+            if live_err == self._PROTECTED_FOREGROUND:
+                await self._release_held_pointer_async(state)
             self._emit_trace(
                 {
                     "kind": "step.partial_hold",
@@ -2880,6 +2977,9 @@ class MySkyController:
             speculative=True,
             utterance_id=uid,
         )
+
+        if self.runtime.held_pointer is not None and action.kind in HELD_POINTER_CONFLICT_ACTIONS:
+            await self._release_held_pointer_async(state)
 
         dispatch_task = asyncio.create_task(
             asyncio.to_thread(
@@ -3046,6 +3146,7 @@ class MySkyController:
             if outcome == "cancelled":
                 return await self._cancel_run(ws, state, cur_steps)
             if outcome == "gateway_error":
+                await self._release_held_pointer_async(state)
                 state.token.clear_barge_in()
                 if self._on_barge_in_change is not None:
                     with contextlib.suppress(Exception):
@@ -3054,6 +3155,7 @@ class MySkyController:
             if outcome == "steered":
                 return None
             if outcome == "timeout":
+                await self._release_held_pointer_async(state)
                 state.token.clear_barge_in()
                 if self._on_barge_in_change is not None:
                     with contextlib.suppress(Exception):
@@ -3139,6 +3241,7 @@ class MySkyController:
                 max(steps_done, state.steps_done),
             )
 
+        await self._release_held_pointer_async(state)
         state.dropped_passive_frame_seqs.clear()
         next_rev = self._bump_token_revision(state.token)
         return await self._send_control_and_ack(
@@ -3348,6 +3451,7 @@ class MySkyController:
                     state.force_reobserve = True
                     continue
             if frame_err is not None:
+                await self._release_held_pointer_async(state)
                 state.post_open_app_settle = False
                 return None, state.fail(step - 1, frame_err), False
             if step1_bound_target is not None:
@@ -3573,6 +3677,7 @@ class MySkyController:
     ]:
         """Push the captured frame and validate the gateway's proposed action."""
         step_rev = state.revision
+        await self._enforce_held_pointer_timeout(state)
         trigger = "active" if state.supports_duplex_streaming else None
         push_err = await self._ws_send_frame_push(
             ws, state, frame, trigger=trigger, expected_revision=step_rev
@@ -3599,6 +3704,7 @@ class MySkyController:
                 False,
             )
 
+        await self._enforce_held_pointer_timeout(state)
         turn_err = await self._ws_send_turn_request(
             ws,
             state,
@@ -3608,6 +3714,7 @@ class MySkyController:
                 "revision": step_rev,
                 "frame_seq": frame.frame_seq,
                 "platform_os": state.platform_os,
+                "held_pointer": self._held_pointer_wire(),
             },
         )
         if turn_err is not None:
@@ -3854,14 +3961,31 @@ class MySkyController:
     ) -> _StepDispatchResult:
         t_wait = time.perf_counter()
         duration_s = action.duration_ms / 1000.0
-        if state.supports_duplex_streaming and duration_s >= self._MIN_PASSIVE_WAIT_BUDGET_S:
-            early = await self._wait_with_passive_frames(
-                ws, state, step, action_id, duration_s, wait_start
-            )
+
+        async def _run_wait_slice(slice_s: float) -> _StepDispatchResult | None:
+            if state.supports_duplex_streaming and slice_s >= self._MIN_PASSIVE_WAIT_BUDGET_S:
+                return await self._wait_with_passive_frames(
+                    ws, state, step, action_id, slice_s, wait_start
+                )
+            return await self._sleep_wait_remaining(ws, state, step, slice_s)
+
+        rem_held = self._remaining_held_pointer_s(state)
+        if rem_held is not None and rem_held < duration_s:
+            early = await _run_wait_slice(rem_held)
+            if early is not None:
+                return early
+            await self._enforce_held_pointer_timeout(state)
+            if state.prefetched_proposal is None:
+                rest_s = max(0.0, duration_s - (time.perf_counter() - t_wait))
+                if rest_s > 0.0:
+                    early = await _run_wait_slice(rest_s)
+                    if early is not None:
+                        return early
         else:
-            early = await self._sleep_wait_remaining(ws, state, step, duration_s)
-        if early is not None:
-            return early
+            early = await _run_wait_slice(duration_s)
+            if early is not None:
+                return early
+        await self._enforce_held_pointer_timeout(state)
 
         post_status, post_detail = await asyncio.to_thread(
             self._sample_live_invariants_sync, live_title, state.token
@@ -4004,6 +4128,11 @@ class MySkyController:
             return await self._dispatch_wait_action(
                 ws, state, step, action_id, action, live_title, FrameVisual.from_frame(frame)
             )
+        if self.runtime.held_pointer is not None and (
+            action.kind in HELD_POINTER_CONFLICT_ACTIONS
+            or action.kind in {ActionKind.DONE, ActionKind.ASK}
+        ):
+            await self._release_held_pointer_async(state)
 
         dispatch_task = asyncio.create_task(
             asyncio.to_thread(
@@ -4103,6 +4232,7 @@ class MySkyController:
                     visual=visual,
                     send_ws=False,
                 )
+        self._release_held_pointer_sync(state)
 
     async def _record_step_receipt(
         self,
@@ -4161,12 +4291,20 @@ class MySkyController:
         if self._on_step is not None:
             with contextlib.suppress(Exception):
                 self._on_step(step, action, receipt)
+        if self.runtime.held_pointer is None:
+            state.held_pointer_activity_mono = 0.0
+        elif (
+            action.kind in {ActionKind.DRAG_START, ActionKind.DRAG_MOVE}
+            or state.held_pointer_activity_mono <= 0.0
+        ):
+            state.held_pointer_activity_mono = time.monotonic()
         if send_ws:
             wire_payload: dict[str, Any] = {
                 "type": "action.receipt",
                 **receipt.to_dict(),
                 "action": summarize_action(action),
                 "action_seq": receipt_action_seq,
+                "held_pointer": self._held_pointer_wire(),
             }
             if speculative:
                 wire_payload["speculative"] = True
@@ -4222,6 +4360,21 @@ class MySkyController:
                 state.consecutive_static_waits = 0
                 state.last_static_wait = FrameVisual()
             return None
+
+        if action.kind is ActionKind.RELEASE and receipt.detail.endswith("release noop"):
+            state.consecutive_static_waits = 0
+            state.last_static_wait = FrameVisual()
+            state.consecutive_noops += 1
+            if state.consecutive_noops < self.settings.safety.noop_settle_limit:
+                return None
+            return ControllerRunSummary(
+                goal=state.goal,
+                completed=False,
+                steps=step,
+                revision=state.revision,
+                reason="noop_without_progress",
+                receipts=state.receipts,
+            )
 
         if action.kind is not ActionKind.NOOP:
             state.consecutive_noops = 0
@@ -4339,6 +4492,7 @@ class MySkyController:
                     step = 1
                     while step <= self.settings.safety.max_steps:
                         state.steps_done = max(state.steps_done, step - 1)
+                        await self._enforce_held_pointer_timeout(state)
                         if token.is_cancelled():
                             return await self._cancel_run(ws, state, step - 1)
                         if token.has_live_interrupt():
@@ -4384,6 +4538,8 @@ class MySkyController:
                             assert proposal is not None
                             action_id, action, confirm_card, has_pending_speech = proposal
 
+                        await self._enforce_held_pointer_timeout(state)
+                        action = self._resolve_effective_action(action)
                         dispatched = await self._evaluate_and_dispatch_action(
                             ws, state, step, frame, action_id, action, confirm_card
                         )
@@ -4409,6 +4565,7 @@ class MySkyController:
                         if token.is_cancelled():
                             return await self._cancel_run(ws, state, step)
                         if dispatched.post_takeover:
+                            await self._release_held_pointer_async(state)
                             return state.fail(step, dispatched.post_takeover)
                         ctrl = v32_control(action)
                         abort_done = ctrl == "hangup" or (
@@ -4424,6 +4581,7 @@ class MySkyController:
                             ):
                                 step += 1
                                 continue
+                            await self._release_held_pointer_async(state)
                             if abort_done:
                                 await self._send_cancel_best_effort(
                                     ws, state.revision, send_lock=state.ws_send_lock
@@ -4464,6 +4622,7 @@ class MySkyController:
                             ):
                                 step += 1
                                 continue
+                            await self._release_held_pointer_async(state)
                             if state.prefetched_proposal is not None:
                                 _, pf_aid, pf_action, _ = state.prefetched_proposal
                                 state.prefetched_proposal = None
@@ -4481,6 +4640,7 @@ class MySkyController:
                                         "type": "action.receipt",
                                         **drop_receipt.to_dict(),
                                         "action": summarize_action(pf_action),
+                                        "held_pointer": self._held_pointer_wire(),
                                     },
                                 )
                             return noop_summary
@@ -4506,6 +4666,7 @@ class MySkyController:
             return state.fail(self.settings.safety.max_steps, "max_steps_reached")
         finally:
             token.cancel()
+            self._release_held_pointer_sync(state)
             _CURRENT_RUN_TOKEN.reset(cv_tok)
             with self._lock:
                 if self._active_state is state:

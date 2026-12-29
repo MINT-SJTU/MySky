@@ -27,6 +27,7 @@ from ..config import AppSettings
 from ..duplex import RealtimeDuplexPlanner, VllmDuplexPlanner
 from ..duplex.v32_stream import PendingConfirmView, V32TurnContext, v32_control
 from ..protocol import (
+    MOUSE_BUTTONS,
     PROTOCOL_VERSION,
     READ_ONLY_ACTIONS,
     SPECULATIVE_PARTIAL_ALLOWED_KINDS,
@@ -35,6 +36,7 @@ from ..protocol import (
     ActionProposal,
     DesktopAction,
     FrameRecord,
+    HeldPointer,
     NormCoord,
     ProtocolError,
     format_platform_os_label,
@@ -159,6 +161,7 @@ class SessionState:
     dirty_passive_frame: bool = False
     last_stream_frame_mono: float = 0.0
     last_pointer_coord: NormCoord | None = None
+    held_pointer: HeldPointer | None = None
     ws_send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -204,6 +207,9 @@ _SAFE_RECEIPT_DETAIL_RE = re.compile(
     r"^(?:"
     r"(?:x11|macos|win32) (?:click|double_click|right_click|move) \(-?\d+, -?\d+\)"
     r"|(?:x11|macos|win32) drag \(-?\d+,-?\d+\)->\(-?\d+,-?\d+\)"
+    r"|(?:x11|macos|win32) drag_start (?:left|right|middle) \(-?\d+,-?\d+\)(?:->\(-?\d+,-?\d+\))?"
+    r"|(?:x11|macos|win32) drag_move (?:left|right|middle) \(-?\d+,-?\d+\)"
+    r"|(?:x11|macos|win32) release (?:(?:left|right|middle) \(-?\d+,-?\d+\)|noop)"
     r"|(?:x11|macos|win32) scroll dx=-?\d+ dy=-?\d+"
     r"|(?:x11|macos|win32) (?:type|paste|replace) \d+ chars"
     r"|(?:x11|macos|win32) hotkey [A-Za-z0-9_+.-]{1,48}"
@@ -211,6 +217,10 @@ _SAFE_RECEIPT_DETAIL_RE = re.compile(
     r"|(?:click|double_click|right_click) (?:hit '[A-Za-z0-9 _-]{1,32}' )?"
     r"at \(-?\d+, -?\d+\)(?: \(no button hit\))?"
     r"|dragged \(-?\d+, -?\d+\) -> \(-?\d+, -?\d+\)"
+    r"|drag_start (?:left|right|middle) \(-?\d+, -?\d+\)(?: -> \(-?\d+, -?\d+\))?"
+    r"|drag_move (?:left|right|middle) \(-?\d+, -?\d+\)"
+    r"|released (?:left|right|middle) at \(-?\d+, -?\d+\)"
+    r"|release noop"
     r"|scrolled dx=-?\d+ dy=-?\d+"
     r"|(?:typed|replaced with) \d+ chars"
     r"|hotkey [A-Za-z0-9_+.-]{1,48}"
@@ -302,6 +312,7 @@ def _reset_session(
     session.dirty_passive_frame = False
     session.last_stream_frame_mono = 0.0
     session.last_pointer_coord = None
+    session.held_pointer = None
     planner.on_revision_reset(session.session_id, session.revision)
 
 
@@ -453,7 +464,7 @@ def _is_v32_confirm_stale(
         planned is None
         or v32_control(action) is not None
         or action.kind in READ_ONLY_ACTIONS
-        or action.kind is ActionKind.MOVE
+        or (action.kind is ActionKind.MOVE and session.held_pointer is None)
     ):
         return False
     _expire_v32_pending_confirm(session, ts_ms=ts_ms)
@@ -537,6 +548,7 @@ def _apply_v32_plan_decision(
     if ctrl == "hangup":
         session.v32_pending_confirm = None
         session.v32_open_live_utterances.clear()
+        session.held_pointer = None
         _drop_v32_speech(session)
         return res
     if ctrl == "confirm_cancel":
@@ -582,6 +594,7 @@ def _apply_v32_plan_decision(
     elif action.kind is ActionKind.DONE:
         session.v32_pending_confirm = None
         session.v32_open_live_utterances.clear()
+        session.held_pointer = None
     return res
 
 
@@ -835,6 +848,7 @@ def _build_turn_context(
         pending_confirmation=session.v32_pending_confirm,
         pending_speech=pending_speech,
         pending_live_speech=pending_live_speech,
+        held_pointer=session.held_pointer,
     )
 
 
@@ -868,6 +882,8 @@ async def _run_plan_task(
                     if v32
                     else res
                 )
+                if effective_res.action.kind is ActionKind.DONE:
+                    session.held_pointer = None
                 payload, inc_step = _build_plan_payload(
                     session, ctx, effective_res, v32=v32, ts_ms=commit_ms
                 )
@@ -1199,6 +1215,7 @@ async def _handle_frame_push(
         return
     if trigger == "active" and (session.active_plan_is_passive or session.dirty_passive_frame):
         await _cancel_active_plan(session, state.planner)
+    _sync_session_held_pointer(session, msg)
     _record_platform_os(session, msg)
     if format_platform_os_label(session.platform_os) == "Windows":
         ax_tree = ""
@@ -1385,6 +1402,7 @@ async def _handle_goal_partial_steer(
                 },
             )
             return
+    _sync_session_held_pointer(session, msg)
     _record_platform_os(session, msg)
     if utterance_id != session.partial_utterance_id:
         session.partial_utterance_id = utterance_id
@@ -1469,8 +1487,18 @@ async def _handle_goal_steer(
 
 
 _POINTER_COORD_TARGET_KINDS: frozenset[str] = frozenset(
-    {"move", "click", "double_click", "right_click"}
+    {"move", "click", "double_click", "right_click", "drag_move", "release"}
 )
+
+
+def _sync_session_held_pointer(session: SessionState, msg: dict[str, Any]) -> None:
+    """Passively mirror client-reported `held_pointer` truth without inventing gateway state."""
+    if "held_pointer" not in msg:
+        return
+    held = HeldPointer.from_dict(msg["held_pointer"])
+    session.held_pointer = held
+    if held is not None:
+        session.last_pointer_coord = held.coord
 
 
 def _parse_receipt_coord(rx: Any, ry: Any) -> NormCoord | None:
@@ -1500,6 +1528,12 @@ def _update_session_pointer_coord(
             session.last_pointer_coord = coord
     elif kind == "drag":
         coord = _parse_receipt_coord(act_summary.get("end_x"), act_summary.get("end_y"))
+        if coord is not None:
+            session.last_pointer_coord = coord
+    elif kind == "drag_start":
+        coord = _parse_receipt_coord(
+            act_summary.get("end_x"), act_summary.get("end_y")
+        ) or _parse_receipt_coord(act_summary.get("x"), act_summary.get("y"))
         if coord is not None:
             session.last_pointer_coord = coord
     elif kind == "scroll":
@@ -1555,6 +1589,7 @@ def _reconcile_action_effect(session: SessionState, frame: FrameRecord, *, is_st
 def _record_action_receipt(
     session: SessionState, msg: dict[str, Any], *, v32: bool = False
 ) -> None:
+    _sync_session_held_pointer(session, msg)
     ok_val = bool(msg.get("ok"))
     blocked_val = bool(msg.get("blocked", False))
     denied_val = bool(msg.get("denied", False))
@@ -1608,7 +1643,8 @@ def _record_action_receipt(
         ):
             session.v32_pending_confirm = None
     if msg.get("ok") is True and not blocked_val and not denied_val:
-        _update_session_pointer_coord(session, act_summary)
+        if not (act_kind == "release" and entry["detail"].endswith("release noop")):
+            _update_session_pointer_coord(session, act_summary)
         if is_mutating:
             session.last_unchanged_effect = None
             # Only legacy receipts without IDs can fall back to the latest observation.
@@ -1666,6 +1702,7 @@ async def _handle_turn_request(
     await _cancel_active_plan(session, state.planner)
     await _cancel_active_partial(session)
     session.barge_in_paused = False
+    _sync_session_held_pointer(session, msg)
     _record_platform_os(session, msg)
     if v32 and not session.goal and len(session.v32_pending_speech) <= session.v32_judged_speech:
         if not session.v32_pending_speech:
@@ -1791,6 +1828,7 @@ async def _run_ws_session(ws: WebSocket, state: GatewayAppState) -> None:
     except WebSocketDisconnect:
         return
     finally:
+        session.held_pointer = None
         try:
             await _cancel_active_partial(session)
             await _cancel_active_plan(session, state.planner)
@@ -1869,6 +1907,9 @@ def _sanitize_action_summary(raw: dict[str, Any]) -> dict[str, Any]:
     risk_val = raw.get("risk")
     if isinstance(risk_val, str) and risk_val in {"safe", "destructive"}:
         out["risk"] = risk_val
+    btn_val = raw.get("button")
+    if isinstance(btn_val, str) and btn_val in MOUSE_BUTTONS and btn_val != "left":
+        out["button"] = btn_val
     keys = raw.get("keys")
     if isinstance(keys, list):
         out["keys"] = [str(k)[:24] for k in keys[:6]]

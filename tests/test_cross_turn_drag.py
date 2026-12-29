@@ -1,0 +1,947 @@
+"""Unit and end-to-end tests for cross-turn continuous hold-and-drag and auto-release safety."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import sys
+from collections.abc import Callable
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
+
+import httpx
+import pytest
+import uvicorn
+
+from mysky.client.controller import MySkyController
+from mysky.config import AppSettings, DuplexSettings, SafetySettings
+from mysky.duplex import VllmDuplexPlanner
+from mysky.duplex.v32_stream import (
+    ObservationView,
+    PendingConfirmView,
+    ReconciledReceipt,
+    parse_v32_stream_output,
+    render_v32_observation,
+)
+from mysky.gateway.server import create_gateway_app
+from mysky.protocol import (
+    ActionKind,
+    DesktopAction,
+    HeldPointer,
+    NormCoord,
+    ProtocolError,
+)
+from mysky.runtime.base import WindowInfo
+from mysky.runtime.desktop import LocalDesktopRuntime
+from mysky.runtime.virtual import VirtualDesktopRuntime
+from mysky.skydive_dsl import (
+    SkydiveVerb,
+    desktop_action_to_skydive_program,
+    parse_skydive_program,
+    parse_skydive_to_desktop_action,
+)
+
+_V32_SETTINGS = DuplexSettings(prompt_protocol="v32_stream")
+
+
+def _sse(content: str, *, stop: int = 248046, rid: str = "req-drag") -> httpx.Response:
+    choice = {
+        "index": 0,
+        "delta": {"content": content},
+        "finish_reason": "stop",
+        "stop_reason": stop,
+    }
+    data = json.dumps({"id": rid, "choices": [choice]})
+    return httpx.Response(200, content=f"data: {data}\n\ndata: [DONE]\n\n".encode())
+
+
+def _scripted_vllm_client(
+    outputs: list[tuple[str, int]], bodies: list[dict[str, Any]]
+) -> httpx.AsyncClient:
+    queue = list(outputs)
+
+    def _respond(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        if not queue:
+            return _sse("<|respond|>stop", rid=f"req-{len(bodies)}")
+        content, stop = queue.pop(0)
+        return _sse(content, stop=stop, rid=f"req-{len(bodies)}")
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(_respond))
+
+
+async def _run_v32_e2e(
+    replies: list[tuple[str, int]],
+    *,
+    runtime: VirtualDesktopRuntime | None = None,
+    safety: SafetySettings | None = None,
+    confirm_callback: Callable[[DesktopAction, str], bool] | None = None,
+    on_step: Callable[[int, DesktopAction, Any], None] | None = None,
+    configure_controller: Callable[[MySkyController], None] | None = None,
+    goal: str = "Drag the video window to the left",
+) -> tuple[Any, VirtualDesktopRuntime, list[dict[str, Any]]]:
+    bodies: list[dict[str, Any]] = []
+    dev = runtime or VirtualDesktopRuntime()
+    cfg = AppSettings(
+        duplex=_V32_SETTINGS,
+        safety=safety or SafetySettings(mode="autonomous", max_steps=16),
+    )
+    async with _scripted_vllm_client(replies, bodies) as hc:
+        app = create_gateway_app(cfg, planner=VllmDuplexPlanner(_V32_SETTINGS, client=hc))
+        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error"))
+        srv_task = asyncio.create_task(server.serve())
+        try:
+            while not server.started:
+                await asyncio.sleep(0.01)
+            port = server.servers[0].sockets[0].getsockname()[1]
+            ctl = MySkyController(dev, cfg, confirm_callback=confirm_callback, on_step=on_step)
+            if configure_controller is not None:
+                configure_controller(ctl)
+            summary = await asyncio.wait_for(
+                ctl.run_goal(goal, gateway_url=f"ws://127.0.0.1:{port}/ws/session"),
+                10.0,
+            )
+            return summary, dev, bodies
+        finally:
+            server.should_exit = True
+            await srv_task
+
+
+def _prompt_text(body: dict[str, Any]) -> str:
+    content = body["messages"][-1]["content"]
+    if isinstance(content, list):
+        return str(content[-1]["text"])
+    return str(content)
+
+
+def test_dsl_zero_new_verbs_closed_drag_compat_and_open_drag_parsing() -> None:
+    assert len(SkydiveVerb) == 17
+
+    # 1. Single-turn closed drag stays 100% compatible.
+    closed = parse_skydive_to_desktop_action("move 100,200\ndrag\nmove 600,700\nrelease")
+    assert closed == DesktopAction(
+        kind=ActionKind.DRAG, target=NormCoord(100, 200), end_target=NormCoord(600, 700)
+    )
+    assert closed.to_dict() == {"action": "drag", "x": 100, "y": 200, "end_x": 600, "end_y": 700}
+
+    # 2. Cross-turn drag_start forms: move+drag, move+drag+move, bare drag w/ initial_pos, buttons.
+    start_hold = parse_skydive_to_desktop_action("move 500,320\ndrag")
+    assert start_hold == DesktopAction(kind=ActionKind.DRAG_START, target=NormCoord(500, 320))
+    assert DesktopAction.from_dict(start_hold.to_dict()) == start_hold
+
+    start_move = parse_skydive_to_desktop_action("move 500,320\ndrag\nmove 450,320")
+    assert start_move == DesktopAction(
+        kind=ActionKind.DRAG_START,
+        target=NormCoord(500, 320),
+        end_target=NormCoord(450, 320),
+    )
+    assert DesktopAction.from_dict(start_move.to_dict()) == start_move
+
+    start_right = parse_skydive_to_desktop_action("move 500,320\ndrag right\nmove +20,-10")
+    assert start_right == DesktopAction(
+        kind=ActionKind.DRAG_START,
+        target=NormCoord(500, 320),
+        end_target=NormCoord(520, 310),
+        button="right",
+    )
+    assert DesktopAction.from_dict(start_right.to_dict()) == start_right
+
+    start_bare = parse_skydive_to_desktop_action("drag middle", initial_pos=NormCoord(300, 400))
+    assert start_bare == DesktopAction(
+        kind=ActionKind.DRAG_START, target=NormCoord(300, 400), button="middle"
+    )
+
+    # 3. Release forms: move+release (absolute & relative) and v32 standalone release.
+    move_rel = parse_skydive_to_desktop_action("move 200,320\nrelease")
+    assert move_rel == DesktopAction(kind=ActionKind.RELEASE, target=NormCoord(200, 320))
+    assert DesktopAction.from_dict(move_rel.to_dict()) == move_rel
+
+    rel_move_rel = parse_skydive_to_desktop_action(
+        "move -50,+30\nrelease", initial_pos=NormCoord(250, 290)
+    )
+    assert rel_move_rel == DesktopAction(kind=ActionKind.RELEASE, target=NormCoord(200, 320))
+
+    v32_rel = parse_v32_stream_output("<|respond|>release", mode="active", platform_os="darwin")
+    assert v32_rel.desktop_action == DesktopAction(kind=ActionKind.RELEASE)
+
+    # 4. Round-trip back to Skydive DSL lines.
+    assert desktop_action_to_skydive_program(start_hold).to_text() == "move 500,320\ndrag"
+    assert (
+        desktop_action_to_skydive_program(start_move).to_text()
+        == "move 500,320\ndrag\nmove 450,320"
+    )
+    assert desktop_action_to_skydive_program(move_rel).to_text() == "move 200,320\nrelease"
+    assert (
+        desktop_action_to_skydive_program(DesktopAction(kind=ActionKind.RELEASE)).to_text()
+        == "release"
+    )
+
+    # 5. Unbalanced keyboard `hold` MUST still be rejected everywhere!
+    for bad_hold in (
+        "hold cmd\npress c",
+        "hold shift\nmove 100,100\ndrag",
+        "hold left\nmove 200,200",
+    ):
+        with pytest.raises(ProtocolError, match="Unbalanced hold/drag"):
+            parse_skydive_program(bad_hold, allow_open_drag=True)
+        with pytest.raises(ProtocolError, match="Unbalanced hold/drag"):
+            parse_skydive_to_desktop_action(bad_hold)
+        with pytest.raises(ProtocolError, match="Unbalanced hold/drag"):
+            parse_v32_stream_output(f"<|respond|>{bad_hold}", mode="active", platform_os="darwin")
+
+    # Invalid trailing commands after release or mixing release before open drag fail closed.
+    for bad_seq in (
+        "release\nmove 200,200",
+        "release\nmove 100,100\ndrag",
+        "move 100,100\ndrag\ndrag",
+    ):
+        with pytest.raises(ProtocolError):
+            parse_skydive_to_desktop_action(bad_seq)
+
+
+def test_v32_held_pointer_rendering_exact_format_and_zero_diff_when_none() -> None:
+    base_obs = ObservationView(
+        mode="final",
+        step=2,
+        foreground_window="Chrome - Video",
+        platform_os="macOS",
+        goal_chain=("Drag video left",),
+        final_speech="往左一点",
+        pending_confirmation=PendingConfirmView("c1", "Chrome", "confirm 3000 200,300", "Drop?"),
+        recent_command=ReconciledReceipt(2, "drag_move", "ok", "changed", "400,320"),
+    )
+    rendered_unheld = render_v32_observation(base_obs, include_image_placeholder=False)
+    assert "Held pointer:" not in rendered_unheld
+
+    held_obs = ObservationView(
+        mode="final",
+        step=2,
+        foreground_window="Chrome - Video",
+        platform_os="macOS",
+        goal_chain=("Drag video left",),
+        final_speech="往左一点",
+        pending_confirmation=PendingConfirmView("c1", "Chrome", "confirm 3000 200,300", "Drop?"),
+        recent_command=ReconciledReceipt(2, "drag_move", "ok", "changed", "400,320"),
+        held_pointer=HeldPointer(button="left", x=500, y=320),
+    )
+    rendered_held = render_v32_observation(held_obs, include_image_placeholder=False)
+    lines = rendered_held.splitlines()
+    speech_idx = lines.index('[User speech]: "往左一点"')
+    held_idx = lines.index('Held pointer: {"button":"left","x":500,"y":320}')
+    confirm_idx = next(i for i, ln in enumerate(lines) if ln.startswith("Pending confirmation: "))
+    assert speech_idx < held_idx < confirm_idx
+    assert rendered_held.replace('Held pointer: {"button":"left","x":500,"y":320}\n', "") == (
+        rendered_unheld
+    )
+
+
+async def test_e2e_cross_turn_drag_full_lifecycle_and_single_turn_regression() -> None:
+    # 1. Full cross-turn lifecycle: drag_start -> drag_move -> relative drag_move -> silent -> sleep -> move+release -> stop
+    summary, dev, bodies = await _run_v32_e2e(
+        [
+            ("<|respond|>move 500,320\ndrag", 248046),
+            ("<|respond|>move 400,320", 248046),
+            ("<|respond|>move -80,+20", 248046),
+            ("<|silent|>", 248070),
+            ("<|respond|>sleep 100", 248046),
+            ("<|respond|>move 200,340\nrelease", 248046),
+            ("<|respond|>stop", 248046),
+        ]
+    )
+    assert summary.completed is True and summary.reason == "skydive_stop"
+    assert dev.held_pointer is None
+    assert dev.drag_path == [
+        ("drag_start", "left", 500, 320),
+        ("drag_move", "left", 400, 320),
+        ("drag_move", "left", 320, 340),
+        ("drag_move", "left", 200, 340),
+        ("release", "left", 200, 340),
+    ]
+
+    prompts = [_prompt_text(b) for b in bodies]
+    assert "Held pointer:" not in prompts[0]
+    assert 'Held pointer: {"button":"left","x":500,"y":320}' in prompts[1]
+    assert json.loads(prompts[1].split("Recent command: ")[1])["action"] == "drag_start"
+
+    assert 'Held pointer: {"button":"left","x":400,"y":320}' in prompts[2]
+    assert json.loads(prompts[2].split("Recent command: ")[1])["action"] == "drag_move"
+
+    # Relative move -80,+20 resolved from (400, 320) -> (320, 340)
+    assert 'Held pointer: {"button":"left","x":320,"y":340}' in prompts[3]
+    assert json.loads(prompts[3].split("Recent command: ")[1])["arg"] == "320,340"
+
+    # After <|silent|> and sleep 100, pointer remained held at (320, 340)!
+    assert 'Held pointer: {"button":"left","x":320,"y":340}' in prompts[4]
+    assert 'Held pointer: {"button":"left","x":320,"y":340}' in prompts[5]
+
+    # After move 200,340 + release, Held pointer is gone and Recent command is "release"
+    assert "Held pointer:" not in prompts[6]
+    rec6 = json.loads(prompts[6].split("Recent command: ")[1])
+    assert rec6["action"] == "release" and rec6["arg"] == "200,340"
+
+    # 2. Start-with-move (`move X1,Y1\ndrag\nmove X2,Y2`), bare `release`, and unheld `release` NOOP
+    summary2, dev2, bodies2 = await _run_v32_e2e(
+        [
+            ("<|respond|>move 500,320\ndrag\nmove 450,320", 248046),
+            ("<|respond|>release", 248046),
+            ("<|respond|>release", 248046),  # unheld release: idempotent NOOP
+            ("<|respond|>stop", 248046),
+        ]
+    )
+    assert summary2.completed is True
+    assert dev2.held_pointer is None
+    assert dev2.drag_path == [
+        ("drag_start", "left", 500, 320),
+        ("drag_move", "left", 450, 320),
+        ("release", "left", 450, 320),
+    ]
+    p2 = [_prompt_text(b) for b in bodies2]
+    assert 'Held pointer: {"button":"left","x":450,"y":320}' in p2[1]
+    assert json.loads(p2[1].split("Recent command: ")[1])["action"] == "drag_start"
+    assert "Held pointer:" not in p2[2]
+    assert json.loads(p2[2].split("Recent command: ")[1])["action"] == "release"
+    assert "Held pointer:" not in p2[3]
+
+    # 3. Single-turn closed drag zero regression
+    summary3, dev3, bodies3 = await _run_v32_e2e(
+        [
+            ("<|respond|>move 100,100\ndrag\nmove 600,600\nrelease", 248046),
+            ("<|respond|>stop", 248046),
+        ]
+    )
+    assert summary3.completed is True
+    assert dev3.held_pointer is None
+    assert dev3.drag_path == []
+    p3 = [_prompt_text(b) for b in bodies3]
+    assert "Held pointer:" not in p3[1]
+    assert json.loads(p3[1].split("Recent command: ")[1])["action"] == "drag"
+
+
+async def test_e2e_auto_release_on_stop_hangup_conflicts_confirm_protected_takeover_timeout_cancel_and_error() -> (
+    None
+):
+    # 1. `stop` while held releases pointer cleanly
+    res_stop, dev_stop, _ = await _run_v32_e2e(
+        [
+            ("<|respond|>move 500,320\ndrag", 248046),
+            ("<|respond|>stop", 248046),
+        ]
+    )
+    assert res_stop.completed is True
+    assert dev_stop.held_pointer is None
+    assert dev_stop.drag_path[-1] == ("release", "left", 500, 320)
+
+    # 2. `hangup` while held releases pointer cleanly
+    res_hangup, dev_hangup, _ = await _run_v32_e2e(
+        [
+            ("<|respond|>move 500,320\ndrag", 248046),
+            ("<|respond|>hangup", 248046),
+        ]
+    )
+    assert res_hangup.completed is False and res_hangup.reason == "skydive_hangup"
+    assert dev_hangup.held_pointer is None
+    assert dev_hangup.drag_path[-1] == ("release", "left", 500, 320)
+
+    # 3. Conflicting actions (`click`, `text`) auto-release BEFORE executing, and clear gateway Held pointer
+    res_conflict, dev_conflict, bodies_conflict = await _run_v32_e2e(
+        [
+            ("<|respond|>move 500,320\ndrag", 248046),
+            ("<|respond|>move 500,500\nclick", 248046),
+            ("<|respond|>move 400,300\ndrag", 248046),
+            ("<|respond|>text hello", 248046),
+            ("<|respond|>stop", 248046),
+        ]
+    )
+    assert res_conflict.completed is True
+    assert dev_conflict.held_pointer is None
+    assert dev_conflict.buttons[0].clicked_count == 1
+    assert dev_conflict.typed_text == "hello"
+    assert dev_conflict.drag_path == [
+        ("drag_start", "left", 500, 320),
+        ("release", "left", 500, 320),
+        ("drag_start", "left", 400, 300),
+        ("release", "left", 400, 300),
+    ]
+    assert "Held pointer:" not in _prompt_text(bodies_conflict[2])
+    assert "Held pointer:" not in _prompt_text(bodies_conflict[4])
+
+    # 4. Protected foreground window mid-drag blocks `move` (drag_move is write-screen!) and auto-releases
+    dev_prot = VirtualDesktopRuntime()
+
+    def _switch_to_protected(step: int, _act: DesktopAction, _rec: Any) -> None:
+        if step == 1:
+            dev_prot.window_title = "1Password - Vault"
+
+    res_prot, _, _ = await _run_v32_e2e(
+        [
+            ("<|respond|>move 500,320\ndrag", 248046),
+            ("<|respond|>move 300,320", 248046),
+        ],
+        runtime=dev_prot,
+        on_step=_switch_to_protected,
+    )
+    assert res_prot.completed is False and "protected" in res_prot.reason.lower()
+    assert dev_prot.held_pointer is None
+    assert dev_prot.drag_path == [
+        ("drag_start", "left", 500, 320),
+        ("release", "left", 500, 320),
+    ]
+
+    # 5. Human pointer takeover mid-drag blocks and auto-releases
+    dev_takeover = VirtualDesktopRuntime()
+
+    def _human_moves_mouse(step: int, _act: DesktopAction, _rec: Any) -> None:
+        if step == 1:
+            dev_takeover.pointer_px = (50, 50)
+
+    res_takeover, _, _ = await _run_v32_e2e(
+        [
+            ("<|respond|>move 500,320\ndrag", 248046),
+            ("<|respond|>move 400,320", 248046),
+        ],
+        runtime=dev_takeover,
+        safety=SafetySettings(mode="autonomous", max_steps=10, takeover_mouse_threshold_px=40),
+        on_step=_human_moves_mouse,
+    )
+    assert res_takeover.completed is False and "takeover" in res_takeover.reason.lower()
+    assert dev_takeover.held_pointer is None
+    assert dev_takeover.drag_path == [
+        ("drag_start", "left", 500, 320),
+        ("release", "left", 500, 320),
+    ]
+
+    # 6. Pending confirmation card: (a) `confirm` while held releases immediately; (b) denied confirm on `drag_start` / held `move` releases & never bypasses!
+    res_conf1, dev_conf1, bodies_conf1 = await _run_v32_e2e(
+        [
+            ("<|respond|>move 500,320\ndrag", 248046),
+            ("<|respond|>confirm 5000 500,320 : Drop into trash?", 248046),
+            ("<|respond|>move 300,320\ndrag", 248046),
+        ],
+        confirm_callback=lambda _a, _r: False,
+    )
+    assert res_conf1.completed is False and "denied" in res_conf1.reason.lower()
+    assert dev_conf1.held_pointer is None
+    assert "Held pointer:" not in _prompt_text(bodies_conf1[2])
+    assert "Pending confirmation:" in _prompt_text(bodies_conf1[2])
+
+    # Confirm card active + already held -> `move` promotes to `drag_move`, MUST NOT bypass `_gate_confirm`, and releases before prompt!
+    saw_held_at_confirm: list[HeldPointer | None] = []
+    dev_conf2 = VirtualDesktopRuntime()
+
+    def _deny_and_record(_a: DesktopAction, _r: str) -> bool:
+        saw_held_at_confirm.append(dev_conf2.held_pointer)
+        return False
+
+    res_conf2, _, _ = await _run_v32_e2e(
+        [
+            ("<|respond|>confirm 5000 500,320 : Confirm drag?", 248046),
+            ("<|respond|>move 500,320\ndrag", 248046),
+        ],
+        runtime=dev_conf2,
+        confirm_callback=_deny_and_record,
+    )
+    assert res_conf2.completed is False and "denied" in res_conf2.reason.lower()
+    assert saw_held_at_confirm == [None]
+    assert dev_conf2.held_pointer is None
+
+    # 7. Hard safety max hold timeout auto-releases AND clears gateway Held pointer on next turn!
+    res_timeout, dev_timeout, bodies_timeout = await _run_v32_e2e(
+        [
+            ("<|respond|>move 500,320\ndrag", 248046),
+            ("<|respond|>sleep 250", 248046),
+            ("<|respond|>stop", 248046),
+        ],
+        configure_controller=lambda ctl: setattr(ctl, "_MAX_HELD_POINTER_S", 0.06),
+    )
+    assert res_timeout.completed is True
+    assert dev_timeout.held_pointer is None
+    assert dev_timeout.drag_path == [
+        ("drag_start", "left", 500, 320),
+        ("release", "left", 500, 320),
+    ]
+    assert "Held pointer:" not in _prompt_text(bodies_timeout[2])
+
+    # 8. `ctl.cancel()` while held auto-releases cleanly
+    dev_cancel = VirtualDesktopRuntime()
+    ctl_ref: list[MySkyController] = []
+
+    def _cancel_after_step1(step: int, _act: DesktopAction, _rec: Any) -> None:
+        if step == 1 and ctl_ref:
+            ctl_ref[0].cancel()
+
+    res_cancel, _, _ = await _run_v32_e2e(
+        [
+            ("<|respond|>move 500,320\ndrag", 248046),
+            ("<|respond|>move 400,320", 248046),
+        ],
+        runtime=dev_cancel,
+        on_step=_cancel_after_step1,
+        configure_controller=ctl_ref.append,
+    )
+    assert res_cancel.completed is False and res_cancel.reason == "cancelled"
+    assert dev_cancel.held_pointer is None
+    assert dev_cancel.drag_path == [
+        ("drag_start", "left", 500, 320),
+        ("release", "left", 500, 320),
+    ]
+
+    # 9. Unhandled exception mid-run still releases in `finally:`!
+    class _CrashAfterDragRuntime(VirtualDesktopRuntime):
+        def __init__(self) -> None:
+            super().__init__()
+            self._captures = 0
+
+        def capture_image(self) -> Any:
+            self._captures += 1
+            if self._captures >= 2 and self.held_pointer is not None:
+                raise RuntimeError("injected capture crash")
+            return super().capture_image()
+
+    dev_crash = _CrashAfterDragRuntime()
+    with pytest.raises(RuntimeError, match="injected capture crash"):
+        await _run_v32_e2e(
+            [
+                ("<|respond|>move 500,320\ndrag", 248046),
+                ("<|respond|>move 400,320", 248046),
+            ],
+            runtime=dev_crash,
+        )
+    assert dev_crash.held_pointer is None
+    assert dev_crash.drag_path == [
+        ("drag_start", "left", 500, 320),
+        ("release", "left", 500, 320),
+    ]
+
+    # 10. Held `move` while a pending confirmation card is active MUST NOT bypass `_gate_confirm`,
+    # and MUST release the held pointer before prompting/denying.
+    dev_conf_held = VirtualDesktopRuntime()
+    dev_conf_held.dispatch(
+        DesktopAction(kind=ActionKind.DRAG_START, target=NormCoord(500, 320)), "pre-hold"
+    )
+    assert dev_conf_held.held_pointer == HeldPointer("left", 500, 320)
+    held_at_cb: list[HeldPointer | None] = []
+    cfg_conf = AppSettings(
+        duplex=_V32_SETTINGS, safety=SafetySettings(mode="autonomous", max_steps=6)
+    )
+
+    def _cb_held(_a: DesktopAction, _r: str) -> bool:
+        held_at_cb.append(dev_conf_held.held_pointer)
+        return False
+
+    ctl_conf = MySkyController(dev_conf_held, cfg_conf, confirm_callback=_cb_held)
+    sent_ws: list[dict[str, Any]] = []
+
+    class _FakeWs:
+        async def send(self, raw: str) -> None:
+            sent_ws.append(json.loads(raw))
+
+    from mysky.client.controller import _GoalLoopState, _RunToken
+
+    tok = _RunToken(1, asyncio.get_running_loop(), guard=ctl_conf.guard, monitor=ctl_conf.monitor)
+    st = _GoalLoopState(goal="drag", token=tok, guard=ctl_conf.guard, platform_os="darwin")
+    eff_act = ctl_conf._resolve_effective_action(
+        DesktopAction(kind=ActionKind.MOVE, target=NormCoord(300, 320))
+    )
+    assert eff_act.kind is ActionKind.DRAG_MOVE
+    gate_status, gate_sum = await ctl_conf._gate_confirm(
+        _FakeWs(),
+        st,
+        step=2,
+        action_id="a-conf-move",
+        action=eff_act,
+        confirm=("card-0001", "Drop file?"),
+    )
+    assert gate_status == "rejected" and gate_sum is not None
+    assert held_at_cb == [None]
+    assert dev_conf_held.held_pointer is None
+    assert sent_ws and sent_ws[-1]["held_pointer"] is None
+
+    # 11. `inspect` in Mode: final while held keeps pointer held (does NOT drop drag),
+    # and abrupt WS disconnect while held auto-releases in `finally:`.
+    dev_ws = VirtualDesktopRuntime()
+    started_ws = asyncio.Event()
+    inspected_ws = asyncio.Event()
+    drop_ws_now = asyncio.Event()
+
+    async def _ws_drop_handler(req: httpx.Request) -> httpx.Response:
+        txt = _prompt_text(json.loads(req.content))
+        if "Mode: final" in txt and "背景聊天" in txt:
+            return _sse("<|respond|>inspect", rid="r-insp")
+        if "Held pointer:" in txt:
+            await drop_ws_now.wait()
+            return _sse("<|respond|>stop", rid="r-after")
+        return _sse("<|respond|>move 500,320\ndrag", rid="r-start")
+
+    def _on_step_ws(step: int, act: DesktopAction, _rec: Any) -> None:
+        if step == 1 and act.kind is ActionKind.DRAG_START:
+            started_ws.set()
+        if act.kind is ActionKind.NOOP and act.reason == "skydive_inspect":
+            inspected_ws.set()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_ws_drop_handler)) as hc:
+        app = create_gateway_app(cfg_conf, planner=VllmDuplexPlanner(_V32_SETTINGS, client=hc))
+        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error"))
+        srv_task = asyncio.create_task(server.serve())
+        try:
+            while not server.started:
+                await asyncio.sleep(0.01)
+            port = server.servers[0].sockets[0].getsockname()[1]
+            ctl_ws = MySkyController(dev_ws, cfg_conf, on_step=_on_step_ws)
+            run_task = asyncio.create_task(
+                ctl_ws.run_goal("Drag", gateway_url=f"ws://127.0.0.1:{port}/ws/session")
+            )
+            await asyncio.wait_for(started_ws.wait(), 3.0)
+            assert ctl_ws.steer_goal("背景聊天")
+            await asyncio.wait_for(inspected_ws.wait(), 3.0)
+            # `inspect` preserved held_pointer!
+            assert dev_ws.held_pointer == HeldPointer("left", 500, 320)
+            # Force abrupt server shutdown / WS disconnect while held -> `finally:` releases!
+            server.should_exit = True
+            drop_ws_now.set()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(run_task, 5.0)
+        finally:
+            server.should_exit = True
+            with contextlib.suppress(Exception):
+                await srv_task
+    assert dev_ws.held_pointer is None
+    assert dev_ws.drag_path == [
+        ("drag_start", "left", 500, 320),
+        ("release", "left", 500, 320),
+    ]
+
+
+async def test_e2e_live_speech_drag_move_release_and_barge_in_timeout_auto_release() -> None:
+    # 1. Live speech during drag: user speaks "往左一点" -> speculative drag_move, then "松手" -> release!
+    dev = VirtualDesktopRuntime()
+    cfg = AppSettings(duplex=_V32_SETTINGS, safety=SafetySettings(mode="autonomous", max_steps=10))
+    bodies: list[dict[str, Any]] = []
+    started = asyncio.Event()
+    moved_live = asyncio.Event()
+    released_live = asyncio.Event()
+
+    def _on_step(step: int, act: DesktopAction, _rec: Any) -> None:
+        if step == 1 and act.kind is ActionKind.DRAG_START:
+            started.set()
+        elif act.kind is ActionKind.DRAG_MOVE:
+            moved_live.set()
+        elif act.kind is ActionKind.RELEASE:
+            released_live.set()
+
+    async def _handler(req: httpx.Request) -> httpx.Response:
+        b = json.loads(req.content)
+        bodies.append(b)
+        txt = _prompt_text(b)
+        if "Mode: live" in txt and '[Live speech stream (speaking...)]: "好了松手"' in txt:
+            return _sse("<|respond|>release", rid=f"r-{len(bodies)}")
+        if "Mode: live" in txt and '[Live speech stream (speaking...)]: "往左一点"' in txt:
+            return _sse("<|respond|>move 300,320", rid=f"r-{len(bodies)}")
+        if len(bodies) == 1:
+            return _sse("<|respond|>move 500,320\ndrag", rid=f"r-{len(bodies)}")
+        return _sse("<|respond|>stop", rid=f"r-{len(bodies)}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as hc:
+        app = create_gateway_app(cfg, planner=VllmDuplexPlanner(_V32_SETTINGS, client=hc))
+        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error"))
+        srv_task = asyncio.create_task(server.serve())
+        try:
+            while not server.started:
+                await asyncio.sleep(0.01)
+            port = server.servers[0].sockets[0].getsockname()[1]
+            ctl = MySkyController(dev, cfg, on_step=_on_step)
+            run_task = asyncio.create_task(
+                ctl.run_goal("Drag video left", gateway_url=f"ws://127.0.0.1:{port}/ws/session")
+            )
+            await asyncio.wait_for(started.wait(), 3.0)
+            assert ctl.barge_in()
+            assert ctl.partial_steer("往左一点", utterance_id="u-live")
+            await asyncio.wait_for(moved_live.wait(), 3.0)
+            assert dev.held_pointer == HeldPointer("left", 300, 320)
+            assert ctl.partial_steer("好了松手", utterance_id="u-live-2")
+            await asyncio.wait_for(released_live.wait(), 3.0)
+            assert dev.held_pointer is None
+            assert ctl.steer_goal("好了松手")
+            summary = await asyncio.wait_for(run_task, 5.0)
+        finally:
+            if not run_task.done():
+                ctl.cancel()
+                with contextlib.suppress(BaseException):
+                    await asyncio.wait_for(run_task, 2.0)
+            server.should_exit = True
+            await srv_task
+
+    assert summary.completed is True
+    assert dev.held_pointer is None
+    assert dev.drag_path == [
+        ("drag_start", "left", 500, 320),
+        ("drag_move", "left", 300, 320),
+        ("release", "left", 300, 320),
+    ]
+    live_prompts = [_prompt_text(b) for b in bodies if "Mode: live" in _prompt_text(b)]
+    assert 'Held pointer: {"button":"left","x":500,"y":320}' in live_prompts[0]
+    assert 'Held pointer: {"button":"left","x":300,"y":320}' in live_prompts[1]
+
+    # 2. Barge-in idle timeout while held auto-releases and clears gateway Held pointer
+    dev_bi = VirtualDesktopRuntime()
+    bodies_bi: list[dict[str, Any]] = []
+    started_bi = asyncio.Event()
+    ctl_bi_ref: list[MySkyController] = []
+
+    def _barge_after_drag(step: int, act: DesktopAction, _rec: Any) -> None:
+        if step == 1 and act.kind is ActionKind.DRAG_START:
+            started_bi.set()
+            if ctl_bi_ref:
+                ctl_bi_ref[0].barge_in()
+
+    async with _scripted_vllm_client(
+        [
+            ("<|respond|>move 500,320\ndrag", 248046),
+            ("<|respond|>stop", 248046),
+        ],
+        bodies_bi,
+    ) as hc:
+        app = create_gateway_app(cfg, planner=VllmDuplexPlanner(_V32_SETTINGS, client=hc))
+        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error"))
+        srv_task = asyncio.create_task(server.serve())
+        try:
+            while not server.started:
+                await asyncio.sleep(0.01)
+            port = server.servers[0].sockets[0].getsockname()[1]
+            ctl_bi = MySkyController(dev_bi, cfg, on_step=_barge_after_drag)
+            ctl_bi._BARGE_IN_AUTO_RESUME_S = 0.08
+            ctl_bi_ref.append(ctl_bi)
+            summary_bi = await asyncio.wait_for(
+                ctl_bi.run_goal("Drag", gateway_url=f"ws://127.0.0.1:{port}/ws/session"), 5.0
+            )
+        finally:
+            server.should_exit = True
+            await srv_task
+
+    assert summary_bi.completed is True
+    assert dev_bi.held_pointer is None
+    assert dev_bi.drag_path == [
+        ("drag_start", "left", 500, 320),
+        ("release", "left", 500, 320),
+    ]
+    assert "Held pointer:" not in _prompt_text(bodies_bi[1])
+
+
+@pytest.mark.parametrize(
+    ("button", "down_ev", "drag_ev", "up_ev", "cg_btn"),
+    [
+        ("left", "left_down", "left_drag", "left_up", 0),
+        ("right", "right_down", "right_drag", "right_up", 1),
+        ("middle", "other_down", "other_drag", "other_up", 2),
+    ],
+)
+def test_macos_quartz_cross_turn_drag_dispatch_and_auto_release(
+    button: Any, down_ev: str, drag_ev: str, up_ev: str, cg_btn: int
+) -> None:
+    posted: list[tuple[str, tuple[float, float], int]] = []
+    warps: list[tuple[float, float]] = []
+
+    quartz = SimpleNamespace(
+        kCGMouseButtonLeft=0,
+        kCGMouseButtonRight=1,
+        kCGMouseButtonCenter=2,
+        kCGHIDEventTap=0,
+        kCGEventMouseMoved="mouse_moved",
+        kCGEventLeftMouseDown="left_down",
+        kCGEventLeftMouseDragged="left_drag",
+        kCGEventLeftMouseUp="left_up",
+        kCGEventRightMouseDown="right_down",
+        kCGEventRightMouseDragged="right_drag",
+        kCGEventRightMouseUp="right_up",
+        kCGEventOtherMouseDown="other_down",
+        kCGEventOtherMouseDragged="other_drag",
+        kCGEventOtherMouseUp="other_up",
+        kCGMouseEventClickState=1,
+        CGEventCreateMouseEvent=lambda _s, typ, pt, b: (typ, pt, b),
+        CGEventSetIntegerValueField=lambda _e, _f, _v: None,
+        CGEventPost=lambda _tap, ev: posted.append(ev),
+        CGWarpMouseCursorPosition=lambda pt: (warps.append(pt), 0)[1],
+        CGAssociateMouseAndMouseCursorPosition=lambda _yes: 0,
+    )
+
+    rt = LocalDesktopRuntime(independent_cursor=False)
+    rt.system = "darwin"
+    rt.screen_bounds = lambda: (0, 0, 1001, 1001)  # type: ignore[method-assign]
+    rt.foreground_window = lambda: WindowInfo(
+        title="Safari", app_name="Safari", window_id="cgwin:1:1"
+    )  # type: ignore[method-assign]
+
+    with patch.dict(sys.modules, {"Quartz": quartz}):
+        # Unheld release is a zero-event idempotent NOOP.
+        r_noop = rt.dispatch(DesktopAction(kind=ActionKind.RELEASE), "m0")
+        assert r_noop.ok and r_noop.detail == "release noop" and posted == []
+
+        # drag_start holds button down (no Up event!)
+        r_start = rt.dispatch(
+            DesktopAction(
+                kind=ActionKind.DRAG_START,
+                target=NormCoord(100, 200),
+                button=None if button == "left" else button,
+            ),
+            "m1",
+        )
+        assert r_start.ok and rt.held_pointer == HeldPointer(button, 100, 200)
+        assert (down_ev, (100.0, 200.0), cg_btn) in posted
+        assert all(ev[0] != up_ev for ev in posted)
+
+        # drag_move emits OS-native *MouseDragged events without Down/Up
+        posted.clear()
+        r_move = rt.dispatch(DesktopAction(kind=ActionKind.MOVE, target=NormCoord(300, 250)), "m2")
+        assert r_move.ok and rt.held_pointer == HeldPointer(button, 300, 250)
+        assert any(ev == (drag_ev, (300.0, 250.0), cg_btn) for ev in posted)
+        assert all(ev[0] not in {down_ev, up_ev} for ev in posted)
+
+        # release with destination drags then emits Up and clears held_pointer
+        posted.clear()
+        r_rel = rt.dispatch(
+            DesktopAction(kind=ActionKind.RELEASE, target=NormCoord(400, 250)), "m3"
+        )
+        assert r_rel.ok and rt.held_pointer is None
+        assert any(ev[0] == drag_ev for ev in posted)
+        assert posted[-1] == (up_ev, (400.0, 250.0), cg_btn)
+
+        # Conflicting click auto-releases held button BEFORE clicking, and release_held_pointer is idempotent
+        posted.clear()
+        rt.dispatch(
+            DesktopAction(
+                kind=ActionKind.DRAG_START,
+                target=NormCoord(100, 100),
+                end_target=NormCoord(150, 100),
+                button=None if button == "left" else button,
+            ),
+            "m4",
+        )
+        assert rt.held_pointer == HeldPointer(button, 150, 100)
+        assert rt.release_held_pointer() is True
+        assert rt.held_pointer is None
+        assert posted[-1] == (up_ev, (150.0, 100.0), cg_btn)
+        before_len = len(posted)
+        assert rt.release_held_pointer() is False
+        assert len(posted) == before_len
+
+
+def test_windows_win32_cross_turn_drag_dispatch_and_independent_cursor_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple[str, Any]] = []
+    monkeypatch.setattr(
+        "mysky.runtime.desktop.win32_move_cursor",
+        lambda x, y: events.append(("move", (x, y))),
+    )
+    monkeypatch.setattr(
+        "mysky.runtime.desktop.win32_mouse_button",
+        lambda btn, *, down: events.append(("btn", (btn, down))),
+    )
+    monkeypatch.setattr(
+        "mysky.runtime.desktop.win32_mouse_click",
+        lambda btn: events.append(("click", btn)),
+    )
+
+    rt = LocalDesktopRuntime(independent_cursor=False)
+    rt.system = "windows"
+    rt.screen_bounds = lambda: (0, 0, 1001, 1001)  # type: ignore[method-assign]
+
+    r_start = rt.dispatch(
+        DesktopAction(
+            kind=ActionKind.DRAG_START,
+            target=NormCoord(100, 200),
+            end_target=NormCoord(200, 200),
+            button="right",
+        ),
+        "w1",
+    )
+    assert r_start.ok and rt.held_pointer == HeldPointer("right", 200, 200)
+    assert ("btn", ("right", True)) in events
+    assert ("btn", ("right", False)) not in events
+    assert events[-1] == ("move", (200, 200))
+
+    events.clear()
+    r_move = rt.dispatch(DesktopAction(kind=ActionKind.DRAG_MOVE, target=NormCoord(350, 220)), "w2")
+    assert r_move.ok and rt.held_pointer == HeldPointer("right", 350, 220)
+    assert all(e[0] == "move" for e in events) and events[-1] == ("move", (350, 220))
+
+    events.clear()
+    r_click = rt.dispatch(DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500)), "w3")
+    assert r_click.ok and rt.held_pointer is None
+    assert events[0] == ("btn", ("right", False))
+    assert ("click", "left") in events
+
+    # Explicit release_held_pointer is idempotent
+    events.clear()
+    rt.dispatch(DesktopAction(kind=ActionKind.DRAG_START, target=NormCoord(120, 120)), "w4")
+    assert rt.release_held_pointer() is True
+    assert rt.release_held_pointer() is False
+    assert events[-1] == ("btn", ("left", False))
+
+    # Independent cursor mode fails closed without touching Win32 pointer
+    events.clear()
+    rt_ind = LocalDesktopRuntime(independent_cursor=True)
+    rt_ind.system = "windows"
+    rt_ind.screen_bounds = lambda: (0, 0, 1001, 1001)  # type: ignore[method-assign]
+    r_blk = rt_ind.dispatch(
+        DesktopAction(kind=ActionKind.DRAG_START, target=NormCoord(100, 100)), "w5"
+    )
+    assert r_blk.ok is False and r_blk.blocked is True and events == []
+
+
+def test_linux_x11_cross_turn_drag_dispatch_and_error_auto_release(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+    fail_on_move_to: set[str] = set()
+
+    def _fake_run(cmd: list[str], **_kwargs: Any) -> Any:
+        calls.append(list(cmd))
+        if len(cmd) >= 4 and cmd[:2] == ["xdotool", "mousemove"] and cmd[-2] in fail_on_move_to:
+            raise RuntimeError("x11 drag boom")
+        return SimpleNamespace(returncode=0, stdout="")
+
+    monkeypatch.setattr("mysky.runtime.desktop.subprocess.run", _fake_run)
+
+    rt = LocalDesktopRuntime(independent_cursor=False)
+    rt.system = "linux"
+    rt.screen_bounds = lambda: (0, 0, 1001, 1001)  # type: ignore[method-assign]
+    rt.pointer_position = lambda: (0, 0)  # type: ignore[method-assign]
+
+    r_start = rt.dispatch(
+        DesktopAction(kind=ActionKind.DRAG_START, target=NormCoord(100, 200), button="middle"),
+        "x1",
+    )
+    assert r_start.ok and rt.held_pointer == HeldPointer("middle", 100, 200)
+    assert ["xdotool", "mousedown", "2"] in calls
+    assert not any(c[:2] == ["xdotool", "mouseup"] for c in calls)
+
+    calls.clear()
+    r_move = rt.dispatch(DesktopAction(kind=ActionKind.MOVE, target=NormCoord(250, 300)), "x2")
+    assert r_move.ok and rt.held_pointer == HeldPointer("middle", 250, 300)
+    assert calls == [["xdotool", "mousemove", "--sync", "250", "300"]]
+
+    calls.clear()
+    r_rel = rt.dispatch(DesktopAction(kind=ActionKind.RELEASE, target=NormCoord(300, 300)), "x3")
+    assert r_rel.ok and rt.held_pointer is None
+    assert calls == [
+        ["xdotool", "mousemove", "--sync", "300", "300"],
+        ["xdotool", "mouseup", "2"],
+    ]
+
+    # Mid-drag error immediately releases mouseup!
+    calls.clear()
+    fail_on_move_to.add("600")
+    r_err = rt.dispatch(
+        DesktopAction(
+            kind=ActionKind.DRAG_START,
+            target=NormCoord(100, 100),
+            end_target=NormCoord(600, 100),
+        ),
+        "x4",
+    )
+    assert r_err.ok is False and rt.held_pointer is None
+    assert calls[-1] == ["xdotool", "mouseup", "1"]
+    with contextlib.suppress(Exception):
+        assert rt.release_held_pointer() is False

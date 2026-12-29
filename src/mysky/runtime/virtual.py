@@ -14,9 +14,11 @@ from ..protocol import (
     DesktopAction,
     ExecutionReceipt,
     FrameRecord,
+    HeldPointer,
+    MouseButton,
     truncate_ax_tree,
 )
-from .base import DesktopRuntime, WindowInfo
+from .base import HELD_POINTER_CONFLICT_ACTIONS, DesktopRuntime, WindowInfo
 from .macos_ax import clean_ax_label, format_ax_line, normalize_ax_rect
 
 
@@ -54,6 +56,8 @@ class VirtualDesktopRuntime(DesktopRuntime):
     scroll_total: int = 0
     pointer_px: tuple[int, int] = (640, 360)
     alert_banner: str = ""
+    drag_path: list[tuple[str, str, int, int]] = field(default_factory=list)
+    _held_pointer: HeldPointer | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if not self.buttons:
@@ -76,6 +80,18 @@ class VirtualDesktopRuntime(DesktopRuntime):
 
     def pointer_position(self) -> tuple[int, int]:
         return self.pointer_px
+
+    @property
+    def held_pointer(self) -> HeldPointer | None:
+        return self._held_pointer
+
+    def release_held_pointer(self) -> bool:
+        held = self._held_pointer
+        if held is None:
+            return False
+        self._held_pointer = None
+        self.drag_path.append(("release", held.button, held.x, held.y))
+        return True
 
     def capture_ax_tree(
         self,
@@ -164,15 +180,30 @@ class VirtualDesktopRuntime(DesktopRuntime):
                 draw.text((ax + 16, ay - 8), alabel, fill=(250, 204, 21))
 
         px, py = self.pointer_px
-        draw.ellipse([px - 5, py - 5, px + 5, py + 5], fill=(255, 255, 255))
+        if self._held_pointer is not None:
+            draw.ellipse([px - 8, py - 8, px + 8, py + 8], outline=(249, 115, 22), width=2)
+            draw.ellipse([px - 5, py - 5, px + 5, py + 5], fill=(249, 115, 22))
+        else:
+            draw.ellipse([px - 5, py - 5, px + 5, py + 5], fill=(255, 255, 255))
         return img
 
     def dispatch(self, action: DesktopAction, action_id: str) -> ExecutionReceipt:
         t0 = time.perf_counter()
         changed = False
         detail = action.kind.value
+        eff_kind = action.kind
+        if self._held_pointer is not None:
+            if eff_kind is ActionKind.MOVE:
+                eff_kind = ActionKind.DRAG_MOVE
+            elif eff_kind is ActionKind.NOOP and action.reason == "skydive_release":
+                eff_kind = ActionKind.RELEASE
+            elif eff_kind in HELD_POINTER_CONFLICT_ACTIONS or eff_kind in {
+                ActionKind.DONE,
+                ActionKind.ASK,
+            }:
+                self.release_held_pointer()
 
-        if action.kind in {
+        if eff_kind in {
             ActionKind.CLICK,
             ActionKind.DOUBLE_CLICK,
             ActionKind.RIGHT_CLICK,
@@ -181,24 +212,75 @@ class VirtualDesktopRuntime(DesktopRuntime):
             assert action.target is not None
             px, py = action.target.to_device_px(self.width, self.height)
             self.pointer_px = (px, py)
-            if action.kind is ActionKind.MOVE:
+            if eff_kind is ActionKind.MOVE:
                 detail = f"moved to ({px}, {py})"
             else:
                 hit = next((b for b in self.buttons if b.contains(px, py)), None)
                 if hit is not None:
-                    hit.clicked_count += 2 if action.kind is ActionKind.DOUBLE_CLICK else 1
+                    hit.clicked_count += 2 if eff_kind is ActionKind.DOUBLE_CLICK else 1
                     changed = True
-                    detail = f"{action.kind.value} hit '{hit.name}' at ({px}, {py})"
+                    detail = f"{eff_kind.value} hit '{hit.name}' at ({px}, {py})"
                 else:
-                    detail = f"{action.kind.value} at ({px}, {py}) (no button hit)"
-        elif action.kind is ActionKind.DRAG:
+                    detail = f"{eff_kind.value} at ({px}, {py}) (no button hit)"
+        elif eff_kind is ActionKind.DRAG:
             assert action.target is not None and action.end_target is not None
             sx, sy = action.target.to_device_px(self.width, self.height)
             ex, ey = action.end_target.to_device_px(self.width, self.height)
             self.pointer_px = (ex, ey)
             changed = True
             detail = f"dragged ({sx}, {sy}) -> ({ex}, {ey})"
-        elif action.kind is ActionKind.SCROLL:
+        elif eff_kind is ActionKind.DRAG_START:
+            assert action.target is not None
+            btn: MouseButton = action.button or "left"
+            sx, sy = action.target.to_device_px(self.width, self.height)
+            self.pointer_px = (sx, sy)
+            self.drag_path.append(("drag_start", btn, action.target.x, action.target.y))
+            land = action.target
+            if action.end_target is not None:
+                ex, ey = action.end_target.to_device_px(self.width, self.height)
+                self.pointer_px = (ex, ey)
+                self.drag_path.append(("drag_move", btn, action.end_target.x, action.end_target.y))
+                land = action.end_target
+                detail = f"drag_start {btn} ({sx}, {sy}) -> ({ex}, {ey})"
+            else:
+                detail = f"drag_start {btn} ({sx}, {sy})"
+            self._held_pointer = HeldPointer(button=btn, x=land.x, y=land.y)
+            changed = True
+        elif eff_kind is ActionKind.DRAG_MOVE:
+            assert action.target is not None
+            if self._held_pointer is None:
+                return ExecutionReceipt(
+                    action_id=action_id,
+                    ok=False,
+                    detail="no_held_pointer",
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    screen_changed=False,
+                )
+            btn = self._held_pointer.button
+            px, py = action.target.to_device_px(self.width, self.height)
+            self.pointer_px = (px, py)
+            self._held_pointer = HeldPointer(button=btn, x=action.target.x, y=action.target.y)
+            self.drag_path.append(("drag_move", btn, action.target.x, action.target.y))
+            changed = True
+            detail = f"drag_move {btn} ({px}, {py})"
+        elif eff_kind is ActionKind.RELEASE:
+            if self._held_pointer is None:
+                changed = False
+                detail = "release noop"
+            else:
+                held = self._held_pointer
+                land_x, land_y = held.x, held.y
+                if action.target is not None:
+                    px, py = action.target.to_device_px(self.width, self.height)
+                    self.pointer_px = (px, py)
+                    land_x, land_y = action.target.x, action.target.y
+                    self.drag_path.append(("drag_move", held.button, land_x, land_y))
+                px, py = self.pointer_px
+                self._held_pointer = None
+                self.drag_path.append(("release", held.button, land_x, land_y))
+                changed = True
+                detail = f"released {held.button} at ({px}, {py})"
+        elif eff_kind is ActionKind.SCROLL:
             if action.target is not None:
                 self.pointer_px = action.target.to_device_px(self.width, self.height)
             self.scroll_total += action.delta_y

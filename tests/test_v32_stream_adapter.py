@@ -37,7 +37,7 @@ from mysky.gateway.server import (
     _remember_proposal_frame,
     create_gateway_app,
 )
-from mysky.protocol import ActionKind, FrameRecord, NormCoord, ProtocolError
+from mysky.protocol import ActionKind, FrameRecord, HeldPointer, NormCoord, ProtocolError
 from mysky.providers import PlannerError, TurnContext
 from mysky.skydive_dsl import skydive_system_prompt
 
@@ -1369,3 +1369,75 @@ async def test_v32_preempted_inspect_preserves_and_rejudges_prefix() -> None:
     assert ok is True and goal == "把报告发给 | 项目组"
     assert 'Pending speech: ["把报告发给"]' in prompts[-1]
     assert "今天天气真好" not in prompts[-1]
+
+
+def test_v32_held_pointer_observation_and_drag_receipt_contract() -> None:
+    card = PendingConfirmView("c1", "Browser", "confirm 3000 200,300 : Drop?", "Drop?")
+    ctx_base = V32TurnContext(
+        "s",
+        1,
+        2,
+        "drag video left",
+        _FRAME,
+        platform_os="macOS",
+        steering_text="再往左一点",
+        pending_confirmation=card,
+        history=(
+            {
+                "action": {"kind": "drag_start", "x": 500, "y": 320, "end_x": 450, "end_y": 320},
+                "ok": True,
+                "effect": "changed",
+            },
+        ),
+    )
+    obs_unheld = observation_from_context(ctx_base)
+    text_unheld = render_v32_observation(obs_unheld, include_image_placeholder=False)
+    assert "Held pointer:" not in text_unheld
+    assert obs_unheld.recent_command == ReconciledReceipt(
+        1, "drag_start", "ok", "changed", "450,320"
+    )
+
+    ctx_held = replace(ctx_base, held_pointer=HeldPointer(button="left", x=450, y=320))
+    obs_held = observation_from_context(ctx_held)
+    text_held = render_v32_observation(obs_held, include_image_placeholder=False)
+    lines = text_held.splitlines()
+    assert lines.index('[User speech]: "再往左一点"') + 1 == lines.index(
+        'Held pointer: {"button":"left","x":450,"y":320}'
+    )
+    assert lines.index('Held pointer: {"button":"left","x":450,"y":320}') + 1 == next(
+        i for i, ln in enumerate(lines) if ln.startswith("Pending confirmation: ")
+    )
+
+    for summary, exp_action, exp_arg in (
+        ({"kind": "drag_start", "x": 500, "y": 320}, "drag_start", "500,320"),
+        (
+            {"kind": "drag_start", "x": 500, "y": 320, "end_x": 450, "end_y": 320},
+            "drag_start",
+            "450,320",
+        ),
+        ({"kind": "drag_move", "x": 300, "y": 320}, "drag_move", "300,320"),
+        ({"kind": "release"}, "release", ""),
+        ({"kind": "release", "x": 200, "y": 320}, "release", "200,320"),
+        ({"kind": "drag", "x": 100, "y": 100, "end_x": 200, "end_y": 200}, "drag", "100,100"),
+    ):
+        rec = history_entry_to_v32_receipt(
+            {"action": summary, "ok": True, "effect": "changed"}, step=3, platform_os="darwin"
+        )
+        assert rec == ReconciledReceipt(3, exp_action, "ok", "changed", exp_arg)
+
+    assert (
+        parse_v32_stream_output(
+            "<|respond|>move 500,320\ndrag", mode="active", platform_os="darwin"
+        ).desktop_action
+        == parse_v32_stream_output(
+            "<|respond|>move 500,320\ndrag left", mode="active", platform_os="darwin"
+        ).desktop_action
+    )
+    assert (
+        parse_v32_stream_output(
+            "<|respond|>release", mode="active", platform_os="darwin"
+        ).desktop_action
+        == parse_v32_stream_output(
+            "<|respond|>sleep 50\nrelease", mode="active", platform_os="darwin"
+        ).desktop_action
+    )

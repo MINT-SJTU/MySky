@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from ..protocol import ActionKind, DesktopAction, NormCoord, ProtocolError
+from ..protocol import ActionKind, DesktopAction, HeldPointer, NormCoord, ProtocolError
 from ..providers.base import TurnContext
 from ..skydive_dsl import (
     SkydiveProgram,
@@ -187,6 +187,7 @@ class ObservationView:
     pending_confirmation: PendingConfirmView | None = None
     recent_command: ReconciledReceipt | None = None
     pending_live_speech: tuple[str, ...] = ()
+    held_pointer: HeldPointer | None = None
 
 
 @dataclass(frozen=True)
@@ -196,6 +197,7 @@ class V32TurnContext(TurnContext):
     pending_confirmation: PendingConfirmView | None = None
     pending_speech: tuple[str, ...] = ()
     pending_live_speech: tuple[str, ...] = ()
+    held_pointer: HeldPointer | None = None
 
 
 def render_v32_observation(
@@ -243,6 +245,13 @@ def render_v32_observation(
     elif observation.live_speech is not None or observation.final_speech is not None:
         raise ProtocolError(f"Mode {observation.mode!r} forbids live/final speech lines")
 
+    if observation.held_pointer is not None and not isinstance(
+        observation.held_pointer, HeldPointer
+    ):
+        raise ProtocolError(
+            f"`held_pointer` must be HeldPointer or None, got {type(observation.held_pointer).__name__}"
+        )
+
     lines: list[str] = []
     if observation.has_image and include_image_placeholder:
         lines.append("<image>")
@@ -270,6 +279,8 @@ def render_v32_observation(
     elif observation.mode == "final":
         assert observation.final_speech is not None
         lines.append(f"[User speech]: {_compact_safe_json(observation.final_speech)}")
+    if observation.held_pointer is not None:
+        lines.append(f"Held pointer: {_compact_safe_json(observation.held_pointer.to_dict())}")
     if observation.pending_confirmation is not None:
         lines.append(
             f"Pending confirmation: {_compact_safe_json(observation.pending_confirmation.to_canonical_dict())}"
@@ -470,7 +481,7 @@ def parse_v32_stream_output(
     if not lines or any(_ANY_MEMO_PREFIX_RE.match(line.strip()) for line in lines):
         raise ProtocolError("Expected one action with at most one leading memo")
     body = "\n".join(line.strip() for line in lines)
-    program = parse_skydive_program(body)
+    program = parse_skydive_program(body, allow_open_drag=True)
     non_sleep = [c for c in program.commands if c.verb is not SkydiveVerb.SLEEP]
     control = next((c for c in non_sleep if c.verb in _CONTROL_KINDS), None)
     kind = "action"
@@ -517,6 +528,8 @@ def parse_v32_stream_output(
         return ParsedV32Decision(kind, tag, memo_body, memo, tokens, body, None)
 
     action = parse_skydive_to_desktop_action(body, platform_os=os_enum, initial_pos=initial_pos)
+    if action.kind is ActionKind.NOOP and action.reason == "skydive_release":
+        action = DesktopAction(kind=ActionKind.RELEASE, risk=action.risk, label=action.label)
     if any(c.verb is SkydiveVerb.TEXT for c in non_sleep) and action.kind not in {
         ActionKind.TYPE_TEXT,
         ActionKind.OPEN_APP,
@@ -580,6 +593,8 @@ def _action_arg(action: DesktopAction) -> str:
         return action.text
     if action.kind is ActionKind.HOTKEY:
         return "+".join(action.keys)
+    if action.kind is ActionKind.DRAG_START and action.end_target is not None:
+        return f"{action.end_target.x},{action.end_target.y}"
     if action.target is not None:
         return f"{action.target.x},{action.target.y}"
     if action.kind is ActionKind.SCROLL:
@@ -670,6 +685,8 @@ def observation_from_context(ctx: TurnContext) -> ObservationView:
         if mode == "live" and isinstance(raw_pending_live, tuple | list)
         else ()
     )
+    raw_held = getattr(ctx, "held_pointer", None)
+    held_pointer = raw_held if isinstance(raw_held, HeldPointer) else None
     return ObservationView(
         mode=mode,
         step=step,
@@ -687,4 +704,5 @@ def observation_from_context(ctx: TurnContext) -> ObservationView:
         )
         if desktop_history
         else None,
+        held_pointer=held_pointer,
     )

@@ -19,6 +19,7 @@ from ..protocol import (
     DesktopAction,
     ExecutionReceipt,
     FrameRecord,
+    HeldPointer,
     NormCoord,
     now_ms,
 )
@@ -43,7 +44,23 @@ _POINTER_TARGET_ACTIONS = frozenset(
         ActionKind.DOUBLE_CLICK,
         ActionKind.RIGHT_CLICK,
         ActionKind.MOVE,
+        ActionKind.DRAG_START,
+        ActionKind.DRAG_MOVE,
         ActionKind.SCROLL,
+    }
+)
+
+HELD_POINTER_CONFLICT_ACTIONS = frozenset(
+    {
+        ActionKind.CLICK,
+        ActionKind.DOUBLE_CLICK,
+        ActionKind.RIGHT_CLICK,
+        ActionKind.DRAG,
+        ActionKind.DRAG_START,
+        ActionKind.SCROLL,
+        ActionKind.TYPE_TEXT,
+        ActionKind.HOTKEY,
+        ActionKind.OPEN_APP,
     }
 )
 
@@ -51,6 +68,10 @@ _POINTER_TARGET_ACTIONS = frozenset(
 def _pointer_coord(action: DesktopAction) -> NormCoord | None:
     if action.kind is ActionKind.DRAG:
         return action.end_target
+    if action.kind is ActionKind.DRAG_START:
+        return action.end_target or action.target
+    if action.kind is ActionKind.RELEASE:
+        return action.target
     if action.kind in _POINTER_TARGET_ACTIONS:
         return action.target
     return None
@@ -151,6 +172,8 @@ class DesktopRuntime(ABC):
 
     def resolve_action_bounds(self, action: DesktopAction) -> tuple[int, int, int, int] | None:
         """Query `screen_bounds()` once if `action` uses screen coordinates, else return None."""
+        if action.kind is ActionKind.RELEASE and self.held_pointer is None:
+            return None
         needs_bounds = _pointer_coord(action) is not None or action.kind in {
             ActionKind.DRAG,
             ActionKind.SCROLL,
@@ -247,12 +270,23 @@ class DesktopRuntime(ABC):
 
     def expected_pointer_after(self, action: DesktopAction) -> tuple[int, int] | None:
         """Return the deterministic device pixel `(x, y)` where `action` leaves the pointer, or None."""
+        if action.kind is ActionKind.RELEASE and self.held_pointer is None:
+            return None
         coord = _pointer_coord(action)
         if coord is None:
             return self._pinned_scroll_target() if action.kind is ActionKind.SCROLL else None
         ox, oy, width, height = self._effective_screen_bounds()
         rx, ry = coord.to_device_px(width, height)
         return (ox + rx, oy + ry)
+
+    @property
+    def held_pointer(self) -> HeldPointer | None:
+        """Return the active cross-turn held mouse button & normalized coordinate, or None."""
+        return None
+
+    def release_held_pointer(self) -> bool:
+        """Idempotently release any active cross-turn held mouse button. Returns True iff released."""
+        return False
 
     @abstractmethod
     def capture_image(self) -> Image.Image:

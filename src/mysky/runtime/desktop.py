@@ -19,6 +19,7 @@ import threading
 import time
 import weakref
 from collections.abc import Callable
+from dataclasses import replace
 from subprocess import (
     CalledProcessError as _SubprocessCalledProcessError,
 )
@@ -43,6 +44,8 @@ from ..protocol import (
     DesktopAction,
     ExecutionReceipt,
     FrameRecord,
+    HeldPointer,
+    MouseButton,
     NormCoord,
     clamp_scroll,
     normalize_key_name,
@@ -51,6 +54,7 @@ from ..protocol import (
 )
 from ..safety import SafetyGuard
 from .base import (
+    HELD_POINTER_CONFLICT_ACTIONS,
     DesktopRuntime,
     DispatchAborted,
     WindowInfo,
@@ -166,9 +170,14 @@ _INDEPENDENT_POINTER_ACTIONS = frozenset(
         ActionKind.RIGHT_CLICK,
         ActionKind.MOVE,
         ActionKind.DRAG,
+        ActionKind.DRAG_START,
+        ActionKind.DRAG_MOVE,
     }
 )
 _WINDOWS_INDEPENDENT_POINTER_ACTIONS = _INDEPENDENT_POINTER_ACTIONS | frozenset({ActionKind.SCROLL})
+_X11_MOUSE_BUTTONS: dict[MouseButton, str] = {"left": "1", "middle": "2", "right": "3"}
+_DRAG_INTERP_STEPS = 4
+_DRAG_INTERP_SLEEP_S = 0.004
 _ENV_PROTECTION_LOCK = threading.Lock()
 _ENV_PROTECTION_CACHE_KEY: tuple[str, str, str, str] | None = None
 _ENV_PROTECTION_GUARD: SafetyGuard | None = None
@@ -964,7 +973,213 @@ class LocalDesktopRuntime(DesktopRuntime):
         self._win32_dxgi: DxgiDesktopDuplicator | None = None
         self._win32_dxgi_disabled = False
         self._win32_dxgi_lock = threading.Lock()
+        self._held_pointer_lock = threading.Lock()
+        self._held_pointer: HeldPointer | None = None
+        self._held_pointer_px: tuple[int, int] | None = None
         register_macos_main_loop()
+
+    @property
+    def held_pointer(self) -> HeldPointer | None:
+        with self._held_pointer_lock:
+            return self._held_pointer
+
+    def _get_held_pointer_state(self) -> tuple[HeldPointer | None, tuple[int, int] | None]:
+        with self._held_pointer_lock:
+            return self._held_pointer, self._held_pointer_px
+
+    def _set_held_pointer(self, held: HeldPointer, px: tuple[int, int]) -> None:
+        with self._held_pointer_lock:
+            self._held_pointer = held
+            self._held_pointer_px = px
+
+    def _pop_held_pointer_state(self) -> tuple[HeldPointer | None, tuple[int, int] | None]:
+        with self._held_pointer_lock:
+            held, px = self._held_pointer, self._held_pointer_px
+            self._held_pointer = None
+            self._held_pointer_px = None
+            return held, px
+
+    def release_held_pointer(self) -> bool:
+        """Idempotently release any active cross-turn held OS mouse button and clear state."""
+        held, cur_px = self._pop_held_pointer_state()
+        if held is None:
+            return False
+        with contextlib.suppress(Exception):
+            pt = (
+                cur_px
+                if cur_px is not None
+                else ((self.pointer_position() or (0, 0)) if self.system == "darwin" else (0, 0))
+            )
+            self._os_mouse_button(held.button, pt, down=False, check=False)
+        return True
+
+    def _platform_tag(self) -> str:
+        return {"linux": "x11", "darwin": "macos", "windows": "win32"}[self.system]
+
+    def _to_drag_screen(
+        self, coord: NormCoord, bounds: tuple[int, int, int, int]
+    ) -> tuple[int, int]:
+        if self.system in {"darwin", "windows"}:
+            return self._update_green_cursor(coord, bounds)
+        return self._to_screen(coord, bounds)
+
+    def _reject_if_independent_drag(
+        self, action: DesktopAction, bounds: tuple[int, int, int, int]
+    ) -> None:
+        if not self.uses_independent_cursor(action):
+            return
+        if action.target is not None:
+            self._update_green_cursor(action.target, bounds)
+        os_label = "macOS" if self.system == "darwin" else "Windows"
+        raise DispatchAborted(
+            "blocked",
+            (
+                f"blocked: {os_label} independent activation unavailable "
+                f"({action.kind.value} requires moving the {os_label} pointer)"
+            ),
+        )
+
+    def _interp_drag_steps(
+        self,
+        start_px: tuple[int, int],
+        end_px: tuple[int, int],
+        emit: Callable[[int, int], None],
+    ) -> None:
+        sx, sy = start_px
+        ex, ey = end_px
+        steps = 1 if (sx, sy) == (ex, ey) else _DRAG_INTERP_STEPS
+        for idx in range(1, steps + 1):
+            if self._is_dispatch_cancelled():
+                raise DispatchAborted("cancelled", "cancelled")
+            t = idx / steps
+            emit(round(sx + (ex - sx) * t), round(sy + (ey - sy) * t))
+            if idx < steps:
+                time.sleep(_DRAG_INTERP_SLEEP_S)
+
+    def _os_move_for_drag_start(self, pt: tuple[int, int]) -> None:
+        if self.system == "linux":
+            if self.pointer_position() != pt:
+                subprocess.run(
+                    ["xdotool", "mousemove", "--sync", str(pt[0]), str(pt[1])],
+                    check=True,
+                    timeout=5,
+                )
+        elif self.system == "windows":
+            win32_move_cursor(pt[0], pt[1])
+        elif self.system == "darwin":
+            import Quartz
+
+            self._macos_move_cursor(Quartz, (float(pt[0]), float(pt[1])))
+
+    def _os_mouse_button(
+        self,
+        button: MouseButton,
+        pt: tuple[int, int],
+        *,
+        down: bool,
+        check: bool = True,
+    ) -> None:
+        if self.system == "linux":
+            cmd = "mousedown" if down else "mouseup"
+            subprocess.run(["xdotool", cmd, _X11_MOUSE_BUTTONS[button]], check=check, timeout=5)
+        elif self.system == "windows":
+            win32_mouse_button(button, down=down)
+        elif self.system == "darwin":
+            import Quartz
+
+            down_ev, _, up_ev, cg_btn = self._macos_drag_event_spec(Quartz, button)
+            ev = Quartz.CGEventCreateMouseEvent(
+                None, down_ev if down else up_ev, (float(pt[0]), float(pt[1])), cg_btn
+            )
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+
+    def _os_drag_move(
+        self, button: MouseButton, start_px: tuple[int, int], end_px: tuple[int, int]
+    ) -> None:
+        if self.system == "linux":
+            subprocess.run(
+                ["xdotool", "mousemove", "--sync", str(end_px[0]), str(end_px[1])],
+                check=True,
+                timeout=8,
+            )
+        elif self.system == "windows":
+            self._interp_drag_steps(start_px, end_px, win32_move_cursor)
+        elif self.system == "darwin":
+            import Quartz
+
+            _, drag_ev, _, cg_btn = self._macos_drag_event_spec(Quartz, button)
+
+            def _post_drag(mx: int, my: int) -> None:
+                ev = Quartz.CGEventCreateMouseEvent(None, drag_ev, (float(mx), float(my)), cg_btn)
+                Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+
+            self._interp_drag_steps(start_px, end_px, _post_drag)
+            self._macos_warp_cursor(
+                Quartz, (float(end_px[0]), float(end_px[1])), label="macOS drag cursor"
+            )
+
+    def _dispatch_drag_start(self, action: DesktopAction) -> str:
+        assert action.target is not None
+        bounds = self._effective_screen_bounds()
+        self._reject_if_independent_drag(action, bounds)
+        btn: MouseButton = action.button or "left"
+        sx, sy = self._to_screen(action.target, bounds)
+        self._os_move_for_drag_start((sx, sy))
+        self._recheck_before_input((sx, sy))
+        self._os_mouse_button(btn, (sx, sy), down=True)
+        self._set_held_pointer(HeldPointer(btn, action.target.x, action.target.y), (sx, sy))
+        tag = self._platform_tag()
+        if action.end_target is not None:
+            ex, ey = self._to_drag_screen(action.end_target, bounds)
+            try:
+                if (ex, ey) != (sx, sy):
+                    self._os_drag_move(btn, (sx, sy), (ex, ey))
+                self._set_held_pointer(
+                    HeldPointer(btn, action.end_target.x, action.end_target.y), (ex, ey)
+                )
+            except BaseException:
+                self.release_held_pointer()
+                raise
+            return f"{tag} drag_start {btn} ({sx},{sy})->({ex},{ey})"
+        self._to_drag_screen(action.target, bounds)
+        return f"{tag} drag_start {btn} ({sx},{sy})"
+
+    def _dispatch_drag_move(self, action: DesktopAction) -> str:
+        assert action.target is not None
+        bounds = self._effective_screen_bounds()
+        self._reject_if_independent_drag(action, bounds)
+        held, cur_px = self._get_held_pointer_state()
+        if held is None:
+            raise RuntimeError("no_held_pointer")
+        ex, ey = self._to_drag_screen(action.target, bounds)
+        start_px = cur_px if cur_px is not None else (ex, ey)
+        try:
+            self._os_drag_move(held.button, start_px, (ex, ey))
+            self._set_held_pointer(
+                HeldPointer(held.button, action.target.x, action.target.y), (ex, ey)
+            )
+        except BaseException:
+            self.release_held_pointer()
+            raise
+        return f"{self._platform_tag()} drag_move {held.button} ({ex},{ey})"
+
+    def _dispatch_release(self, action: DesktopAction) -> str:
+        tag = self._platform_tag()
+        held, cur_px = self._get_held_pointer_state()
+        if held is None:
+            return f"{tag} release noop"
+        tx, ty = cur_px if cur_px is not None else self._to_screen(held.coord)
+        try:
+            if action.target is not None:
+                bounds = self._effective_screen_bounds()
+                ex, ey = self._to_drag_screen(action.target, bounds)
+                if (ex, ey) != (tx, ty):
+                    self._os_drag_move(held.button, (tx, ty), (ex, ey))
+                tx, ty = ex, ey
+        finally:
+            self._pop_held_pointer_state()
+            self._os_mouse_button(held.button, (tx, ty), down=False)
+        return f"{tag} release {held.button} ({tx},{ty})"
 
     def _active_win32_dxgi(self) -> DxgiDesktopDuplicator | None:
         if self.system != "windows" or self._win32_dxgi_disabled:
@@ -2155,7 +2370,22 @@ class LocalDesktopRuntime(DesktopRuntime):
     def dispatch(self, action: DesktopAction, action_id: str) -> ExecutionReceipt:
         t0 = time.perf_counter()
         try:
-            if action.kind is ActionKind.WAIT:
+            if self.held_pointer is not None:
+                if action.kind is ActionKind.MOVE:
+                    action = replace(action, kind=ActionKind.DRAG_MOVE)
+                elif action.kind is ActionKind.NOOP and action.reason == "skydive_release":
+                    action = DesktopAction(
+                        kind=ActionKind.RELEASE, risk=action.risk, label=action.label
+                    )
+                elif action.kind in HELD_POINTER_CONFLICT_ACTIONS or action.kind in {
+                    ActionKind.DONE,
+                    ActionKind.ASK,
+                }:
+                    self.release_held_pointer()
+
+            if action.kind is ActionKind.RELEASE and self.held_pointer is None:
+                detail = "release noop"
+            elif action.kind is ActionKind.WAIT:
                 time.sleep(action.duration_ms / 1000.0)
                 detail = f"waited {action.duration_ms}ms"
             elif action.kind in {
@@ -2165,14 +2395,20 @@ class LocalDesktopRuntime(DesktopRuntime):
                 ActionKind.ANNOTATE,
             }:
                 detail = action.reason or action.kind.value
+            elif self.system not in {"linux", "darwin", "windows"}:
+                raise RuntimeError(f"Unsupported desktop platform: {self.system}")
+            elif action.kind is ActionKind.DRAG_START:
+                detail = self._dispatch_drag_start(action)
+            elif action.kind is ActionKind.DRAG_MOVE:
+                detail = self._dispatch_drag_move(action)
+            elif action.kind is ActionKind.RELEASE:
+                detail = self._dispatch_release(action)
             elif self.system == "linux":
                 detail = self._dispatch_linux(action)
             elif self.system == "darwin":
                 detail = self._dispatch_macos(action)
-            elif self.system == "windows":
-                detail = self._dispatch_windows(action)
             else:
-                raise RuntimeError(f"Unsupported desktop platform: {self.system}")
+                detail = self._dispatch_windows(action)
             return ExecutionReceipt(
                 action_id=action_id,
                 ok=True,
@@ -2901,6 +3137,30 @@ class LocalDesktopRuntime(DesktopRuntime):
         finally:
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
         return f"macos drag ({sx},{sy})->({ex},{ey})"
+
+    @staticmethod
+    def _macos_drag_event_spec(quartz: Any, button: MouseButton) -> tuple[Any, Any, Any, Any]:
+        """Return `(down_ev, drag_ev, up_ev, cg_button)` for `button`."""
+        if button == "right":
+            return (
+                quartz.kCGEventRightMouseDown,
+                quartz.kCGEventRightMouseDragged,
+                quartz.kCGEventRightMouseUp,
+                quartz.kCGMouseButtonRight,
+            )
+        if button == "middle":
+            return (
+                quartz.kCGEventOtherMouseDown,
+                quartz.kCGEventOtherMouseDragged,
+                quartz.kCGEventOtherMouseUp,
+                getattr(quartz, "kCGMouseButtonCenter", 2),
+            )
+        return (
+            quartz.kCGEventLeftMouseDown,
+            quartz.kCGEventLeftMouseDragged,
+            quartz.kCGEventLeftMouseUp,
+            quartz.kCGMouseButtonLeft,
+        )
 
     def _macos_dispatch_scroll(self, action: DesktopAction) -> str:
         import Quartz
