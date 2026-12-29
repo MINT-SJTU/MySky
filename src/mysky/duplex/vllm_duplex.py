@@ -14,7 +14,9 @@ import asyncio
 import codecs
 import contextlib
 import hashlib
+import importlib
 import json
+import pathlib
 import time
 import uuid
 from collections import OrderedDict
@@ -155,6 +157,79 @@ def _is_mm_cache_miss_error(status_code: int, body_snippet: str) -> bool:
     return "cache miss" in low or "cache_miss" in low or "data is not provided" in low
 
 
+class _TokenizersAdapter:
+    """Minimal HF-compatible adapter over lightweight `tokenizers.Tokenizer`."""
+
+    def __init__(self, tokenizer: Any, all_special_tokens: tuple[str, ...]) -> None:
+        self._tokenizer = tokenizer
+        self.all_special_tokens = all_special_tokens
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        return list(self._tokenizer.encode(text, add_special_tokens=add_special_tokens).ids)
+
+
+def _load_local_memo_tokenizer(raw_path: str) -> Any:
+    """Load an exact local tokenizer strictly offline (fail-closed on any error)."""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path):
+        raise ValueError("Invalid memo_tokenizer_path: must not contain control characters")
+    path = pathlib.Path(raw_path.strip()).expanduser()
+    if not path.exists():
+        raise ValueError(f"memo_tokenizer_path does not exist: {path}")
+
+    json_path: pathlib.Path | None = None
+    if path.is_file():
+        if path.suffix.lower() != ".json":
+            raise ValueError(f"memo_tokenizer_path file must be a .json file: {path}")
+        json_path = path
+    elif path.is_dir():
+        cand = path / "tokenizer.json"
+        if cand.is_file():
+            json_path = cand
+    else:
+        raise ValueError(f"Unsupported memo_tokenizer_path: {path}")
+
+    if json_path is not None:
+        try:
+            tokenizers_mod: Any | None = importlib.import_module("tokenizers")
+        except ModuleNotFoundError:
+            tokenizers_mod = None
+        if tokenizers_mod is not None:
+            try:
+                raw_data = json.loads(json_path.read_text(encoding="utf-8"))
+                if not isinstance(raw_data, dict):
+                    raise ValueError("tokenizer.json must contain a JSON object")
+                added = raw_data.get("added_tokens")
+                specials = tuple(
+                    tok["content"]
+                    for tok in (added if isinstance(added, list) else ())
+                    if isinstance(tok, dict)
+                    and tok.get("special") is True
+                    and isinstance(tok.get("content"), str)
+                )
+                tok_obj = tokenizers_mod.Tokenizer.from_file(str(json_path))
+            except Exception as exc:
+                raise ValueError(
+                    f"Failed to load local memo tokenizer from {json_path}: {exc}"
+                ) from exc
+            return _TokenizersAdapter(tok_obj, specials)
+
+    model_dir = path if path.is_dir() else (path.parent if path.name == "tokenizer.json" else None)
+    if model_dir is None:
+        raise RuntimeError(
+            "Loading a standalone tokenizer JSON file requires the `tokenizers` package"
+        )
+    try:
+        transformers_mod = importlib.import_module("transformers")
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(
+            "memo_tokenizer_path requires `tokenizers` or `transformers` to be installed"
+        ) from exc
+    try:
+        return transformers_mod.AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True)
+    except Exception as exc:
+        raise ValueError(f"Failed to load local memo tokenizer from {model_dir}: {exc}") from exc
+
+
 def _build_user_message(
     *,
     user_text: str,
@@ -198,7 +273,15 @@ class VllmDuplexPlanner(VisionPlanner):
         self._endpoint = _resolve_completions_endpoint(settings)
         self.settings = settings
         self._v32 = settings.prompt_protocol == "v32_stream"
-        self._memo_tokenizer = memo_tokenizer
+        self._memo_tokenizer = (
+            memo_tokenizer
+            if memo_tokenizer is not None
+            else (
+                _load_local_memo_tokenizer(settings.memo_tokenizer_path)
+                if settings.memo_tokenizer_path.strip()
+                else None
+            )
+        )
         self.model_name = settings.model
         self._max_image_rounds = max(1, min(16, int(settings.max_image_rounds)))
         self._evict_image_rounds = max(

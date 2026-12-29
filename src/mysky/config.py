@@ -514,9 +514,12 @@ class DuplexSettings:
     im_end_token_id: int = field(default=DEFAULT_DUPLEX_IM_END_TOKEN_ID, kw_only=True)
     enable_thinking: bool = field(default=False, kw_only=True)
     image_uuid_cache: bool = field(default=False, kw_only=True)
+    memo_tokenizer_path: str = field(default="", kw_only=True)
 
     def __post_init__(self) -> None:
         _validate_api_key(self.api_key)
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in self.memo_tokenizer_path):
+            raise ValueError("Invalid memo_tokenizer_path: must not contain control characters")
         if type(self.evict_text_turns) is not int or self.evict_text_turns < 1:
             raise ValueError("evict_text_turns must be a positive integer")
         if isinstance(self.silent_token_id, bool) or self.silent_token_id < 0:
@@ -593,6 +596,7 @@ class DuplexSettings:
             im_end_token_id=im_end_token_id,
             enable_thinking=_env_bool("MYSKY_DUPLEX_ENABLE_THINKING", False),
             image_uuid_cache=_env_bool("MYSKY_DUPLEX_IMAGE_UUID_CACHE", False),
+            memo_tokenizer_path=_env_str("MYSKY_DUPLEX_MEMO_TOKENIZER_PATH", ""),
         )
 
 
