@@ -515,6 +515,7 @@ class DuplexSettings:
     enable_thinking: bool = field(default=False, kw_only=True)
     image_uuid_cache: bool = field(default=False, kw_only=True)
     memo_tokenizer_path: str = field(default="", kw_only=True)
+    allow_post_respond_think: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         _validate_api_key(self.api_key)
@@ -597,6 +598,7 @@ class DuplexSettings:
             enable_thinking=_env_bool("MYSKY_DUPLEX_ENABLE_THINKING", False),
             image_uuid_cache=_env_bool("MYSKY_DUPLEX_IMAGE_UUID_CACHE", False),
             memo_tokenizer_path=_env_str("MYSKY_DUPLEX_MEMO_TOKENIZER_PATH", ""),
+            allow_post_respond_think=_env_bool("MYSKY_DUPLEX_ALLOW_POST_RESPOND_THINK", False),
         )
 
 

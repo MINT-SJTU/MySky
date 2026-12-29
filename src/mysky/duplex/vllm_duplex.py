@@ -49,6 +49,7 @@ from ._prompts import (
 )
 from .gating import SILENT_TOKENS, strip_duplex_control_tags
 from .v32_stream import (
+    derive_reserved_tokens,
     observation_from_context,
     parse_v32_stream_output,
     render_v32_observation,
@@ -860,7 +861,16 @@ class VllmDuplexPlanner(VisionPlanner):
                 )
             ):
                 raise PlannerError("Incomplete v32 stream or invalid stop reason")
-            framed = strip_duplex_control_tags(raw_text, preserve_framing=True)
+            framed = strip_duplex_control_tags(
+                raw_text,
+                preserve_framing=True,
+                allow_post_respond_think=self.settings.allow_post_respond_think,
+                reserved_tokens=(
+                    derive_reserved_tokens(self._memo_tokenizer)
+                    if self.settings.allow_post_respond_think
+                    else None
+                ),
+            )
             if not any(ord(ch) < 32 and ch != "\n" for ch in framed) and framed.lstrip().startswith(
                 "<|respond|>"
             ):
