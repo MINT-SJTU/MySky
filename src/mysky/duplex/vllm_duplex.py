@@ -168,6 +168,21 @@ class _TokenizersAdapter:
         return list(self._tokenizer.encode(text, add_special_tokens=add_special_tokens).ids)
 
 
+class _HfTokenizerAdapter:
+    """Minimal wrapper forcing `truncation=False` on HF `AutoTokenizer.encode`."""
+
+    def __init__(self, tokenizer: Any) -> None:
+        self._tokenizer = tokenizer
+        self.all_special_tokens = getattr(tokenizer, "all_special_tokens", ())
+        self.additional_special_tokens = getattr(tokenizer, "additional_special_tokens", ())
+        self.added_tokens_decoder = getattr(tokenizer, "added_tokens_decoder", {})
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        return list(
+            self._tokenizer.encode(text, add_special_tokens=add_special_tokens, truncation=False)
+        )
+
+
 def _load_local_memo_tokenizer(raw_path: str) -> Any:
     """Load an exact local tokenizer strictly offline (fail-closed on any error)."""
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path):
@@ -207,6 +222,8 @@ def _load_local_memo_tokenizer(raw_path: str) -> Any:
                     and isinstance(tok.get("content"), str)
                 )
                 tok_obj = tokenizers_mod.Tokenizer.from_file(str(json_path))
+                tok_obj.no_truncation()
+                tok_obj.no_padding()
             except Exception as exc:
                 raise ValueError(
                     f"Failed to load local memo tokenizer from {json_path}: {exc}"
@@ -225,7 +242,9 @@ def _load_local_memo_tokenizer(raw_path: str) -> Any:
             "memo_tokenizer_path requires `tokenizers` or `transformers` to be installed"
         ) from exc
     try:
-        return transformers_mod.AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True)
+        return _HfTokenizerAdapter(
+            transformers_mod.AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True)
+        )
     except Exception as exc:
         raise ValueError(f"Failed to load local memo tokenizer from {model_dir}: {exc}") from exc
 
@@ -1144,6 +1163,14 @@ class VllmDuplexPlanner(VisionPlanner):
             )
             return self._build_request_body(msgs, ctx=req_ctx)
 
+        disable_uuid_on_success = False
+
+        def _disable_session_uuid() -> None:
+            if sess is not None and disable_uuid_on_success:
+                sess.image_uuid_disabled = True
+                for prev_turn in sess.turns:
+                    prev_turn.image_uuid = None
+
         while True:
             observation = None
             if self._v32:
@@ -1164,7 +1191,10 @@ class VllmDuplexPlanner(VisionPlanner):
                     )
                 )
             allow_uuid = bool(
-                self.settings.image_uuid_cache and sess is not None and not sess.image_uuid_disabled
+                self.settings.image_uuid_cache
+                and sess is not None
+                and not sess.image_uuid_disabled
+                and not disable_uuid_on_success
             )
             req_image_uuid = current_image_uuid if allow_uuid else None
             used_uuid_refs = allow_uuid and any(
@@ -1215,10 +1245,8 @@ class VllmDuplexPlanner(VisionPlanner):
                 )
                 if not retry_include_uuid:
                     req_image_uuid = None
-                    if sess is not None:
-                        sess.image_uuid_disabled = True
-                        for prev_turn in sess.turns:
-                            prev_turn.image_uuid = None
+                    if err.status_code in (400, 422):
+                        disable_uuid_on_success = True
             if self._is_turn_aborted(sess, session_id):
                 raise PlannerError("Duplex turn cancelled")
             cleaned_text = outcome.cleaned_text
@@ -1234,10 +1262,16 @@ class VllmDuplexPlanner(VisionPlanner):
                     )
                     action = v32_decision_to_desktop_action(decision)
                     if decision.decision_kind == "silent":
+                        if self._is_turn_aborted(sess, session_id):
+                            raise PlannerError("Duplex turn cancelled")
+                        _disable_session_uuid()
                         return self._make_result(action, t0=t0, raw_text=outcome.raw_text)
                     memo = f"{decision.memo_line}\n" if decision.memo_line else ""
                     cleaned_text = memo + decision.action_body
                 elif outcome.is_silent:
+                    if self._is_turn_aborted(sess, session_id):
+                        raise PlannerError("Duplex turn cancelled")
+                    _disable_session_uuid()
                     return self._make_result(
                         DesktopAction(kind=ActionKind.NOOP, reason="duplex_silent_gate"),
                         t0=t0,
@@ -1264,6 +1298,7 @@ class VllmDuplexPlanner(VisionPlanner):
 
             if self._is_turn_aborted(sess, session_id):
                 raise PlannerError("Duplex turn cancelled")
+            _disable_session_uuid()
             # Live speech may read the prefix, but speculative turns must never write it.
             if sess is not None and not ctx.streaming_partial:
                 self._commit_turn(

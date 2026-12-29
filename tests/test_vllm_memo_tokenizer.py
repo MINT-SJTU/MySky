@@ -29,8 +29,16 @@ def _install_fake_tokenizers(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     loaded_paths: list[str] = []
 
     class _FakeTokenizer:
-        def __init__(self, vocab: dict[str, int]) -> None:
+        def __init__(
+            self,
+            vocab: dict[str, int],
+            *,
+            max_length: int | None = None,
+            pad_length: int | None = None,
+        ) -> None:
             self._vocab = vocab
+            self._max_length = max_length
+            self._pad_length = pad_length
 
         @classmethod
         def from_file(cls, path: str) -> _FakeTokenizer:
@@ -38,12 +46,29 @@ def _install_fake_tokenizers(monkeypatch: pytest.MonkeyPatch) -> list[str]:
             data = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
             if "model" not in data:
                 raise ValueError("missing model section")
-            return cls(dict(data["model"].get("vocab", {})))
+            trunc = data.get("truncation")
+            pad = data.get("padding")
+            return cls(
+                dict(data["model"].get("vocab", {})),
+                max_length=trunc.get("max_length") if isinstance(trunc, dict) else None,
+                pad_length=pad.get("length") if isinstance(pad, dict) else None,
+            )
+
+        def no_truncation(self) -> None:
+            self._max_length = None
+
+        def no_padding(self) -> None:
+            self._pad_length = None
 
         def encode(self, text: str, add_special_tokens: bool = False) -> _FakeEncoding:
             assert add_special_tokens is False
             tokens = text.split()
-            return _FakeEncoding([self._vocab.get(tok, idx + 1) for idx, tok in enumerate(tokens)])
+            ids = [self._vocab.get(tok, idx + 1) for idx, tok in enumerate(tokens)]
+            if self._max_length is not None:
+                ids = ids[: self._max_length]
+            if self._pad_length is not None and len(ids) < self._pad_length:
+                ids.extend([0] * (self._pad_length - len(ids)))
+            return _FakeEncoding(ids)
 
     mod = types.ModuleType("tokenizers")
     mod.Tokenizer = _FakeTokenizer  # type: ignore[attr-defined]
@@ -70,8 +95,13 @@ def _block_imports(monkeypatch: pytest.MonkeyPatch, blocked: set[str]) -> None:
     monkeypatch.setattr(builtins, "__import__", _guarded_import)
 
 
-def _write_sample_tokenizer_json(path: pathlib.Path) -> None:
-    payload = {
+def _write_sample_tokenizer_json(
+    path: pathlib.Path,
+    *,
+    truncation: dict[str, Any] | None = None,
+    padding: dict[str, Any] | None = None,
+) -> None:
+    payload: dict[str, Any] = {
         "version": "1.0",
         "added_tokens": [
             {"id": 100, "content": "<custom_reserved>", "special": True},
@@ -79,6 +109,10 @@ def _write_sample_tokenizer_json(path: pathlib.Path) -> None:
         ],
         "model": {"type": "WordLevel", "vocab": {"memo": 1, "[READ]": 2}},
     }
+    if truncation is not None:
+        payload["truncation"] = truncation
+    if padding is not None:
+        payload["padding"] = padding
     path.write_text(json.dumps(payload), encoding="utf-8")
 
 
@@ -191,7 +225,25 @@ def test_fallback_to_transformers_local_files_only(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[tuple[str, bool]] = []
-    sentinel = object()
+    encode_calls: list[tuple[bool, bool]] = []
+
+    class _FakeHfTok:
+        def __init__(self) -> None:
+            self.all_special_tokens = ("<hf_special>",)
+            self.additional_special_tokens = ("<hf_extra>",)
+            self.added_tokens_decoder: dict[int, Any] = {}
+
+        def encode(
+            self,
+            text: str,
+            add_special_tokens: bool = False,
+            truncation: bool = True,
+        ) -> list[int]:
+            encode_calls.append((add_special_tokens, truncation))
+            ids = list(range(len(text.split())))
+            return ids[:16] if truncation else ids
+
+    sentinel = _FakeHfTok()
 
     class _FakeAutoTokenizer:
         @classmethod
@@ -211,7 +263,13 @@ def test_fallback_to_transformers_local_files_only(
     p1 = VllmDuplexPlanner(
         DuplexSettings(prompt_protocol="v32_stream", memo_tokenizer_path=str(tok_file))
     )
-    assert p1._memo_tokenizer is sentinel
+    assert p1._memo_tokenizer is not None
+    assert p1._memo_tokenizer.all_special_tokens == ("<hf_special>",)
+    assert p1._memo_tokenizer.additional_special_tokens == ("<hf_extra>",)
+    # Wrapper forces truncation=False so 37-token memo is never truncated to 16
+    memo_37 = "memo [READ] k=" + "a " * 34 + "b"
+    assert len(p1._memo_tokenizer.encode(memo_37, add_special_tokens=False)) == 37
+    assert encode_calls == [(False, False)]
     assert calls == [(str(tmp_path), True)]
 
     # Case 2: tokenizers installed, directory has NO tokenizer.json -> falls back to transformers
@@ -221,8 +279,43 @@ def test_fallback_to_transformers_local_files_only(
     p2 = VllmDuplexPlanner(
         DuplexSettings(prompt_protocol="v32_stream", memo_tokenizer_path=str(no_json_dir))
     )
-    assert p2._memo_tokenizer is sentinel
+    assert p2._memo_tokenizer is not None
+    assert p2._memo_tokenizer.all_special_tokens == ("<hf_special>",)
     assert calls[-1] == (str(no_json_dir), True)
+
+
+@pytest.mark.asyncio
+async def test_saved_truncation_and_padding_disabled_to_prevent_memo_limit_bypass(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Saved truncation (max_length=16) & padding in tokenizer.json must be disabled on load."""
+    _install_fake_tokenizers(monkeypatch)
+    tok_file = tmp_path / "tokenizer.json"
+    _write_sample_tokenizer_json(
+        tok_file,
+        truncation={"max_length": 16, "strategy": "longest_first"},
+        padding={"length": 64},
+    )
+
+    # 37 whitespace tokens, <= 145 chars: without no_truncation() it would truncate to 16 and bypass!
+    memo_37 = "memo [READ] k=" + "a " * 34 + "b"
+    assert len(memo_37) <= 145
+    client = _v32_client(f"<|respond|>{memo_37}\nmove 10,20<|im_end|>")
+    planner = VllmDuplexPlanner(
+        DuplexSettings(prompt_protocol="v32_stream", memo_tokenizer_path=str(tok_file)),
+        client=client,
+    )
+    try:
+        assert planner._memo_tokenizer is not None
+        # Both short (no padding to 64) and 37-token (no truncation to 16) counts are exact
+        assert len(planner._memo_tokenizer.encode("memo [READ] k=1", add_special_tokens=False)) == 3
+        assert len(planner._memo_tokenizer.encode(memo_37, add_special_tokens=False)) == 37
+        with pytest.raises(PlannerError, match="invalid Skydive-17"):
+            await planner.plan(_v32_ctx())
+    finally:
+        await planner.close()
+        await client.aclose()
 
 
 def test_fail_closed_invalid_paths_corrupt_json_missing_deps_and_explicit_override(

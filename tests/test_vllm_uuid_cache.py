@@ -388,7 +388,7 @@ async def test_single_cache_miss_auto_retries_full_image_with_uuid_and_rewarms(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("protocol", ["skydive_17", "v32_stream"])
-@pytest.mark.parametrize("reject_status", [400, 422, 500])
+@pytest.mark.parametrize("reject_status", [400, 422])
 async def test_incompatible_server_on_uuid_ref_downgrades_session(
     protocol: PromptProtocol,
     reject_status: int,
@@ -490,6 +490,126 @@ async def test_strict_server_rejecting_uuid_on_turn_one_downgrades_session(
         assert "uuid" not in _image_part(_user_messages(captured[1])[0])
         assert all("uuid" not in _image_part(u) for u in _user_messages(captured[2]))
         assert planner._sessions["s-strict"].image_uuid_disabled is True
+    finally:
+        await planner.close()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", ["skydive_17", "v32_stream"])
+async def test_transient_http_500_retries_once_without_permanently_disabling_uuid_cache(
+    protocol: PromptProtocol,
+) -> None:
+    """Unrelated transient HTTP 500 falls back for that request only and resumes UUID refs next turn."""
+    captured: list[dict[str, Any]] = []
+    injected_500 = False
+
+    def _part_kind(user_msg: dict[str, Any]) -> str:
+        part = _image_part(user_msg)
+        if part.get("image_url") is None and "uuid" in part:
+            return "R"
+        if isinstance(part.get("image_url"), dict) and "uuid" in part:
+            return "U"
+        return "F"
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal injected_500
+        body = json.loads(request.content.decode("utf-8"))
+        captured.append(body)
+        umsgs = _user_messages(body)
+        # Turn 3 (passive check with 2 committed history frames): inject transient non-cache-miss 500
+        if len(umsgs) == 3 and not injected_500:
+            injected_500 = True
+            return httpx.Response(500, json={"error": {"message": "temporary upstream overload"}})
+        last_content = umsgs[-1]["content"]
+        last_text = (
+            last_content[1]["text"]
+            if isinstance(last_content, list) and len(last_content) > 1
+            else ""
+        )
+        if (protocol == "v32_stream" and "Mode: passive\n" in last_text) or (
+            protocol == "skydive_17" and "logit_bias" not in body
+        ):
+            return _sse_response("<|silent|>", stop_reason=248070)
+        return _sse_response("<|respond|>move 300,400\nclick<|im_end|>")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    planner = VllmDuplexPlanner(
+        DuplexSettings(
+            profile="vllm_mysky",
+            prompt_protocol=protocol,
+            image_uuid_cache=True,
+        ),
+        client=client,
+    )
+    try:
+        await planner.plan(_mk_ctx("s-500", 1))
+        await planner.plan(_mk_ctx("s-500", 2))
+        sess = planner._sessions["s-500"]
+        u1, u2 = sess.turns[0].image_uuid, sess.turns[1].image_uuid
+        assert u1 is not None and u2 is not None
+
+        # Passive turn hits transient 500 (RRU -> FFF) without disabling UUID cache or clearing u1/u2
+        p_res = await planner.plan(_mk_ctx("s-500", 2, frame=_mk_frame(99), passive_frame=True))
+        assert p_res.action.kind is ActionKind.NOOP
+        assert sess.image_uuid_disabled is False
+        assert [t.image_uuid for t in sess.turns] == [u1, u2]
+
+        # Next active turn resumes RRU immediately!
+        r3 = await planner.plan(_mk_ctx("s-500", 3))
+        assert r3.action.kind is ActionKind.CLICK
+        assert len(captured) == 5  # T1, T2, passive(500), passive(FFF retry), T3(RRU)
+        patterns = ["".join(_part_kind(u) for u in _user_messages(b)) for b in captured[2:]]
+        assert patterns == ["RRU", "FFF", "RRU"]
+        assert sess.image_uuid_disabled is False
+        assert sess.turns[0].image_uuid == u1 and sess.turns[1].image_uuid == u2
+        assert sess.turns[2].image_uuid is not None
+    finally:
+        await planner.close()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", ["skydive_17", "v32_stream"])
+async def test_downgrade_parse_failure_does_not_wipe_existing_image_uuids(
+    protocol: PromptProtocol,
+) -> None:
+    """If a 400/422 fallback retry returns an unparseable action, prior image_uuids stay untouched."""
+    calls = 0
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        body = json.loads(request.content.decode("utf-8"))
+        umsgs = _user_messages(body)
+        if len(umsgs) == 1:
+            return _sse_response("<|respond|>move 10,20\nclick<|im_end|>")
+        if any(_image_part(u).get("image_url") is None for u in umsgs):
+            return httpx.Response(422, json={"detail": "image_url must be object"})
+        return _sse_response("<|respond|>totally_invalid_action_garbage<|im_end|>")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    planner = VllmDuplexPlanner(
+        DuplexSettings(
+            profile="vllm_mysky",
+            prompt_protocol=protocol,
+            image_uuid_cache=True,
+            max_parse_retries=0,
+        ),
+        client=client,
+    )
+    try:
+        await planner.plan(_mk_ctx("s-parse-fail", 1))
+        sess = planner._sessions["s-parse-fail"]
+        u1 = sess.turns[0].image_uuid
+        assert u1 is not None
+
+        with pytest.raises(PlannerError, match="invalid Skydive-17"):
+            await planner.plan(_mk_ctx("s-parse-fail", 2))
+        assert calls == 3  # T1(200), T2(422), T2(retry 200 bad action)
+        assert len(sess.turns) == 1
+        assert sess.image_uuid_disabled is False
+        assert sess.turns[0].image_uuid == u1
     finally:
         await planner.close()
         await client.aclose()
