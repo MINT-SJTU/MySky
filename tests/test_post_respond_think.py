@@ -62,6 +62,23 @@ def test_allow_post_respond_think_config_default_and_env(monkeypatch: pytest.Mon
     monkeypatch.setenv("MYSKY_DUPLEX_ALLOW_POST_RESPOND_THINK", "0")
     assert DuplexSettings.from_env().allow_post_respond_think is False
 
+    # Mutual exclusion with enable_thinking=True (direct and via env)
+    assert DuplexSettings(allow_post_respond_think=True).allow_post_respond_think is True
+    assert DuplexSettings(enable_thinking=True).enable_thinking is True
+    with pytest.raises(
+        ValueError,
+        match="allow_post_respond_think cannot be combined with enable_thinking=True",
+    ):
+        DuplexSettings(allow_post_respond_think=True, enable_thinking=True)
+
+    monkeypatch.setenv("MYSKY_DUPLEX_ALLOW_POST_RESPOND_THINK", "true")
+    monkeypatch.setenv("MYSKY_DUPLEX_ENABLE_THINKING", "true")
+    with pytest.raises(
+        ValueError,
+        match="allow_post_respond_think cannot be combined with enable_thinking=True",
+    ):
+        DuplexSettings.from_env()
+
 
 def test_default_disabled_rejects_post_respond_think() -> None:
     raw = "<|respond|><think>brief self check</think>\nmove 10,20\nclick"
@@ -200,11 +217,56 @@ async def test_v32_planner_enabled_strips_post_respond_think_without_history_lea
             "<|respond|><think>bad\x00ctrl</think>\nmove 10,20\nclick",
             "Forbidden token",
         ),
+        (
+            "<|respond|><think>bad\x7fdel</think>\nmove 10,20\nclick",
+            "Forbidden token",
+        ),
+        (
+            "<|respond|><think>bad\x85c1</think>\nmove 10,20\nclick",
+            "Forbidden token",
+        ),
+        (
+            "<|respond|><think>bad\x9bcsi</think>\nmove 10,20\nclick",
+            "Forbidden token",
+        ),
+        # 9. Non-space whitespace (\t / \r) inside think tags must not be recognized
+        (
+            "<|respond|><think\t>bad</think>\nmove 10,20\nclick",
+            "Unexpected closing think tag",
+        ),
+        (
+            "<|respond|><think>bad</think\r>\nmove 10,20\nclick",
+            "Unclosed think block",
+        ),
     ],
 )
 def test_invalid_post_respond_think_variants_fail_closed(raw: str, match: str) -> None:
     with pytest.raises(PlannerError, match=match):
         strip_duplex_control_tags(raw, preserve_framing=True, allow_post_respond_think=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "raw_reply",
+    [
+        "<|respond|><think\t>tabbed</think\t>\nmove 10,20\nclick<|im_end|>",
+        "<|respond|><think\r>cr</think\r>\nmove 10,20\nclick<|im_end|>",
+    ],
+)
+async def test_v32_planner_rejects_tab_or_cr_inside_both_think_tags(raw_reply: str) -> None:
+    captured: list[dict[str, Any]] = []
+    client = _v32_client([(raw_reply, 248046)], captured)
+    planner = VllmDuplexPlanner(
+        DuplexSettings(prompt_protocol="v32_stream", allow_post_respond_think=True),
+        client=client,
+    )
+    try:
+        with pytest.raises(PlannerError):
+            await planner.plan(_ctx(1))
+        assert len(planner._sessions["s-think"].turns) == 0
+    finally:
+        await planner.close()
+        await client.aclose()
 
 
 @pytest.mark.asyncio

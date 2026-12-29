@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Sequence
 
 from ..providers.base import PlannerError
@@ -34,7 +35,7 @@ _TRAILING_CONTROL_TAGS: tuple[str, ...] = (
 _DUPLEX_DURATION_TAG_PATTERN = r"<\s*\d{1,6}(?:\.\d{1,3})?\s*seconds?\s*>"
 _LEADING_DUPLEX_DURATION_RE = re.compile(rf"\A{_DUPLEX_DURATION_TAG_PATTERN}", re.IGNORECASE)
 _TRAILING_DUPLEX_DURATION_RE = re.compile(rf"{_DUPLEX_DURATION_TAG_PATTERN}\Z", re.IGNORECASE)
-_THINK_TAG_RE = re.compile(r"<(/?)think\s*>", re.IGNORECASE)
+_THINK_TAG_RE = re.compile(r"<(/?)think *>", re.IGNORECASE)
 
 
 def strip_duplex_control_tags(
@@ -60,7 +61,7 @@ def strip_duplex_control_tags(
                 check_reserved = (
                     BASE_RESERVED_TOKENS if reserved_tokens is None else reserved_tokens
                 )
-                if any(ord(ch) < 32 and ch != "\n" for ch in inner) or any(
+                if any(unicodedata.category(ch) == "Cc" and ch != "\n" for ch in inner) or any(
                     tok in inner for tok in check_reserved
                 ):
                     raise PlannerError("Forbidden token inside post-respond think block")

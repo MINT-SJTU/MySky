@@ -521,6 +521,10 @@ class DuplexSettings:
         _validate_api_key(self.api_key)
         if any(ord(ch) < 32 or ord(ch) == 127 for ch in self.memo_tokenizer_path):
             raise ValueError("Invalid memo_tokenizer_path: must not contain control characters")
+        if self.allow_post_respond_think and self.enable_thinking:
+            raise ValueError(
+                "allow_post_respond_think cannot be combined with enable_thinking=True"
+            )
         if type(self.evict_text_turns) is not int or self.evict_text_turns < 1:
             raise ValueError("evict_text_turns must be a positive integer")
         if isinstance(self.silent_token_id, bool) or self.silent_token_id < 0:
