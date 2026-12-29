@@ -86,8 +86,15 @@ class VirtualDesktopRuntime(DesktopRuntime):
     def held_pointer(self) -> HeldPointer | None:
         return self._pointer_lease.held
 
+    @property
+    def pointer_stuck(self) -> bool:
+        return self._pointer_lease.stuck
+
     def set_max_hold_s(self, seconds: float) -> None:
         self._pointer_lease.max_hold_s = float(seconds)
+
+    def set_on_pointer_stuck(self, cb: Callable[[], None] | None) -> None:
+        self._pointer_lease.set_on_stuck(cb)
 
     def _virtual_mouse_down(self, _button: MouseButton, px: tuple[int, int]) -> None:
         self.pointer_px = px
@@ -199,6 +206,118 @@ class VirtualDesktopRuntime(DesktopRuntime):
         changed = False
         try:
             action = self._pointer_lease.prepare_action(action)
+            eff_kind = action.kind
+            detail = eff_kind.value
+            if eff_kind in {
+                ActionKind.CLICK,
+                ActionKind.DOUBLE_CLICK,
+                ActionKind.RIGHT_CLICK,
+                ActionKind.MOVE,
+            }:
+                assert action.target is not None
+                px, py = action.target.to_device_px(self.width, self.height)
+                self.pointer_px = (px, py)
+                if eff_kind is ActionKind.MOVE:
+                    detail = f"moved to ({px}, {py})"
+                else:
+                    hit = next((b for b in self.buttons if b.contains(px, py)), None)
+                    if hit is not None:
+                        hit.clicked_count += 2 if eff_kind is ActionKind.DOUBLE_CLICK else 1
+                        changed = True
+                        detail = f"{eff_kind.value} hit '{hit.name}' at ({px}, {py})"
+                    else:
+                        detail = f"{eff_kind.value} at ({px}, {py}) (no button hit)"
+            elif eff_kind is ActionKind.DRAG:
+                assert action.target is not None and action.end_target is not None
+                sx, sy = action.target.to_device_px(self.width, self.height)
+                ex, ey = action.end_target.to_device_px(self.width, self.height)
+                self.pointer_px = (ex, ey)
+                changed = True
+                detail = f"dragged ({sx}, {sy}) -> ({ex}, {ey})"
+            elif eff_kind is ActionKind.DRAG_START:
+                assert action.target is not None
+                btn: MouseButton = action.button or "left"
+                sx, sy = action.target.to_device_px(self.width, self.height)
+                cur_gen = self._pointer_lease.press(
+                    btn, action.target, (sx, sy), self._virtual_mouse_down
+                )
+                self.drag_path.append(("drag_start", btn, action.target.x, action.target.y))
+                if action.end_target is not None:
+                    ex, ey = action.end_target.to_device_px(self.width, self.height)
+                    self._pointer_lease.touch(cur_gen, action.end_target, (ex, ey))
+                    self.pointer_px = (ex, ey)
+                    self.drag_path.append(
+                        ("drag_move", btn, action.end_target.x, action.end_target.y)
+                    )
+                    detail = f"drag_start {btn} ({sx}, {sy}) -> ({ex}, {ey})"
+                else:
+                    detail = f"drag_start {btn} ({sx}, {sy})"
+                changed = True
+            elif eff_kind is ActionKind.DRAG_MOVE:
+                assert action.target is not None
+                held, _, cur_gen = self._pointer_lease.snapshot()
+                if held is None:
+                    raise RuntimeError("no_held_pointer")
+                px, py = action.target.to_device_px(self.width, self.height)
+                self._pointer_lease.touch(cur_gen, action.target, (px, py))
+                self.pointer_px = (px, py)
+                self.drag_path.append(("drag_move", held.button, action.target.x, action.target.y))
+                changed = True
+                detail = f"drag_move {held.button} ({px}, {py})"
+            elif eff_kind is ActionKind.RELEASE:
+                held, _, cur_gen = self._pointer_lease.snapshot(allow_stuck=True)
+                if held is None:
+                    detail = "release noop"
+                else:
+                    if action.target is not None and not self._pointer_lease.stuck:
+                        px, py = action.target.to_device_px(self.width, self.height)
+                        try:
+                            self._pointer_lease.touch(cur_gen, action.target, (px, py))
+                        except RuntimeError as exc:
+                            if str(exc) != "no_held_pointer":
+                                raise
+                        else:
+                            self.pointer_px = (px, py)
+                            self.drag_path.append(
+                                ("drag_move", held.button, action.target.x, action.target.y)
+                            )
+                    px, py = self.pointer_px
+                    self._pointer_lease.release_all(target_px=(px, py))
+                    changed = True
+                    detail = f"released {held.button} at ({px}, {py})"
+            elif eff_kind is ActionKind.SCROLL:
+                if action.target is not None:
+                    self.pointer_px = action.target.to_device_px(self.width, self.height)
+                self.scroll_total += action.delta_y
+                changed = bool(action.delta_x or action.delta_y)
+                detail = f"scrolled dx={action.delta_x} dy={action.delta_y}"
+            elif action.kind is ActionKind.TYPE_TEXT:
+                if action.replace:
+                    self.typed_text = action.text
+                    detail = f"replaced with {len(action.text)} chars"
+                else:
+                    self.typed_text += action.text
+                    detail = f"typed {len(action.text)} chars"
+                changed = True
+            elif action.kind is ActionKind.HOTKEY:
+                self.hotkeys.append(action.keys)
+                changed = True
+                detail = f"hotkey {'+'.join(action.keys)}"
+            elif action.kind is ActionKind.OPEN_APP:
+                self.opened_apps.append(action.text)
+                self.window_title = f"App: {action.text}"
+                changed = True
+                detail = f"opened '{action.text}'"
+            elif action.kind is ActionKind.ANNOTATE:
+                assert action.target is not None
+                px, py = action.target.to_device_px(self.width, self.height)
+                self.annotations.append((px, py, action.label))
+                changed = True
+                detail = f"annotated ({px}, {py}) {action.label}"
+            elif action.kind is ActionKind.WAIT:
+                detail = f"waited {action.duration_ms}ms"
+            elif action.kind in {ActionKind.DONE, ActionKind.ASK, ActionKind.NOOP}:
+                detail = action.reason or action.kind.value
         except PointerStuck:
             return ExecutionReceipt(
                 action_id=action_id,
@@ -207,55 +326,8 @@ class VirtualDesktopRuntime(DesktopRuntime):
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
                 screen_changed=False,
             )
-        eff_kind = action.kind
-        detail = eff_kind.value
-        if eff_kind in {
-            ActionKind.CLICK,
-            ActionKind.DOUBLE_CLICK,
-            ActionKind.RIGHT_CLICK,
-            ActionKind.MOVE,
-        }:
-            assert action.target is not None
-            px, py = action.target.to_device_px(self.width, self.height)
-            self.pointer_px = (px, py)
-            if eff_kind is ActionKind.MOVE:
-                detail = f"moved to ({px}, {py})"
-            else:
-                hit = next((b for b in self.buttons if b.contains(px, py)), None)
-                if hit is not None:
-                    hit.clicked_count += 2 if eff_kind is ActionKind.DOUBLE_CLICK else 1
-                    changed = True
-                    detail = f"{eff_kind.value} hit '{hit.name}' at ({px}, {py})"
-                else:
-                    detail = f"{eff_kind.value} at ({px}, {py}) (no button hit)"
-        elif eff_kind is ActionKind.DRAG:
-            assert action.target is not None and action.end_target is not None
-            sx, sy = action.target.to_device_px(self.width, self.height)
-            ex, ey = action.end_target.to_device_px(self.width, self.height)
-            self.pointer_px = (ex, ey)
-            changed = True
-            detail = f"dragged ({sx}, {sy}) -> ({ex}, {ey})"
-        elif eff_kind is ActionKind.DRAG_START:
-            assert action.target is not None
-            btn: MouseButton = action.button or "left"
-            sx, sy = action.target.to_device_px(self.width, self.height)
-            cur_gen = self._pointer_lease.press(
-                btn, action.target, (sx, sy), self._virtual_mouse_down
-            )
-            self.drag_path.append(("drag_start", btn, action.target.x, action.target.y))
-            if action.end_target is not None:
-                ex, ey = action.end_target.to_device_px(self.width, self.height)
-                self.pointer_px = (ex, ey)
-                self._pointer_lease.touch(cur_gen, action.end_target, (ex, ey))
-                self.drag_path.append(("drag_move", btn, action.end_target.x, action.end_target.y))
-                detail = f"drag_start {btn} ({sx}, {sy}) -> ({ex}, {ey})"
-            else:
-                detail = f"drag_start {btn} ({sx}, {sy})"
-            changed = True
-        elif eff_kind is ActionKind.DRAG_MOVE:
-            assert action.target is not None
-            held, _, cur_gen = self._pointer_lease.snapshot()
-            if held is None:
+        except RuntimeError as exc:
+            if str(exc) == "no_held_pointer":
                 return ExecutionReceipt(
                     action_id=action_id,
                     ok=False,
@@ -263,70 +335,7 @@ class VirtualDesktopRuntime(DesktopRuntime):
                     latency_ms=(time.perf_counter() - t0) * 1000.0,
                     screen_changed=False,
                 )
-            px, py = action.target.to_device_px(self.width, self.height)
-            self.pointer_px = (px, py)
-            self._pointer_lease.touch(cur_gen, action.target, (px, py))
-            self.drag_path.append(("drag_move", held.button, action.target.x, action.target.y))
-            changed = True
-            detail = f"drag_move {held.button} ({px}, {py})"
-        elif eff_kind is ActionKind.RELEASE:
-            held, _, cur_gen = self._pointer_lease.snapshot(allow_stuck=True)
-            if held is None:
-                detail = "release noop"
-            else:
-                if action.target is not None and not self._pointer_lease.stuck:
-                    px, py = action.target.to_device_px(self.width, self.height)
-                    self.pointer_px = (px, py)
-                    self._pointer_lease.touch(cur_gen, action.target, (px, py))
-                    self.drag_path.append(
-                        ("drag_move", held.button, action.target.x, action.target.y)
-                    )
-                px, py = self.pointer_px
-                try:
-                    self._pointer_lease.release_all(target_px=(px, py))
-                except PointerStuck:
-                    return ExecutionReceipt(
-                        action_id=action_id,
-                        ok=False,
-                        detail="pointer_release_failed",
-                        latency_ms=(time.perf_counter() - t0) * 1000.0,
-                        screen_changed=False,
-                    )
-                changed = True
-                detail = f"released {held.button} at ({px}, {py})"
-        elif eff_kind is ActionKind.SCROLL:
-            if action.target is not None:
-                self.pointer_px = action.target.to_device_px(self.width, self.height)
-            self.scroll_total += action.delta_y
-            changed = bool(action.delta_x or action.delta_y)
-            detail = f"scrolled dx={action.delta_x} dy={action.delta_y}"
-        elif action.kind is ActionKind.TYPE_TEXT:
-            if action.replace:
-                self.typed_text = action.text
-                detail = f"replaced with {len(action.text)} chars"
-            else:
-                self.typed_text += action.text
-                detail = f"typed {len(action.text)} chars"
-            changed = True
-        elif action.kind is ActionKind.HOTKEY:
-            self.hotkeys.append(action.keys)
-            changed = True
-            detail = f"hotkey {'+'.join(action.keys)}"
-        elif action.kind is ActionKind.OPEN_APP:
-            self.opened_apps.append(action.text)
-            self.window_title = f"App: {action.text}"
-            changed = True
-            detail = f"opened '{action.text}'"
-        elif action.kind is ActionKind.ANNOTATE:
-            assert action.target is not None
-            px, py = action.target.to_device_px(self.width, self.height)
-            self.annotations.append((px, py, action.label))
-            changed = True
-            detail = f"annotated ({px}, {py}) {action.label}"
-        elif action.kind is ActionKind.WAIT:
-            detail = f"waited {action.duration_ms}ms"
-        elif action.kind in {ActionKind.DONE, ActionKind.ASK, ActionKind.NOOP}:
-            detail = action.reason or action.kind.value
+            raise
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return ExecutionReceipt(

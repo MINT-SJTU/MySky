@@ -981,8 +981,15 @@ class LocalDesktopRuntime(DesktopRuntime):
     def held_pointer(self) -> HeldPointer | None:
         return self._pointer_lease.held
 
+    @property
+    def pointer_stuck(self) -> bool:
+        return self._pointer_lease.stuck
+
     def set_max_hold_s(self, seconds: float) -> None:
         self._pointer_lease.max_hold_s = float(seconds)
+
+    def set_on_pointer_stuck(self, cb: Callable[[], None] | None) -> None:
+        self._pointer_lease.set_on_stuck(cb)
 
     def _lease_os_up(self, button: MouseButton, pt: tuple[int, int]) -> None:
         self._os_mouse_button(button, pt, down=False, check=True)
@@ -1124,6 +1131,9 @@ class LocalDesktopRuntime(DesktopRuntime):
                 if (ex, ey) != (sx, sy):
                     self._os_drag_move(btn, (sx, sy), (ex, ey))
                 self._pointer_lease.touch(cur_gen, action.end_target, (ex, ey))
+            except Exception:
+                self._pointer_lease.release_all(suppress_stuck=False)
+                raise
             except BaseException:
                 self._pointer_lease.release_all(suppress_stuck=True)
                 raise
@@ -1142,6 +1152,9 @@ class LocalDesktopRuntime(DesktopRuntime):
         try:
             self._os_drag_move(held.button, cur_px or (ex, ey), (ex, ey))
             self._pointer_lease.touch(cur_gen, action.target, (ex, ey))
+        except Exception:
+            self._pointer_lease.release_all(suppress_stuck=False)
+            raise
         except BaseException:
             self._pointer_lease.release_all(suppress_stuck=True)
             raise
@@ -1159,6 +1172,9 @@ class LocalDesktopRuntime(DesktopRuntime):
                 if (ex, ey) != (tx, ty):
                     self._os_drag_move(held.button, (tx, ty), (ex, ey))
                 tx, ty = ex, ey
+        except Exception:
+            self._pointer_lease.release_all(suppress_stuck=False)
+            raise
         except BaseException:
             self._pointer_lease.release_all(suppress_stuck=True)
             raise
@@ -2395,6 +2411,13 @@ class LocalDesktopRuntime(DesktopRuntime):
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
             )
         except DispatchAborted as exc:
+            if self._pointer_lease.stuck:
+                return ExecutionReceipt(
+                    action_id=action_id,
+                    ok=False,
+                    detail="pointer_release_failed",
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                )
             if self._get_pinned_prep() is not None:
                 raise
             return ExecutionReceipt(
@@ -2412,18 +2435,24 @@ class LocalDesktopRuntime(DesktopRuntime):
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
             )
         except _SubprocessTimeoutError:
+            detail = (
+                "pointer_release_failed"
+                if self._pointer_lease.stuck
+                else f"dispatch_timeout:{action.kind.value}"
+            )
             return ExecutionReceipt(
                 action_id=action_id,
                 ok=False,
-                detail=f"dispatch_timeout:{action.kind.value}",
+                detail=detail,
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
             )
         except _SubprocessCalledProcessError as exc:
-            detail = (
-                _APP_NOT_FOUND_DETAIL
-                if action.kind is ActionKind.OPEN_APP and self.system == "darwin"
-                else f"dispatch_exit_error:{action.kind.value}:rc={exc.returncode}"
-            )
+            if self._pointer_lease.stuck:
+                detail = "pointer_release_failed"
+            elif action.kind is ActionKind.OPEN_APP and self.system == "darwin":
+                detail = _APP_NOT_FOUND_DETAIL
+            else:
+                detail = f"dispatch_exit_error:{action.kind.value}:rc={exc.returncode}"
             return ExecutionReceipt(
                 action_id=action_id,
                 ok=False,

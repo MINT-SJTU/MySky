@@ -73,6 +73,7 @@ class PointerLease:
         self._px: tuple[int, int] | None = None
         self._timer: threading.Timer | None = None
         self._stuck = False
+        self._on_stuck: Callable[[], None] | None = None
         self.max_hold_s = max_hold_s
         self._retry_attempts = max(1, retry_attempts)
         self._retry_delay_s = max(0.0, retry_delay_s)
@@ -106,10 +107,20 @@ class PointerLease:
         self._timer = timer
         timer.start()
 
+    def set_on_stuck(self, cb: Callable[[], None] | None) -> None:
+        with self._lock:
+            self._on_stuck = cb
+
     def _on_timeout(self, expected_gen: int) -> None:
+        cb: Callable[[], None] | None = None
         with self._lock:
             if self._gen == expected_gen and self._held is not None:
                 self.release_all(suppress_stuck=True)
+                if self._stuck:
+                    cb = self._on_stuck
+        if cb is not None:
+            with contextlib.suppress(Exception):
+                cb()
 
     def _run_os_up(self, button: MouseButton, px: tuple[int, int]) -> None:
         last_exc: Exception | None = None
@@ -473,9 +484,18 @@ class DesktopRuntime(ABC):
         """Return the active cross-turn held mouse button & normalized coordinate, or None."""
         return None
 
+    @property
+    def pointer_stuck(self) -> bool:
+        """Return True when OS mouse-up failed after retries and the button may still be down."""
+        return False
+
     def set_max_hold_s(self, seconds: float) -> None:
         """Configure the independent watchdog timeout for cross-turn pointer holds."""
         _ = seconds
+
+    def set_on_pointer_stuck(self, cb: Callable[[], None] | None) -> None:
+        """Register a callback invoked if the background watchdog fails to release the pointer."""
+        _ = cb
 
     def resolve_held_action(self, action: DesktopAction) -> DesktopAction:
         """Single-source normalization of held `MOVE` -> `DRAG_MOVE` and `skydive_release`."""

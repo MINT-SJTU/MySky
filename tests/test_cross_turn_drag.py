@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import subprocess
 import sys
 from collections.abc import Callable
 from types import SimpleNamespace
@@ -1244,3 +1245,296 @@ async def test_rev2_stuck_stop_confirm_approve_live_blocked_and_early_barge_in_w
     ctl_bi._dequeue_ws_msg = _early_wake  # type: ignore[method-assign]
     outcome_bi, _ = await ctl_bi._wait_during_barge_in(st_bi, timeout_s=20.0)
     assert outcome_bi == "cancelled" and calls_bi == 2
+
+
+async def test_rev2_pointer_stuck_watchdog_wakeup_exit_surfacing_and_ui_hub_handoff(
+    tmp_path: Any,
+) -> None:
+    from mysky.ui_server import UiControlHub, UiSettings, UiSettingsStore
+
+    class _BudgetStuckRuntime(VirtualDesktopRuntime):
+        def __init__(self, fail_budget: int = 100) -> None:
+            super().__init__()
+            self._pointer_lease._retry_delay_s = 0.0
+            self.fail_budget = fail_budget
+            self.up_attempts = 0
+            self.sim_down = False
+            self.motion_while_down: list[bool] = []
+
+        def _virtual_mouse_down(self, _button: Any, px: tuple[int, int]) -> None:
+            self.sim_down = True
+            super()._virtual_mouse_down(_button, px)
+
+        def _virtual_mouse_up(self, button: Any, px: tuple[int, int]) -> None:
+            self.up_attempts += 1
+            if self.up_attempts <= self.fail_budget:
+                raise OSError("persistent mouse-up failure")
+            self.sim_down = False
+            super()._virtual_mouse_up(button, px)
+
+        def dispatch(self, action: DesktopAction, action_id: str) -> Any:
+            if action.kind is ActionKind.MOVE:
+                self.motion_while_down.append(self.sim_down)
+            return super().dispatch(action, action_id)
+
+    # 1. Watchdog persistent failure wakes `hold_barge_in` immediately and exits with pointer_release_failed.
+    dev_wd = _BudgetStuckRuntime(fail_budget=100)
+    started_wd = asyncio.Event()
+    cfg_wd = AppSettings(
+        duplex=_V32_SETTINGS, safety=SafetySettings(mode="autonomous", max_steps=6)
+    )
+    async with _scripted_vllm_client([("<|respond|>move 500,320\ndrag", 248046)], []) as hc:
+        app = create_gateway_app(cfg_wd, planner=VllmDuplexPlanner(_V32_SETTINGS, client=hc))
+        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error"))
+        srv_task = asyncio.create_task(server.serve())
+        try:
+            while not server.started:
+                await asyncio.sleep(0.01)
+            port = server.servers[0].sockets[0].getsockname()[1]
+            ctl_wd = MySkyController(
+                dev_wd,
+                cfg_wd,
+                on_step=lambda i, _a, _r: started_wd.set() if i == 1 else None,
+            )
+            ctl_wd._MAX_HELD_POINTER_S = 0.08
+            run_task = asyncio.create_task(
+                ctl_wd.run_goal("Drag", gateway_url=f"ws://127.0.0.1:{port}/ws/session")
+            )
+            await asyncio.wait_for(started_wd.wait(), 3.0)
+            assert ctl_wd.barge_in() and ctl_wd.hold_barge_in()
+            # Must self-terminate right after watchdog 3x failure without any external cancel!
+            sum_wd = await asyncio.wait_for(run_task, 2.0)
+        finally:
+            server.should_exit = True
+            await srv_task
+    assert sum_wd.completed is False and sum_wd.reason == "pointer_release_failed"
+    assert dev_wd.pointer_stuck is True and dev_wd.up_attempts == 3 and dev_wd.sim_down is True
+
+    # 2. Protected window / planner error / WS disconnect all surface `pointer_release_failed` + cause.
+    dev_prot = _BudgetStuckRuntime(fail_budget=100)
+    res_prot, _, _ = await _run_v32_e2e(
+        [("<|respond|>move 500,320\ndrag", 248046), ("<|respond|>stop", 248046)],
+        runtime=dev_prot,
+        on_step=lambda i, _a, _r: (
+            setattr(dev_prot, "window_title", "1Password - Vault") if i == 1 else None
+        ),
+    )
+    assert res_prot.completed is False
+    assert res_prot.reason.startswith("pointer_release_failed:")
+    assert "protected" in res_prot.reason.lower() and dev_prot.pointer_stuck is True
+
+    dev_disc = _BudgetStuckRuntime(fail_budget=100)
+    started_disc = asyncio.Event()
+    async with _scripted_vllm_client(
+        [("<|respond|>move 500,320\ndrag", 248046), ("<|respond|>stop", 248046)], []
+    ) as hc:
+        app = create_gateway_app(cfg_wd, planner=VllmDuplexPlanner(_V32_SETTINGS, client=hc))
+        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error"))
+        srv_task = asyncio.create_task(server.serve())
+        try:
+            while not server.started:
+                await asyncio.sleep(0.01)
+            port = server.servers[0].sockets[0].getsockname()[1]
+            ctl_disc = MySkyController(
+                dev_disc,
+                cfg_wd,
+                on_step=lambda i, _a, _r: started_disc.set() if i == 1 else None,
+            )
+            run_task = asyncio.create_task(
+                ctl_disc.run_goal("Drag", gateway_url=f"ws://127.0.0.1:{port}/ws/session")
+            )
+            await asyncio.wait_for(started_disc.wait(), 3.0)
+            assert ctl_disc._active_ws is not None
+            await ctl_disc._active_ws.close()
+            with pytest.raises(PointerStuck, match="pointer_release_failed:"):
+                await asyncio.wait_for(run_task, 3.0)
+        finally:
+            server.should_exit = True
+            await srv_task
+    assert dev_disc.pointer_stuck is True and dev_disc.up_attempts == 3
+
+    # 3. UiControlHub cross-task handoff: budget=3 recovers on 4th try before task 2; budget=6 blocks task 2.
+    for budget, expect_second_accepted in ((3, True), (6, False)):
+        created: list[_BudgetStuckRuntime] = []
+        notes: list[tuple[Any, Any]] = []
+        replies = [
+            ("<|respond|>move 500,320\ndrag", 248046),
+            ("<|respond|>stop", 248046),
+            ("<|respond|>move 280,260", 248046),
+            ("<|respond|>stop", 248046),
+        ]
+        async with _scripted_vllm_client(replies, []) as hc:
+            app = create_gateway_app(cfg_wd, planner=VllmDuplexPlanner(_V32_SETTINGS, client=hc))
+            server = uvicorn.Server(
+                uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error")
+            )
+            srv_task = asyncio.create_task(server.serve())
+            try:
+                while not server.started:
+                    await asyncio.sleep(0.01)
+                port = server.servers[0].sockets[0].getsockname()[1]
+                url = f"ws://127.0.0.1:{port}/ws/session"
+                ui = UiSettings.from_app_settings(cfg_wd).model_copy(update={"gateway_url": url})
+                store = UiSettingsStore(tmp_path / f"hub_{budget}", ui)
+
+                def _factory(
+                    b: int = budget,
+                    out: list[_BudgetStuckRuntime] = created,
+                ) -> _BudgetStuckRuntime:
+                    rt = _BudgetStuckRuntime(fail_budget=b)
+                    out.append(rt)
+                    return rt
+
+                hub = UiControlHub(
+                    cfg_wd, store, runtime_factory=_factory, auto_update_background=False
+                )
+
+                async def _capture_broadcast(
+                    msg: dict[str, Any],
+                    *_a: Any,
+                    out: list[tuple[Any, Any]] = notes,
+                    **_kw: Any,
+                ) -> None:
+                    if msg.get("type") == "notice":
+                        out.append((msg.get("kind"), msg.get("text")))
+
+                hub.broadcast = _capture_broadcast  # type: ignore[method-assign]
+                try:
+                    assert await hub.start_goal("Drag handle") is True
+                    assert hub._task is not None
+                    await asyncio.wait_for(asyncio.shield(hub._task), 5.0)
+                    assert created[0].pointer_stuck is True and created[0].up_attempts == 3
+                    assert hub._stuck_pointer_runtime is created[0]
+
+                    accepted2 = await hub.start_goal("Move pointer")
+                    if hub._task is not None:
+                        await asyncio.wait_for(asyncio.shield(hub._task), 5.0)
+                    assert accepted2 is expect_second_accepted
+                    if expect_second_accepted:
+                        assert len(created) == 2
+                        assert created[0].up_attempts == 4 and created[0].sim_down is False
+                        assert created[0].pointer_stuck is False
+                        assert hub._stuck_pointer_runtime is None
+                        assert created[1].motion_while_down == [False]
+                    else:
+                        assert len(created) == 1
+                        assert created[0].up_attempts == 6 and created[0].pointer_stuck is True
+                        assert hub._stuck_pointer_runtime is created[0]
+                        assert notes[-1] == ("error", "pointer_release_failed")
+                finally:
+                    await hub.close()
+            finally:
+                server.should_exit = True
+                await srv_task
+
+
+@pytest.mark.asyncio
+async def test_rev2_pointer_stuck_x11_errors_barge_preempt_and_virtual_dispatch() -> None:
+    """Neon R2_P1_1 & R2_P2_1: never mask PointerStuck under X11 errors or barge-in preemption."""
+    # 1. LocalDesktopRuntime Linux X11 CalledProcessError & TimeoutExpired + persistent mouseup fail
+    for err_kind in ("cpe", "timeout"):
+        rt = LocalDesktopRuntime(independent_cursor=False)
+        rt.system = "linux"
+        rt.screen_bounds = lambda: (0, 0, 1001, 1001)  # type: ignore[method-assign]
+        rt.pointer_position = lambda: (100, 100)  # type: ignore[method-assign]
+        rt._pointer_lease._retry_delay_s = 0.0
+        fail_all = [False]
+
+        def _fake_run(
+            cmd: list[str],
+            *,
+            kind: str = err_kind,
+            flag: list[bool] = fail_all,
+            **_kw: Any,
+        ) -> Any:
+            if flag[0]:
+                if kind == "cpe":
+                    raise subprocess.CalledProcessError(1, cmd)
+                raise subprocess.TimeoutExpired(cmd, 5)
+            return SimpleNamespace(returncode=0, stdout="")
+
+        with patch("mysky.runtime.desktop.subprocess.run", side_effect=_fake_run):
+            r1 = rt.dispatch(DesktopAction(ActionKind.DRAG_START, target=NormCoord(100, 100)), "x1")
+            assert r1.ok and rt.held_pointer is not None
+            fail_all[0] = True
+            r2 = rt.dispatch(DesktopAction(ActionKind.DRAG_MOVE, target=NormCoord(300, 300)), "x2")
+            assert r2.ok is False and r2.detail == "pointer_release_failed"
+            assert rt.pointer_stuck is True
+            fail_all[0] = False
+            assert rt.release_held_pointer() is True
+
+    # 2. Concurrent barge-in preemption during RELEASE PointerStuck must halt, not enter barge-in.
+    class _PreemptStuckRuntime(VirtualDesktopRuntime):
+        def __post_init__(self) -> None:
+            super().__post_init__()
+            self._pointer_lease._retry_delay_s = 0.0
+            self.ctl: MySkyController | None = None
+
+        def _virtual_mouse_up(self, _button: Any, _px: tuple[int, int]) -> None:
+            if self.ctl is not None:
+                self.ctl.barge_in()
+                self.ctl.hold_barge_in()
+            raise OSError("persistent mouse-up failure during barge-in")
+
+    dev_pre = _PreemptStuckRuntime()
+    cfg_pre = AppSettings(
+        duplex=_V32_SETTINGS, safety=SafetySettings(mode="autonomous", max_steps=6)
+    )
+    q_pre = ["<|respond|>move 500,320\ndrag", "<|respond|>release", "<|respond|>stop"]
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _req: _sse(q_pre.pop(0) if q_pre else "<|respond|>stop", rid="pre")
+        )
+    ) as hc:
+        app = create_gateway_app(cfg_pre, planner=VllmDuplexPlanner(_V32_SETTINGS, client=hc))
+        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error"))
+        srv_task = asyncio.create_task(server.serve())
+        try:
+            while not server.started:
+                await asyncio.sleep(0.01)
+            port = server.servers[0].sockets[0].getsockname()[1]
+            ctl_pre = MySkyController(dev_pre, cfg_pre)
+            dev_pre.ctl = ctl_pre
+            summary_pre = await asyncio.wait_for(
+                ctl_pre.run_goal(
+                    "Drag release preempt",
+                    gateway_url=f"ws://127.0.0.1:{port}/ws/session",
+                ),
+                3.0,
+            )
+        finally:
+            server.should_exit = True
+            await srv_task
+    assert summary_pre.completed is False and summary_pre.reason == "pointer_release_failed"
+    assert dev_pre.pointer_stuck is True
+
+    # 3. VirtualDesktopRuntime.dispatch catches DRAG_START rollback PointerStuck & DRAG_MOVE race.
+    class _BothFailVirtual(VirtualDesktopRuntime):
+        def __post_init__(self) -> None:
+            super().__post_init__()
+            self._pointer_lease._retry_delay_s = 0.0
+
+        def _virtual_mouse_down(self, _button: Any, _px: tuple[int, int]) -> None:
+            raise OSError("down fail")
+
+        def _virtual_mouse_up(self, _button: Any, _px: tuple[int, int]) -> None:
+            raise OSError("up fail")
+
+    dev_bf = _BothFailVirtual()
+    r_bf = dev_bf.dispatch(DesktopAction(ActionKind.DRAG_START, target=NormCoord(100, 100)), "v1")
+    assert r_bf.ok is False and r_bf.detail == "pointer_release_failed" and dev_bf.pointer_stuck
+
+    dev_race = VirtualDesktopRuntime()
+    dev_race.dispatch(DesktopAction(ActionKind.DRAG_START, target=NormCoord(100, 100)), "v2a")
+    orig_snap = dev_race._pointer_lease.snapshot
+
+    def _expire_after_snap(*args: Any, **kwargs: Any) -> Any:
+        res = orig_snap(*args, **kwargs)
+        dev_race._pointer_lease.release_all()
+        return res
+
+    dev_race._pointer_lease.snapshot = _expire_after_snap  # type: ignore[method-assign]
+    r_race = dev_race.dispatch(
+        DesktopAction(ActionKind.DRAG_MOVE, target=NormCoord(200, 200)), "v2b"
+    )
+    assert r_race.ok is False and r_race.detail == "no_held_pointer"

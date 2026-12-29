@@ -420,6 +420,7 @@ class _GoalLoopState:
     ws_wire_seq: int = 0
     ws_reader_closed: bool = False
     ws_reader_exc: Exception | None = None
+    pointer_stuck_abort: bool = False
 
     @property
     def revision(self) -> int:
@@ -1229,6 +1230,15 @@ class MySkyController:
         except Exception:
             return
 
+    @staticmethod
+    def _format_stuck_reason(orig_reason: str) -> str:
+        clean = (orig_reason or "").strip()
+        if not clean or clean in {"cancelled", "skydive_stop", "done", "pointer_release_failed"}:
+            return "pointer_release_failed"
+        if clean.startswith("pointer_release_failed"):
+            return clean
+        return f"pointer_release_failed:{clean}"
+
     def _held_pointer_wire(self) -> dict[str, Any] | None:
         held = self.runtime.held_pointer
         return held.to_dict() if held is not None else None
@@ -1240,11 +1250,12 @@ class MySkyController:
         return self.runtime.resolve_held_action(action)
 
     async def _cancel_run(self, ws: Any, state: _GoalLoopState, steps: int) -> ControllerRunSummary:
-        stuck = False
-        try:
-            await self._release_held_pointer()
-        except PointerStuck:
-            stuck = True
+        stuck = state.pointer_stuck_abort or self.runtime.pointer_stuck
+        if not stuck:
+            try:
+                await self._release_held_pointer()
+            except PointerStuck:
+                stuck = True
         await self._send_cancel_best_effort(ws, state.revision, send_lock=state.ws_send_lock)
         return state.fail(steps, "pointer_release_failed" if stuck else "cancelled")
 
@@ -1336,17 +1347,19 @@ class MySkyController:
         denied: bool = False,
         card_id: str = "",
     ) -> ControllerRunSummary:
-        stuck = False
-        try:
-            await self._release_held_pointer()
-        except PointerStuck:
-            stuck = True
+        stuck = state.pointer_stuck_abort or self.runtime.pointer_stuck
+        if not stuck:
+            try:
+                await self._release_held_pointer()
+            except PointerStuck:
+                stuck = True
+        final_reason = self._format_stuck_reason(reason) if stuck else reason
         await self._emit_rejected_receipt(
             ws,
             state,
             step=step,
             action_id=action_id,
-            reason="pointer_release_failed" if stuck else reason,
+            reason=final_reason,
             wire_detail=(
                 "pointer_release_failed"
                 if stuck
@@ -1356,7 +1369,7 @@ class MySkyController:
             denied=denied,
             card_id=card_id,
         )
-        return state.fail(step, "pointer_release_failed" if stuck else reason)
+        return state.fail(step, final_reason)
 
     @staticmethod
     def _expect_wire(
@@ -2131,6 +2144,8 @@ class MySkyController:
             try:
                 receipt = self.runtime.dispatch(action, action_id)
             except DispatchAborted as exc:
+                if self.runtime.pointer_stuck:
+                    raise PointerStuck("pointer_release_failed") from exc
                 outcome, reason = self._classify_dispatch_abort(
                     exc, token, partial_epoch=partial_epoch
                 )
@@ -2139,6 +2154,8 @@ class MySkyController:
                 return outcome, None, reason
 
         if not receipt.ok:
+            if receipt.detail == "pointer_release_failed" or self.runtime.pointer_stuck:
+                raise PointerStuck("pointer_release_failed")
             if token.is_cancelled():
                 return _DispatchOutcome.CANCELLED, None, "cancelled"
             if self._is_dispatch_preempted(token, partial_epoch=partial_epoch):
@@ -4437,221 +4454,47 @@ class MySkyController:
 
         cv_tok = _CURRENT_RUN_TOKEN.set(token)
         self.runtime.set_max_hold_s(self._MAX_HELD_POINTER_S)
-        try:
-            # Seed this run's isolated pointer baseline before Step 1 so first-turn takeover is caught.
-            initial_ptr = await asyncio.to_thread(self.runtime.pointer_position)
-            if token.is_cancelled():
-                return state.fail(0, "cancelled")
-            state.guard.record_dispatched_pointer(initial_ptr)
 
-            ws_conn = websockets.connect(url, additional_headers=headers)
-            if hasattr(ws_conn, "process_redirect"):
-                ws_conn.process_redirect = lambda exc: exc  # type: ignore[method-assign]
-            async with ws_conn as ws:
-                ws_reader_task: asyncio.Task[None] | None = None
-                video_pump_task: asyncio.Task[None] | None = None
-                step = 0
-                try:
-                    ws_reader_task = asyncio.create_task(
-                        self._ws_reader_loop(ws, state),
-                        name=f"mysky-ws-reader-{state.revision}",
-                    )
-                    handshake_err = await self._handshake_gateway(ws, state)
-                    if handshake_err is not None:
-                        return handshake_err
-                    if state.supports_duplex_streaming and state.video_stream_fps > 0.0:
-                        video_pump_task = asyncio.create_task(
-                            self._continuous_video_pump(ws, state),
-                            name=f"mysky-video-pump-{state.revision}",
-                        )
-
-                    step = 1
-                    while step <= self.settings.safety.max_steps:
-                        state.steps_done = max(state.steps_done, step - 1)
-                        if token.is_cancelled():
-                            return await self._cancel_run(ws, state, step - 1)
-                        if token.has_live_interrupt():
-                            int_summary = await self._handle_live_interrupt(ws, state, step - 1)
-                            if int_summary is not None:
-                                return int_summary
-                            step = max(step, state.steps_done + 1)
-                            continue
-                        if not state.v32_stream and state.streaming_init and not state.goal.strip():
-                            await self._send_cancel_best_effort(
-                                ws, state.revision, send_lock=state.ws_send_lock
-                            )
-                            return state.fail(state.steps_done, "streaming_utterance_discarded")
-
-                        has_pending_speech = False
-                        if state.prefetched_proposal is not None:
-                            frame, action_id, action, confirm_card = state.prefetched_proposal
-                            state.prefetched_proposal = None
-                            state.wait_screen_changed = False
-                        else:
-                            (
-                                obs_frame,
-                                obs_summary,
-                                obs_preempted,
-                            ) = await self._prepare_step_observation(ws, state, step)
-                            if obs_summary is not None:
-                                return obs_summary
-                            if obs_preempted:
-                                continue
-                            assert obs_frame is not None
-                            frame = obs_frame
-                            state.wait_screen_changed = False
-
-                            (
-                                proposal,
-                                prop_summary,
-                                prop_preempted,
-                            ) = await self._request_step_proposal(ws, state, step, frame)
-                            if prop_summary is not None:
-                                return prop_summary
-                            if prop_preempted:
-                                continue
-                            assert proposal is not None
-                            action_id, action, confirm_card, has_pending_speech = proposal
-
-                        action = self._resolve_effective_action(action)
-                        dispatched = await self._evaluate_and_dispatch_action(
-                            ws, state, step, frame, action_id, action, confirm_card
-                        )
-                        if dispatched.summary is not None:
-                            return dispatched.summary
-                        if dispatched.preempted:
-                            continue
-                        if dispatched.reobserve:
-                            step += 1
-                            continue
-                        assert dispatched.receipt is not None
-
-                        await self._record_step_receipt(
-                            ws,
-                            state,
-                            step,
-                            action,
-                            dispatched.receipt,
-                            visual=FrameVisual.from_frame(frame),
-                            send_ws=not token.is_cancelled(),
-                            approved_card_id=dispatched.approved_card_id,
-                        )
-                        if token.is_cancelled():
-                            return await self._cancel_run(ws, state, step)
-                        if (
-                            not dispatched.receipt.ok
-                            and dispatched.receipt.detail == "pointer_release_failed"
-                        ):
-                            return state.fail(step, "pointer_release_failed")
-                        if dispatched.post_takeover:
-                            return state.fail(step, dispatched.post_takeover)
-                        ctrl = v32_control(action)
-                        abort_done = ctrl == "hangup" or (
-                            action.kind is ActionKind.DONE
-                            and (action.reason or "").strip().lower()
-                            == "streaming_utterance_discarded"
-                        )
-                        if action.kind in TERMINAL_ACTIONS and ctrl != "confirm":
-                            if (
-                                not abort_done
-                                and token.has_barge_in_or_steer()
-                                and step < self.settings.safety.max_steps
-                            ):
-                                step += 1
-                                continue
-                            await self._release_held_pointer()
-                            if abort_done:
-                                await self._send_cancel_best_effort(
-                                    ws, state.revision, send_lock=state.ws_send_lock
-                                )
-                            return ControllerRunSummary(
-                                goal=state.goal,
-                                completed=(action.kind is ActionKind.DONE and not abort_done),
-                                steps=step,
-                                revision=state.revision,
-                                reason=action.reason or action.kind.value,
-                                receipts=state.receipts,
-                            )
-                        if state.v32_stream and not state.goal.strip():
-                            if ctrl == "pending_speech":
-                                if not token.has_pending_steer():
-                                    token.request_barge_in()
-                                step += 1
-                                continue
-                            if ctrl == "inspect" and state.streaming_init:
-                                if has_pending_speech:
-                                    step += 1
-                                    continue
-                                await self._send_cancel_best_effort(
-                                    ws, state.revision, send_lock=state.ws_send_lock
-                                )
-                                return state.fail(step, "streaming_utterance_discarded")
-                        noop_summary = self._handle_noop_outcome(
-                            state,
-                            step,
-                            action,
-                            dispatched.receipt,
-                            frame_digest=frame.digest,
-                        )
-                        if noop_summary is not None:
-                            if (
-                                token.has_barge_in_or_steer()
-                                and step < self.settings.safety.max_steps
-                            ):
-                                step += 1
-                                continue
-                            await self._release_held_pointer()
-                            if state.prefetched_proposal is not None:
-                                _, pf_aid, pf_action, _ = state.prefetched_proposal
-                                state.prefetched_proposal = None
-                                drop_receipt = ExecutionReceipt(
-                                    action_id=pf_aid,
-                                    ok=False,
-                                    detail="dropped:static_wait_settled",
-                                    blocked=False,
-                                    denied=False,
-                                )
-                                await self._ws_send_json(
-                                    ws,
-                                    state,
-                                    {
-                                        "type": "action.receipt",
-                                        **drop_receipt.to_dict(),
-                                        "action": summarize_action(pf_action),
-                                        "held_pointer": self._held_pointer_wire(),
-                                    },
-                                )
-                            return noop_summary
-                        step += 1
-                    await self._release_held_pointer()
-                except PointerStuck:
-                    return state.fail(
-                        min(self.settings.safety.max_steps, max(state.steps_done, step)),
-                        "pointer_release_failed",
-                    )
-                except BaseException:
-                    # Cancel synchronously before `ws.__aexit__` awaits close so worker threads abort immediately.
-                    token.cancel()
-                    raise
-                finally:
-                    with self._lock:
-                        if self._active_state is state:
-                            self._active_ws = None
-                            self._active_state = None
-                    if video_pump_task is not None:
-                        video_pump_task.cancel()
-                        with contextlib.suppress(asyncio.CancelledError, Exception):
-                            await video_pump_task
-                    if ws_reader_task is not None:
-                        ws_reader_task.cancel()
-                        with contextlib.suppress(asyncio.CancelledError, Exception):
-                            await ws_reader_task
-
-            return state.fail(self.settings.safety.max_steps, "max_steps_reached")
-        finally:
+        def _on_pointer_stuck() -> None:
+            state.pointer_stuck_abort = True
             token.cancel()
-            with contextlib.suppress(Exception):
-                self.runtime.release_held_pointer()
+
+        self.runtime.set_on_pointer_stuck(_on_pointer_stuck)
+        try:
+            try:
+                summary = await self._run_goal_loop(state, url, headers)
+            except Exception as exc:
+                if not self.runtime.pointer_stuck:
+                    try:
+                        await asyncio.to_thread(self.runtime.release_held_pointer)
+                    except PointerStuck:
+                        raise PointerStuck(f"pointer_release_failed:{type(exc).__name__}") from exc
+                if self.runtime.pointer_stuck and not isinstance(exc, PointerStuck):
+                    raise PointerStuck(f"pointer_release_failed:{type(exc).__name__}") from exc
+                raise
+
+            stuck = state.pointer_stuck_abort or self.runtime.pointer_stuck
+            if not stuck:
+                try:
+                    await asyncio.to_thread(self.runtime.release_held_pointer)
+                except PointerStuck:
+                    stuck = True
+            if stuck:
+                return ControllerRunSummary(
+                    goal=summary.goal,
+                    completed=False,
+                    steps=summary.steps,
+                    revision=summary.revision,
+                    reason=self._format_stuck_reason(summary.reason),
+                    receipts=summary.receipts,
+                )
+            return summary
+        finally:
+            self.runtime.set_on_pointer_stuck(None)
+            token.cancel()
+            if not self.runtime.pointer_stuck:
+                with contextlib.suppress(Exception):
+                    self.runtime.release_held_pointer()
             _CURRENT_RUN_TOKEN.reset(cv_tok)
             with self._lock:
                 if self._active_state is state:
@@ -4659,3 +4502,214 @@ class MySkyController:
                     self._active_state = None
                 if self._active_token is token:
                     self._active_token = None
+
+    async def _run_goal_loop(
+        self, state: _GoalLoopState, url: str, headers: dict[str, str]
+    ) -> ControllerRunSummary:
+        token = state.token
+        # Seed this run's isolated pointer baseline before Step 1 so first-turn takeover is caught.
+        initial_ptr = await asyncio.to_thread(self.runtime.pointer_position)
+        if token.is_cancelled():
+            return state.fail(0, "cancelled")
+        state.guard.record_dispatched_pointer(initial_ptr)
+
+        ws_conn = websockets.connect(url, additional_headers=headers)
+        if hasattr(ws_conn, "process_redirect"):
+            ws_conn.process_redirect = lambda exc: exc  # type: ignore[method-assign]
+        async with ws_conn as ws:
+            ws_reader_task: asyncio.Task[None] | None = None
+            video_pump_task: asyncio.Task[None] | None = None
+            step = 0
+            try:
+                ws_reader_task = asyncio.create_task(
+                    self._ws_reader_loop(ws, state),
+                    name=f"mysky-ws-reader-{state.revision}",
+                )
+                handshake_err = await self._handshake_gateway(ws, state)
+                if handshake_err is not None:
+                    return handshake_err
+                if state.supports_duplex_streaming and state.video_stream_fps > 0.0:
+                    video_pump_task = asyncio.create_task(
+                        self._continuous_video_pump(ws, state),
+                        name=f"mysky-video-pump-{state.revision}",
+                    )
+
+                step = 1
+                while step <= self.settings.safety.max_steps:
+                    state.steps_done = max(state.steps_done, step - 1)
+                    if token.is_cancelled():
+                        return await self._cancel_run(ws, state, step - 1)
+                    if token.has_live_interrupt():
+                        int_summary = await self._handle_live_interrupt(ws, state, step - 1)
+                        if int_summary is not None:
+                            return int_summary
+                        step = max(step, state.steps_done + 1)
+                        continue
+                    if not state.v32_stream and state.streaming_init and not state.goal.strip():
+                        await self._send_cancel_best_effort(
+                            ws, state.revision, send_lock=state.ws_send_lock
+                        )
+                        return state.fail(state.steps_done, "streaming_utterance_discarded")
+
+                    has_pending_speech = False
+                    if state.prefetched_proposal is not None:
+                        frame, action_id, action, confirm_card = state.prefetched_proposal
+                        state.prefetched_proposal = None
+                        state.wait_screen_changed = False
+                    else:
+                        (
+                            obs_frame,
+                            obs_summary,
+                            obs_preempted,
+                        ) = await self._prepare_step_observation(ws, state, step)
+                        if obs_summary is not None:
+                            return obs_summary
+                        if obs_preempted:
+                            continue
+                        assert obs_frame is not None
+                        frame = obs_frame
+                        state.wait_screen_changed = False
+
+                        (
+                            proposal,
+                            prop_summary,
+                            prop_preempted,
+                        ) = await self._request_step_proposal(ws, state, step, frame)
+                        if prop_summary is not None:
+                            return prop_summary
+                        if prop_preempted:
+                            continue
+                        assert proposal is not None
+                        action_id, action, confirm_card, has_pending_speech = proposal
+
+                    action = self._resolve_effective_action(action)
+                    dispatched = await self._evaluate_and_dispatch_action(
+                        ws, state, step, frame, action_id, action, confirm_card
+                    )
+                    if dispatched.summary is not None:
+                        return dispatched.summary
+                    if dispatched.preempted:
+                        continue
+                    if dispatched.reobserve:
+                        step += 1
+                        continue
+                    assert dispatched.receipt is not None
+
+                    await self._record_step_receipt(
+                        ws,
+                        state,
+                        step,
+                        action,
+                        dispatched.receipt,
+                        visual=FrameVisual.from_frame(frame),
+                        send_ws=not token.is_cancelled(),
+                        approved_card_id=dispatched.approved_card_id,
+                    )
+                    if token.is_cancelled():
+                        return await self._cancel_run(ws, state, step)
+                    if (
+                        not dispatched.receipt.ok
+                        and dispatched.receipt.detail == "pointer_release_failed"
+                    ):
+                        return state.fail(step, "pointer_release_failed")
+                    if dispatched.post_takeover:
+                        return state.fail(step, dispatched.post_takeover)
+                    ctrl = v32_control(action)
+                    abort_done = ctrl == "hangup" or (
+                        action.kind is ActionKind.DONE
+                        and (action.reason or "").strip().lower() == "streaming_utterance_discarded"
+                    )
+                    if action.kind in TERMINAL_ACTIONS and ctrl != "confirm":
+                        if (
+                            not abort_done
+                            and token.has_barge_in_or_steer()
+                            and step < self.settings.safety.max_steps
+                        ):
+                            step += 1
+                            continue
+                        await self._release_held_pointer()
+                        if abort_done:
+                            await self._send_cancel_best_effort(
+                                ws, state.revision, send_lock=state.ws_send_lock
+                            )
+                        return ControllerRunSummary(
+                            goal=state.goal,
+                            completed=(action.kind is ActionKind.DONE and not abort_done),
+                            steps=step,
+                            revision=state.revision,
+                            reason=action.reason or action.kind.value,
+                            receipts=state.receipts,
+                        )
+                    if state.v32_stream and not state.goal.strip():
+                        if ctrl == "pending_speech":
+                            if not token.has_pending_steer():
+                                token.request_barge_in()
+                            step += 1
+                            continue
+                        if ctrl == "inspect" and state.streaming_init:
+                            if has_pending_speech:
+                                step += 1
+                                continue
+                            await self._send_cancel_best_effort(
+                                ws, state.revision, send_lock=state.ws_send_lock
+                            )
+                            return state.fail(step, "streaming_utterance_discarded")
+                    noop_summary = self._handle_noop_outcome(
+                        state,
+                        step,
+                        action,
+                        dispatched.receipt,
+                        frame_digest=frame.digest,
+                    )
+                    if noop_summary is not None:
+                        if token.has_barge_in_or_steer() and step < self.settings.safety.max_steps:
+                            step += 1
+                            continue
+                        await self._release_held_pointer()
+                        if state.prefetched_proposal is not None:
+                            _, pf_aid, pf_action, _ = state.prefetched_proposal
+                            state.prefetched_proposal = None
+                            drop_receipt = ExecutionReceipt(
+                                action_id=pf_aid,
+                                ok=False,
+                                detail="dropped:static_wait_settled",
+                                blocked=False,
+                                denied=False,
+                            )
+                            await self._ws_send_json(
+                                ws,
+                                state,
+                                {
+                                    "type": "action.receipt",
+                                    **drop_receipt.to_dict(),
+                                    "action": summarize_action(pf_action),
+                                    "held_pointer": self._held_pointer_wire(),
+                                },
+                            )
+                        return noop_summary
+                    step += 1
+                await self._release_held_pointer()
+            except PointerStuck:
+                return state.fail(
+                    min(self.settings.safety.max_steps, max(state.steps_done, step)),
+                    "pointer_release_failed",
+                )
+            except BaseException:
+                # Cancel synchronously before `ws.__aexit__` awaits close so worker threads abort immediately.
+                token.cancel()
+                raise
+            finally:
+                with self._lock:
+                    if self._active_state is state:
+                        self._active_ws = None
+                        self._active_state = None
+                if video_pump_task is not None:
+                    video_pump_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await video_pump_task
+                if ws_reader_task is not None:
+                    ws_reader_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await ws_reader_task
+
+        return state.fail(self.settings.safety.max_steps, "max_steps_reached")
