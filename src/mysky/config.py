@@ -513,6 +513,7 @@ class DuplexSettings:
     silent_token_id: int = field(default=DEFAULT_DUPLEX_SILENT_TOKEN_ID, kw_only=True)
     im_end_token_id: int = field(default=DEFAULT_DUPLEX_IM_END_TOKEN_ID, kw_only=True)
     enable_thinking: bool = field(default=False, kw_only=True)
+    image_uuid_cache: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         _validate_api_key(self.api_key)
@@ -591,6 +592,7 @@ class DuplexSettings:
             silent_token_id=silent_token_id,
             im_end_token_id=im_end_token_id,
             enable_thinking=_env_bool("MYSKY_DUPLEX_ENABLE_THINKING", False),
+            image_uuid_cache=_env_bool("MYSKY_DUPLEX_IMAGE_UUID_CACHE", False),
         )
 
 

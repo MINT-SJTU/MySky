@@ -16,6 +16,7 @@ import contextlib
 import hashlib
 import json
 import time
+import uuid
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -57,6 +58,7 @@ _MAX_SESSIONS = 64
 _MAX_STREAM_CHARS = 65_536
 _MAX_STREAM_BYTES = 512 * 1024
 _MAX_SSE_LINE_BYTES = 128 * 1024
+_MAX_ERROR_SNIPPET_BYTES = 4096
 _ALLOWED_FINISH_REASONS: frozenset[str] = frozenset({"stop"})
 _SSE_CONTROL_PREFIXES: tuple[str, ...] = ("event:", "id:", "retry:")
 _SSE_BARE_FIELDS: frozenset[str] = frozenset({"data", "event", "id", "retry"})
@@ -70,12 +72,22 @@ class _TurnTimedOut(Exception):
     """Internal signal raised when an in-flight SSE stream exceeds `turn_timeout_s`."""
 
 
+class _RetryableHttpStatusError(Exception):
+    """Internal signal raised on non-200 HTTP status eligible for UUID cache fallback."""
+
+    def __init__(self, status_code: int, body_snippet: str) -> None:
+        super().__init__(f"HTTP {status_code}")
+        self.status_code = status_code
+        self.body_snippet = body_snippet
+
+
 @dataclass
 class _VllmHistoryTurn:
     user_text: str
     user_text_no_ax: str
     image_b64: str | None
     assistant_content: str
+    image_uuid: str | None = None
 
 
 @dataclass
@@ -87,6 +99,7 @@ class _VllmSession:
     last_ax_key: str = ""
     last_ax_turn_idx: int | None = None
     last_window_title: str = ""
+    image_uuid_disabled: bool = False
     closed: bool = False
     in_flight: bool = False
     cancel_requested: bool = False
@@ -134,14 +147,33 @@ async def _close_response(resp: httpx.Response, *, timeout: float = 1.0) -> None
         await asyncio.wait_for(resp.aclose(), timeout=timeout)
 
 
-def _build_user_message(*, user_text: str, image_b64: str | None) -> dict[str, Any]:
-    if image_b64 is not None:
-        content: list[dict[str, Any]] = [
-            {
-                "type": "image_url",
-                "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"},
-            }
-        ]
+def _is_mm_cache_miss_error(status_code: int, body_snippet: str) -> bool:
+    """Return True if an HTTP 400/500 error body matches vLLM multimodal cache-miss wording."""
+    if status_code not in (400, 500):
+        return False
+    low = body_snippet.lower()
+    return "cache miss" in low or "cache_miss" in low or "data is not provided" in low
+
+
+def _build_user_message(
+    *,
+    user_text: str,
+    image_b64: str | None,
+    image_uuid: str | None = None,
+    uuid_only: bool = False,
+) -> dict[str, Any]:
+    if image_b64 is not None or (uuid_only and image_uuid is not None):
+        image_part: dict[str, Any] = {
+            "type": "image_url",
+            "image_url": (
+                None
+                if uuid_only and image_uuid is not None
+                else {"url": f"data:image/jpeg;base64,{image_b64}"}
+            ),
+        }
+        if image_uuid is not None:
+            image_part["uuid"] = image_uuid
+        content: list[dict[str, Any]] = [image_part]
         if user_text:
             content.append({"type": "text", "text": user_text})
         return {"role": "user", "content": content}
@@ -438,6 +470,9 @@ class VllmDuplexPlanner(VisionPlanner):
         drop_turns: int = 0,
         current_user_text: str,
         current_image_b64: str,
+        current_image_uuid: str | None = None,
+        history_uuid_only: bool = False,
+        include_history_uuid: bool = False,
         platform_os: str = "",
     ) -> list[dict[str, Any]]:
         messages: list[dict[str, Any]] = [
@@ -456,8 +491,16 @@ class VllmDuplexPlanner(VisionPlanner):
             if idx in evict_indices:
                 messages.append(_build_user_message(user_text=turn.user_text_no_ax, image_b64=None))
             else:
+                turn_uuid = (
+                    turn.image_uuid if include_history_uuid and turn.image_b64 is not None else None
+                )
                 messages.append(
-                    _build_user_message(user_text=turn.user_text, image_b64=turn.image_b64)
+                    _build_user_message(
+                        user_text=turn.user_text,
+                        image_b64=turn.image_b64,
+                        image_uuid=turn_uuid,
+                        uuid_only=bool(history_uuid_only and turn_uuid is not None),
+                    )
                 )
             if self._v32:
                 messages.append(
@@ -470,7 +513,11 @@ class VllmDuplexPlanner(VisionPlanner):
             else:
                 messages.append({"role": "assistant", "content": turn.assistant_content})
         messages.append(
-            _build_user_message(user_text=current_user_text, image_b64=current_image_b64)
+            _build_user_message(
+                user_text=current_user_text,
+                image_b64=current_image_b64,
+                image_uuid=current_image_uuid,
+            )
         )
         return messages
 
@@ -734,12 +781,31 @@ class VllmDuplexPlanner(VisionPlanner):
             raise PlannerError("vLLM duplex stream stopped on silent token after partial output")
         return _StreamOutcome(raw_text=raw_text, cleaned_text=cleaned_text, is_silent=is_silent)
 
+    async def _read_error_snippet(
+        self,
+        resp: httpx.Response,
+        *,
+        sess: _VllmSession | None,
+        session_id: str,
+    ) -> str:
+        """Read a bounded error body strictly for internal fallback classification (never logged)."""
+        buf = bytearray()
+        async for chunk in resp.aiter_bytes():
+            if self._is_turn_aborted(sess, session_id):
+                raise _TurnCancelledByClient()
+            if chunk:
+                buf.extend(chunk[: _MAX_ERROR_SNIPPET_BYTES - len(buf)])
+                if len(buf) >= _MAX_ERROR_SNIPPET_BYTES:
+                    break
+        return buf.decode("utf-8", errors="ignore")
+
     async def _stream_sse_request(
         self,
         body: dict[str, Any],
         *,
         sess: _VllmSession | None,
         session_id: str,
+        capture_error_status: tuple[int, ...] = (),
     ) -> _StreamOutcome:
         async with self._client.stream(
             "POST",
@@ -753,6 +819,9 @@ class VllmDuplexPlanner(VisionPlanner):
                     await _close_response(resp)
                     raise _TurnCancelledByClient()
             try:
+                if resp.status_code != 200 and resp.status_code in capture_error_status:
+                    snippet = await self._read_error_snippet(resp, sess=sess, session_id=session_id)
+                    raise _RetryableHttpStatusError(resp.status_code, snippet)
                 return await self._consume_sse_response(resp, sess=sess, session_id=session_id)
             finally:
                 if sess is not None and sess.active_response is resp:
@@ -765,6 +834,7 @@ class VllmDuplexPlanner(VisionPlanner):
         deadline: float,
         sess: _VllmSession | None,
         session_id: str,
+        capture_error_status: tuple[int, ...] = (),
     ) -> _StreamOutcome:
         remaining = deadline - time.monotonic()
         if remaining <= 0.0:
@@ -774,7 +844,12 @@ class VllmDuplexPlanner(VisionPlanner):
 
         async def _run_stream() -> _StreamOutcome:
             try:
-                return await self._stream_sse_request(body, sess=sess, session_id=session_id)
+                return await self._stream_sse_request(
+                    body,
+                    sess=sess,
+                    session_id=session_id,
+                    capture_error_status=capture_error_status,
+                )
             except asyncio.CancelledError:
                 if timed_out:
                     raise _TurnTimedOut() from None
@@ -828,6 +903,10 @@ class VllmDuplexPlanner(VisionPlanner):
         except _TurnCancelledByClient:
             await self._cleanup_cancelled_stream(sess, stream_task, _cancel_stream_once)
             raise PlannerError("Duplex turn cancelled") from None
+        except _RetryableHttpStatusError:
+            if self._is_turn_aborted(sess, session_id):
+                raise PlannerError("Duplex turn cancelled") from None
+            raise
         except PlannerError:
             if self._is_turn_aborted(sess, session_id):
                 raise PlannerError("Duplex turn cancelled") from None
@@ -889,6 +968,7 @@ class VllmDuplexPlanner(VisionPlanner):
         user_text: str,
         user_text_no_ax: str,
         image_b64: str,
+        image_uuid: str | None = None,
         cleaned_text: str,
         effective_goal: str,
         ax_allowed: bool,
@@ -898,6 +978,7 @@ class VllmDuplexPlanner(VisionPlanner):
         for idx in sorted(evict_indices):
             turn = sess.turns[idx]
             turn.image_b64 = None
+            turn.image_uuid = None
             turn.user_text = turn.user_text_no_ax
         del sess.turns[:drop_turns]
         ax_idx = sess.last_ax_turn_idx
@@ -911,6 +992,7 @@ class VllmDuplexPlanner(VisionPlanner):
                 user_text=user_text if keep_committed_image else user_text_no_ax,
                 user_text_no_ax=user_text_no_ax,
                 image_b64=image_b64 if keep_committed_image else None,
+                image_uuid=image_uuid if keep_committed_image else None,
                 assistant_content=f"<|respond|>{cleaned_text}",
             )
         )
@@ -946,6 +1028,39 @@ class VllmDuplexPlanner(VisionPlanner):
 
         turns = sess.turns if sess is not None else []
         evict_indices, drop_turns = self._plan_eviction(turns)
+        current_image_uuid = (
+            uuid.uuid4().hex
+            if (
+                self.settings.image_uuid_cache
+                and sess is not None
+                and not sess.image_uuid_disabled
+                and not ctx.streaming_partial
+                and self._max_image_rounds > 1
+            )
+            else None
+        )
+
+        def _make_body(
+            req_user_text: str,
+            req_ctx: TurnContext,
+            cur_uuid: str | None,
+            *,
+            history_uuid_only: bool,
+            include_history_uuid: bool,
+        ) -> dict[str, Any]:
+            msgs = self._build_messages(
+                turns,
+                evict_indices=evict_indices,
+                drop_turns=drop_turns,
+                current_user_text=req_user_text,
+                current_image_b64=image_b64,
+                current_image_uuid=cur_uuid,
+                history_uuid_only=history_uuid_only,
+                include_history_uuid=include_history_uuid,
+                platform_os=req_ctx.platform_os,
+            )
+            return self._build_request_body(msgs, ctx=req_ctx)
+
         while True:
             observation = None
             if self._v32:
@@ -965,21 +1080,62 @@ class VllmDuplexPlanner(VisionPlanner):
                         drop_turns=drop_turns,
                     )
                 )
-            messages = self._build_messages(
-                turns,
-                evict_indices=evict_indices,
-                drop_turns=drop_turns,
-                current_user_text=user_text,
-                current_image_b64=image_b64,
-                platform_os=turn_ctx.platform_os,
+            allow_uuid = bool(
+                self.settings.image_uuid_cache and sess is not None and not sess.image_uuid_disabled
             )
-            body = self._build_request_body(messages, ctx=turn_ctx)
-            outcome = await self._execute_stream_with_deadline(
-                body,
-                deadline=deadline,
-                sess=sess,
-                session_id=session_id,
+            req_image_uuid = current_image_uuid if allow_uuid else None
+            used_uuid_refs = allow_uuid and any(
+                idx >= drop_turns
+                and idx not in evict_indices
+                and turn.image_b64 is not None
+                and turn.image_uuid is not None
+                for idx, turn in enumerate(turns)
             )
+            body = _make_body(
+                user_text,
+                turn_ctx,
+                req_image_uuid,
+                history_uuid_only=used_uuid_refs,
+                include_history_uuid=allow_uuid,
+            )
+            fallback_statuses: tuple[int, ...] = (
+                (400, 422, 500)
+                if used_uuid_refs
+                else ((400, 422) if req_image_uuid is not None else ())
+            )
+            try:
+                outcome = await self._execute_stream_with_deadline(
+                    body,
+                    deadline=deadline,
+                    sess=sess,
+                    session_id=session_id,
+                    capture_error_status=fallback_statuses,
+                )
+            except _RetryableHttpStatusError as err:
+                if self._is_turn_aborted(sess, session_id):
+                    raise PlannerError("Duplex turn cancelled") from None
+                retry_include_uuid = used_uuid_refs and _is_mm_cache_miss_error(
+                    err.status_code, err.body_snippet
+                )
+                retry_body = _make_body(
+                    user_text,
+                    turn_ctx,
+                    req_image_uuid if retry_include_uuid else None,
+                    history_uuid_only=False,
+                    include_history_uuid=retry_include_uuid,
+                )
+                outcome = await self._execute_stream_with_deadline(
+                    retry_body,
+                    deadline=deadline,
+                    sess=sess,
+                    session_id=session_id,
+                )
+                if not retry_include_uuid:
+                    req_image_uuid = None
+                    if sess is not None:
+                        sess.image_uuid_disabled = True
+                        for prev_turn in sess.turns:
+                            prev_turn.image_uuid = None
             if self._is_turn_aborted(sess, session_id):
                 raise PlannerError("Duplex turn cancelled")
             cleaned_text = outcome.cleaned_text
@@ -1034,6 +1190,7 @@ class VllmDuplexPlanner(VisionPlanner):
                     user_text=user_text,
                     user_text_no_ax=user_text_no_ax,
                     image_b64=image_b64,
+                    image_uuid=req_image_uuid,
                     cleaned_text=cleaned_text,
                     effective_goal=ctx.goal,
                     ax_allowed=ax_allowed,
