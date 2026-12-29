@@ -447,6 +447,15 @@ _CONSOLE_HTML = """<!doctype html>
 """
 
 
+def _uses_v32_stream(state: GatewayAppState) -> bool:
+    cfg = state.settings
+    return (
+        cfg.model.provider == "duplex"
+        and cfg.duplex.profile == "vllm_mysky"
+        and cfg.duplex.prompt_protocol == "v32_stream"
+    )
+
+
 def _action_format(cfg: AppSettings) -> str:
     if cfg.model.provider != "duplex":
         return "json"
@@ -519,7 +528,7 @@ async def _handle_stateless_plan(
         step=req.step,
         goal=req.goal,
         frame=frame,
-        history=tuple(req.history[-8:]),
+        history=tuple(req.history if _uses_v32_stream(state) else req.history[-8:]),
         platform_os=req.platform_os[:32],
     )
     try:
@@ -645,7 +654,8 @@ def _start_plan_task(
         step=session.step,
         goal=session.goal,
         frame=frame,
-        history=tuple(session.history[-8:]),
+        # The v32 step is the receipt count, independent of the prompt window.
+        history=tuple(session.history if _uses_v32_stream(state) else session.history[-8:]),
         extra_instructions=extra_instructions,
         utterance_id=utterance_id,
         platform_os=session.platform_os,
@@ -771,16 +781,17 @@ def _start_partial_plan_task(
         frame = replace(frame, ax_tree="")
     session.partial_plan_seq += 1
     partial_seq = session.partial_plan_seq
+    v32 = _uses_v32_stream(state)
     ctx = TurnContext(
         session_id=session.session_id,
         revision=session.revision,
         step=session.step + 1,
-        goal=partial_text,
+        goal=session.goal if v32 else partial_text,
         frame=frame,
-        history=tuple(session.partial_utterance_history[-4:]),
+        history=tuple(session.history if v32 else session.partial_utterance_history[-4:]),
         utterance_id=utterance_id,
         platform_os=session.platform_os,
-        steering_text="",
+        steering_text=partial_text if v32 else "",
         passive_frame=False,
         last_pointer_coord=session.last_pointer_coord,
         suppress_unchanged_warning=True,
@@ -1243,13 +1254,19 @@ def _reconcile_action_effect(session: SessionState, frame: FrameRecord, *, is_st
             session.partial_utterance_history[position] = entry
 
 
-def _record_action_receipt(session: SessionState, msg: dict[str, Any]) -> None:
+def _record_action_receipt(
+    session: SessionState, msg: dict[str, Any], *, v32: bool = False
+) -> None:
     ok_val = bool(msg.get("ok"))
     blocked_val = bool(msg.get("blocked", False))
     denied_val = bool(msg.get("denied", False))
     raw_act = msg.get("action")
     act_summary = _sanitize_action_summary(raw_act) if isinstance(raw_act, dict) else None
     act_kind = str(act_summary.get("kind") or "") if act_summary is not None else ""
+    if v32 and act_kind == "wait" and act_summary is not None and isinstance(raw_act, dict):
+        duration = raw_act.get("duration_ms")
+        if type(duration) is int and 0 < duration <= 10_000:
+            act_summary["duration_ms"] = duration
     entry: dict[str, Any] = {
         "action_id": str(msg.get("action_id") or "")[:64],
         "ok": ok_val,
@@ -1360,7 +1377,7 @@ async def _handle_session_message(
     elif mtype == "goal.steer":
         await _handle_goal_steer(ws, session, state, msg)
     elif mtype == "action.receipt":
-        _record_action_receipt(session, msg)
+        _record_action_receipt(session, msg, v32=_uses_v32_stream(state))
     elif mtype == "turn.request":
         await _handle_turn_request(ws, session, state, msg)
     else:

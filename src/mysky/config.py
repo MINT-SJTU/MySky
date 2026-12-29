@@ -15,6 +15,7 @@ from .protocol import DEFAULT_AX_MAX_DEPTH, MAX_AX_MAX_DEPTH
 SafetyMode = Literal["supervised", "guide", "autonomous"]
 ProviderKind = Literal["openai_compat", "mock", "duplex"]
 DuplexProfile = Literal["vllm_mysky", "aura_silent", "minicpm_tdm"]
+PromptProtocol = Literal["skydive_17", "v32_stream"]
 ActionFormat = Literal["skydive_17", "json"]
 DenoiseMode = Literal["off", "balanced", "neural"]
 VoiceSensitivity = Literal["high", "balanced", "strict"]
@@ -503,6 +504,7 @@ class DuplexSettings:
     # and rebases only when the window cannot accommodate the visual history.
     max_session_turns: int = 20
     evict_text_turns: int = field(default=6, kw_only=True)
+    prompt_protocol: PromptProtocol = field(default="skydive_17", kw_only=True)
     action_format: ActionFormat = "skydive_17"
     video_stream_fps: float = 1.5
     base_url: str = DEFAULT_DUPLEX_BASE_URL
@@ -576,6 +578,12 @@ class DuplexSettings:
                 1, _env_int("MYSKY_DUPLEX_MAX_SESSION_TURNS", cls.max_session_turns)
             ),
             evict_text_turns=_env_int("MYSKY_DUPLEX_EVICT_TEXT_TURNS", cls.evict_text_turns),
+            prompt_protocol=cast(
+                PromptProtocol,
+                _env_choice(
+                    "MYSKY_DUPLEX_PROMPT_PROTOCOL", ("skydive_17", "v32_stream"), "skydive_17"
+                ),
+            ),
             action_format=action_format,
             video_stream_fps=video_stream_fps,
             max_image_rounds=max_image_rounds,

@@ -182,6 +182,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Image turns batch-evicted on overflow in vllm_mysky (default: env or 3)",
     )
     gw.add_argument(
+        "--duplex-prompt-protocol",
+        choices=("skydive_17", "v32_stream"),
+        default=None,
+        help="vLLM duplex prompt protocol (default: env or skydive_17)",
+    )
+    gw.add_argument(
         "--duplex-action-format",
         choices=["skydive_17", "json"],
         default=None,
@@ -557,6 +563,7 @@ def main(argv: list[str] | None = None) -> int:
             evict_text_turns=args.duplex_evict_text_turns or settings.duplex.evict_text_turns,
             max_image_rounds=effective_max_image_rounds,
             evict_image_rounds=effective_evict_image_rounds,
+            prompt_protocol=args.duplex_prompt_protocol or settings.duplex.prompt_protocol,
             action_format=args.duplex_action_format or settings.duplex.action_format,
             video_stream_fps=(
                 args.duplex_video_stream_fps

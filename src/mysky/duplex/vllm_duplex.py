@@ -45,6 +45,13 @@ from ._prompts import (
     parse_duplex_action,
 )
 from .gating import SILENT_TOKENS, strip_duplex_control_tags
+from .v32_stream import (
+    observation_from_context,
+    parse_v32_stream_output,
+    render_v32_observation,
+    v32_decision_to_desktop_action,
+    v32_stream_system_prompt,
+)
 
 _MAX_SESSIONS = 64
 _MAX_STREAM_CHARS = 65_536
@@ -94,6 +101,7 @@ class _StreamOutcome:
     raw_text: str
     cleaned_text: str
     is_silent: bool
+    stopped_on_silent: bool = False
 
 
 def _validate_header_token(api_key: str) -> None:
@@ -146,6 +154,7 @@ class VllmDuplexPlanner(VisionPlanner):
         _validate_header_token(settings.api_key)
         self._endpoint = _resolve_completions_endpoint(settings)
         self.settings = settings
+        self._v32 = settings.prompt_protocol == "v32_stream"
         self.model_name = settings.model
         self._max_image_rounds = max(1, min(16, int(settings.max_image_rounds)))
         self._evict_image_rounds = max(
@@ -179,10 +188,10 @@ class VllmDuplexPlanner(VisionPlanner):
         return bool(self.settings.persistent_session)
 
     def _uses_skydive_17(self) -> bool:
-        return self.settings.action_format == "skydive_17"
+        return self._v32 or self.settings.action_format == "skydive_17"
 
     def _is_persistent_eligible(self, ctx: TurnContext) -> bool:
-        if ctx.streaming_partial:
+        if ctx.streaming_partial and not self._v32:
             return False
         sid = (ctx.session_id or "").strip()
         return bool(self.settings.persistent_session and sid and sid != "stateless")
@@ -421,7 +430,9 @@ class VllmDuplexPlanner(VisionPlanner):
         messages: list[dict[str, Any]] = [
             {
                 "role": "system",
-                "content": duplex_system_prompt(
+                "content": v32_stream_system_prompt(platform_os)
+                if self._v32
+                else duplex_system_prompt(
                     skydive_17=self._uses_skydive_17(), platform_os=platform_os
                 ),
             }
@@ -435,7 +446,16 @@ class VllmDuplexPlanner(VisionPlanner):
                 messages.append(
                     _build_user_message(user_text=turn.user_text, image_b64=turn.image_b64)
                 )
-            messages.append({"role": "assistant", "content": turn.assistant_content})
+            if self._v32:
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": f"<think>\n\n</think>\n\n{turn.assistant_content}",
+                        "reasoning_content": "",
+                    }
+                )
+            else:
+                messages.append({"role": "assistant", "content": turn.assistant_content})
         messages.append(
             _build_user_message(user_text=current_user_text, image_b64=current_image_b64)
         )
@@ -462,7 +482,12 @@ class VllmDuplexPlanner(VisionPlanner):
                 "enable_thinking": self.settings.enable_thinking and not fast_path
             },
         }
-        if not fast_path and (steering or self.settings.force_respond):
+        # Final speech can still be an unfinished clause under v32.
+        if (
+            not fast_path
+            and not (self._v32 and steering)
+            and (steering or self.settings.force_respond)
+        ):
             body["logit_bias"] = {str(self.settings.silent_token_id): -100}
         return body
 
@@ -517,6 +542,8 @@ class VllmDuplexPlanner(VisionPlanner):
             raise PlannerError("vLLM duplex stream returned an upstream error")
 
         choices = chunk.get("choices")
+        if self._v32 and (not isinstance(choices, list) or len(choices) != 1):
+            raise PlannerError("Expected exactly one v32 stream choice")
         if choices is None:
             return False, total_chars, finish_reason, stop_reason
         if not isinstance(choices, list):
@@ -526,6 +553,11 @@ class VllmDuplexPlanner(VisionPlanner):
         c0 = choices[0]
         if not isinstance(c0, dict):
             raise PlannerError("vLLM duplex stream choice entry must be an object")
+        if self._v32:
+            if finish_reason is not None or c0.get("index", 0) != 0:
+                raise PlannerError("Unexpected v32 stream choice")
+            if c0.get("finish_reason") is None and c0.get("stop_reason") is not None:
+                raise PlannerError("Premature v32 stop reason")
         delta = c0.get("delta")
         if delta is not None:
             if not isinstance(delta, dict):
@@ -643,6 +675,29 @@ class VllmDuplexPlanner(VisionPlanner):
             raise PlannerError("vLLM duplex stream did not terminate cleanly with stop")
 
         raw_text = "".join(chunks)
+        if self._v32:
+            if (
+                not saw_done
+                or isinstance(stop_reason, (bool, float))
+                or stop_reason
+                not in (
+                    None,
+                    "",
+                    "<|im_end|>",
+                    "<|silent|>",
+                    *self._stop_token_ids,
+                )
+            ):
+                raise PlannerError("Incomplete v32 stream or invalid stop reason")
+            framed = strip_duplex_control_tags(raw_text, preserve_framing=True)
+            if framed.startswith("<|respond|>"):
+                framed = framed.removesuffix("<|im_end|>")
+            return _StreamOutcome(
+                raw_text=framed,
+                cleaned_text=framed,
+                is_silent=False,
+                stopped_on_silent=stop_reason in (self.settings.silent_token_id, "<|silent|>"),
+            )
         cleaned_text = strip_duplex_control_tags(raw_text)
         stopped_on_silent = (
             not isinstance(stop_reason, bool) and stop_reason == self.settings.silent_token_id
@@ -865,9 +920,19 @@ class VllmDuplexPlanner(VisionPlanner):
         turns = sess.turns if sess is not None else []
         evict_indices, drop_turns = self._plan_eviction(turns)
         while True:
-            user_text, user_text_no_ax, ax_allowed, ax_key, window_title = (
-                self._prepare_turn_prompt(turn_ctx, sess=sess, evict_indices=evict_indices)
-            )
+            observation = None
+            if self._v32:
+                try:
+                    observation = observation_from_context(turn_ctx)
+                    user_text = render_v32_observation(observation, include_image_placeholder=False)
+                except ProtocolError as exc:
+                    raise PlannerError("Invalid v32 observation") from exc
+                user_text_no_ax, ax_allowed, ax_key = user_text, False, ""
+                window_title = turn_ctx.frame.window_title
+            else:
+                user_text, user_text_no_ax, ax_allowed, ax_key, window_title = (
+                    self._prepare_turn_prompt(turn_ctx, sess=sess, evict_indices=evict_indices)
+                )
             messages = self._build_messages(
                 turns,
                 evict_indices=evict_indices,
@@ -885,31 +950,50 @@ class VllmDuplexPlanner(VisionPlanner):
             )
             if self._is_turn_aborted(sess, session_id):
                 raise PlannerError("Duplex turn cancelled")
-            if outcome.is_silent:
-                # Never commit <|silent|> turns into persistent session history.
-                return self._make_result(
-                    DesktopAction(kind=ActionKind.NOOP, reason="duplex_silent_gate"),
-                    t0=t0,
-                    raw_text=outcome.raw_text,
-                )
+            cleaned_text = outcome.cleaned_text
             try:
-                action = parse_duplex_action(
-                    outcome.cleaned_text,
-                    skydive_17=skydive_17,
-                    platform_os=ctx.platform_os,
-                    initial_pos=ctx.last_pointer_coord,
-                )
+                if observation is not None:
+                    decision = parse_v32_stream_output(
+                        cleaned_text,
+                        mode=observation.mode,
+                        platform_os=ctx.platform_os,
+                        initial_pos=ctx.last_pointer_coord,
+                        stopped_on_silent=outcome.stopped_on_silent,
+                    )
+                    action = v32_decision_to_desktop_action(decision)
+                    if decision.decision_kind == "silent":
+                        return self._make_result(action, t0=t0, raw_text=outcome.raw_text)
+                    memo = f"{decision.memo_line}\n" if decision.memo_line else ""
+                    cleaned_text = memo + decision.action_body
+                elif outcome.is_silent:
+                    return self._make_result(
+                        DesktopAction(kind=ActionKind.NOOP, reason="duplex_silent_gate"),
+                        t0=t0,
+                        raw_text=outcome.raw_text,
+                    )
+                else:
+                    action = parse_duplex_action(
+                        cleaned_text,
+                        skydive_17=skydive_17,
+                        platform_os=ctx.platform_os,
+                        initial_pos=ctx.last_pointer_coord,
+                    )
             except ProtocolError as exc:
                 if parse_attempts >= max_parse_retries:
                     break
                 parse_attempts += 1
-                retry_note = duplex_parse_retry_note(exc, skydive_17=skydive_17)
+                retry_note = (
+                    "Previous response was invalid. Follow v32-stream/1 for this mode."
+                    if self._v32
+                    else duplex_parse_retry_note(exc, skydive_17=skydive_17)
+                )
                 turn_ctx = build_retry_ctx(ctx, retry_note=retry_note)
                 continue
 
             if self._is_turn_aborted(sess, session_id):
                 raise PlannerError("Duplex turn cancelled")
-            if sess is not None:
+            # Live speech may read the prefix, but speculative turns must never write it.
+            if sess is not None and not ctx.streaming_partial:
                 self._commit_turn(
                     sess,
                     evict_indices=evict_indices,
@@ -917,7 +1001,7 @@ class VllmDuplexPlanner(VisionPlanner):
                     user_text=user_text,
                     user_text_no_ax=user_text_no_ax,
                     image_b64=image_b64,
-                    cleaned_text=outcome.cleaned_text,
+                    cleaned_text=cleaned_text,
                     effective_goal=ctx.goal,
                     ax_allowed=ax_allowed,
                     ax_key=ax_key,
