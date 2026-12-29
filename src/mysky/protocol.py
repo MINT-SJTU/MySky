@@ -7,7 +7,10 @@ import math
 import time
 from dataclasses import asdict, dataclass
 from enum import Enum
+from functools import cached_property
 from typing import Any, Literal, cast
+
+from .visual import jpeg_fingerprint
 
 ActionRisk = Literal["safe", "destructive"]
 
@@ -620,3 +623,7 @@ class FrameRecord:
     pre_window_bundle_id: str = ""
     window_bundle_id: str = ""
     ax_tree: str = ""
+
+    @cached_property
+    def fingerprint(self) -> bytes | None:
+        return jpeg_fingerprint(self.jpeg_bytes)

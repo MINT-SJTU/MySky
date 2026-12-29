@@ -48,6 +48,7 @@ from ..providers import (
     VisionPlanner,
 )
 from ..skydive_dsl import last_mutating_action_unchanged
+from ..visual import FrameVisual
 
 
 class StatelessPlanRequest(BaseModel):
@@ -111,9 +112,9 @@ class SessionState:
     latest_stream_frame_rx_seq: int = 0
     history: list[dict[str, Any]] = field(default_factory=list)
     steer_history_floor: int = 0
-    pending_effect_check: tuple[int, str, str] | None = None
-    last_unchanged_effect: tuple[int, str, str] | None = None
-    proposal_frames: dict[str, tuple[str, str]] = field(default_factory=dict)
+    pending_effect_check: tuple[int, FrameVisual] | None = None
+    last_unchanged_effect: tuple[int, FrameVisual] | None = None
+    proposal_frames: dict[str, FrameVisual] = field(default_factory=dict)
     streaming_enabled: bool = False
     streaming_init: bool = False
     platform_os: str = ""
@@ -330,7 +331,7 @@ def _remember_proposal_frame(session: SessionState, action_id: str, frame: Frame
     if not action_id:
         return
     session.proposal_frames.pop(action_id, None)
-    session.proposal_frames[action_id] = (frame.digest, frame.window_title)
+    session.proposal_frames[action_id] = FrameVisual.from_frame(frame)
     while len(session.proposal_frames) > _MAX_PROPOSAL_FRAMES:
         session.proposal_frames.pop(next(iter(session.proposal_frames)))
 
@@ -1143,6 +1144,7 @@ async def _handle_goal_steer(
     session.steer_history_floor = len(session.history)
     session.pending_effect_check = None
     session.last_unchanged_effect = None
+    session.proposal_frames.clear()
     if session.streaming_init and not session.goal:
         session.goal = steer_text[-_MAX_SESSION_GOAL_CHARS:]
         session.streaming_init = False
@@ -1217,33 +1219,28 @@ def _update_session_pointer_coord(
 
 
 def _reconcile_action_effect(session: SessionState, frame: FrameRecord, *, is_stream: bool) -> None:
-    """Annotate a prior mutating receipt when the next frame shows zero screen/window change."""
-    if session.pending_effect_check is not None:
-        idx, before_digest, before_window = session.pending_effect_check
-        if (
-            not before_digest
-            or not frame.digest
-            or frame.digest != before_digest
-            or frame.window_title != before_window
-        ):
-            session.pending_effect_check = None
-        elif not is_stream:
-            session.pending_effect_check = None
-            if 0 <= idx < len(session.history):
-                session.history[idx] = {**session.history[idx], "screen_changed": False}
-                session.last_unchanged_effect = (idx, before_digest, before_window)
-    if session.last_unchanged_effect is not None:
-        idx, before_digest, before_window = session.last_unchanged_effect
-        if (
-            frame.digest
-            and before_digest
-            and (frame.digest != before_digest or frame.window_title != before_window)
-        ):
-            session.last_unchanged_effect = None
-            if 0 <= idx < len(session.history) and "screen_changed" in session.history[idx]:
-                session.history[idx] = {
-                    k: v for k, v in session.history[idx].items() if k != "screen_changed"
-                }
+    """Confirm a stall on an observation, but allow delayed progress on any later frame."""
+    check = session.pending_effect_check or session.last_unchanged_effect
+    if check is None:
+        return
+    idx, before = check
+    changed = before.changed(frame)
+    if changed is None or (not changed and (is_stream or session.pending_effect_check is None)):
+        return
+
+    session.pending_effect_check = None
+    session.last_unchanged_effect = None if changed else check
+    previous = session.history[idx]
+    # Replace rather than mutate receipts already handed to an in-flight planner.
+    entry = {**previous, "effect": "changed" if changed else "unchanged"}
+    if changed:
+        entry.pop("screen_changed", None)
+    else:
+        entry["screen_changed"] = False
+    session.history[idx] = entry
+    for position, item in enumerate(session.partial_utterance_history):
+        if item is previous:
+            session.partial_utterance_history[position] = entry
 
 
 def _record_action_receipt(session: SessionState, msg: dict[str, Any]) -> None:
@@ -1260,6 +1257,7 @@ def _record_action_receipt(session: SessionState, msg: dict[str, Any]) -> None:
             msg.get("detail"), ok=ok_val, blocked=blocked_val, action_kind=act_kind
         ),
         "blocked": blocked_val,
+        "effect": "unknown",
     }
     if act_summary is not None:
         entry["action"] = act_summary
@@ -1280,20 +1278,15 @@ def _record_action_receipt(session: SessionState, msg: dict[str, Any]) -> None:
         _update_session_pointer_coord(session, act_summary)
         if is_mutating:
             session.last_unchanged_effect = None
-            if bound_ref is not None:
-                before_digest, before_window = bound_ref
-                session.pending_effect_check = (
-                    (len(session.history) - 1, before_digest, before_window)
-                    if before_digest
-                    else None
-                )
-            else:
-                ref = session.latest_frame
-                session.pending_effect_check = (
-                    (len(session.history) - 1, ref.digest, ref.window_title)
-                    if ref is not None and ref.digest
-                    else None
-                )
+            # Only legacy receipts without IDs can fall back to the latest observation.
+            # An unmatched ID may refer to a proposal from before a steer or reset.
+            if not aid and session.latest_frame is not None:
+                bound_ref = FrameVisual.from_frame(session.latest_frame)
+            session.pending_effect_check = (
+                (len(session.history) - 1, bound_ref)
+                if bound_ref is not None and bound_ref.digest
+                else None
+            )
         else:
             session.pending_effect_check = None
     elif is_mutating:

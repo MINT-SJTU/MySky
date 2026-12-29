@@ -1482,6 +1482,10 @@ def format_unchanged_action_warning(platform_os: str = "") -> str:
     return UNCHANGED_ACTION_WARNING
 
 
+def receipt_unchanged(entry: dict[str, Any]) -> bool:
+    return entry.get("effect") == "unchanged" or entry.get("screen_changed") is False
+
+
 def last_mutating_action_unchanged(history: Sequence[dict[str, Any]]) -> bool:
     """Return True when the most recent mutating receipt succeeded with zero screen/window change."""
     for item in reversed(history):
@@ -1494,7 +1498,7 @@ def last_mutating_action_unchanged(history: Sequence[dict[str, Any]]) -> bool:
             kind = act_obj.strip().split(" ", 1)[0].lower()
         if not kind or kind in _NON_MUTATING_HISTORY_KINDS:
             continue
-        return item.get("ok") is True and item.get("screen_changed") is False
+        return item.get("ok") is True and receipt_unchanged(item)
     return False
 
 
@@ -1546,7 +1550,7 @@ def format_history_entry_skydive(entry: dict[str, Any], *, platform_os: str = ""
 
     if "ok" in entry:
         ok_label = "ok" if entry.get("ok") is True else "failed"
-        if ok_label == "ok" and entry.get("screen_changed") is False:
+        if ok_label == "ok" and receipt_unchanged(entry):
             return f"{cmd_str} [ok: screen & foreground unchanged]"
         detail = str(entry.get("detail") or "").strip()
         if detail and detail != ok_label:

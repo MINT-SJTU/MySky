@@ -298,13 +298,15 @@ class SafetyGuard:
             self._recent_scroll_digests.append(frame_digest)
         else:
             self._recent_scroll_digests.clear()
-            same_sig = loop_sig == self._last_loop_signature
-        if same_sig:
-            self._last_loop_signature = loop_sig
-            self._repeat_action_count += 1
-        else:
-            self._last_loop_signature = loop_sig
-            self._repeat_action_count = 1
+            previous = self._last_loop_signature
+            if loop_sig[0] in {"click", "hotkey"} and screen_changed is not None:
+                same_sig = (
+                    not screen_changed and previous is not None and loop_sig[:-1] == previous[:-1]
+                )
+            else:
+                same_sig = loop_sig == previous
+        self._last_loop_signature = loop_sig
+        self._repeat_action_count = self._repeat_action_count + 1 if same_sig else 1
         if self._repeat_action_count >= loop_limit:
             return SafetyVerdict(allowed=False, blocked=True, reason=loop_reason)
         return None

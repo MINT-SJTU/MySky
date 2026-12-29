@@ -44,6 +44,7 @@ from ..runtime import DesktopRuntime, register_macos_main_loop
 from ..runtime.base import DispatchAborted, WindowInfo
 from ..safety import SafetyGuard
 from ..skydive_dsl import desktop_action_to_skydive_program, parse_skydive_program
+from ..visual import FrameVisual, has_loading_animation
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _CONTROL_TAG_RE = re.compile(r"<\|[^|>]+\|>")
@@ -391,15 +392,15 @@ class _GoalLoopState:
     receipts: list[ExecutionReceipt] = field(default_factory=list)
     consecutive_noops: int = 0
     consecutive_static_waits: int = 0
-    last_static_wait_digest: str = ""
+    last_static_wait: FrameVisual = field(default_factory=FrameVisual)
     wait_screen_changed: bool = False
     title_reobserve_count: int = 0
     window_reobserve_eligible: bool = False
     window_reobserve_count: int = 0
     force_reobserve: bool = False
     post_open_app_settle: bool = False
-    last_frame_digest: str = ""
-    last_pushed_digest: str = ""
+    last_frame: FrameVisual = field(default_factory=FrameVisual)
+    last_pushed: FrameVisual = field(default_factory=FrameVisual)
     pushed_frames_on_rev: bool = False
     needs_post_reset_frame: bool = False
     barge_in_sent_to_gateway: bool = False
@@ -414,6 +415,22 @@ class _GoalLoopState:
     ws_wire_seq: int = 0
     ws_reader_closed: bool = False
     ws_reader_exc: Exception | None = None
+
+    @property
+    def last_pushed_digest(self) -> str:
+        return self.last_pushed.digest
+
+    @last_pushed_digest.setter
+    def last_pushed_digest(self, digest: str) -> None:
+        self.last_pushed = FrameVisual(digest)
+
+    @property
+    def last_static_wait_digest(self) -> str:
+        return self.last_static_wait.digest
+
+    @last_static_wait_digest.setter
+    def last_static_wait_digest(self, digest: str) -> None:
+        self.last_static_wait = FrameVisual(digest)
 
     @property
     def revision(self) -> int:
@@ -551,7 +568,7 @@ class MySkyController:
         self._prestart_steers: list[str] = []
         self._prestart_resume: bool = False
         self._pending_dispatch_reconcile: (
-            tuple[asyncio.Task[Any], Any, _GoalLoopState, int, DesktopAction, str] | None
+            tuple[asyncio.Task[Any], Any, _GoalLoopState, int, DesktopAction, FrameVisual] | None
         ) = None
         configure_prot = getattr(self.runtime, "configure_protection_predicates", None)
         if callable(configure_prot):
@@ -891,6 +908,7 @@ class MySkyController:
         state.dropped_passive_frame_seqs.clear()
         state.prefetched_proposal = None
         state.last_pushed_digest = ""
+        state.last_frame = FrameVisual()
         state.pushed_frames_on_rev = False
         state.needs_post_reset_frame = True
         state.barge_in_sent_to_gateway = False
@@ -1169,7 +1187,7 @@ class MySkyController:
             raw = json.dumps(payload)
             state.pushed_frames_on_rev = True
             state.needs_post_reset_frame = False
-            state.last_pushed_digest = frame.digest
+            state.last_pushed = FrameVisual.from_frame(frame)
             if mark_wait_changed:
                 state.wait_screen_changed = True
             await ws.send(raw)
@@ -2731,9 +2749,7 @@ class MySkyController:
 
         live_title = live_fg.title or live_fg.app_name or frame.window_title
         loop_snapshot = state.guard.snapshot_loop_state()
-        screen_changed = (
-            (frame.digest != state.last_frame_digest) if state.last_frame_digest else None
-        )
+        screen_changed = state.last_frame.changed(frame)
         verdict = await asyncio.to_thread(
             state.guard.check_action,
             action,
@@ -2797,7 +2813,7 @@ class MySkyController:
                     state,
                     spec_step,
                     action,
-                    frame.digest,
+                    FrameVisual.from_frame(frame),
                 )
             except BaseException:
                 pass
@@ -2810,7 +2826,7 @@ class MySkyController:
                             spec_step,
                             action,
                             maybe_receipt,
-                            frame_digest=frame.digest,
+                            visual=FrameVisual.from_frame(frame),
                             send_ws=False,
                             speculative=True,
                             utterance_id=uid,
@@ -2852,7 +2868,7 @@ class MySkyController:
             spec_step,
             action,
             maybe_receipt,
-            frame_digest=frame.digest,
+            visual=FrameVisual.from_frame(frame),
             send_ws=not state.token.is_cancelled(),
             speculative=True,
             utterance_id=uid,
@@ -3018,6 +3034,7 @@ class MySkyController:
         state.window_reobserve_eligible = False
         state.reobserve_identity = None
         state.force_reobserve = True
+        state.last_frame = FrameVisual()
         state.guard.reset_loop_state()
 
         if state.supports_live_steering and (
@@ -3652,7 +3669,7 @@ class MySkyController:
         step: int,
         action_id: str,
         duration_s: float,
-        wait_start_digest: str = "",
+        wait_start: FrameVisual,
     ) -> _StepDispatchResult | None:
         """Observe screen changes at `max_fps` during WAIT and push passive duplex frames."""
         monitor = state.token.monitor or self.monitor
@@ -3697,7 +3714,7 @@ class MySkyController:
             if frame_err is not None or not frame.window_stable:
                 continue
 
-            screen_changed = bool(wait_start_digest and frame.digest != wait_start_digest)
+            screen_changed = bool(wait_start.changed(frame))
             if (deadline - asyncio.get_running_loop().time()) < self._MIN_PASSIVE_WAIT_BUDGET_S:
                 if screen_changed:
                     state.wait_screen_changed = True
@@ -3729,13 +3746,13 @@ class MySkyController:
         action_id: str,
         action: DesktopAction,
         live_title: str,
-        wait_start_digest: str = "",
+        wait_start: FrameVisual,
     ) -> _StepDispatchResult:
         t_wait = time.perf_counter()
         duration_s = action.duration_ms / 1000.0
         if state.supports_duplex_streaming and duration_s >= self._MIN_PASSIVE_WAIT_BUDGET_S:
             early = await self._wait_with_passive_frames(
-                ws, state, step, action_id, duration_s, wait_start_digest
+                ws, state, step, action_id, duration_s, wait_start
             )
         else:
             early = await self._sleep_wait_remaining(ws, state, step, duration_s)
@@ -3839,9 +3856,7 @@ class MySkyController:
 
         live_title = live_fg.title or live_fg.app_name or frame.window_title
         loop_snapshot = state.guard.snapshot_loop_state()
-        screen_changed = (
-            (frame.digest != state.last_frame_digest) if state.last_frame_digest else None
-        )
+        screen_changed = state.last_frame.changed(frame)
         verdict = await asyncio.to_thread(
             state.guard.check_action,
             action,
@@ -3870,7 +3885,7 @@ class MySkyController:
 
         if action.kind is ActionKind.WAIT:
             return await self._dispatch_wait_action(
-                ws, state, step, action_id, action, live_title, frame.digest
+                ws, state, step, action_id, action, live_title, FrameVisual.from_frame(frame)
             )
 
         dispatch_task = asyncio.create_task(
@@ -3900,7 +3915,7 @@ class MySkyController:
                     state,
                     step,
                     action,
-                    frame.digest,
+                    FrameVisual.from_frame(frame),
                 )
             except BaseException:
                 pass
@@ -3913,7 +3928,7 @@ class MySkyController:
                             step,
                             action,
                             maybe_receipt,
-                            frame_digest=frame.digest,
+                            visual=FrameVisual.from_frame(frame),
                             send_ws=False,
                         )
             raise
@@ -3952,7 +3967,7 @@ class MySkyController:
         self._pending_dispatch_reconcile = None
         if pending is None:
             return
-        dispatch_task, ws, state, step, action, frame_digest = pending
+        dispatch_task, ws, state, step, action, visual = pending
         with contextlib.suppress(BaseException):
             outcome, maybe_receipt, _ = await asyncio.wait_for(
                 asyncio.shield(dispatch_task), timeout=timeout
@@ -3964,7 +3979,7 @@ class MySkyController:
                     step,
                     action,
                     maybe_receipt,
-                    frame_digest=frame_digest,
+                    visual=visual,
                     send_ws=False,
                 )
 
@@ -3976,7 +3991,7 @@ class MySkyController:
         action: DesktopAction,
         receipt: ExecutionReceipt,
         *,
-        frame_digest: str = "",
+        visual: FrameVisual,
         send_ws: bool = True,
         speculative: bool = False,
         utterance_id: str = "",
@@ -3994,8 +4009,11 @@ class MySkyController:
                     )
                 )
             )
-        if frame_digest:
-            state.last_frame_digest = frame_digest
+        elif state.consecutive_static_waits >= 2 and has_loading_animation(
+            state.last_static_wait, state.last_frame, visual
+        ):
+            state.wait_screen_changed = True
+        state.last_frame = visual
         if action.kind is ActionKind.OPEN_APP and receipt.ok:
             state.post_open_app_settle = True
         state.receipts.append(receipt)
@@ -4043,27 +4061,25 @@ class MySkyController:
         if action.kind is ActionKind.WAIT:
             state.consecutive_noops = 0
             prefetched = state.prefetched_proposal
+            start = (
+                state.last_frame
+                if state.last_frame.digest == frame_digest
+                else FrameVisual(frame_digest)
+            )
             screen_changed = (
                 state.wait_screen_changed
-                or bool(
-                    frame_digest
-                    and state.last_pushed_digest
-                    and state.last_pushed_digest != frame_digest
-                )
+                or start.changed(state.last_pushed)
                 or (
                     prefetched is not None
-                    and (
-                        prefetched[0].digest != frame_digest
-                        or prefetched[2].kind is not ActionKind.WAIT
-                    )
+                    and (start.changed(prefetched[0]) or prefetched[2].kind is not ActionKind.WAIT)
                 )
             )
             state.wait_screen_changed = False
             if receipt.ok and frame_digest and not screen_changed:
-                if frame_digest == state.last_static_wait_digest:
+                if start.changed(state.last_static_wait) is False:
                     state.consecutive_static_waits += 1
                 else:
-                    state.last_static_wait_digest = frame_digest
+                    state.last_static_wait = start
                     state.consecutive_static_waits = 1
                 if state.consecutive_static_waits >= self._STATIC_WAIT_SETTLE_LIMIT:
                     return ControllerRunSummary(
@@ -4256,7 +4272,7 @@ class MySkyController:
                             step,
                             action,
                             dispatched.receipt,
-                            frame_digest=frame.digest,
+                            visual=FrameVisual.from_frame(frame),
                             send_ws=not token.is_cancelled(),
                         )
                         if token.is_cancelled():
