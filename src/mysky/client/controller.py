@@ -4229,7 +4229,10 @@ class MySkyController:
 
         raw_reason = (action.reason or "").strip()
         norm_reason = raw_reason.lower()
-        if v32_control(action) in {"inspect", "confirm_cancel", "pending_speech"}:
+        if (
+            v32_control(action) in {"inspect", "confirm_cancel", "pending_speech"}
+            or norm_reason == "skydive_confirm_expired"
+        ):
             state.consecutive_static_waits = 0
             state.last_static_wait = FrameVisual()
             return None

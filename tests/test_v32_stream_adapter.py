@@ -987,3 +987,138 @@ async def test_v32_single_source_confirm_live_expiry_overlap_and_pending_timeout
             server.should_exit = True
             await srv_task
     assert sum_to.completed is False and sum_to.reason == "streaming_utterance_discarded"
+
+
+async def test_v32_inflight_confirm_expiry_inspect_preservation_and_open_live_uids() -> None:
+    import asyncio
+
+    import uvicorn
+
+    from mysky.client.controller import MySkyController
+    from mysky.config import SafetySettings
+    from mysky.runtime.virtual import VirtualDesktopRuntime
+
+    def _sse(content: str, stop: int = 248046, rid: str = "r4") -> httpx.Response:
+        ch = {
+            "index": 0,
+            "delta": {"content": content},
+            "finish_reason": "stop",
+            "stop_reason": stop,
+        }
+        body = f"data: {json.dumps({'id': rid, 'choices': [ch]})}\n\ndata: [DONE]\n\n"
+        return httpx.Response(200, content=body.encode())
+
+    # 1. Confirm card expiring mid-inference drops stale click on both normal and live paths.
+    async def _run_inflight(*, live: bool) -> tuple[int, list[str]]:
+        dev = VirtualDesktopRuntime()
+        cfg = AppSettings(duplex=_SETTINGS, safety=SafetySettings(mode="autonomous", max_steps=10))
+        bodies: list[dict[str, Any]] = []
+        holds: list[str] = []
+        ctl_box: list[MySkyController] = []
+
+        async def _handler(req: httpx.Request) -> httpx.Response:
+            bodies.append(json.loads(req.content))
+            n = len(bodies)
+            if n == 1:
+                return _sse("<|respond|>confirm 1350 500,500 : Save?")
+            if n == 2:
+                await asyncio.sleep(1.45 if live else 0.55)
+                return _sse("<|respond|>move 500,500\nclick")
+            return _sse("<|respond|>stop")
+
+        def _on_step(n: int, _a: Any, _r: Any) -> None:
+            if n == 1 and live:
+                c = ctl_box[0]
+                c.barge_in()
+                c.hold_barge_in()
+                c.partial_steer("帮我点", utterance_id="u-exp")
+
+        def _on_trace(ev: dict[str, Any]) -> None:
+            if ev.get("kind") == "step.partial_hold":
+                holds.append(str(ev.get("reason") or ""))
+                ctl_box[0].cancel()
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as hc:
+            app = create_gateway_app(cfg, planner=VllmDuplexPlanner(_SETTINGS, client=hc))
+            server = uvicorn.Server(
+                uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error")
+            )
+            task = asyncio.create_task(server.serve())
+            try:
+                while not server.started:
+                    await asyncio.sleep(0.01)
+                port = server.servers[0].sockets[0].getsockname()[1]
+                ctl = MySkyController(
+                    dev,
+                    cfg,
+                    on_step=_on_step,
+                    on_trace=_on_trace,
+                    confirm_callback=lambda _a, _r: False,
+                )
+                ctl_box.append(ctl)
+                await asyncio.wait_for(
+                    ctl.run_goal("Save", gateway_url=f"ws://127.0.0.1:{port}/ws/session"), 6.0
+                )
+            finally:
+                server.should_exit = True
+                await task
+        assert "Pending confirmation:" in bodies[1]["messages"][-1]["content"][1]["text"]
+        return dev.buttons[0].clicked_count, holds
+
+    assert (await _run_inflight(live=False))[0] == 0
+    live_clicks, live_holds = await _run_inflight(live=True)
+    assert live_clicks == 0 and live_holds == ["confirm_expired"]
+
+    # 2. inspect drops only new chatter, preserves prior silent clause (including empty-goal wait),
+    # and multi-UID partial_steer preserves earlier open UID text in Pending live speech.
+    bodies_ws: list[dict[str, Any]] = []
+    q_ws = [
+        ("<|silent|>", 248070),
+        ("<|silent|>", 248070),
+        ("<|silent|>", 248070),
+        ("<|silent|>", 248070),
+        ("<|respond|>inspect", 248046),
+        ("<|respond|>move 10,20", 248046),
+    ]
+    async with _client(q_ws, bodies_ws) as hc:
+        app = create_gateway_app(
+            AppSettings(duplex=_SETTINGS), planner=VllmDuplexPlanner(_SETTINGS, client=hc)
+        )
+        with TestClient(app) as tc, tc.websocket_connect("/ws/session") as ws:
+            assert ws.receive_json()["type"] == "welcome"
+            ws.send_json({"type": "goal.set", "goal": "", "revision": 1, "streaming_start": True})
+            assert ws.receive_json()["type"] == "goal.ack"
+            ws.send_json({"type": "frame.push", "frame_seq": 1, "image_b64": "ZnJhbWU="})
+            assert ws.receive_json()["type"] == "frame.ack"
+            for seq_i, (uid, txt) in enumerate(
+                [("a", "把报告"), ("a", "把报告发给"), ("b", "项目组")], start=1
+            ):
+                ws.send_json(
+                    {
+                        "type": "goal.partial_steer",
+                        "revision": 1,
+                        "seq": seq_i,
+                        "utterance_id": uid,
+                        "text": txt,
+                    }
+                )
+                assert ws.receive_json()["type"] == "partial.hold"
+            ws.send_json(
+                {"type": "goal.steer", "revision": 1, "text": "把报告发给", "auto_plan": True}
+            )
+            assert ws.receive_json()["type"] == "goal.steered"
+            assert ws.receive_json()["action"]["reason"] == "skydive_pending_speech"
+            ws.send_json(
+                {"type": "goal.steer", "revision": 1, "text": "今天天气真好", "auto_plan": True}
+            )
+            assert ws.receive_json()["type"] == "goal.steered"
+            assert ws.receive_json()["action"]["reason"] == "skydive_pending_speech"
+            ws.send_json({"type": "goal.steer", "revision": 1, "text": "项目组", "auto_plan": True})
+            assert ws.receive_json()["type"] == "goal.steered"
+            p_final = ws.receive_json()
+            assert p_final["goal"] == "把报告发给 | 项目组"
+    p_u2 = bodies_ws[2]["messages"][-1]["content"][1]["text"]
+    p_cls2 = bodies_ws[5]["messages"][-1]["content"][1]["text"]
+    assert 'Pending live speech: ["把报告发给"]' in p_u2
+    assert 'Pending speech: ["把报告发给"]' in p_cls2
+    assert "今天天气真好" not in p_cls2
