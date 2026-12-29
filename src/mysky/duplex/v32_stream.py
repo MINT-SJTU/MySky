@@ -56,7 +56,7 @@ def derive_reserved_tokens(tokenizer: Any | None = None) -> tuple[str, ...]:
     if tokenizer is not None:
         for attr in ("all_special_tokens", "additional_special_tokens"):
             vals = getattr(tokenizer, attr, None)
-            if isinstance(vals, (list, tuple, set)):
+            if isinstance(vals, list | tuple | set):
                 for tok in vals:
                     if isinstance(tok, str) and len(tok) >= 3:
                         found.add(tok)
@@ -72,7 +72,7 @@ def derive_reserved_tokens(tokenizer: Any | None = None) -> tuple[str, ...]:
 
 def normalize_os_enum(platform_os: str) -> str:
     low = (platform_os or "").strip().lower()
-    if not low or low in {"darwin", "macos", "mac", "osx"}:
+    if low in {"darwin", "macos", "mac", "osx"}:
         return "darwin"
     if low in {"windows", "win", "win32", "win64"}:
         return "windows"
@@ -186,6 +186,15 @@ class ObservationView:
     final_speech: str | None = None
     pending_confirmation: PendingConfirmView | None = None
     recent_command: ReconciledReceipt | None = None
+    pending_live_speech: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class V32TurnContext(TurnContext):
+    """`TurnContext` extended with v32-stream/1 pending confirmation and speech buffers."""
+
+    pending_confirmation: PendingConfirmView | None = None
+    pending_speech: tuple[str, ...] = ()
     pending_live_speech: tuple[str, ...] = ()
 
 
@@ -389,13 +398,11 @@ def _validate_memo_line(
         raise ProtocolError(f"Memo exceeds {V32_MEMO_MAX_CHARS} chars ({len(raw_line)})")
     if not action_is_stop and _PRE_ACTION_DONE_RE.search(body):
         raise ProtocolError("Pre-action memo claims completion before action executed")
-    # The gateway has no local tokenizer. Enforce a word bound in addition to
-    # the character limit, and use exact token counts whenever available.
-    tok_count = (
-        len(raw_line.split())
-        if tokenizer is None
-        else len(tokenizer.encode(raw_line, add_special_tokens=False))
-    )
+    if tokenizer is None:
+        raise ProtocolError(
+            "Exact matching tokenizer required for memo validation (fail-closed when None)"
+        )
+    tok_count = len(tokenizer.encode(raw_line, add_special_tokens=False))
     if tok_count > V32_MEMO_MAX_TOKENS:
         raise ProtocolError(f"Memo exceeds {V32_MEMO_MAX_TOKENS} tokens (got {tok_count})")
     return tag, body, tok_count
@@ -491,6 +498,10 @@ def parse_v32_stream_output(
     if control is not None:
         if control.verb is SkydiveVerb.CONFIRM:
             assert control.x is not None and control.y is not None
+            m_ms = re.match(r"^confirm\s+(\d+)\b", body.strip(), re.IGNORECASE)
+            timeout_ms = int(m_ms.group(1)) if m_ms else 3000
+            if timeout_ms <= 0:
+                raise ProtocolError(f"Confirm timeout_ms must be > 0, got {timeout_ms}")
             return ParsedV32Decision(
                 kind,
                 None,
@@ -501,7 +512,7 @@ def parse_v32_stream_output(
                 None,
                 confirm_reason=control.text.strip(),
                 confirm_target=(control.x, control.y),
-                confirm_timeout_ms=control.duration_ms,
+                confirm_timeout_ms=timeout_ms,
             )
         return ParsedV32Decision(kind, tag, memo_body, memo, tokens, body, None)
 
@@ -538,6 +549,7 @@ def v32_decision_to_desktop_action(decision: ParsedV32Decision) -> DesktopAction
             target=NormCoord(*decision.confirm_target) if decision.confirm_target else None,
             reason=decision.confirm_reason or "Confirmation required",
             duration_ms=decision.confirm_timeout_ms,
+            label="v32_confirm",
         )
     raise ProtocolError("Missing or invalid v32 decision")
 
@@ -556,17 +568,30 @@ def _action_arg(action: DesktopAction) -> str:
     if action.kind is ActionKind.SCROLL:
         return f"{action.delta_y},{action.delta_x}"
     if action.kind is ActionKind.WAIT:
-        return str(action.duration_ms)
+        wait_ms = getattr(action, "wait_ms", None)
+        return str(int(wait_ms)) if wait_ms is not None else ""
     return ""
 
 
 _ACTION_NAMES = frozenset(k.value for k in ActionKind)
+_V32_NON_DESKTOP_RECEIPT_KINDS: frozenset[str] = frozenset({"noop", "ask", "done"})
+
+
+def _is_v32_desktop_receipt(entry: dict[str, Any]) -> bool:
+    """Return True when a gateway history entry represents a desktop attempt (not control NOOP/ASK/DONE)."""
+    if not isinstance(entry, dict):
+        return False
+    raw = entry.get("action")
+    summary = raw if isinstance(raw, dict) else entry
+    kind = str(summary.get("kind") or summary.get("action") or "").strip().lower()
+    return kind not in _V32_NON_DESKTOP_RECEIPT_KINDS
 
 
 def history_entry_to_v32_receipt(
     entry: dict[str, Any], *, step: int, platform_os: str
 ) -> ReconciledReceipt:
     """Read a gateway summary without reconstructing redacted text or echoing diagnostics."""
+    _ = platform_os
     status = "unknown"
     if entry.get("blocked") is True or entry.get("ok") is False:
         status = "failed"
@@ -579,17 +604,21 @@ def history_entry_to_v32_receipt(
     raw = entry.get("action")
     summary = raw if isinstance(raw, dict) else entry
     kind = str(summary.get("kind") or summary.get("action") or "unknown").strip().lower()
-    if kind == "wait" and "duration_ms" not in summary:
-        # The gateway only retains the duration in the allowlisted execution detail.
-        match = re.fullmatch(r"waited (\d+)ms", str(entry.get("detail")))
-        arg = match[1] if match else ""
+    if kind == "wait":
+        arg = ""
+    elif kind == "type_text":
+        raw_len = summary.get("text_len")
+        arg = (
+            f"[{raw_len} chars]"
+            if isinstance(raw_len, int) and not isinstance(raw_len, bool) and raw_len > 0
+            else ""
+        )
     else:
         try:
             # The gateway has already resolved platform shortcuts and timestamps.
             # Do not replay a DSL program (especially an absolute wait) at receipt time.
             action = DesktopAction.from_dict(summary)
         except ProtocolError:
-            # In particular, summarized type_text has only text_len.
             arg = ""
             if kind not in _ACTION_NAMES:
                 kind = "unknown"
@@ -611,7 +640,22 @@ def observation_from_context(ctx: TurnContext) -> ObservationView:
         mode = "passive"
     else:
         mode = "active"
-    step = len(ctx.history)
+    desktop_history = [entry for entry in ctx.history if _is_v32_desktop_receipt(entry)]
+    step = len(desktop_history)
+    raw_confirm = getattr(ctx, "pending_confirmation", None)
+    pending_confirmation = raw_confirm if isinstance(raw_confirm, PendingConfirmView) else None
+    raw_pending = getattr(ctx, "pending_speech", ())
+    pending_speech = (
+        tuple(item for item in raw_pending if isinstance(item, str) and item.strip())
+        if isinstance(raw_pending, tuple | list)
+        else ()
+    )
+    raw_pending_live = getattr(ctx, "pending_live_speech", ())
+    pending_live_speech = (
+        tuple(item for item in raw_pending_live if isinstance(item, str) and item.strip())
+        if mode == "live" and isinstance(raw_pending_live, tuple | list)
+        else ()
+    )
     return ObservationView(
         mode=mode,
         step=step,
@@ -619,11 +663,14 @@ def observation_from_context(ctx: TurnContext) -> ObservationView:
         platform_os=ctx.platform_os,
         goal_chain=tuple(p.strip() for p in ctx.goal.split(" | ") if p.strip()),
         constraints=ctx.extra_instructions,
+        pending_speech=pending_speech,
+        pending_live_speech=pending_live_speech,
         live_speech=live,
         final_speech=final,
+        pending_confirmation=pending_confirmation,
         recent_command=history_entry_to_v32_receipt(
-            ctx.history[-1], step=step, platform_os=ctx.platform_os
+            desktop_history[-1], step=step, platform_os=ctx.platform_os
         )
-        if ctx.history
+        if desktop_history
         else None,
     )

@@ -455,7 +455,8 @@ class DesktopAction:
 
         delta_x = clamp_scroll(_parse_int_field(data, "delta_x", 0))
         delta_y = clamp_scroll(_parse_int_field(data, "delta_y", 0))
-        duration_ms = max(0, min(10_000, _parse_int_field(data, "duration_ms", 0)))
+        max_duration_ms = 60_000 if kind is ActionKind.ASK else 10_000
+        duration_ms = max(0, min(max_duration_ms, _parse_int_field(data, "duration_ms", 0)))
         if kind is ActionKind.WAIT and duration_ms == 0:
             duration_ms = 500
 
@@ -623,6 +624,7 @@ class FrameRecord:
     pre_window_bundle_id: str = ""
     window_bundle_id: str = ""
     ax_tree: str = ""
+    action_seq: int | None = None
 
     @cached_property
     def fingerprint(self) -> bytes | None:

@@ -1413,11 +1413,11 @@ def _classify_end_reason_code(*, completed: bool, has_ask: bool, raw_reason: str
     """Map run outcomes onto a closed enum so session traces never store free-form model text."""
     if completed:
         return "completed"
+    low = (raw_reason or "").strip().lower()
+    if low in {"cancelled", "skydive_hangup"}:
+        return "cancelled"
     if has_ask:
         return "ask"
-    low = (raw_reason or "").strip().lower()
-    if low == "cancelled":
-        return "cancelled"
     if low == "streaming_utterance_discarded":
         return "discarded"
     if low == "max_steps_reached":
@@ -1495,6 +1495,10 @@ _SAFE_TRACE_ACTION_KEYS: frozenset[str] = frozenset(
 _SAFE_TRACE_REASONS: frozenset[str] = frozenset(
     {
         "skydive_stop",
+        "skydive_hangup",
+        "skydive_inspect",
+        "skydive_confirm_cancel",
+        "skydive_pending_speech",
         "duplex_silent_gate",
         "incomplete_speech",
         "unsafe_action",
@@ -2967,7 +2971,7 @@ class UiControlHub:
             if run_id != self._run_id:
                 return
             self._step = step
-            if action.kind is ActionKind.ASK:
+            if action.kind is ActionKind.ASK and action.label != "v32_confirm":
                 last_ask.append(action.reason or "需要你补充信息或确认下一步")
             if action.kind in {ActionKind.DONE, ActionKind.ASK, ActionKind.NOOP}:
                 return
@@ -3377,6 +3381,15 @@ class UiControlHub:
                     "kind": "done",
                     "text": summary.reason or "已完成",
                     "ok": True,
+                }
+            )
+        elif (summary.reason or "").strip().lower() == "skydive_hangup":
+            await self.broadcast(
+                {
+                    "type": "notice",
+                    "kind": "info",
+                    "text": "已取消当前操作（skydive_hangup）",
+                    "ok": False,
                 }
             )
         elif last_ask:

@@ -96,6 +96,16 @@ class _VllmSession:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
+@dataclass
+class _SseStreamState:
+    chunks: list[str] = field(default_factory=list)
+    total_chars: int = 0
+    saw_done: bool = False
+    finish_reason: str | None = None
+    stop_reason: Any = None
+    stream_id: str | None = None
+
+
 @dataclass(frozen=True)
 class _StreamOutcome:
     raw_text: str
@@ -146,6 +156,7 @@ class VllmDuplexPlanner(VisionPlanner):
         settings: DuplexSettings,
         *,
         client: httpx.AsyncClient | None = None,
+        memo_tokenizer: Any | None = None,
     ) -> None:
         if settings.profile != "vllm_mysky":
             raise ValueError(
@@ -155,6 +166,7 @@ class VllmDuplexPlanner(VisionPlanner):
         self._endpoint = _resolve_completions_endpoint(settings)
         self.settings = settings
         self._v32 = settings.prompt_protocol == "v32_stream"
+        self._memo_tokenizer = memo_tokenizer
         self.model_name = settings.model
         self._max_image_rounds = max(1, min(16, int(settings.max_image_rounds)))
         self._evict_image_rounds = max(
@@ -352,6 +364,7 @@ class VllmDuplexPlanner(VisionPlanner):
         *,
         sess: _VllmSession | None,
         evict_indices: set[int],
+        drop_turns: int = 0,
     ) -> tuple[str, str, bool, str, str]:
         """Return `(user_text, user_text_no_ax, ax_allowed, ax_key, window_title)`."""
         skydive_17 = self._uses_skydive_17()
@@ -363,11 +376,11 @@ class VllmDuplexPlanner(VisionPlanner):
         cleaned_ax = sanitize_ax_tree_for_prompt(ctx.frame.ax_tree) if ax_allowed else ""
         window_title = ctx.frame.window_title or ""
         ax_key = _ax_tree_state_key(window_title, cleaned_ax)
-        reusing = sess is not None and len(sess.turns) > 0
+        reusing = sess is not None and len(sess.turns) > drop_turns
         ax_carried_in_live_prefix = (
             sess is not None
             and sess.last_ax_turn_idx is not None
-            and 0 <= sess.last_ax_turn_idx < len(sess.turns)
+            and drop_turns <= sess.last_ax_turn_idx < len(sess.turns)
             and sess.last_ax_turn_idx not in evict_indices
             and sess.turns[sess.last_ax_turn_idx].user_text
             != sess.turns[sess.last_ax_turn_idx].user_text_no_ax
@@ -510,28 +523,29 @@ class VllmDuplexPlanner(VisionPlanner):
             return True
         return bool(session_id and self._sessions.get(session_id) is not sess)
 
-    def _process_sse_line(
-        self,
-        raw_line: str,
-        *,
-        chunks: list[str],
-        total_chars: int,
-        finish_reason: str | None,
-        stop_reason: Any,
-    ) -> tuple[bool, int, str | None, Any]:
-        """Parse one decoded SSE line; returns `(saw_done, total_chars, finish_reason, stop_reason)`."""
+    def _process_sse_line(self, raw_line: str, state: _SseStreamState) -> None:
+        """Parse one decoded SSE line into `state` with strict v32 framing and ID invariants."""
         line = raw_line.strip()
         if not line or line.startswith(":"):
-            return False, total_chars, finish_reason, stop_reason
+            return
+        if state.saw_done:
+            if self._v32:
+                raise PlannerError("Unexpected SSE data after [DONE] marker")
+            return
         if line in _SSE_BARE_FIELDS or line.startswith(_SSE_CONTROL_PREFIXES):
-            return False, total_chars, finish_reason, stop_reason
+            if self._v32:
+                raise PlannerError("Unexpected non-data SSE line in v32 stream")
+            return
         if not line.startswith("data:"):
             raise PlannerError("vLLM duplex stream emitted unexpected non-SSE line")
         data_str = line[5:].strip()
         if not data_str:
-            return False, total_chars, finish_reason, stop_reason
+            if self._v32:
+                raise PlannerError("Empty SSE data payload in v32 stream")
+            return
         if data_str == "[DONE]":
-            return True, total_chars, finish_reason, stop_reason
+            state.saw_done = True
+            return
         try:
             chunk = json.loads(data_str)
         except Exception:
@@ -541,21 +555,43 @@ class VllmDuplexPlanner(VisionPlanner):
         if chunk.get("error") is not None:
             raise PlannerError("vLLM duplex stream returned an upstream error")
 
+        raw_id = chunk.get("id")
+        if self._v32:
+            if not isinstance(raw_id, str) or not raw_id.strip():
+                raise PlannerError("Missing or invalid mandatory SSE id field")
+            if state.stream_id is None:
+                state.stream_id = raw_id
+            elif raw_id != state.stream_id:
+                raise PlannerError("Mixed SSE request id")
+        elif isinstance(raw_id, str) and raw_id.strip():
+            if state.stream_id is None:
+                state.stream_id = raw_id
+            elif raw_id != state.stream_id:
+                raise PlannerError("Mixed SSE request id")
+
         choices = chunk.get("choices")
         if self._v32 and (not isinstance(choices, list) or len(choices) != 1):
             raise PlannerError("Expected exactly one v32 stream choice")
         if choices is None:
-            return False, total_chars, finish_reason, stop_reason
+            return
         if not isinstance(choices, list):
             raise PlannerError("vLLM duplex stream chunk 'choices' must be a list")
         if not choices:
-            return False, total_chars, finish_reason, stop_reason
+            return
         c0 = choices[0]
         if not isinstance(c0, dict):
             raise PlannerError("vLLM duplex stream choice entry must be an object")
         if self._v32:
-            if finish_reason is not None or c0.get("index", 0) != 0:
-                raise PlannerError("Unexpected v32 stream choice")
+            raw_idx = c0.get("index")
+            if (
+                "index" not in c0
+                or isinstance(raw_idx, bool)
+                or not isinstance(raw_idx, int)
+                or raw_idx != 0
+            ):
+                raise PlannerError("Missing or invalid mandatory SSE choice index")
+            if state.finish_reason is not None:
+                raise PlannerError("Unexpected v32 stream choice after terminal finish_reason")
             if c0.get("finish_reason") is None and c0.get("stop_reason") is not None:
                 raise PlannerError("Premature v32 stop reason")
         delta = c0.get("delta")
@@ -566,21 +602,20 @@ class VllmDuplexPlanner(VisionPlanner):
                 piece = delta["content"]
                 if not isinstance(piece, str):
                     raise PlannerError("vLLM duplex stream delta 'content' must be a string")
-                total_chars += len(piece)
-                if total_chars > _MAX_STREAM_CHARS:
+                state.total_chars += len(piece)
+                if state.total_chars > _MAX_STREAM_CHARS:
                     raise PlannerError(
                         f"vLLM duplex stream exceeded maximum length ({_MAX_STREAM_CHARS} chars)"
                     )
-                chunks.append(piece)
+                state.chunks.append(piece)
         fr = c0.get("finish_reason")
         if fr is not None:
             if not isinstance(fr, str):
                 raise PlannerError("vLLM duplex stream 'finish_reason' must be a string")
-            finish_reason = fr
+            state.finish_reason = fr
         sr = c0.get("stop_reason")
         if sr is not None:
-            stop_reason = sr
-        return False, total_chars, finish_reason, stop_reason
+            state.stop_reason = sr
 
     async def _consume_sse_response(
         self,
@@ -592,13 +627,9 @@ class VllmDuplexPlanner(VisionPlanner):
         if resp.status_code != 200:
             raise PlannerError(f"vLLM duplex backend returned HTTP {resp.status_code}")
 
-        chunks: list[str] = []
-        total_chars = 0
+        sse = _SseStreamState()
         total_bytes = 0
         raw_line_bytes = 0
-        saw_done = False
-        finish_reason: str | None = None
-        stop_reason: Any = None
         decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
         text_buf = ""
 
@@ -642,44 +673,35 @@ class VllmDuplexPlanner(VisionPlanner):
 
             while "\n" in text_buf:
                 raw_line, text_buf = text_buf.split("\n", 1)
-                saw_done, total_chars, finish_reason, stop_reason = self._process_sse_line(
-                    raw_line.rstrip("\r"),
-                    chunks=chunks,
-                    total_chars=total_chars,
-                    finish_reason=finish_reason,
-                    stop_reason=stop_reason,
-                )
-                if saw_done:
+                self._process_sse_line(raw_line.rstrip("\r"), sse)
+                if sse.saw_done and not self._v32:
                     break
-            if saw_done:
+            if sse.saw_done and not self._v32:
                 break
 
-        if not saw_done:
+        if not sse.saw_done or self._v32:
             try:
                 tail = decoder.decode(b"", final=True)
             except UnicodeDecodeError:
                 raise PlannerError("vLLM duplex stream emitted invalid UTF-8") from None
             text_buf += tail
             if text_buf:
-                saw_done, total_chars, finish_reason, stop_reason = self._process_sse_line(
-                    text_buf.rstrip("\r"),
-                    chunks=chunks,
-                    total_chars=total_chars,
-                    finish_reason=finish_reason,
-                    stop_reason=stop_reason,
-                )
+                self._process_sse_line(text_buf.rstrip("\r"), sse)
 
         if self._is_turn_aborted(sess, session_id):
             raise _TurnCancelledByClient()
-        if finish_reason is None or finish_reason.strip().lower() not in _ALLOWED_FINISH_REASONS:
+        if (
+            sse.finish_reason is None
+            or sse.finish_reason.strip().lower() not in _ALLOWED_FINISH_REASONS
+        ):
             raise PlannerError("vLLM duplex stream did not terminate cleanly with stop")
 
-        raw_text = "".join(chunks)
+        raw_text = "".join(sse.chunks)
         if self._v32:
             if (
-                not saw_done
-                or isinstance(stop_reason, (bool, float))
-                or stop_reason
+                not sse.saw_done
+                or isinstance(sse.stop_reason, bool | float)
+                or sse.stop_reason
                 not in (
                     None,
                     "",
@@ -690,18 +712,23 @@ class VllmDuplexPlanner(VisionPlanner):
             ):
                 raise PlannerError("Incomplete v32 stream or invalid stop reason")
             framed = strip_duplex_control_tags(raw_text, preserve_framing=True)
-            if framed.startswith("<|respond|>"):
-                framed = framed.removesuffix("<|im_end|>")
+            if not any(ord(ch) < 32 and ch != "\n" for ch in framed) and framed.lstrip().startswith(
+                "<|respond|>"
+            ):
+                stripped = framed.strip()
+                if stripped.endswith("<|im_end|>"):
+                    framed = stripped.removesuffix("<|im_end|>")
             return _StreamOutcome(
                 raw_text=framed,
                 cleaned_text=framed,
                 is_silent=False,
-                stopped_on_silent=stop_reason in (self.settings.silent_token_id, "<|silent|>"),
+                stopped_on_silent=sse.stop_reason in (self.settings.silent_token_id, "<|silent|>"),
             )
         cleaned_text = strip_duplex_control_tags(raw_text)
         stopped_on_silent = (
-            not isinstance(stop_reason, bool) and stop_reason == self.settings.silent_token_id
-        ) or (isinstance(stop_reason, str) and stop_reason.strip().lower() in SILENT_TOKENS)
+            not isinstance(sse.stop_reason, bool)
+            and sse.stop_reason == self.settings.silent_token_id
+        ) or (isinstance(sse.stop_reason, str) and sse.stop_reason.strip().lower() in SILENT_TOKENS)
         is_silent = not cleaned_text or cleaned_text.lower() in SILENT_TOKENS
         if stopped_on_silent and not is_silent:
             raise PlannerError("vLLM duplex stream stopped on silent token after partial output")
@@ -931,7 +958,12 @@ class VllmDuplexPlanner(VisionPlanner):
                 window_title = turn_ctx.frame.window_title
             else:
                 user_text, user_text_no_ax, ax_allowed, ax_key, window_title = (
-                    self._prepare_turn_prompt(turn_ctx, sess=sess, evict_indices=evict_indices)
+                    self._prepare_turn_prompt(
+                        turn_ctx,
+                        sess=sess,
+                        evict_indices=evict_indices,
+                        drop_turns=drop_turns,
+                    )
                 )
             messages = self._build_messages(
                 turns,
@@ -959,6 +991,7 @@ class VllmDuplexPlanner(VisionPlanner):
                         platform_os=ctx.platform_os,
                         initial_pos=ctx.last_pointer_coord,
                         stopped_on_silent=outcome.stopped_on_silent,
+                        tokenizer=self._memo_tokenizer,
                     )
                     action = v32_decision_to_desktop_action(decision)
                     if decision.decision_kind == "silent":

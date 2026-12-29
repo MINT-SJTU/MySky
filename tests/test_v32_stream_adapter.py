@@ -20,6 +20,7 @@ from mysky.duplex.v32_stream import (
     ObservationView,
     PendingConfirmView,
     ReconciledReceipt,
+    V32TurnContext,
     compute_canonical_action_arg,
     history_entry_to_v32_receipt,
     observation_from_context,
@@ -70,7 +71,8 @@ def test_environment_and_cli_precedence(monkeypatch: pytest.MonkeyPatch) -> None
 )
 def test_frozen_prompt(os_name: str, digest: str) -> None:
     assert hashlib.sha256(v32_stream_system_prompt(os_name).encode()).hexdigest() == digest
-    assert v32_stream_system_prompt("") == v32_stream_system_prompt("darwin")
+    with pytest.raises(ProtocolError, match="platform_os"):
+        v32_stream_system_prompt("")
 
 
 def test_canonical_rendering() -> None:
@@ -169,12 +171,13 @@ def test_gateway_visual_reconciliation() -> None:
     ("summary", "expected"),
     [
         ({"kind": "open_app", "app": "Finder"}, "Finder"),
-        ({"kind": "type_text", "text_len": 42}, ""),
+        ({"kind": "type_text", "text_len": 42}, "[42 chars]"),
+        ({"kind": "type_text", "text_len": 0}, ""),
         ({"kind": "hotkey", "keys": ["cmd", "s"]}, "cmd+s"),
         ({"kind": "scroll", "delta_y": -2}, "-2,0"),
         ({"kind": "scroll", "delta_y": -2, "x": 42, "y": 0}, "42,0"),
-        ({"kind": "wait", "duration_ms": 720, "wait_ms": 1}, "720"),
-        ({"kind": "wait"}, "600"),
+        ({"kind": "wait", "duration_ms": 720, "wait_ms": 1}, ""),
+        ({"kind": "wait"}, ""),
     ],
 )
 def test_gateway_summary(summary: dict[str, Any], expected: str) -> None:
@@ -199,6 +202,13 @@ def test_gateway_summary(summary: dict[str, Any], expected: str) -> None:
         ("<|respond|>stop", "final", "stop", ActionKind.DONE, "skydive_stop"),
         ("<|respond|>hangup", "live", "hangup", ActionKind.DONE, "skydive_hangup"),
         (
+            "<|respond|>confirm 1250 1,2 : Send?",
+            "active",
+            "confirm",
+            ActionKind.ASK,
+            "Send?",
+        ),
+        (
             "<|respond|>sleep 200\nconfirm 1250 1,2 : Send?",
             "active",
             "confirm",
@@ -221,12 +231,14 @@ def test_decisions(raw: str, mode: str, decision: str, kind: ActionKind, reason:
     action = v32_decision_to_desktop_action(parsed)
     assert (action.kind, action.reason) == (kind, reason)
     if decision == "confirm":
-        assert action.duration_ms == parsed.confirm_timeout_ms == 1250
+        expected_timeout = 3000 if "sleep 200" in raw else 1250
+        assert action.duration_ms == parsed.confirm_timeout_ms == expected_timeout
+        assert action.label == "v32_confirm"
         assert action.target == NormCoord(1, 2)
 
 
 @pytest.mark.parametrize("memo", ["memo [READ] 文件=abc | n=1", "memo [UPDATE] n=2 (replaces 1)"])
-def test_memo_tokenizer_and_fallback(memo: str) -> None:
+def test_memo_tokenizer_fail_closed_and_exact_limit(memo: str) -> None:
     class Tokenizer:
         all_special_tokens = ("<extra>",)
         count = 32
@@ -237,18 +249,17 @@ def test_memo_tokenizer_and_fallback(memo: str) -> None:
 
     tok = Tokenizer()
     raw = f"<|respond|>{memo}\nsleep 750"
-    parsed = parse_v32_stream_output(raw, mode="active", platform_os="")
-    assert parsed.memo_line == memo and parsed.memo_tokens == len(memo.split())
-    assert compute_canonical_action_arg(parsed) == "750"
-    assert (
-        parse_v32_stream_output(raw, mode="active", platform_os="", tokenizer=tok).memo_tokens == 32
-    )
+    with pytest.raises(ProtocolError, match="tokenizer"):
+        parse_v32_stream_output(raw, mode="active", platform_os="darwin")
+    parsed = parse_v32_stream_output(raw, mode="active", platform_os="darwin", tokenizer=tok)
+    assert parsed.memo_line == memo and parsed.memo_tokens == 32
+    assert compute_canonical_action_arg(parsed) == ""
     tok.count = 33
     with pytest.raises(ProtocolError, match="32 tokens"):
-        parse_v32_stream_output(raw, mode="active", platform_os="", tokenizer=tok)
+        parse_v32_stream_output(raw, mode="active", platform_os="darwin", tokenizer=tok)
     with pytest.raises(ProtocolError, match="Reserved"):
         parse_v32_stream_output(
-            "<|respond|>text <extra>", mode="active", platform_os="", tokenizer=tok
+            "<|respond|>text <extra>", mode="active", platform_os="darwin", tokenizer=tok
         )
 
 
@@ -273,8 +284,18 @@ def test_memo_tokenizer_and_fallback(memo: str) -> None:
     ],
 )
 def test_invalid_memo(memo: str) -> None:
+    class _WordTok:
+        def encode(self, line: str, *, add_special_tokens: bool = False) -> list[int]:
+            _ = add_special_tokens
+            return list(range(len(line.split())))
+
     with pytest.raises(ProtocolError):
-        parse_v32_stream_output(f"<|respond|>{memo}\nmove 1,2", mode="active", platform_os="darwin")
+        parse_v32_stream_output(
+            f"<|respond|>{memo}\nmove 1,2",
+            mode="active",
+            platform_os="darwin",
+            tokenizer=_WordTok(),
+        )
 
 
 @pytest.mark.parametrize(
@@ -316,13 +337,18 @@ def _client(outputs: list[tuple[str, int]], bodies: list[dict[str, Any]]) -> htt
 
 
 async def test_history_windows_and_reasoning_isolation() -> None:
+    class _Tok:
+        def encode(self, line: str, *, add_special_tokens: bool = False) -> list[int]:
+            _ = add_special_tokens
+            return list(range(len(line.split())))
+
     bodies: list[dict[str, Any]] = []
     outputs = [
         (f"<think>private {i}</think>\n<|respond|>memo [READ] n={i}\nmove {i},2<|im_end|>", 248046)
         for i in range(26)
     ]
     async with _client(outputs, bodies) as client:
-        planner = VllmDuplexPlanner(_SETTINGS, client=client)
+        planner = VllmDuplexPlanner(_SETTINGS, client=client, memo_tokenizer=_Tok())
         for i in range(26):
             receipt = {
                 "ok": True,
@@ -463,8 +489,273 @@ async def test_gateway_preserves_goal_and_counts_past_eight_receipts() -> None:
     for text in (live, active):
         assert json.loads(text.split("Recent command: ")[1]) == {
             "action": "wait",
-            "arg": "750",
+            "arg": "",
             "effect": "unknown",
             "status": "ok",
             "step": 10,
         }
+
+
+def test_v32_turn_context_wires_confirm_and_pending_speech_and_skips_control_receipts() -> None:
+    card = PendingConfirmView(
+        "c1", "Mail", "confirm 60000 500,500 : Delete?", "Delete?", target=(500, 500)
+    )
+    history = (
+        {"action": {"kind": "click", "x": 100, "y": 200}, "ok": True, "effect": "unchanged"},
+        {"action": {"kind": "noop"}, "ok": True, "effect": "unknown"},
+        {"action": {"kind": "ask"}, "ok": True, "effect": "unknown"},
+    )
+    ctx = V32TurnContext(
+        "s",
+        1,
+        3,
+        "clean inbox",
+        _FRAME,
+        history=history,
+        platform_os="macOS",
+        steering_text="later",
+        streaming_partial=True,
+        pending_confirmation=card,
+        pending_speech=("put it",),
+        pending_live_speech=("earlier live",),
+    )
+    obs = observation_from_context(ctx)
+    assert obs.step == 1
+    assert obs.recent_command == ReconciledReceipt(1, "click", "ok", "unchanged", "100,200")
+    assert obs.pending_confirmation == card
+    assert obs.pending_speech == ("put it",)
+    assert obs.pending_live_speech == ("earlier live",)
+
+
+def test_confirm_60000_wire_roundtrip_preserves_timeout() -> None:
+    parsed = parse_v32_stream_output(
+        "<|respond|>confirm 60000 1,2 : OK?", mode="active", platform_os="linux"
+    )
+    action = v32_decision_to_desktop_action(parsed)
+    wire = action.to_dict()
+    from mysky.protocol import DesktopAction
+
+    assert DesktopAction.from_dict(wire).to_dict() == wire
+    assert wire["duration_ms"] == 60_000
+
+
+async def test_v32_sse_rejects_mixed_id_bad_index_and_post_done_and_handles_newlines() -> None:
+    def _line(text: str, *, sid: Any = "A", idx: Any = 0, term: bool = True) -> str:
+        choice: dict[str, Any] = {"delta": {"content": text}}
+        if idx is not None:
+            choice["index"] = idx
+        if term:
+            choice.update(finish_reason="stop", stop_reason=248046)
+        payload: dict[str, Any] = {"choices": [choice]}
+        if sid is not None:
+            payload["id"] = sid
+        return "data: " + json.dumps(payload)
+
+    bad_streams = [
+        [
+            _line("<|respond|>move 1,2\n", sid="A", term=False),
+            _line("click", sid="B"),
+            "data: [DONE]",
+        ],
+        [_line("<|respond|>stop", sid=None), "data: [DONE]"],
+        [_line("<|respond|>stop", idx=None), "data: [DONE]"],
+        [_line("<|respond|>stop", idx=False), "data: [DONE]"],
+        [_line("<|respond|>stop", idx=0.0), "data: [DONE]"],
+        [_line("<|respond|>stop", idx=1), "data: [DONE]"],
+        [_line("<|respond|>stop"), "data: [DONE]", _line("stop")],
+        [_line("<|respond|>stop")],
+    ]
+    for lines in bad_streams:
+        body = ("\n\n".join(lines) + "\n\n").encode("utf-8")
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _req, b=body: httpx.Response(200, content=b))
+        ) as client:
+            planner = VllmDuplexPlanner(_SETTINGS, client=client)
+            with pytest.raises(PlannerError):
+                await planner.plan(_CTX)
+            await planner.close()
+
+    for good in (
+        "\n<|respond|>move 10,20\nclick<|im_end|>",
+        "<|respond|>move 10,20\nclick<|im_end|>\n",
+    ):
+        async with _client([(good, 248046)], []) as client:
+            planner = VllmDuplexPlanner(_SETTINGS, client=client)
+            res = await planner.plan(_CTX)
+            assert res.action.kind is ActionKind.CLICK
+            await planner.close()
+
+
+async def test_v32_gateway_deferred_goal_pending_speech_confirm_and_stale_stream_frame() -> None:
+    bodies: list[dict[str, Any]] = []
+    outputs = [
+        ("<|respond|>inspect", 248046),
+        ("<|silent|>", 248070),
+        ("<|respond|>confirm 2000 12,34 : Delete?", 248046),
+        ("<|respond|>confirm cancel", 248046),
+        ("<|respond|>hangup", 248046),
+    ]
+    async with _client(outputs, bodies) as client:
+        planner = VllmDuplexPlanner(_SETTINGS, client=client)
+        app = create_gateway_app(AppSettings(duplex=_SETTINGS), planner=planner)
+        with TestClient(app) as tc, tc.websocket_connect("/ws/session") as ws:
+            welcome = ws.receive_json()
+            assert welcome["type"] == "welcome" and welcome["prompt_protocol"] == "v32_stream"
+            ws.send_json({"type": "goal.set", "goal": "打开文档", "revision": 1})
+            assert ws.receive_json()["type"] == "goal.ack"
+            ws.send_json(
+                {
+                    "type": "frame.push",
+                    "frame_seq": 1,
+                    "captured_ms": 1000,
+                    "action_seq": 0,
+                    "image_b64": "ZnJhbWU=",
+                    "digest": "A",
+                }
+            )
+            assert ws.receive_json()["type"] == "frame.ack"
+
+            # 1. Final chatter -> inspect must NOT pollute Goal.
+            ws.send_json(
+                {"type": "goal.steer", "revision": 1, "text": "背景聊天", "auto_plan": True}
+            )
+            assert ws.receive_json()["type"] == "goal.steered"
+            prop1 = ws.receive_json()
+            assert (
+                prop1["type"] == "action.proposal"
+                and prop1["action"]["reason"] == "skydive_inspect"
+            )
+            assert prop1["goal"] == "打开文档"
+
+            # 2. Final incomplete clause -> silent moves to Pending speech without polluting Goal.
+            ws.send_json(
+                {"type": "goal.steer", "revision": 1, "text": "放入那个", "auto_plan": True}
+            )
+            assert ws.receive_json()["type"] == "goal.steered"
+            prop2 = ws.receive_json()
+            assert prop2["action"]["reason"] == "skydive_pending_speech"
+            assert prop2["goal"] == "打开文档"
+
+            # 3. Confirm card created (non-terminal) -> rendered on next turn.
+            ws.send_json({"type": "turn.request", "revision": 1})
+            prop3 = ws.receive_json()
+            assert prop3["action"]["action"] == "ask" and prop3["action"]["label"] == "v32_confirm"
+
+            # 4. Confirm cancel withdraws pending confirm card.
+            ws.send_json({"type": "turn.request", "revision": 1})
+            prop4 = ws.receive_json()
+            assert prop4["action"]["reason"] == "skydive_confirm_cancel"
+
+            # 5. Live hangup is NOT swallowed as partial.hold.
+            ws.send_json(
+                {
+                    "type": "goal.partial_steer",
+                    "revision": 1,
+                    "seq": 1,
+                    "utterance_id": "u-hangup",
+                    "text": "算了取消",
+                }
+            )
+            prop5 = ws.receive_json()
+            assert (
+                prop5["type"] == "action.proposal" and prop5["action"]["reason"] == "skydive_hangup"
+            )
+
+    t0, _t1, t2, t3, t4 = (b["messages"][-1]["content"][1]["text"] for b in bodies)
+    assert 'Goal: ["打开文档"]' in t0 and "背景聊天" not in t0.splitlines()[1]
+    assert 'Goal: ["打开文档"]' in t2 and 'Pending speech: ["放入那个"]' in t2
+    assert "Pending confirmation:" in t3 and '"reason":"Delete?"' in t3
+    assert "Pending confirmation:" not in t4
+
+    # Late pre-action stream frame (action_seq=0 < receipt action_seq=1) must not mark effect changed.
+    def _img_frame(level: int, *, seq: int, action_seq: int) -> FrameRecord:
+        buf = io.BytesIO()
+        Image.new("L", (128, 72), level).save(buf, format="JPEG")
+        return replace(
+            _FRAME,
+            frame_seq=seq,
+            captured_ms=seq * 100,
+            jpeg_bytes=buf.getvalue(),
+            digest=str(level),
+            action_seq=action_seq,
+        )
+
+    session = SessionState("s")
+    _remember_proposal_frame(session, "a1", _img_frame(0, seq=1, action_seq=0))
+    _record_action_receipt(
+        session,
+        {
+            "action_id": "a1",
+            "ok": True,
+            "action_seq": 1,
+            "action": {"kind": "click", "x": 1, "y": 2},
+        },
+    )
+    _reconcile_action_effect(session, _img_frame(240, seq=2, action_seq=0), is_stream=True)
+    assert session.history[0]["effect"] == "unknown"
+    _reconcile_action_effect(session, _img_frame(0, seq=3, action_seq=1), is_stream=False)
+    assert session.history[0]["effect"] == "unchanged"
+
+
+async def test_v32_controller_confirm_guard_and_cancel_lifecycle() -> None:
+    import asyncio
+
+    import uvicorn
+
+    from mysky.client.controller import MySkyController
+    from mysky.config import SafetySettings
+    from mysky.runtime.virtual import VirtualDesktopRuntime
+
+    async def _run_seq(
+        replies: list[tuple[str, int]],
+        *,
+        confirm_callback: Any = None,
+    ) -> tuple[Any, VirtualDesktopRuntime, list[dict[str, Any]]]:
+        bodies: list[dict[str, Any]] = []
+        dev = VirtualDesktopRuntime()
+        cfg = AppSettings(duplex=_SETTINGS, safety=SafetySettings(mode="autonomous"))
+        async with _client(list(replies), bodies) as hc:
+            app = create_gateway_app(cfg, planner=VllmDuplexPlanner(_SETTINGS, client=hc))
+            server = uvicorn.Server(
+                uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error")
+            )
+            task = asyncio.create_task(server.serve())
+            try:
+                while not server.started:
+                    await asyncio.sleep(0.01)
+                port = server.servers[0].sockets[0].getsockname()[1]
+                ctl = MySkyController(dev, cfg, confirm_callback=confirm_callback)
+                summary = await asyncio.wait_for(
+                    ctl.run_goal("Clean up", gateway_url=f"ws://127.0.0.1:{port}/ws/session"),
+                    10.0,
+                )
+                return summary, dev, bodies
+            finally:
+                server.should_exit = True
+                await task
+
+    # 1. Confirm card followed by unapproved click must fail closed without clicking.
+    res_block, dev_block, _ = await _run_seq(
+        [
+            ("<|respond|>confirm 5000 500,500 : Delete file?", 248046),
+            ("<|respond|>move 500,500\nclick", 248046),
+        ]
+    )
+    assert res_block.completed is False
+    assert dev_block.buttons[0].clicked_count == 0
+
+    # 2. Confirm card followed by confirm cancel withdraws card without incrementing Step, then click succeeds.
+    res_ok, dev_ok, bodies_ok = await _run_seq(
+        [
+            ("<|respond|>confirm 5000 500,500 : Delete file?", 248046),
+            ("<|respond|>confirm cancel", 248046),
+            ("<|respond|>move 500,500\nclick", 248046),
+            ("<|respond|>stop", 248046),
+        ]
+    )
+    assert res_ok.completed is True and res_ok.reason == "skydive_stop"
+    assert dev_ok.buttons[0].clicked_count == 1
+    p1 = bodies_ok[1]["messages"][-1]["content"][1]["text"]
+    p2 = bodies_ok[2]["messages"][-1]["content"][1]["text"]
+    assert "Pending confirmation:" in p1 and "\nStep: 0\n" in p1
+    assert "Pending confirmation:" not in p2 and "\nStep: 0\n" in p2

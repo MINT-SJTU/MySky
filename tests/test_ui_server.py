@@ -5638,3 +5638,35 @@ def test_ui_server_voice_models_rev2_stalled_cancel_symlink_lock409_status_and_e
             assert r_ok_del.status_code == 200
             assert r_ok_del.json()["deleted"] is True
             assert hub_lock._local_asr_load_error == (("fp",), "本机 Qwen3 加载错误应保留")
+
+
+async def test_ui_hangup_outcome_reports_cancelled_not_done() -> None:
+    from types import SimpleNamespace
+
+    from mysky.client.controller import ControllerRunSummary
+    from mysky.ui_server import UiControlHub, _classify_end_reason_code
+
+    events: list[dict[str, Any]] = []
+
+    async def _broadcast(msg: dict[str, Any]) -> None:
+        events.append(msg)
+
+    summary = ControllerRunSummary(
+        goal="发送邮件",
+        completed=False,
+        steps=1,
+        revision=1,
+        reason="skydive_hangup",
+    )
+    await UiControlHub._broadcast_run_outcome(
+        SimpleNamespace(broadcast=_broadcast),  # type: ignore[arg-type]
+        summary,
+        ["prior ask should not override hangup"],
+    )
+    assert len(events) == 1
+    assert events[0]["kind"] == "info"
+    assert events[0]["ok"] is False
+    assert (
+        _classify_end_reason_code(completed=False, has_ask=True, raw_reason="skydive_hangup")
+        == "cancelled"
+    )

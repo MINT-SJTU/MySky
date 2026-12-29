@@ -231,3 +231,27 @@ async def test_malformed_reasoning_is_neither_silence_nor_an_action(raw: str) ->
                 await planner.plan(replace(_turn(1), passive_frame=passive))
             assert not planner._sessions["editor"].turns
         await planner.close()
+
+
+async def test_single_turn_window_passive_turn2_preserves_goal_prompt() -> None:
+    bodies: list[dict[str, object]] = []
+    cfg = DuplexSettings(max_image_rounds=1, max_session_turns=1, evict_text_turns=6)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return _response("<|respond|>move 10,20\nclick")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        planner = VllmDuplexPlanner(cfg, client=client)
+        await planner.plan(_turn(1))
+        await planner.plan(replace(_turn(2), passive_frame=True))
+        await planner.close()
+
+    turn2_msgs = bodies[1]["messages"]
+    assert isinstance(turn2_msgs, list) and len(turn2_msgs) == 2
+    content = turn2_msgs[-1]["content"]
+    assert isinstance(content, list)
+    text = "".join(
+        p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"
+    )
+    assert "Goal: Save the file" in text
