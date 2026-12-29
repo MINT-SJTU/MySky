@@ -1538,3 +1538,158 @@ async def test_rev2_pointer_stuck_x11_errors_barge_preempt_and_virtual_dispatch(
         DesktopAction(ActionKind.DRAG_MOVE, target=NormCoord(200, 200)), "v2b"
     )
     assert r_race.ok is False and r_race.detail == "no_held_pointer"
+
+
+@pytest.mark.asyncio
+async def test_rev3_ui_hub_stop_surfaces_stuck_retries_release_and_blocks_raced_start(
+    tmp_path: Any,
+) -> None:
+    """Astra Rev 3: stop_goal surfaces PointerStuck, retries release, and blocks raced start."""
+    import threading
+
+    from mysky.ui_server import UiControlHub, UiSettings, UiSettingsStore
+
+    class _SlowBudgetRuntime(VirtualDesktopRuntime):
+        def __init__(
+            self,
+            fail_budget: int,
+            *,
+            retry_delay_s: float = 0.0,
+            on_up4: threading.Event | None = None,
+        ) -> None:
+            super().__init__()
+            self._pointer_lease._retry_delay_s = retry_delay_s
+            self.fail_budget = fail_budget
+            self.up_attempts = 0
+            self.sim_down = False
+            self.on_up4 = on_up4
+            self.clicks = 0
+
+        def _virtual_mouse_down(self, _button: Any, px: tuple[int, int]) -> None:
+            self.sim_down = True
+            super()._virtual_mouse_down(_button, px)
+
+        def _virtual_mouse_up(self, button: Any, px: tuple[int, int]) -> None:
+            self.up_attempts += 1
+            if self.up_attempts == 4 and self.on_up4 is not None:
+                self.on_up4.set()
+            if self.up_attempts <= self.fail_budget:
+                raise OSError(f"fail #{self.up_attempts}")
+            self.sim_down = False
+            super()._virtual_mouse_up(button, px)
+
+        def dispatch(self, action: DesktopAction, action_id: str) -> Any:
+            if action.kind is ActionKind.CLICK:
+                self.clicks += 1
+            return super().dispatch(action, action_id)
+
+    cfg = AppSettings(duplex=_V32_SETTINGS, safety=SafetySettings(mode="autonomous", max_steps=6))
+
+    # 1. Active stop_goal cancels held drag -> 3 up fails -> broadcasts pointer_release_failed;
+    #    second idle stop_goal triggers attempt #4 and releases the stuck button.
+    req1 = [0]
+    action_seen = asyncio.Event()
+
+    async def _h_active(_req: httpx.Request) -> httpx.Response:
+        req1[0] += 1
+        if req1[0] == 1:
+            return _sse("<|respond|>move 500,320\ndrag", rid="s1")
+        await asyncio.sleep(0.8)
+        return _sse("<|respond|>stop", rid="s2")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_h_active)) as hc:
+        app = create_gateway_app(cfg, planner=VllmDuplexPlanner(_V32_SETTINGS, client=hc))
+        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error"))
+        srv_task = asyncio.create_task(server.serve())
+        try:
+            while not server.started:
+                await asyncio.sleep(0.01)
+            port = server.servers[0].sockets[0].getsockname()[1]
+            url = f"ws://127.0.0.1:{port}/ws/session"
+            ui = UiSettings.from_app_settings(cfg).model_copy(update={"gateway_url": url})
+            store = UiSettingsStore(tmp_path / "active", ui)
+            created: list[_SlowBudgetRuntime] = []
+            notes: list[tuple[Any, Any]] = []
+
+            def _mk_rt1() -> _SlowBudgetRuntime:
+                rt = _SlowBudgetRuntime(fail_budget=3)
+                created.append(rt)
+                return rt
+
+            hub = UiControlHub(cfg, store, runtime_factory=_mk_rt1, auto_update_background=False)
+
+            async def _cap1(msg: dict[str, Any], *_a: Any, **_kw: Any) -> None:
+                if msg.get("type") == "notice":
+                    notes.append((msg.get("kind"), msg.get("text")))
+                    if msg.get("kind") == "action":
+                        action_seen.set()
+
+            hub.broadcast = _cap1  # type: ignore[method-assign]
+            try:
+                assert await hub.start_goal("Drag active") is True
+                await asyncio.wait_for(action_seen.wait(), 3.0)
+                assert await hub.stop_goal("user") is True
+                assert created[0].up_attempts == 3 and created[0].sim_down is True
+                assert hub._stuck_pointer_runtime is created[0]
+                assert ("error", "pointer_release_failed") in notes
+
+                # Idle second stop_goal retries release (#4 succeeds!)
+                assert await hub.stop_goal("emergency_stop") is True
+                assert created[0].up_attempts == 4 and created[0].sim_down is False
+                assert hub._stuck_pointer_runtime is None
+            finally:
+                await hub.close()
+        finally:
+            server.should_exit = True
+            await srv_task
+
+    # 2. stop_goal during start_goal's _clear_stuck_pointer_runtime() must prevent task 2 launch.
+    req2 = [0]
+
+    async def _h_pending(_req: httpx.Request) -> httpx.Response:
+        req2[0] += 1
+        if req2[0] == 1:
+            return _sse("<|respond|>move 500,320\ndrag", rid="p1")
+        if req2[0] == 2:
+            return _sse("<|respond|>stop", rid="p2")
+        return _sse("<|respond|>move 280,260\nclick", rid="p3")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_h_pending)) as hc:
+        app = create_gateway_app(cfg, planner=VllmDuplexPlanner(_V32_SETTINGS, client=hc))
+        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error"))
+        srv_task = asyncio.create_task(server.serve())
+        try:
+            while not server.started:
+                await asyncio.sleep(0.01)
+            port = server.servers[0].sockets[0].getsockname()[1]
+            url = f"ws://127.0.0.1:{port}/ws/session"
+            ui = UiSettings.from_app_settings(cfg).model_copy(update={"gateway_url": url})
+            store = UiSettingsStore(tmp_path / "pending", ui)
+            up4_ev = threading.Event()
+            created2: list[_SlowBudgetRuntime] = []
+
+            def _mk_rt2() -> _SlowBudgetRuntime:
+                rt = _SlowBudgetRuntime(fail_budget=5, retry_delay_s=0.05, on_up4=up4_ev)
+                created2.append(rt)
+                return rt
+
+            hub2 = UiControlHub(cfg, store, runtime_factory=_mk_rt2, auto_update_background=False)
+            try:
+                assert await hub2.start_goal("Drag 1") is True
+                assert hub2._task is not None
+                await asyncio.wait_for(asyncio.shield(hub2._task), 5.0)
+                assert hub2._stuck_pointer_runtime is created2[0] and created2[0].up_attempts == 3
+
+                start2 = asyncio.create_task(hub2.start_goal("Click 2", client_req_id="hud-2"))
+                assert await asyncio.to_thread(up4_ev.wait, 2.0) is True
+                await hub2.stop_goal("emergency_stop")
+                accepted2 = await asyncio.wait_for(start2, 3.0)
+                assert accepted2 is False
+                assert hub2.is_active() is False
+                assert created2[0].sim_down is False and hub2._stuck_pointer_runtime is None
+                assert len(created2) == 1 and req2[0] == 2 and created2[0].clicks == 0
+            finally:
+                await hub2.close()
+        finally:
+            server.should_exit = True
+            await srv_task

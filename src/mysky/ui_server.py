@@ -1708,6 +1708,7 @@ class UiControlHub:
         self._ready_event: asyncio.Event | None = None
         self._controller: MySkyController | None = None
         self._stuck_pointer_runtime: DesktopRuntime | None = None
+        self._stuck_release_lock = asyncio.Lock()
         self._active_recorder: tuple[int, _SessionRecorder] | None = None
         self._state: Literal["idle", "running", "waiting_user"] = "idle"
         self._barge_in: bool = False
@@ -2995,33 +2996,34 @@ class UiControlHub:
 
     async def _clear_stuck_pointer_runtime(self) -> bool:
         """Release any held/stuck pointer retained from a prior run before starting new work."""
-        stuck_rt = self._stuck_pointer_runtime
-        if stuck_rt is None:
+        async with self._stuck_release_lock:
+            stuck_rt = self._stuck_pointer_runtime
+            if stuck_rt is None:
+                return True
+            try:
+                await asyncio.to_thread(stuck_rt.release_held_pointer)
+            except PointerStuck:
+                await self.broadcast(
+                    {
+                        "type": "notice",
+                        "kind": "error",
+                        "text": "pointer_release_failed",
+                        "ok": False,
+                    }
+                )
+                return False
+            if stuck_rt.pointer_stuck or stuck_rt.held_pointer is not None:
+                await self.broadcast(
+                    {
+                        "type": "notice",
+                        "kind": "error",
+                        "text": "pointer_release_failed",
+                        "ok": False,
+                    }
+                )
+                return False
+            self._stuck_pointer_runtime = None
             return True
-        try:
-            await asyncio.to_thread(stuck_rt.release_held_pointer)
-        except PointerStuck:
-            await self.broadcast(
-                {
-                    "type": "notice",
-                    "kind": "error",
-                    "text": "pointer_release_failed",
-                    "ok": False,
-                }
-            )
-            return False
-        if stuck_rt.pointer_stuck or stuck_rt.held_pointer is not None:
-            await self.broadcast(
-                {
-                    "type": "notice",
-                    "kind": "error",
-                    "text": "pointer_release_failed",
-                    "ok": False,
-                }
-            )
-            return False
-        self._stuck_pointer_runtime = None
-        return True
 
     async def start_goal(
         self,
@@ -3052,7 +3054,16 @@ class UiControlHub:
                     self._updater.release_task_lock()
                 return False
 
-            if not await self._clear_stuck_pointer_runtime():
+            entry_stop_epoch = self._stop_epoch
+            if self._closed or not await self._clear_stuck_pointer_runtime():
+                if not self.is_active():
+                    self._updater.release_task_lock()
+                return False
+            if (
+                self._stop_epoch != entry_stop_epoch
+                or self._closed
+                or (clean_req_id is not None and clean_req_id in self._cancelled_req_ids)
+            ):
                 if not self.is_active():
                     self._updater.release_task_lock()
                 return False
@@ -3237,6 +3248,29 @@ class UiControlHub:
         if task is not None:
             with contextlib.suppress(BaseException):
                 await asyncio.wait_for(asyncio.shield(task), timeout=0.20)
+        elif self._draining_tasks:
+            draining = [t for t in list(self._draining_tasks) if not t.done()]
+            if draining:
+                with contextlib.suppress(BaseException):
+                    await asyncio.wait_for(
+                        asyncio.gather(
+                            *(asyncio.shield(t) for t in draining),
+                            return_exceptions=True,
+                        ),
+                        timeout=0.20,
+                    )
+        cleared_stuck = False
+        if not had_active and self._stuck_pointer_runtime is not None:
+            cleared_stuck = await self._clear_stuck_pointer_runtime()
+            if cleared_stuck:
+                await self.broadcast(
+                    {
+                        "type": "notice",
+                        "kind": "info",
+                        "text": f"已释放残留按键（{reason}）",
+                        "ok": True,
+                    }
+                )
         if denied_req:
             await self._broadcast_confirm_resolved(denied_req, False)
         if had_active:
@@ -3251,7 +3285,7 @@ class UiControlHub:
         await self._broadcast_status()
         if had_active:
             self._updater.notify_hub_idle()
-        return had_active
+        return had_active or cleared_stuck
 
     async def barge_in(self) -> bool:
         """Pause the active task for live voice interruption without killing the run."""
@@ -3486,6 +3520,7 @@ class UiControlHub:
         end_reason = "cancelled"
         end_reason_detail = "cancelled"
         outcome_locked = False
+        stuck_notice_sent = False
         started_at = t_run_start if t_run_start is not None else time.perf_counter()
         prev_tasks: tuple[asyncio.Task[None], ...] = (
             ()
@@ -3510,11 +3545,20 @@ class UiControlHub:
             await ready_event.wait()
             if run_id != self._run_id or self._controller is not controller:
                 return
-            if not await self._clear_stuck_pointer_runtime():
+            entry_stop_epoch = self._stop_epoch
+            if self._closed or not await self._clear_stuck_pointer_runtime():
                 end_completed = False
                 end_reason = "pointer_release_failed"
                 end_reason_detail = "pointer_release_failed"
                 outcome_locked = True
+                stuck_notice_sent = True
+                return
+            if (
+                self._stop_epoch != entry_stop_epoch
+                or self._closed
+                or run_id != self._run_id
+                or self._controller is not controller
+            ):
                 return
             live_cfg = self._store.get()
             if hasattr(controller, "set_act_while_speaking_enabled"):
@@ -3545,6 +3589,8 @@ class UiControlHub:
                         reason_code=end_reason,
                     )
             if run_id == self._run_id:
+                if (summary.reason or "").startswith("pointer_release_failed"):
+                    stuck_notice_sent = True
                 await self._broadcast_run_outcome(summary, last_ask)
         except asyncio.CancelledError:
             if not outcome_locked:
@@ -3559,9 +3605,10 @@ class UiControlHub:
                 end_completed = False
                 end_steps = steps_box[0]
                 ctrl_rt = getattr(controller, "runtime", None)
-                if isinstance(exc, PointerStuck) or bool(
+                is_stuck_exc = isinstance(exc, PointerStuck) or bool(
                     ctrl_rt is not None and getattr(ctrl_rt, "pointer_stuck", False)
-                ):
+                )
+                if is_stuck_exc:
                     raw = str(exc)
                     stuck_msg = (
                         raw
@@ -3576,6 +3623,8 @@ class UiControlHub:
                     end_reason_detail = f"执行连接异常：{type(exc).__name__}: {exc}"
                     notice_text = f"执行连接异常：{type(exc).__name__}"
                 if run_id == self._run_id:
+                    if is_stuck_exc:
+                        stuck_notice_sent = True
                     await self.broadcast(
                         {
                             "type": "notice",
@@ -3595,6 +3644,20 @@ class UiControlHub:
                 or getattr(ctrl_rt, "held_pointer", None) is not None
             ):
                 self._stuck_pointer_runtime = ctrl_rt
+                if not stuck_notice_sent:
+                    end_completed = False
+                    end_reason = "pointer_release_failed"
+                    end_reason_detail = "pointer_release_failed"
+                    stuck_notice_sent = True
+                    with contextlib.suppress(BaseException):
+                        await self.broadcast(
+                            {
+                                "type": "notice",
+                                "kind": "error",
+                                "text": "pointer_release_failed",
+                                "ok": False,
+                            }
+                        )
             if recorder is not None:
                 with contextlib.suppress(OSError):
                     recorder.end(
