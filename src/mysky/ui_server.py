@@ -576,7 +576,7 @@ class UiSettings(BaseModel):
     gateway_auth_token: str = ""
     auth_token_source: AuthTokenSource = "none"
     max_fps: float = Field(default=4.0, ge=0.5, le=15.0)
-    max_steps: int = Field(default=20, ge=1, le=100)
+    max_steps: int = Field(default=SafetySettings.max_steps, ge=1, le=100)
     protected_titles: list[str] = Field(default_factory=lambda: list(_DEFAULT_PROTECTED_TITLES))
     auto_update_enabled: bool = True
     auto_update_interval_hours: int = 24

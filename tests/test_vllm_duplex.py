@@ -1071,13 +1071,13 @@ async def test_vllm_mysky_zero_secret_body_and_thought_leak(
         (
             "thought_skydive",
             "skydive_17",
-            httpx.Response(200, content=_single_chunk_sse(f"<think>{thought}</think>\nstop")),
+            httpx.Response(200, content=_single_chunk_sse(f"<think>{thought}\nstop")),
         ),
         (
             "thought_json",
             "json",
             httpx.Response(
-                200, content=_single_chunk_sse(f'<think>{thought}</think>\n{{"action":"done"}}')
+                200, content=_single_chunk_sse(f'<think>{thought}\n{{"action":"done"}}')
             ),
         ),
         ("transport_err", "skydive_17", httpx.ConnectError(f"failed with Bearer {canary}")),
@@ -1359,6 +1359,8 @@ async def test_vllm_mysky_compact1f_text_only_history_ax_liveness_and_cli_flags(
             "vllm_mysky",
             "--duplex-max-image-rounds",
             "1",
+            "--duplex-evict-text-turns",
+            "4",
         ]
     )
     assert rc == 0
@@ -1366,6 +1368,7 @@ async def test_vllm_mysky_compact1f_text_only_history_ax_liveness_and_cli_flags(
     planner_cfg = captured_app[0].state.mysky.settings.duplex
     assert planner_cfg.max_image_rounds == 1
     assert planner_cfg.evict_image_rounds == 1
+    assert planner_cfg.evict_text_turns == 4
 
     assert main(["gateway", "--duplex-max-image-rounds", "0"]) == 2
     assert main(["gateway", "--duplex-max-image-rounds", "17"]) == 2

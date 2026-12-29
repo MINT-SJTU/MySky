@@ -345,7 +345,7 @@ def test_settings_persistence_permissions_origin_token_isolation_and_cross_insta
         recovered = UiSettingsStore(bad_dir, UiSettings()).get()
         assert recovered.work_mode == "step"
         assert recovered.max_fps == 4.0
-        assert recovered.max_steps == 20
+        assert recovered.max_steps == 40
         assert recovered.gateway_auth_token == ""
     finally:
         os.umask(old_umask)

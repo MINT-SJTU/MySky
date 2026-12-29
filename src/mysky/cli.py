@@ -156,7 +156,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--duplex-max-session-turns",
         type=int,
         default=None,
-        help="Maximum turns per persistent duplex session before rebase (default: env or 20)",
+        help=(
+            "Retained turns in vllm_mysky (batch trim, rebase if smaller than image window) "
+            "or turns before WebSocket rebase (default: env or 20)"
+        ),
+    )
+    gw.add_argument(
+        "--duplex-evict-text-turns",
+        type=int,
+        help="Oldest text-only turns to drop per vllm_mysky batch (default: env or 6)",
     )
     gw.add_argument(
         "--duplex-max-image-rounds",
@@ -465,6 +473,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.duplex_max_session_turns is not None and args.duplex_max_session_turns < 1:
             print("Configuration error: --duplex-max-session-turns must be >= 1", file=sys.stderr)
             return 2
+        if args.duplex_evict_text_turns is not None and args.duplex_evict_text_turns < 1:
+            print("Configuration error: --duplex-evict-text-turns must be >= 1", file=sys.stderr)
+            return 2
         if args.duplex_max_image_rounds is not None and not (
             1 <= args.duplex_max_image_rounds <= 16
         ):
@@ -543,6 +554,7 @@ def main(argv: list[str] | None = None) -> int:
                 if args.duplex_max_session_turns is not None
                 else settings.duplex.max_session_turns
             ),
+            evict_text_turns=args.duplex_evict_text_turns or settings.duplex.evict_text_turns,
             max_image_rounds=effective_max_image_rounds,
             evict_image_rounds=effective_evict_image_rounds,
             action_format=args.duplex_action_format or settings.duplex.action_format,

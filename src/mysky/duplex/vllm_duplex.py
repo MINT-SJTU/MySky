@@ -44,7 +44,7 @@ from ._prompts import (
     frame_digest_and_b64,
     parse_duplex_action,
 )
-from .gating import SILENT_TOKENS, is_silent_output, strip_duplex_control_tags
+from .gating import SILENT_TOKENS, strip_duplex_control_tags
 
 _MAX_SESSIONS = 64
 _MAX_STREAM_CHARS = 65_536
@@ -76,7 +76,6 @@ class _VllmSession:
     revision: int
     platform_os_label: str = ""
     turns: list[_VllmHistoryTurn] = field(default_factory=list)
-    turns_used: int = 0
     last_goal: str = ""
     last_ax_key: str = ""
     last_ax_turn_idx: int | None = None
@@ -115,21 +114,6 @@ def _resolve_completions_endpoint(settings: DuplexSettings) -> str:
 async def _close_response(resp: httpx.Response, *, timeout: float = 1.0) -> None:
     with contextlib.suppress(Exception):
         await asyncio.wait_for(resp.aclose(), timeout=timeout)
-
-
-def _plan_eviction_indices(
-    turns: list[_VllmHistoryTurn],
-    *,
-    max_image_rounds: int,
-    evict_image_rounds: int,
-) -> set[int]:
-    """Select oldest image-bearing turn indices to batch-evict when adding 1 new image overflows."""
-    image_indices = [idx for idx, turn in enumerate(turns) if turn.image_b64 is not None]
-    if len(image_indices) + 1 <= max_image_rounds:
-        return set()
-    overflow = len(image_indices) + 1 - max_image_rounds
-    evict_count = min(len(image_indices), max(evict_image_rounds, overflow))
-    return set(image_indices[:evict_count])
 
 
 def _build_user_message(*, user_text: str, image_b64: str | None) -> dict[str, Any]:
@@ -297,8 +281,8 @@ class VllmDuplexPlanner(VisionPlanner):
         if self._owns_client:
             await self._client.aclose()
 
-    @staticmethod
     def _can_reuse_session(
+        self,
         sess: _VllmSession,
         *,
         revision: int,
@@ -308,7 +292,7 @@ class VllmDuplexPlanner(VisionPlanner):
         return (
             not sess.closed
             and sess.revision == revision
-            and sess.turns_used < max_turns
+            and (max_turns >= self._max_image_rounds or len(sess.turns) < max_turns)
             and sess.platform_os_label == platform_os_label
         )
 
@@ -336,15 +320,22 @@ class VllmDuplexPlanner(VisionPlanner):
             self._terminate_session_sync(oldest)
         return sess
 
-    def _effective_force_respond(self, ctx: TurnContext) -> bool:
-        steering = ctx.steering_text.strip()
-        if ctx.streaming_partial:
-            return False
-        if ctx.passive_frame and not steering:
-            return False
-        if steering:
-            return True
-        return bool(self.settings.force_respond)
+    def _plan_eviction(self, turns: list[_VllmHistoryTurn]) -> tuple[set[int], int]:
+        """Plan against original indices. Only a successful action commits either eviction."""
+        images = [i for i, turn in enumerate(turns) if turn.image_b64 is not None]
+        evict = (
+            set(images[: self._evict_image_rounds])
+            if len(images) >= self._max_image_rounds
+            else set()
+        )
+        # If the text limit would be crossed before the next image batch, trim
+        # now to avoid a second prefix change. Compact1f has no stored images.
+        until_next = len(evict) or 1
+        if len(turns) + until_next <= self.settings.max_session_turns:
+            return evict, 0
+        first_live = images[len(evict)] if len(evict) < len(images) else len(turns)
+        # Keep the most recent action even for an oversized batch (unless capped at one).
+        return evict, min(first_live, self.settings.evict_text_turns, max(1, len(turns) - 1))
 
     def _prepare_turn_prompt(
         self,
@@ -422,6 +413,7 @@ class VllmDuplexPlanner(VisionPlanner):
         turns: list[_VllmHistoryTurn],
         *,
         evict_indices: set[int],
+        drop_turns: int = 0,
         current_user_text: str,
         current_image_b64: str,
         platform_os: str = "",
@@ -435,6 +427,8 @@ class VllmDuplexPlanner(VisionPlanner):
             }
         ]
         for idx, turn in enumerate(turns):
+            if idx < drop_turns:
+                continue
             if idx in evict_indices:
                 messages.append(_build_user_message(user_text=turn.user_text_no_ax, image_b64=None))
             else:
@@ -451,8 +445,10 @@ class VllmDuplexPlanner(VisionPlanner):
         self,
         messages: list[dict[str, Any]],
         *,
-        force_respond: bool,
+        ctx: TurnContext,
     ) -> dict[str, Any]:
+        steering = ctx.steering_text.strip()
+        fast_path = ctx.streaming_partial or (ctx.passive_frame and not steering)
         body: dict[str, Any] = {
             "model": self.settings.model,
             "messages": messages,
@@ -462,9 +458,11 @@ class VllmDuplexPlanner(VisionPlanner):
             "stop_token_ids": list(self._stop_token_ids),
             "skip_special_tokens": False,
             "include_stop_str_in_output": True,
-            "chat_template_kwargs": {"enable_thinking": bool(self.settings.enable_thinking)},
+            "chat_template_kwargs": {
+                "enable_thinking": self.settings.enable_thinking and not fast_path
+            },
         }
-        if force_respond:
+        if not fast_path and (steering or self.settings.force_respond):
             body["logit_bias"] = {str(self.settings.silent_token_id): -100}
         return body
 
@@ -649,15 +647,10 @@ class VllmDuplexPlanner(VisionPlanner):
         stopped_on_silent = (
             not isinstance(stop_reason, bool) and stop_reason == self.settings.silent_token_id
         ) or (isinstance(stop_reason, str) and stop_reason.strip().lower() in SILENT_TOKENS)
-        if stopped_on_silent:
-            if not is_silent_output(cleaned_text):
-                raise PlannerError(
-                    "vLLM duplex stream stopped on silent token after partial output"
-                )
-            return _StreamOutcome(raw_text=raw_text, cleaned_text=cleaned_text, is_silent=True)
-        if is_silent_output(cleaned_text):
-            return _StreamOutcome(raw_text=raw_text, cleaned_text=cleaned_text, is_silent=True)
-        return _StreamOutcome(raw_text=raw_text, cleaned_text=cleaned_text, is_silent=False)
+        is_silent = not cleaned_text or cleaned_text.lower() in SILENT_TOKENS
+        if stopped_on_silent and not is_silent:
+            raise PlannerError("vLLM duplex stream stopped on silent token after partial output")
+        return _StreamOutcome(raw_text=raw_text, cleaned_text=cleaned_text, is_silent=is_silent)
 
     async def _stream_sse_request(
         self,
@@ -810,6 +803,7 @@ class VllmDuplexPlanner(VisionPlanner):
         sess: _VllmSession,
         *,
         evict_indices: set[int],
+        drop_turns: int,
         user_text: str,
         user_text_no_ax: str,
         image_b64: str,
@@ -823,8 +817,12 @@ class VllmDuplexPlanner(VisionPlanner):
             turn = sess.turns[idx]
             turn.image_b64 = None
             turn.user_text = turn.user_text_no_ax
-        if sess.last_ax_turn_idx is not None and sess.last_ax_turn_idx in evict_indices:
-            sess.last_ax_turn_idx = None
+        del sess.turns[:drop_turns]
+        ax_idx = sess.last_ax_turn_idx
+        if ax_idx is not None:
+            sess.last_ax_turn_idx = (
+                None if ax_idx in evict_indices or ax_idx < drop_turns else ax_idx - drop_turns
+            )
         keep_committed_image = self._max_image_rounds > 1
         sess.turns.append(
             _VllmHistoryTurn(
@@ -835,7 +833,6 @@ class VllmDuplexPlanner(VisionPlanner):
             )
         )
         new_turn_idx = len(sess.turns) - 1
-        sess.turns_used += 1
         prev_title = sess.last_window_title
         sess.last_window_title = window_title
         if ax_allowed:
@@ -861,29 +858,25 @@ class VllmDuplexPlanner(VisionPlanner):
     ) -> PlannerResult:
         max_parse_retries = 0 if ctx.streaming_partial else max(0, self.settings.max_parse_retries)
         skydive_17 = self._uses_skydive_17()
-        force_respond = self._effective_force_respond(ctx)
         turn_ctx = ctx
         parse_attempts = 0
         session_id = ctx.session_id if sess is not None else ""
 
+        turns = sess.turns if sess is not None else []
+        evict_indices, drop_turns = self._plan_eviction(turns)
         while True:
-            turns = sess.turns if sess is not None else []
-            evict_indices = _plan_eviction_indices(
-                turns,
-                max_image_rounds=self._max_image_rounds,
-                evict_image_rounds=self._evict_image_rounds,
-            )
             user_text, user_text_no_ax, ax_allowed, ax_key, window_title = (
                 self._prepare_turn_prompt(turn_ctx, sess=sess, evict_indices=evict_indices)
             )
             messages = self._build_messages(
                 turns,
                 evict_indices=evict_indices,
+                drop_turns=drop_turns,
                 current_user_text=user_text,
                 current_image_b64=image_b64,
                 platform_os=turn_ctx.platform_os,
             )
-            body = self._build_request_body(messages, force_respond=force_respond)
+            body = self._build_request_body(messages, ctx=turn_ctx)
             outcome = await self._execute_stream_with_deadline(
                 body,
                 deadline=deadline,
@@ -920,6 +913,7 @@ class VllmDuplexPlanner(VisionPlanner):
                 self._commit_turn(
                     sess,
                     evict_indices=evict_indices,
+                    drop_turns=drop_turns,
                     user_text=user_text,
                     user_text_no_ax=user_text_no_ax,
                     image_b64=image_b64,

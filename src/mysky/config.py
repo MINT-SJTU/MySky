@@ -417,7 +417,7 @@ class SafetySettings:
     )
     loop_repeat_limit: int = 3
     takeover_mouse_threshold_px: int = 0
-    max_steps: int = 20
+    max_steps: int = 40
     noop_settle_limit: int = 2
     protect_sensitive_windows: bool = field(default=True, kw_only=True)
     protect_system_settings: bool = field(default=True, kw_only=True)
@@ -450,7 +450,7 @@ class SafetySettings:
             protected_bundle_ids=bundle_ids,
             loop_repeat_limit=max(2, _env_int("MYSKY_LOOP_REPEAT_LIMIT", 3)),
             takeover_mouse_threshold_px=takeover_px,
-            max_steps=max(1, _env_int("MYSKY_MAX_STEPS", 20)),
+            max_steps=max(1, _env_int("MYSKY_MAX_STEPS", cls.max_steps)),
             noop_settle_limit=max(1, _env_int("MYSKY_NOOP_SETTLE_LIMIT", 2)),
         )
 
@@ -499,7 +499,10 @@ class DuplexSettings:
     turn_timeout_s: float = 15.0
     max_parse_retries: int = 0
     persistent_session: bool = True
+    # WS rebases after this many turns. vLLM bounds retained turns (including images)
+    # and rebases only when the window cannot accommodate the visual history.
     max_session_turns: int = 20
+    evict_text_turns: int = field(default=6, kw_only=True)
     action_format: ActionFormat = "skydive_17"
     video_stream_fps: float = 1.5
     base_url: str = DEFAULT_DUPLEX_BASE_URL
@@ -511,6 +514,8 @@ class DuplexSettings:
 
     def __post_init__(self) -> None:
         _validate_api_key(self.api_key)
+        if type(self.evict_text_turns) is not int or self.evict_text_turns < 1:
+            raise ValueError("evict_text_turns must be a positive integer")
         if isinstance(self.silent_token_id, bool) or self.silent_token_id < 0:
             raise ValueError(f"Invalid silent_token_id={self.silent_token_id!r}; must be >= 0")
         if isinstance(self.im_end_token_id, bool) or self.im_end_token_id < 0:
@@ -567,7 +572,10 @@ class DuplexSettings:
             turn_timeout_s=max(2.0, _env_float("MYSKY_DUPLEX_TURN_TIMEOUT_S", 15.0)),
             max_parse_retries=max(0, min(3, _env_int("MYSKY_DUPLEX_MAX_PARSE_RETRIES", 0))),
             persistent_session=_env_bool("MYSKY_DUPLEX_PERSISTENT_SESSION", True),
-            max_session_turns=max(1, _env_int("MYSKY_DUPLEX_MAX_SESSION_TURNS", 20)),
+            max_session_turns=max(
+                1, _env_int("MYSKY_DUPLEX_MAX_SESSION_TURNS", cls.max_session_turns)
+            ),
+            evict_text_turns=_env_int("MYSKY_DUPLEX_EVICT_TEXT_TURNS", cls.evict_text_turns),
             action_format=action_format,
             video_stream_fps=video_stream_fps,
             max_image_rounds=max_image_rounds,
