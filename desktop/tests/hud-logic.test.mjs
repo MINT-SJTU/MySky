@@ -45,20 +45,36 @@ import {
   DEFAULT_VOICE_HOTKEY_OTHER as SETTINGS_DEFAULT_VOICE_HOTKEY_OTHER,
   describeLocalAudioCapabilities,
   describeUpdateState,
+  describeVoiceModelCardState,
+  describeVoiceModelProgress,
+  formatBytes,
   formatShortCommit,
+  formatSpeedBps,
   formatUpdateTimestamp,
   formatUpdateVersion,
   getDefaultVoiceHotkey as settingsGetDefaultVoiceHotkey,
+  getVoiceModelDisplayName,
   isSafeExternalHttpsUrl,
+  isVoiceModelDownloadActive,
+  nextDeleteConfirmState,
   normalizeLocalAsrModel as settingsNormalizeLocalAsrModel,
   normalizeUpdateChannel,
   normalizeUpdateIntervalHours,
   normalizeVoiceChannel,
+  normalizeVoiceModelSource,
   rebaseDraftOnRemote,
   SAFETY_KEYS,
   shouldApplyRemoteSnapshot,
   toDraft,
 } from "../src/settings/settingsHelpers.ts";
+import {
+  completeApplyUpdateWithAutoRelaunch,
+  decidePostUpdateRelaunch,
+  DEFAULT_AUTO_RELAUNCH_DELAY_MS,
+  findAutoRelaunchBlocker,
+  isUpdateRestartRequired,
+  schedulePostUpdateAutoRelaunch,
+} from "../src/settings/updateAutoRelaunch.ts";
 import {
   BARGE_IN_DRAFT_HINT,
   BARGE_IN_VOICE_HINT,
@@ -4997,7 +5013,8 @@ test("issue #6: Electron main.cjs enforces app:relaunch, shell:open-external sec
     const handlers = {};
     const windows = [];
     let lastMenuItems = [];
-    let daemonStatus = { active: false };
+    let daemonStatus = { active: false, voice_model_downloading: false };
+    let daemonStatusBehavior = null;
     let boot;
 
     const electron = {
@@ -5118,6 +5135,20 @@ test("issue #6: Electron main.cjs enforces app:relaunch, shell:open-external sec
           };
         },
         get(u, _o, cb) {
+          if (String(u).endsWith("/api/status") && typeof daemonStatusBehavior === "function") {
+            const reqHandlers = {};
+            const reqObj = {
+              on(ev, fn) {
+                reqHandlers[ev] = fn;
+                return reqObj;
+              },
+              destroy() {
+                trace.push(["http.get.destroy"]);
+              },
+            };
+            queueMicrotask(() => daemonStatusBehavior(cb, reqHandlers));
+            return reqObj;
+          }
           const obj = String(u).endsWith("/api/status")
             ? daemonStatus
             : { ok: true, service: "mysky-ui", runtime: "virtual" };
@@ -5163,7 +5194,11 @@ test("issue #6: Electron main.cjs enforces app:relaunch, shell:open-external sec
       hudEv,
       getLastMenuItems: () => lastMenuItems,
       setDaemonStatus: (next) => {
+        daemonStatusBehavior = null;
         daemonStatus = next;
+      },
+      setDaemonStatusBehavior: (fn) => {
+        daemonStatusBehavior = fn;
       },
     };
   }
@@ -5236,7 +5271,13 @@ test("issue #6: Electron main.cjs enforces app:relaunch, shell:open-external sec
     assert.equal(blocked, false);
     assert.deepEqual(trace, []);
 
-    setDaemonStatus({ active: false });
+    setDaemonStatus({ active: false, voice_model_downloading: true });
+    trace.length = 0;
+    const blockedByVoiceDl = await handlers["app:relaunch"](settingsEv);
+    assert.equal(blockedByVoiceDl, false);
+    assert.deepEqual(trace, []);
+
+    setDaemonStatus({ active: false, voice_model_downloading: false });
     trace.length = 0;
     const ok = await handlers["app:relaunch"](settingsEv);
     assert.equal(ok, true);
@@ -5249,6 +5290,141 @@ test("issue #6: Electron main.cjs enforces app:relaunch, shell:open-external sec
     const ok2 = await handlers["app:relaunch"](settingsEv);
     assert.equal(ok2, true);
     assert.equal(trace.filter((entry) => entry[0] === "app.relaunch").length, 1);
+  }
+
+  // 2b. Auto-relaunch (`{ mode: "auto" }`) is strictly fail-closed on timeout, disconnect,
+  //     non-200 HTTP, malformed/non-object JSON, or missing voice_model_downloading flag,
+  //     and only proceeds when daemon explicitly reports active=false & voice_model_downloading=false.
+  {
+    const { trace, handlers, windows, hudEv, getLastMenuItems, setDaemonStatus, setDaemonStatusBehavior } =
+      await bootMainHarness();
+    handlers["hud:show-menu"](hudEv, { recording: false, active: false });
+    getLastMenuItems().find((it) => it.label === "偏好设置…").click();
+    const settingsWin = windows[1];
+    const settingsEv = {
+      sender: settingsWin.webContents,
+      senderFrame: settingsWin.webContents.mainFrame,
+    };
+
+    // Timeout
+    setDaemonStatusBehavior((_cb, reqHandlers) => reqHandlers.timeout?.());
+    trace.length = 0;
+    assert.equal(await handlers["app:relaunch"](settingsEv, { mode: "auto" }), false);
+    assert.deepEqual(trace.filter((e) => e[0] !== "http.get.destroy"), []);
+
+    // Disconnect / socket error
+    setDaemonStatusBehavior((_cb, reqHandlers) => reqHandlers.error?.(new Error("ECONNREFUSED")));
+    trace.length = 0;
+    assert.equal(await handlers["app:relaunch"](settingsEv, { mode: "auto" }), false);
+    assert.deepEqual(trace, []);
+
+    // HTTP 503
+    setDaemonStatusBehavior((cb) =>
+      cb({
+        statusCode: 503,
+        on(k, fn) {
+          if (k === "data") fn(Buffer.from("unavailable"));
+          if (k === "end") fn();
+        },
+      }),
+    );
+    trace.length = 0;
+    assert.equal(await handlers["app:relaunch"](settingsEv, { mode: "auto" }), false);
+    assert.deepEqual(trace, []);
+
+    // Malformed JSON
+    setDaemonStatusBehavior((cb) =>
+      cb({
+        statusCode: 200,
+        on(k, fn) {
+          if (k === "data") fn(Buffer.from("{truncated"));
+          if (k === "end") fn();
+        },
+      }),
+    );
+    trace.length = 0;
+    assert.equal(await handlers["app:relaunch"](settingsEv, { mode: "auto" }), false);
+    assert.deepEqual(trace, []);
+
+    // Missing voice_model_downloading boolean (ambiguous payload)
+    setDaemonStatus({ active: false });
+    trace.length = 0;
+    assert.equal(await handlers["app:relaunch"](settingsEv, { mode: "auto" }), false);
+    assert.deepEqual(trace, []);
+
+    // Explicit busy (task or voice download)
+    setDaemonStatus({ active: false, voice_model_downloading: true });
+    trace.length = 0;
+    assert.equal(await handlers["app:relaunch"](settingsEv, { mode: "auto" }), false);
+    assert.deepEqual(trace, []);
+
+    // Explicit idle + no voice download -> auto-relaunch proceeds once
+    setDaemonStatus({ active: false, voice_model_downloading: false });
+    trace.length = 0;
+    assert.equal(await handlers["app:relaunch"](settingsEv, { mode: "auto" }), true);
+    assert.deepEqual(trace, [
+      ["http.request", "POST", "/api/stop", "tok-update"],
+      ["app.relaunch"],
+      ["app.quit"],
+    ]);
+  }
+
+  // 2c. Dedicated manual relaunch (`{ mode: "manual" }`) still blocks explicit active/downloading,
+  //     but allows user-initiated force-recovery when daemon status is unavailable (timeout/503/bad JSON).
+  for (const [label, setupBehavior] of [
+    ["timeout", (setBehavior) => setBehavior((_cb, reqHandlers) => reqHandlers.timeout?.())],
+    [
+      "disconnect",
+      (setBehavior) => setBehavior((_cb, reqHandlers) => reqHandlers.error?.(new Error("ECONNRESET"))),
+    ],
+    [
+      "http503",
+      (setBehavior) =>
+        setBehavior((cb) =>
+          cb({
+            statusCode: 503,
+            on(k, fn) {
+              if (k === "data") fn(Buffer.from("503"));
+              if (k === "end") fn();
+            },
+          }),
+        ),
+    ],
+    [
+      "bad_json",
+      (setBehavior) =>
+        setBehavior((cb) =>
+          cb({
+            statusCode: 200,
+            on(k, fn) {
+              if (k === "data") fn(Buffer.from("not-json"));
+              if (k === "end") fn();
+            },
+          }),
+        ),
+    ],
+  ]) {
+    const { trace, handlers, windows, hudEv, getLastMenuItems, setDaemonStatusBehavior } =
+      await bootMainHarness();
+    handlers["hud:show-menu"](hudEv, { recording: false, active: false });
+    getLastMenuItems().find((it) => it.label === "偏好设置…").click();
+    const settingsWin = windows[1];
+    const settingsEv = {
+      sender: settingsWin.webContents,
+      senderFrame: settingsWin.webContents.mainFrame,
+    };
+    setupBehavior(setDaemonStatusBehavior);
+    trace.length = 0;
+    const ok = await handlers["app:relaunch"](settingsEv, { mode: "manual" });
+    assert.equal(ok, true, `manual recovery should succeed on ${label}`);
+    assert.deepEqual(
+      trace.filter((e) => e[0] !== "http.get.destroy"),
+      [
+        ["http.request", "POST", "/api/stop", "tok-update"],
+        ["app.relaunch"],
+        ["app.quit"],
+      ],
+    );
   }
 
   // 3. hud:show-menu renders version / update_available / restart_required items and wires actions.
@@ -5331,6 +5507,24 @@ test("issue #6: Electron main.cjs enforces app:relaunch, shell:open-external sec
     assert.equal(disabledRestart.enabled, false);
     assert.equal(disabledRestart.click, undefined);
 
+    // 3d-2. When a voice model download is active, HUD menu disables restart item too.
+    trace.length = 0;
+    handlers["hud:show-menu"](hudEv, {
+      recording: false,
+      active: false,
+      voiceModelDownloading: true,
+      updateState: "restart_required",
+      currentVersion: "0.1.108",
+      latestVersion: "0.1.109",
+    });
+    const voiceDlRestart = getLastMenuItems().find((it) =>
+      it.label?.startsWith("重启生效"),
+    );
+    assert.ok(voiceDlRestart);
+    assert.equal(voiceDlRestart.label, "重启生效（请先等待或取消语音模型下载）");
+    assert.equal(voiceDlRestart.enabled, false);
+    assert.equal(voiceDlRestart.click, undefined);
+
     // 3e. When Settings has unsaved edits, idle HUD menu disables restart and app:relaunch blocks.
     const settingsWin = windows[1];
     const settingsEv = {
@@ -5411,7 +5605,11 @@ test("issue #6: preload.cjs, SettingsApp.tsx, and HudApp.tsx auto-update wiring 
     path.resolve(import.meta.dirname, "../electron/preload.cjs"),
     "utf8",
   );
-  assert.ok(preloadSrc.includes('relaunchApp: () => ipcRenderer.invoke("app:relaunch")'));
+  assert.ok(
+    preloadSrc.includes(
+      'relaunchApp: (opts) =>\n    ipcRenderer.invoke("app:relaunch", opts && opts.mode === "auto" ? { mode: "auto" } : undefined)',
+    ),
+  );
   assert.ok(
     preloadSrc.includes(
       'setSettingsDirty: (dirty) => ipcRenderer.send("settings:set-dirty", Boolean(dirty))',
@@ -5449,7 +5647,11 @@ test("issue #6: preload.cjs, SettingsApp.tsx, and HudApp.tsx auto-update wiring 
   assert.ok(settingsTsx.includes("updatePollTimerRef"));
   assert.ok(settingsTsx.includes("updateConfigDirty"));
   assert.ok(settingsTsx.includes("updateStatus.message || updateStatus.error"));
-  assert.ok(settingsTsx.includes("disabled={Boolean(busy) || Boolean(updateBusy) || dirty}"));
+  assert.ok(
+    settingsTsx.includes(
+      "Boolean(busy) ||\n                        Boolean(updateBusy) ||\n                        dirty ||\n                        voiceDownloadActive ||\n                        voiceModelActionBusy !== null",
+    ),
+  );
   assert.ok(settingsTsx.includes("检查更新"));
   assert.ok(settingsTsx.includes("立即更新"));
   assert.ok(settingsTsx.includes("立即重启生效"));
@@ -5464,9 +5666,702 @@ test("issue #6: preload.cjs, SettingsApp.tsx, and HudApp.tsx auto-update wiring 
     "utf8",
   );
   assert.ok(hudTsx.includes("/api/update/status"));
+  assert.ok(hudTsx.includes("voiceModelDownloading: Boolean(status?.voice_model_downloading)"));
   assert.ok(hudTsx.includes("updateState:"));
   assert.ok(hudTsx.includes("currentVersion:"));
   assert.ok(hudTsx.includes("latestVersion:"));
+});
+
+test("post-update auto-relaunch decision & orchestration cover happy path, fallbacks, passive-check isolation, and leak-free cancellation", async () => {
+  // Deterministic fake timer harness that tracks active handles to prove zero timer leaks.
+  function createFakeTimers() {
+    let nextId = 1;
+    const active = new Map();
+    return {
+      active,
+      setTimer(fn, ms) {
+        const id = nextId++;
+        active.set(id, { fn, ms });
+        return id;
+      },
+      clearTimer(id) {
+        active.delete(id);
+      },
+      fireAll() {
+        const entries = Array.from(active.entries());
+        for (const [id, entry] of entries) {
+          if (!active.has(id)) continue;
+          active.delete(id);
+          entry.fn();
+        }
+      },
+    };
+  }
+
+  assert.equal(DEFAULT_AUTO_RELAUNCH_DELAY_MS >= 400 && DEFAULT_AUTO_RELAUNCH_DELAY_MS <= 600, true);
+
+  const restartSnap = { state: "restart_required", restart_required: true, message: "已更新至 v0.1.143" };
+  const flagOnlySnap = { state: "up_to_date", restart_required: true, message: "" };
+  const stateOnlySnap = { state: "restart_required", restart_required: false, message: "" };
+  const errorSnap = { state: "error", restart_required: true, message: "更新失败" };
+  const upToDateSnap = { state: "up_to_date", restart_required: false, message: "当前已是最新版本。" };
+
+  assert.equal(isUpdateRestartRequired(restartSnap), true);
+  assert.equal(isUpdateRestartRequired(flagOnlySnap), true);
+  assert.equal(isUpdateRestartRequired(stateOnlySnap), true);
+  assert.equal(isUpdateRestartRequired(errorSnap), false);
+  assert.equal(isUpdateRestartRequired(upToDateSnap), false);
+  assert.equal(isUpdateRestartRequired(null), false);
+
+  // 1. Pure decision matrix: only user_apply + restart_required + desktop bridge + clean/idle + known non-downloading + active may auto-relaunch.
+  assert.equal(
+    findAutoRelaunchBlocker({
+      hasRelaunchBridge: true,
+      dirtyCount: 0,
+      voiceDownloadActive: false,
+      voiceDownloadStatusKnown: true,
+      settingsBusy: false,
+    }),
+    null,
+  );
+  assert.equal(
+    findAutoRelaunchBlocker({
+      hasRelaunchBridge: true,
+      dirtyCount: 0,
+      voiceDownloadActive: true,
+      voiceDownloadStatusKnown: false,
+    })?.reason,
+    "voice_download_active",
+  );
+  assert.equal(
+    findAutoRelaunchBlocker({
+      hasRelaunchBridge: true,
+      dirtyCount: 0,
+      voiceDownloadActive: false,
+      voiceDownloadStatusKnown: false,
+    })?.reason,
+    "voice_download_unknown",
+  );
+
+  assert.deepEqual(
+    decidePostUpdateRelaunch({
+      trigger: "user_apply",
+      snapshot: restartSnap,
+      hasRelaunchBridge: true,
+      dirtyCount: 0,
+      voiceDownloadActive: false,
+      voiceDownloadStatusKnown: true,
+      settingsBusy: false,
+      active: true,
+    }),
+    {
+      action: "auto_relaunch",
+      feedback: { ok: true, text: "更新已完成，正在自动重启生效…" },
+    },
+  );
+  assert.equal(
+    decidePostUpdateRelaunch({
+      trigger: "user_apply",
+      snapshot: stateOnlySnap,
+      hasRelaunchBridge: true,
+      dirtyCount: 0,
+      voiceDownloadActive: false,
+      voiceDownloadStatusKnown: true,
+      active: true,
+    }).action,
+    "auto_relaunch",
+  );
+  // Passive refresh or manual check seeing historical restart_required must NEVER auto-relaunch.
+  for (const trigger of ["status_refresh", "manual_check"]) {
+    assert.deepEqual(
+      decidePostUpdateRelaunch({
+        trigger,
+        snapshot: restartSnap,
+        hasRelaunchBridge: true,
+        dirtyCount: 0,
+        active: true,
+      }),
+      { action: "none", reason: "not_user_apply" },
+    );
+  }
+  assert.deepEqual(
+    decidePostUpdateRelaunch({
+      trigger: "user_apply",
+      snapshot: errorSnap,
+      hasRelaunchBridge: true,
+      dirtyCount: 0,
+      active: true,
+    }),
+    { action: "none", reason: "not_restart_required" },
+  );
+  assert.deepEqual(
+    decidePostUpdateRelaunch({
+      trigger: "user_apply",
+      snapshot: restartSnap,
+      hasRelaunchBridge: true,
+      dirtyCount: 0,
+      active: false,
+    }),
+    { action: "none", reason: "stale_or_unmounted" },
+  );
+
+  // 2. Happy path: user-initiated applyUpdate succeeds -> marks relaunch busy immediately, waits delay, then invokes relaunchApp().
+  {
+    const timers = createFakeTimers();
+    let updateBusy = "apply";
+    const feedbacks = [];
+    let relaunchCalls = 0;
+
+    const handle = completeApplyUpdateWithAutoRelaunch({
+      trigger: "user_apply",
+      snapshot: restartSnap,
+      delayMs: 500,
+      isActive: () => true,
+      getDirtyCount: () => 0,
+      isSettingsBusy: () => false,
+      getRelaunchApp: () => async () => {
+        relaunchCalls += 1;
+        return true;
+      },
+      setBusyRelaunching: () => {
+        updateBusy = "relaunch";
+      },
+      clearBusyRelaunching: () => {
+        updateBusy = null;
+      },
+      setFeedback: (fb) => feedbacks.push(fb),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+
+    assert.ok(handle, "expected armed auto-relaunch handle");
+    assert.equal(updateBusy, "relaunch");
+    assert.deepEqual(feedbacks, [{ ok: true, text: "更新已完成，正在自动重启生效…" }]);
+    assert.equal(relaunchCalls, 0, "must wait visible feedback window before invoking relaunchApp");
+    assert.equal(timers.active.size, 1);
+    assert.equal(Array.from(timers.active.values())[0].ms, 500);
+
+    timers.fireAll();
+    const outcome = await handle.done;
+    assert.equal(outcome, "relaunched");
+    assert.equal(relaunchCalls, 1);
+    assert.equal(updateBusy, "relaunch");
+    assert.equal(timers.active.size, 0);
+  }
+
+  // 3. Browser mode (no relaunchApp bridge) -> never schedules auto-relaunch, falls back to manual notice.
+  {
+    const timers = createFakeTimers();
+    let updateBusy = "apply";
+    const feedbacks = [];
+    const handle = completeApplyUpdateWithAutoRelaunch({
+      trigger: "user_apply",
+      snapshot: restartSnap,
+      isActive: () => true,
+      getDirtyCount: () => 0,
+      getRelaunchApp: () => undefined,
+      setBusyRelaunching: () => {
+        updateBusy = "relaunch";
+      },
+      clearBusyRelaunching: () => {
+        updateBusy = null;
+      },
+      setFeedback: (fb) => feedbacks.push(fb),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+    assert.equal(handle, null);
+    assert.equal(updateBusy, "apply", "apply finally block clears busy back to null without relaunch lock");
+    assert.equal(timers.active.size, 0);
+    assert.equal(feedbacks.length, 1);
+    assert.equal(feedbacks[0].ok, true);
+    assert.match(feedbacks[0].text, /浏览器模式/);
+  }
+
+  // 4. Dirty settings draft at completion -> never auto-relaunch, prompt user to save/reset.
+  {
+    const timers = createFakeTimers();
+    let updateBusy = "apply";
+    let relaunchCalls = 0;
+    const feedbacks = [];
+    const handle = completeApplyUpdateWithAutoRelaunch({
+      trigger: "user_apply",
+      snapshot: restartSnap,
+      isActive: () => true,
+      getDirtyCount: () => 2,
+      getRelaunchApp: () => async () => {
+        relaunchCalls += 1;
+        return true;
+      },
+      setBusyRelaunching: () => {
+        updateBusy = "relaunch";
+      },
+      clearBusyRelaunching: () => {
+        updateBusy = null;
+      },
+      setFeedback: (fb) => feedbacks.push(fb),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+    assert.equal(handle, null);
+    assert.equal(updateBusy, "apply");
+    assert.equal(relaunchCalls, 0);
+    assert.equal(timers.active.size, 0);
+    assert.equal(feedbacks.length, 1);
+    assert.equal(feedbacks[0].ok, false);
+    assert.match(feedbacks[0].text, /未保存的设置更改/);
+    assert.match(feedbacks[0].text, /立即重启生效/);
+  }
+
+  // 4b. Settings edited DURING the visible delay window -> aborts relaunch, clears busy, shows fallback.
+  {
+    const timers = createFakeTimers();
+    let dirtyCount = 0;
+    let updateBusy = "apply";
+    let relaunchCalls = 0;
+    const feedbacks = [];
+    const handle = completeApplyUpdateWithAutoRelaunch({
+      trigger: "user_apply",
+      snapshot: restartSnap,
+      isActive: () => true,
+      getDirtyCount: () => dirtyCount,
+      getRelaunchApp: () => async () => {
+        relaunchCalls += 1;
+        return true;
+      },
+      setBusyRelaunching: () => {
+        updateBusy = "relaunch";
+      },
+      clearBusyRelaunching: () => {
+        updateBusy = null;
+      },
+      setFeedback: (fb) => feedbacks.push(fb),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+    assert.ok(handle);
+    assert.equal(updateBusy, "relaunch");
+    dirtyCount = 1;
+    timers.fireAll();
+    const outcome = await handle.done;
+    assert.equal(outcome, "fallback_dirty_settings");
+    assert.equal(relaunchCalls, 0);
+    assert.equal(updateBusy, null);
+    assert.equal(feedbacks.at(-1).ok, false);
+    assert.match(feedbacks.at(-1).text, /未保存的设置更改/);
+    assert.equal(timers.active.size, 0);
+  }
+
+  // 4c. Active voice model download (at completion OR starting during delay window) blocks auto-relaunch cleanly.
+  {
+    const timers = createFakeTimers();
+    let relaunchCalls = 0;
+    const feedbacks = [];
+    const handle = completeApplyUpdateWithAutoRelaunch({
+      trigger: "user_apply",
+      snapshot: restartSnap,
+      isActive: () => true,
+      getDirtyCount: () => 0,
+      isVoiceDownloadActive: () => true,
+      isVoiceDownloadStatusKnown: () => true,
+      getRelaunchApp: () => async () => {
+        relaunchCalls += 1;
+        return true;
+      },
+      setBusyRelaunching: () => {},
+      clearBusyRelaunching: () => {},
+      setFeedback: (fb) => feedbacks.push(fb),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+    assert.equal(handle, null);
+    assert.equal(relaunchCalls, 0);
+    assert.equal(timers.active.size, 0);
+    assert.equal(feedbacks.length, 1);
+    assert.equal(feedbacks[0].ok, false);
+    assert.match(feedbacks[0].text, /语音模型正在下载或变更中/);
+    assert.match(feedbacks[0].text, /立即重启生效/);
+  }
+
+  {
+    const timers = createFakeTimers();
+    let voiceDownloading = false;
+    let updateBusy = "apply";
+    let relaunchCalls = 0;
+    const feedbacks = [];
+    const handle = completeApplyUpdateWithAutoRelaunch({
+      trigger: "user_apply",
+      snapshot: restartSnap,
+      isActive: () => true,
+      getDirtyCount: () => 0,
+      isVoiceDownloadActive: () => voiceDownloading,
+      isVoiceDownloadStatusKnown: () => true,
+      getRelaunchApp: () => async () => {
+        relaunchCalls += 1;
+        return true;
+      },
+      setBusyRelaunching: () => {
+        updateBusy = "relaunch";
+      },
+      clearBusyRelaunching: () => {
+        updateBusy = null;
+      },
+      setFeedback: (fb) => feedbacks.push(fb),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+    assert.ok(handle);
+    voiceDownloading = true;
+    timers.fireAll();
+    assert.equal(await handle.done, "fallback_voice_download_active");
+    assert.equal(relaunchCalls, 0);
+    assert.equal(updateBusy, null);
+    assert.equal(feedbacks.at(-1).ok, false);
+    assert.match(feedbacks.at(-1).text, /语音模型正在下载或变更中/);
+    assert.equal(timers.active.size, 0);
+  }
+
+  // 4d. Unknown voice model download status (e.g. initial /api/audio/models returned 503) falls back safely to manual.
+  {
+    const timers = createFakeTimers();
+    let updateBusy = "apply";
+    let relaunchCalls = 0;
+    const feedbacks = [];
+    const handle = completeApplyUpdateWithAutoRelaunch({
+      trigger: "user_apply",
+      snapshot: restartSnap,
+      isActive: () => true,
+      getDirtyCount: () => 0,
+      isVoiceDownloadActive: () => false,
+      isVoiceDownloadStatusKnown: () => false,
+      getRelaunchApp: () => async () => {
+        relaunchCalls += 1;
+        return true;
+      },
+      setBusyRelaunching: () => {
+        updateBusy = "relaunch";
+      },
+      clearBusyRelaunching: () => {
+        updateBusy = null;
+      },
+      setFeedback: (fb) => feedbacks.push(fb),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+    assert.equal(handle, null);
+    assert.equal(updateBusy, "apply");
+    assert.equal(relaunchCalls, 0);
+    assert.equal(timers.active.size, 0);
+    assert.equal(feedbacks.length, 1);
+    assert.equal(feedbacks[0].ok, false);
+    assert.match(feedbacks[0].text, /暂无法确认语音模型下载状态/);
+    assert.match(feedbacks[0].text, /立即重启生效/);
+  }
+
+  // 5. relaunchApp({ mode: "auto" }) returns false (e.g. task/download active or daemon status unavailable)
+  //    -> clears busy, restores manual button & clear prompt.
+  {
+    const timers = createFakeTimers();
+    let updateBusy = "apply";
+    const relaunchArgs = [];
+    const feedbacks = [];
+    const handle = completeApplyUpdateWithAutoRelaunch({
+      trigger: "user_apply",
+      snapshot: restartSnap,
+      isActive: () => true,
+      getDirtyCount: () => 0,
+      getRelaunchApp: () => async (opts) => {
+        relaunchArgs.push(opts);
+        return false;
+      },
+      setBusyRelaunching: () => {
+        updateBusy = "relaunch";
+      },
+      clearBusyRelaunching: () => {
+        updateBusy = null;
+      },
+      setFeedback: (fb) => feedbacks.push(fb),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+    assert.ok(handle);
+    timers.fireAll();
+    const outcome = await handle.done;
+    assert.equal(outcome, "fallback_declined");
+    assert.deepEqual(relaunchArgs, [{ mode: "auto" }]);
+    assert.equal(updateBusy, null);
+    assert.equal(feedbacks.at(-1).ok, false);
+    assert.match(feedbacks.at(-1).text, /暂无法确认后台状态/);
+    assert.match(feedbacks.at(-1).text, /立即重启生效/);
+    assert.equal(timers.active.size, 0);
+  }
+
+  // 6. relaunchApp() throws -> clears busy, restores manual button & error prompt.
+  {
+    const timers = createFakeTimers();
+    let updateBusy = "apply";
+    const feedbacks = [];
+    const handle = completeApplyUpdateWithAutoRelaunch({
+      trigger: "user_apply",
+      snapshot: restartSnap,
+      isActive: () => true,
+      getDirtyCount: () => 0,
+      getRelaunchApp: () => async () => {
+        throw new Error("IPC bridge closed");
+      },
+      setBusyRelaunching: () => {
+        updateBusy = "relaunch";
+      },
+      clearBusyRelaunching: () => {
+        updateBusy = null;
+      },
+      setFeedback: (fb) => feedbacks.push(fb),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+    assert.ok(handle);
+    timers.fireAll();
+    const outcome = await handle.done;
+    assert.equal(outcome, "fallback_error");
+    assert.equal(updateBusy, null);
+    assert.equal(feedbacks.at(-1).ok, false);
+    assert.match(feedbacks.at(-1).text, /自动重启失败/);
+    assert.match(feedbacks.at(-1).text, /立即重启生效/);
+    assert.equal(timers.active.size, 0);
+  }
+
+  // 7. Passive refresh / manual check receiving restart_required NEVER triggers auto-relaunch.
+  for (const trigger of ["status_refresh", "manual_check"]) {
+    const timers = createFakeTimers();
+    let relaunchCalls = 0;
+    let busyChanged = false;
+    const feedbacks = [];
+    const handle = completeApplyUpdateWithAutoRelaunch({
+      trigger,
+      snapshot: restartSnap,
+      isActive: () => true,
+      getDirtyCount: () => 0,
+      getRelaunchApp: () => async () => {
+        relaunchCalls += 1;
+        return true;
+      },
+      setBusyRelaunching: () => {
+        busyChanged = true;
+      },
+      clearBusyRelaunching: () => {
+        busyChanged = true;
+      },
+      setFeedback: (fb) => feedbacks.push(fb),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+    assert.equal(handle, null);
+    assert.equal(timers.active.size, 0);
+    assert.equal(relaunchCalls, 0);
+    assert.equal(busyChanged, false);
+    assert.deepEqual(feedbacks, []);
+  }
+
+  // 8. Unmount cancellation clears pending timer with zero leaks and never invokes relaunchApp().
+  {
+    const timers = createFakeTimers();
+    let relaunchCalls = 0;
+    let fallbackCalled = false;
+    const handle = schedulePostUpdateAutoRelaunch({
+      delayMs: 500,
+      isActive: () => true,
+      getDirtyCount: () => 0,
+      getRelaunchApp: () => async () => {
+        relaunchCalls += 1;
+        return true;
+      },
+      onFallback: () => {
+        fallbackCalled = true;
+      },
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+    assert.equal(timers.active.size, 1);
+    handle.cancel();
+    assert.equal(timers.active.size, 0, "cancel must clear pending timer immediately");
+    assert.equal(await handle.done, "cancelled");
+    timers.fireAll();
+    assert.equal(relaunchCalls, 0);
+    assert.equal(fallbackCalled, false);
+  }
+
+  // 9. Generation supersession before timer fires AND while relaunchApp() is in flight prevents stale actions.
+  {
+    const timers = createFakeTimers();
+    let gen = 1;
+    const myGen = 1;
+    let relaunchCalls = 0;
+    let fallbackCalled = false;
+    const handle = schedulePostUpdateAutoRelaunch({
+      delayMs: 500,
+      isActive: () => gen === myGen,
+      getDirtyCount: () => 0,
+      getRelaunchApp: () => async () => {
+        relaunchCalls += 1;
+        return true;
+      },
+      onFallback: () => {
+        fallbackCalled = true;
+      },
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+    gen = 2; // superseded by newer request generation
+    timers.fireAll();
+    assert.equal(await handle.done, "cancelled");
+    assert.equal(relaunchCalls, 0);
+    assert.equal(fallbackCalled, false);
+    assert.equal(timers.active.size, 0);
+  }
+
+  {
+    const timers = createFakeTimers();
+    let active = true;
+    let resolveRelaunch;
+    let fallbackCalled = false;
+    const handle = schedulePostUpdateAutoRelaunch({
+      delayMs: 500,
+      isActive: () => active,
+      getDirtyCount: () => 0,
+      getRelaunchApp: () => () =>
+        new Promise((resolve) => {
+          resolveRelaunch = resolve;
+        }),
+      onFallback: () => {
+        fallbackCalled = true;
+      },
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+    timers.fireAll();
+    active = false; // unmounted while relaunch IPC is in flight
+    resolveRelaunch(false);
+    assert.equal(await handle.done, "cancelled");
+    assert.equal(fallbackCalled, false, "unmounted component must not receive late fallback state updates");
+  }
+
+  // 10. Non-restart_required user_apply (e.g. already up_to_date) sets message and does NOT auto-relaunch.
+  {
+    const timers = createFakeTimers();
+    let relaunchCalls = 0;
+    let busyChanged = false;
+    const feedbacks = [];
+    const handle = completeApplyUpdateWithAutoRelaunch({
+      trigger: "user_apply",
+      snapshot: upToDateSnap,
+      isActive: () => true,
+      getDirtyCount: () => 0,
+      getRelaunchApp: () => async () => {
+        relaunchCalls += 1;
+        return true;
+      },
+      setBusyRelaunching: () => {
+        busyChanged = true;
+      },
+      clearBusyRelaunching: () => {
+        busyChanged = true;
+      },
+      setFeedback: (fb) => feedbacks.push(fb),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+    assert.equal(handle, null);
+    assert.equal(timers.active.size, 0);
+    assert.equal(relaunchCalls, 0);
+    assert.equal(busyChanged, false);
+    assert.deepEqual(feedbacks, [{ ok: true, text: "当前已是最新版本。" }]);
+  }
+
+  // 11. Settings busy (e.g. save in flight) at completion or during delay window falls back safely.
+  {
+    const timers = createFakeTimers();
+    let settingsBusy = false;
+    let updateBusy = "apply";
+    let relaunchCalls = 0;
+    const feedbacks = [];
+    const handle = completeApplyUpdateWithAutoRelaunch({
+      trigger: "user_apply",
+      snapshot: restartSnap,
+      isActive: () => true,
+      getDirtyCount: () => 0,
+      isSettingsBusy: () => settingsBusy,
+      getRelaunchApp: () => async () => {
+        relaunchCalls += 1;
+        return true;
+      },
+      setBusyRelaunching: () => {
+        updateBusy = "relaunch";
+      },
+      clearBusyRelaunching: () => {
+        updateBusy = null;
+      },
+      setFeedback: (fb) => feedbacks.push(fb),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+    assert.ok(handle);
+    settingsBusy = true;
+    timers.fireAll();
+    assert.equal(await handle.done, "fallback_settings_busy");
+    assert.equal(relaunchCalls, 0);
+    assert.equal(updateBusy, null);
+    assert.match(feedbacks.at(-1).text, /立即重启生效/);
+    assert.equal(timers.active.size, 0);
+  }
+
+  // 12. Static wiring audit of SettingsApp.tsx: auto-relaunch only wired in applyUpdate + cleaned up on unmount.
+  {
+    const settingsTsx = fs.readFileSync(
+      path.resolve(import.meta.dirname, "../src/settings/SettingsApp.tsx"),
+      "utf8",
+    );
+    assert.ok(settingsTsx.includes("completeApplyUpdateWithAutoRelaunch"));
+    assert.ok(settingsTsx.includes("const restartRequired = isUpdateRestartRequired(updateStatus);"));
+    assert.ok(settingsTsx.includes('trigger: "user_apply"'));
+    assert.ok(settingsTsx.includes("autoRelaunchHandleRef"));
+    assert.ok(settingsTsx.includes("cancelAutoRelaunch()"));
+    assert.ok(settingsTsx.includes("voiceModelsLoadedRef.current = voiceModelsOverview !== null;"));
+    assert.ok(
+      settingsTsx.includes(
+        "voiceDownloadActiveRef.current = isVoiceModelDownloadActive(voiceModelsOverview?.download);",
+      ),
+    );
+    assert.ok(settingsTsx.includes("isVoiceDownloadActive:"));
+    assert.ok(settingsTsx.includes("isVoiceDownloadStatusKnown: () => voiceModelsLoadedRef.current"));
+    assert.ok(
+      settingsTsx.includes("语音模型正在下载或变更中，请等待完成或取消后再重启。"),
+    );
+    assert.ok(
+      settingsTsx.includes("语音模型正在下载或变更中，请等待完成或取消后再更新或重启。"),
+    );
+    assert.ok(
+      settingsTsx.includes(
+        "!voiceDownloadActive &&\n      voiceModelActionBusy === null",
+      ),
+    );
+    // Manual relaunch fallback button remains rendered on restartRequired and guarded by voice download / dirty / busy.
+    assert.ok(settingsTsx.includes("{restartRequired && ("));
+    assert.ok(settingsTsx.includes("onClick={() => void relaunchForUpdate()}"));
+    // Verify refreshUpdateStatus and checkUpdates do not invoke completeApplyUpdateWithAutoRelaunch.
+    const applyStart = settingsTsx.indexOf("const applyUpdate = async () =>");
+    const relaunchStart = settingsTsx.indexOf("const relaunchForUpdate = async () =>");
+    const callPos = settingsTsx.indexOf("completeApplyUpdateWithAutoRelaunch(");
+    assert.ok(applyStart > 0 && relaunchStart > applyStart);
+    assert.ok(
+      callPos > applyStart && callPos < relaunchStart,
+      "completeApplyUpdateWithAutoRelaunch must only be invoked inside applyUpdate",
+    );
+    assert.equal(
+      settingsTsx.indexOf("completeApplyUpdateWithAutoRelaunch(", callPos + 1),
+      -1,
+      "completeApplyUpdateWithAutoRelaunch must not be invoked outside applyUpdate",
+    );
+  }
 });
 
 test("issue #1: hudPassthrough pure helpers cover rects, fallback, zoom, negative multi-display coords, and safety gates", () => {
@@ -6816,4 +7711,258 @@ test("Windows emergency stop shortcut prefers Alt+Shift+Escape and falls back wi
   });
   const macRegs = mac.shortcutOps.filter((op) => op[0] === "register").map((op) => op[1]);
   assert.equal(macRegs[0], "CommandOrControl+Shift+Escape");
+});
+
+test("voice model manager helpers format sizes, progress states, card states, and inline delete confirm", () => {
+  // 1. Byte & speed formatters handle edge values and units accurately.
+  assert.equal(formatBytes(0), "0 B");
+  assert.equal(formatBytes(-5), "0 B");
+  assert.equal(formatBytes(Number.NaN), "0 B");
+  assert.equal(formatBytes(512), "512 B");
+  assert.equal(formatBytes(15 * 1024), "15.0 KB");
+  assert.equal(formatBytes(250 * 1024), "250 KB");
+  assert.equal(formatBytes(12.4 * 1024 * 1024), "12.4 MB");
+  assert.equal(formatBytes(1.21 * 1024 * 1024 * 1024), "1.21 GB");
+  assert.equal(formatSpeedBps(0), "");
+  assert.equal(formatSpeedBps(12.4 * 1024 * 1024), "12.4 MB/s");
+  assert.equal(normalizeVoiceModelSource("modelscope"), "modelscope");
+  assert.equal(normalizeVoiceModelSource("other"), "huggingface");
+  assert.equal(getVoiceModelDisplayName("qwen3_asr_06b"), "Qwen3-ASR-0.6B");
+  assert.equal(getVoiceModelDisplayName("qwen3_asr_17b"), "Qwen3-ASR-1.7B");
+  assert.equal(getVoiceModelDisplayName("firered_asr2"), "FireRedASR2-CTC");
+
+  // 2. Card state covers installed, missing, installed-without-shared-components, and unsupported platform.
+  const baseOverview = {
+    ok: true,
+    selected_model: "qwen3_asr_06b",
+    models: [],
+    silero_vad_ready: true,
+    gtcrn_denoiser_ready: true,
+    download: {
+      state: "idle",
+      asr_model: null,
+      source: null,
+      phase: "",
+      percent: null,
+      indeterminate: false,
+      downloaded_bytes: 0,
+      total_bytes: null,
+      file_index: 0,
+      file_count: 0,
+      current_file: "",
+      speed_bps: 0,
+      message: "",
+      error: "",
+    },
+  };
+
+  const installedCard = describeVoiceModelCardState(
+    {
+      id: "qwen3_asr_06b",
+      engine: "mlx",
+      installed: true,
+      installable: true,
+      bytes_on_disk: Math.round(1.21 * 1024 * 1024 * 1024),
+      supports_source_select: true,
+    },
+    baseOverview,
+  );
+  assert.equal(installedCard.statusLabel, "已下载 · 1.21 GB");
+  assert.equal(installedCard.statusTone, "ok");
+  assert.equal(installedCard.needsDownload, false);
+  assert.equal(installedCard.canDelete, true);
+
+  const missingSharedCard = describeVoiceModelCardState(
+    {
+      id: "qwen3_asr_06b",
+      engine: "mlx",
+      installed: true,
+      installable: true,
+      bytes_on_disk: 500 * 1024 * 1024,
+      supports_source_select: true,
+    },
+    { ...baseOverview, silero_vad_ready: false },
+  );
+  assert.equal(missingSharedCard.needsDownload, true);
+  assert.equal(missingSharedCard.downloadButtonLabel, "补全语音组件");
+  assert.equal(missingSharedCard.canDelete, true);
+
+  const notDownloadedCard = describeVoiceModelCardState(
+    {
+      id: "firered_asr2",
+      engine: "sherpa_onnx",
+      installed: false,
+      installable: true,
+      bytes_on_disk: 0,
+      supports_source_select: false,
+    },
+    baseOverview,
+  );
+  assert.equal(notDownloadedCard.statusLabel, "尚未下载到本地");
+  assert.equal(notDownloadedCard.statusTone, "warn");
+  assert.equal(notDownloadedCard.needsDownload, true);
+  assert.equal(notDownloadedCard.canDelete, false);
+
+  const unsupportedCard = describeVoiceModelCardState(
+    {
+      id: "qwen3_asr_17b",
+      engine: "unsupported",
+      installed: false,
+      installable: false,
+      install_hint: "需要安装 local-asr-torch",
+      bytes_on_disk: 0,
+      supports_source_select: false,
+    },
+    baseOverview,
+  );
+  assert.equal(unsupportedCard.statusTone, "error");
+  assert.equal(unsupportedCard.needsDownload, false);
+  assert.equal(unsupportedCard.installHint, "需要安装 local-asr-torch");
+
+  // 3. Progress bar view model: determinate, indeterminate, extracting, verifying, cancelling, cancelled, error.
+  assert.equal(isVoiceModelDownloadActive(baseOverview.download), false);
+  assert.equal(describeVoiceModelProgress(baseOverview.download, "qwen3_asr_06b").visible, false);
+
+  const detDl = {
+    ...baseOverview.download,
+    state: "downloading",
+    asr_model: "qwen3_asr_17b",
+    phase: "downloading",
+    percent: 42.3,
+    indeterminate: false,
+    downloaded_bytes: 512 * 1024 * 1024,
+    total_bytes: 1200 * 1024 * 1024,
+    file_index: 2,
+    file_count: 4,
+    current_file: "model-00001-of-00002.safetensors",
+    speed_bps: 12.4 * 1024 * 1024,
+  };
+  assert.equal(isVoiceModelDownloadActive(detDl), true);
+  const detView = describeVoiceModelProgress(detDl, "qwen3_asr_06b");
+  assert.equal(detView.visible, true); // Active download remains visible even when viewing another dropdown item.
+  assert.equal(detView.indeterminate, false);
+  assert.equal(detView.barPercent, 42.3);
+  assert.match(detView.summaryLine, /总进度 42%/);
+  assert.match(detView.summaryLine, /当前文件 512\.0 MB \/ 1\.17 GB/);
+  assert.match(detView.summaryLine, /12\.4 MB\/s/);
+  assert.match(detView.summaryLine, /步骤 2\/4/);
+
+  const singleDl = {
+    ...baseOverview.download,
+    state: "downloading",
+    asr_model: "firered_asr2",
+    phase: "downloading",
+    percent: 78,
+    indeterminate: false,
+    downloaded_bytes: 390 * 1024 * 1024,
+    total_bytes: 500 * 1024 * 1024,
+    file_index: 1,
+    file_count: 1,
+    current_file: "firered.tar.bz2",
+    speed_bps: 10 * 1024 * 1024,
+  };
+  const singleView = describeVoiceModelProgress(singleDl, "firered_asr2");
+  assert.match(singleView.summaryLine, /^下载中 · 78% · 390\.0 MB \/ 500\.0 MB · 10\.0 MB\/s$/);
+
+  const indetDl = {
+    ...baseOverview.download,
+    state: "downloading",
+    asr_model: "firered_asr2",
+    phase: "downloading",
+    percent: null,
+    indeterminate: true,
+    downloaded_bytes: 80 * 1024 * 1024,
+    total_bytes: null,
+    file_index: 1,
+    file_count: 1,
+    current_file: "firered.tar.bz2",
+    speed_bps: 5 * 1024 * 1024,
+  };
+  const indetView = describeVoiceModelProgress(indetDl, "firered_asr2");
+  assert.equal(indetView.indeterminate, true);
+  assert.equal(indetView.percentText, "");
+  assert.match(indetView.summaryLine, /已下载 80\.0 MB/);
+
+  const extView = describeVoiceModelProgress(
+    {
+      ...indetDl,
+      state: "extracting",
+      phase: "extracting",
+      percent: 85,
+      indeterminate: false,
+      downloaded_bytes: 420 * 1024 * 1024,
+      total_bytes: 840 * 1024 * 1024,
+      file_index: 1,
+      file_count: 3,
+      speed_bps: 0,
+    },
+    "firered_asr2",
+  );
+  assert.equal(extView.phaseLabel, "解压中");
+  assert.equal(extView.speedText, "");
+  assert.match(extView.summaryLine, /解压中 · 85% · 420\.0 MB \/ 840\.0 MB · 步骤 1\/3/);
+
+  const nearCompleteView = describeVoiceModelProgress(
+    {
+      ...detDl,
+      state: "verifying",
+      phase: "verifying",
+      percent: 99.9,
+      indeterminate: false,
+      speed_bps: 0,
+    },
+    "qwen3_asr_17b",
+  );
+  assert.equal(nearCompleteView.active, true);
+  assert.equal(nearCompleteView.percentText, "99%");
+  assert.equal(nearCompleteView.ariaPercent, 99);
+  assert.ok(!nearCompleteView.summaryLine.includes("100%"));
+
+  const completedView = describeVoiceModelProgress(
+    {
+      ...detDl,
+      state: "completed",
+      phase: "",
+      percent: 100,
+      indeterminate: false,
+      speed_bps: 0,
+      message: "模型下载并校验完成",
+    },
+    "qwen3_asr_17b",
+  );
+  assert.equal(completedView.percentText, "100%");
+  assert.equal(completedView.ariaPercent, 100);
+
+  const cancelView = describeVoiceModelProgress(
+    { ...indetDl, state: "cancelling", phase: "downloading", speed_bps: 0 },
+    "firered_asr2",
+  );
+  assert.equal(cancelView.active, true);
+  assert.equal(cancelView.indeterminate, true);
+  assert.equal(cancelView.phaseLabel, "正在取消");
+
+  const cancelledView = describeVoiceModelProgress(
+    { ...baseOverview.download, state: "cancelled", asr_model: "firered_asr2", message: "已取消下载并清理临时文件" },
+    "firered_asr2",
+  );
+  assert.equal(cancelledView.visible, true);
+  assert.equal(cancelledView.active, false);
+  assert.equal(cancelledView.phaseLabel, "已取消");
+  assert.equal(
+    describeVoiceModelProgress(
+      { ...baseOverview.download, state: "cancelled", asr_model: "firered_asr2" },
+      "qwen3_asr_06b",
+    ).visible,
+    false,
+  );
+
+  // 4. Inline delete confirmation state machine prevents accidental cross-model deletion.
+  let confirmState = nextDeleteConfirmState(null, { type: "arm", model: "qwen3_asr_06b" });
+  assert.equal(confirmState, "qwen3_asr_06b");
+  confirmState = nextDeleteConfirmState(confirmState, { type: "model_changed", model: "qwen3_asr_17b" });
+  assert.equal(confirmState, null);
+  confirmState = nextDeleteConfirmState("firered_asr2", { type: "cancel" });
+  assert.equal(confirmState, null);
+  confirmState = nextDeleteConfirmState("firered_asr2", { type: "done" });
+  assert.equal(confirmState, null);
 });

@@ -216,16 +216,17 @@ function queryDaemonStatus(origin, token) {
       res.on("data", (chunk) => chunks.push(chunk));
       res.on("end", () => {
         if (res.statusCode !== 200) {
-          resolve(null);
+          resolve({ _httpStatus: res.statusCode });
           return;
         }
         try {
           const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-          resolve(parsed && typeof parsed === "object" ? parsed : null);
+          resolve(parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null);
         } catch (_err) {
           resolve(null);
         }
       });
+      res.on("error", () => resolve(null));
     });
     req.on("error", () => resolve(null));
     req.on("timeout", () => {
@@ -252,11 +253,12 @@ function queryDaemonSettings(origin, token) {
         }
         try {
           const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-          resolve(parsed && typeof parsed === "object" ? parsed : null);
+          resolve(parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null);
         } catch (_err) {
           resolve(null);
         }
       });
+      res.on("error", () => resolve(null));
     });
     req.on("error", () => resolve(null));
     req.on("timeout", () => {
@@ -283,11 +285,12 @@ function queryDaemonHotkeyStatus(origin, token) {
         }
         try {
           const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-          resolve(parsed && typeof parsed === "object" ? parsed : null);
+          resolve(parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null);
         } catch (_err) {
           resolve(null);
         }
       });
+      res.on("error", () => resolve(null));
     });
     req.on("error", () => resolve(null));
     req.on("timeout", () => {
@@ -350,7 +353,8 @@ function postDaemonHotkeyCapture(origin, token, suspended) {
   });
 }
 
-async function relaunchMySkyApp() {
+async function relaunchMySkyApp(opts) {
+  const isAuto = Boolean(opts && opts.mode === "auto");
   if (shell.relaunchInFlight) return shell.relaunchInFlight;
   if (shell.settingsDirty && shell.settings && !shell.settings.isDestroyed()) {
     openPreferencesWindow();
@@ -358,15 +362,33 @@ async function relaunchMySkyApp() {
   }
   let finishedEarly = false;
   const pending = (async () => {
+    let status = null;
     try {
-      const status = await queryDaemonStatus(shell.daemonOrigin, shell.uiToken);
-      if (status && status.active === true) {
+      status = await queryDaemonStatus(shell.daemonOrigin, shell.uiToken);
+    } catch (_err) {
+      status = null;
+    }
+    if (isAuto) {
+      // Auto-relaunch is fail-closed: only proceed when the daemon explicitly reports
+      // HTTP 200 JSON with both no active task and no active voice model download.
+      const explicitlyIdle =
+        Boolean(status) &&
+        !status._httpStatus &&
+        status.active === false &&
+        status.voice_model_downloading === false;
+      if (!explicitlyIdle) {
         finishedEarly = true;
         shell.relaunchInFlight = null;
         return false;
       }
-    } catch (_err) {
-      // Fall through if status query is unavailable
+    } else if (
+      status &&
+      !status._httpStatus &&
+      (status.active === true || status.voice_model_downloading === true)
+    ) {
+      finishedEarly = true;
+      shell.relaunchInFlight = null;
+      return false;
     }
     if (shell.settingsDirty && shell.settings && !shell.settings.isDestroyed()) {
       openPreferencesWindow();
@@ -1808,11 +1830,11 @@ function registerIpcEndpoints() {
     return true;
   });
 
-  ipcMain.handle("app:relaunch", async (event) => {
+  ipcMain.handle("app:relaunch", async (event, opts) => {
     if (!isAnyShellWindow(event)) {
       throw new Error("Unauthorized IPC sender");
     }
-    return relaunchMySkyApp();
+    return relaunchMySkyApp({ mode: opts && opts.mode === "auto" ? "auto" : "manual" });
   });
 
   ipcMain.handle("shell:open-external", async (event, rawUrl) => {
@@ -1946,6 +1968,7 @@ function registerIpcEndpoints() {
     if (!isAuthorizedIpc(event, shell.hud)) return;
     const recordingNow = Boolean(state && state.recording);
     const activeNow = Boolean(state && state.active);
+    const voiceModelDownloadingNow = Boolean(state && state.voiceModelDownloading);
     const updateState =
       state && typeof state.updateState === "string" ? state.updateState.trim() : "";
     const currentVersionLabel = formatMenuVersion(state && state.currentVersion);
@@ -1991,6 +2014,11 @@ function registerIpcEndpoints() {
           label: "重启生效（请先停止当前任务）",
           enabled: false,
         });
+      } else if (voiceModelDownloadingNow) {
+        items.push({
+          label: "重启生效（请先等待或取消语音模型下载）",
+          enabled: false,
+        });
       } else if (shell.settingsDirty && shell.settings && !shell.settings.isDestroyed()) {
         items.push({
           label: "重启生效（请先保存偏好设置）",
@@ -2002,7 +2030,7 @@ function registerIpcEndpoints() {
             ? `重启生效（已更新至 ${latestVersionLabel}）`
             : "重启生效（已更新至新版本）",
           click: () => {
-            void relaunchMySkyApp();
+            void relaunchMySkyApp({ mode: "manual" });
           },
         });
       }

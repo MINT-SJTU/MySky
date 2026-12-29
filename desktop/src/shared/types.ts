@@ -70,6 +70,55 @@ export interface AudioCapabilities {
   local_asr_hint?: string;
 }
 
+export type VoiceModelDownloadSource = "huggingface" | "modelscope";
+export type VoiceModelEngine = "mlx" | "sherpa_onnx" | "torch" | "unsupported";
+export type VoiceModelDownloadStateKind =
+  | "idle"
+  | "downloading"
+  | "extracting"
+  | "verifying"
+  | "cancelling"
+  | "completed"
+  | "cancelled"
+  | "error";
+
+export interface LocalVoiceModelInfo {
+  id: LocalAsrModel;
+  engine: VoiceModelEngine;
+  installed: boolean;
+  installable: boolean;
+  install_hint?: string;
+  bytes_on_disk: number;
+  supports_source_select: boolean;
+}
+
+export interface VoiceModelDownloadSnapshot {
+  state: VoiceModelDownloadStateKind;
+  asr_model: LocalAsrModel | null;
+  source: VoiceModelDownloadSource | null;
+  phase: string;
+  percent: number | null;
+  indeterminate: boolean;
+  downloaded_bytes: number;
+  total_bytes: number | null;
+  file_index: number;
+  file_count: number;
+  current_file: string;
+  speed_bps: number;
+  message: string;
+  error: string;
+}
+
+export interface VoiceModelsOverview {
+  ok: boolean;
+  selected_model: LocalAsrModel;
+  models: LocalVoiceModelInfo[];
+  silero_vad_ready: boolean;
+  gtcrn_denoiser_ready: boolean;
+  download: VoiceModelDownloadSnapshot;
+  audio_capabilities?: AudioCapabilities;
+}
+
 export interface ConfirmRequest {
   request_id: string;
   describe: string;
@@ -91,6 +140,7 @@ export interface HudStatus {
   run_id?: number;
   status_seq?: number;
   client_req_id?: string | null;
+  voice_model_downloading?: boolean;
   readonly action_format?: ActionFormat;
   readonly video_stream_fps?: number;
   readonly act_while_speaking?: boolean;
@@ -263,6 +313,7 @@ export interface HudLayout {
 export interface HudMenuState {
   recording: boolean;
   active: boolean;
+  voiceModelDownloading?: boolean;
   updateState?: UpdateStateKind;
   currentVersion?: string;
   latestVersion?: string | null;
@@ -336,7 +387,7 @@ export interface MySkyDesktopBridge {
   }) => Promise<VoiceHotkeyState>;
   setHotkeyCapture?: (active: boolean) => Promise<VoiceHotkeyState>;
   copyText?: (text: string) => Promise<boolean>;
-  relaunchApp?: () => Promise<boolean>;
+  relaunchApp?: (opts?: { mode?: "auto" | "manual" }) => Promise<boolean>;
   openExternalUrl?: (url: string) => Promise<boolean>;
   setHudLayout: (layout: HudLayout) => boolean;
   setHudLayoutAsync?: (layout: HudLayout) => Promise<boolean>;
