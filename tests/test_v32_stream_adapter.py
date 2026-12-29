@@ -1122,3 +1122,250 @@ async def test_v32_inflight_confirm_expiry_inspect_preservation_and_open_live_ui
     assert 'Pending live speech: ["把报告发给"]' in p_u2
     assert 'Pending speech: ["把报告发给"]' in p_cls2
     assert "今天天气真好" not in p_cls2
+
+
+async def test_v32_single_commit_clock_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mysky.gateway import server as gw_server
+    from mysky.protocol import DesktopAction
+    from mysky.providers import PlannerResult
+
+    class _Sink:
+        def __init__(self) -> None:
+            self.payload: dict[str, Any] | None = None
+
+        async def send_json(self, payload: dict[str, Any]) -> None:
+            self.payload = payload
+
+    class _FixedPlanner:
+        async def plan(self, _ctx: TurnContext) -> PlannerResult:
+            return PlannerResult(
+                DesktopAction(ActionKind.CLICK, target=NormCoord(500, 500)),
+                1.0,
+                "fixed",
+                "<|respond|>move 500,500\nclick",
+            )
+
+    state = gw_server.GatewayAppState(AppSettings(duplex=_SETTINGS), _FixedPlanner())  # type: ignore[arg-type]
+    ws = _Sink()
+    for live in (False, True):
+        for phase in ("boundary", "expired"):
+            reads: list[int] = []
+            armed = [False]
+            base = 10_000
+
+            def _fake_now(
+                _reads: list[int] = reads,
+                _armed: list[bool] = armed,
+                _phase: str = phase,
+                _base: int = base,
+            ) -> int:
+                if not _armed[0]:
+                    return _base
+                off = 3000 if (_phase == "expired" or len(_reads) >= 1) else 2999
+                _reads.append(off)
+                return _base + off
+
+            monkeypatch.setattr(gw_server, "now_ms", _fake_now)
+            sess = SessionState(
+                "s-snap", goal="Save", revision=1, latest_frame=_FRAME, platform_os="linux"
+            )
+            sess.v32_pending_confirm = PendingConfirmView(
+                card_id="card-0001",
+                window="editor",
+                action_summary="confirm 3000 500,500 : Save?",
+                reason="Save?",
+                target=(500, 500),
+                created_ts_ms=base,
+                expires_at_ms=base + 3000,
+            )
+            ctx = gw_server._build_turn_context(
+                sess, v32=True, frame=_FRAME, step=1, streaming_partial=live
+            )
+            assert isinstance(ctx, V32TurnContext) and ctx.pending_confirmation is not None
+            armed[0] = True
+            ws.payload = None
+            if live:
+                await gw_server._run_partial_plan_task(
+                    ws,  # type: ignore[arg-type]
+                    sess,
+                    state,
+                    partial_seq=sess.partial_plan_seq,
+                    client_seq=1,
+                    utterance_id="u1",
+                    ctx=ctx,
+                )
+            else:
+                await gw_server._run_plan_task(
+                    ws,  # type: ignore[arg-type]
+                    sess,
+                    state,
+                    plan_seq=sess.plan_seq,
+                    ctx=ctx,
+                )
+            assert ws.payload is not None
+            assert len(reads) == 1
+            if phase == "boundary":
+                assert ws.payload["type"] == "action.proposal"
+                assert ws.payload["action"]["action"] == "click"
+                assert ws.payload["confirm"] is not None
+                assert ws.payload["confirm"]["card_id"] == "card-0001"
+            elif live:
+                assert ws.payload["type"] == "partial.hold"
+                assert ws.payload["reason"] == "confirm_expired"
+            else:
+                assert ws.payload["type"] == "action.proposal"
+                assert ws.payload["action"]["action"] == "noop"
+                assert ws.payload["action"]["reason"] == "skydive_confirm_expired"
+                assert ws.payload["confirm"] is None
+
+
+async def test_v32_preempted_inspect_preserves_and_rejudges_prefix() -> None:
+    import asyncio
+
+    import uvicorn
+
+    from mysky.client.controller import MySkyController
+    from mysky.config import SafetySettings
+    from mysky.runtime.virtual import VirtualDesktopRuntime
+
+    def _sse(content: str, stop: int = 248046, rid: str = "r5") -> httpx.Response:
+        ch = {
+            "index": 0,
+            "delta": {"content": content},
+            "finish_reason": "stop",
+            "stop_reason": stop,
+        }
+        body = f"data: {json.dumps({'id': rid, 'choices': [ch]})}\n\ndata: [DONE]\n\n"
+        return httpx.Response(200, content=body.encode())
+
+    async def _run_case(
+        *,
+        empty: bool,
+        overlap: bool,
+        first_clause: str,
+        second_clause: str | None,
+    ) -> tuple[bool, str, str, list[str]]:
+        dev = VirtualDesktopRuntime()
+        cfg = AppSettings(duplex=_SETTINGS, safety=SafetySettings(mode="autonomous", max_steps=12))
+        bodies: list[dict[str, Any]] = []
+        hand = asyncio.Event()
+        first_seen = asyncio.Event()
+        pending_seen = asyncio.Event()
+        bg_seen = asyncio.Event()
+        first_calls = 0
+
+        def _on_step(n: int, a: Any, _r: Any) -> None:
+            if n == 1 and not empty:
+                hand.set()
+            if a.reason == "skydive_pending_speech":
+                if not pending_seen.is_set() and not overlap:
+                    pending_seen.set()
+                else:
+                    bg_seen.set()
+            if a.reason == "skydive_inspect":
+                bg_seen.set()
+
+        def _on_trace(ev: dict[str, Any]) -> None:
+            if ev.get("kind") == "step.partial_hold":
+                hand.set()
+
+        async def _handler(req: httpx.Request) -> httpx.Response:
+            nonlocal first_calls
+            b = json.loads(req.content)
+            bodies.append(b)
+            p = b["messages"][-1]["content"][-1]["text"]
+            if "Mode: live" in p:
+                return _sse("<|silent|>", stop=248070, rid=f"r-{len(bodies)}")
+            if f'[User speech]: "{first_clause}"' in p:
+                first_calls += 1
+                first_seen.set()
+                if overlap and first_calls == 1:
+                    await asyncio.sleep(1.6)
+                if second_clause is None:
+                    return _sse("<|respond|>move 35,40", rid=f"r-{len(bodies)}")
+                return _sse("<|silent|>", stop=248070, rid=f"r-{len(bodies)}")
+            if '[User speech]: "今天天气真好"' in p:
+                return _sse("<|respond|>inspect", rid=f"r-{len(bodies)}")
+            if second_clause is not None and f'[User speech]: "{second_clause}"' in p:
+                return _sse("<|respond|>move 35,40", rid=f"r-{len(bodies)}")
+            if len(bodies) == 1:
+                return _sse("<|respond|>move 25,30", rid=f"r-{len(bodies)}")
+            return _sse("<|respond|>stop", rid=f"r-{len(bodies)}")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as hc:
+            app = create_gateway_app(cfg, planner=VllmDuplexPlanner(_SETTINGS, client=hc))
+            server = uvicorn.Server(
+                uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error")
+            )
+            srv_task = asyncio.create_task(server.serve())
+            try:
+                while not server.started:
+                    await asyncio.sleep(0.01)
+                port = server.servers[0].sockets[0].getsockname()[1]
+                ctl = MySkyController(dev, cfg, on_step=_on_step, on_trace=_on_trace)
+                if empty:
+                    ctl.arm_streaming_start()
+                    assert ctl.partial_steer(first_clause, utterance_id="u1")
+                run_task = asyncio.create_task(
+                    ctl.run_goal(
+                        "" if empty else "打开文档",
+                        gateway_url=f"ws://127.0.0.1:{port}/ws/session",
+                        start_in_barge_in=empty,
+                    )
+                )
+                await asyncio.wait_for(hand.wait(), 3.0)
+                assert ctl.steer_goal(first_clause)
+                await asyncio.wait_for(first_seen.wait(), 3.0)
+                if overlap:
+                    await asyncio.sleep(0.08)
+                else:
+                    await asyncio.wait_for(pending_seen.wait(), 3.0)
+                assert ctl.steer_goal("今天天气真好")
+                await asyncio.wait_for(bg_seen.wait(), 3.0)
+                if second_clause is not None:
+                    await asyncio.sleep(0.15)
+                    assert ctl.steer_goal(second_clause)
+                summary = await asyncio.wait_for(run_task, 5.0)
+            finally:
+                if not run_task.done():
+                    ctl.cancel()
+                    await run_task
+                server.should_exit = True
+                await srv_task
+        final_prompts = [
+            b["messages"][-1]["content"][-1]["text"]
+            for b in bodies
+            if "Mode: final" in b["messages"][-1]["content"][-1]["text"]
+        ]
+        return summary.completed, summary.goal, summary.reason, final_prompts
+
+    # 1. Existing goal + preempted inspect + continuation preserves first clause.
+    ok, goal, _, prompts = await _run_case(
+        empty=False, overlap=True, first_clause="把报告发给", second_clause="项目组"
+    )
+    assert ok is True and goal == "打开文档 | 把报告发给 | 项目组"
+    assert 'Pending speech: ["把报告发给"]' in prompts[-1]
+    assert "今天天气真好" not in prompts[-1]
+
+    # 2. Empty goal + preempted inspect + continuation preserves first clause.
+    ok, goal, _, prompts = await _run_case(
+        empty=True, overlap=True, first_clause="把报告发给", second_clause="项目组"
+    )
+    assert ok is True and goal == "把报告发给 | 项目组"
+    assert 'Pending speech: ["把报告发给"]' in prompts[-1]
+    assert "今天天气真好" not in prompts[-1]
+
+    # 3. Empty goal + complete clause preempted by inspect rejudges without further speech.
+    ok, goal, _, prompts = await _run_case(
+        empty=True, overlap=True, first_clause="打开设置", second_clause=None
+    )
+    assert ok is True and goal == "打开设置"
+    assert '[User speech]: "打开设置"' in prompts[-1]
+
+    # 4. Empty goal + already-judged silent followed by inspect keeps waiting for continuation.
+    ok, goal, _, prompts = await _run_case(
+        empty=True, overlap=False, first_clause="把报告发给", second_clause="项目组"
+    )
+    assert ok is True and goal == "把报告发给 | 项目组"
+    assert 'Pending speech: ["把报告发给"]' in prompts[-1]
+    assert "今天天气真好" not in prompts[-1]

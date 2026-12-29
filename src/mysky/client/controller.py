@@ -3567,7 +3567,9 @@ class MySkyController:
     async def _request_step_proposal(
         self, ws: Any, state: _GoalLoopState, step: int, frame: FrameRecord
     ) -> tuple[
-        tuple[str, DesktopAction, tuple[str, str] | None] | None, ControllerRunSummary | None, bool
+        tuple[str, DesktopAction, tuple[str, str] | None, bool] | None,
+        ControllerRunSummary | None,
+        bool,
     ]:
         """Push the captured frame and validate the gateway's proposed action."""
         step_rev = state.revision
@@ -3633,7 +3635,7 @@ class MySkyController:
         if prop_err is not None:
             return None, state.fail(step, f"gateway_error: {prop_err}"), False
         assert proposal is not None
-        return proposal, None, False
+        return (*proposal, bool(reply.get("pending_speech"))), None, False
 
     async def _handle_reobserve_on_title_change(
         self,
@@ -4351,6 +4353,7 @@ class MySkyController:
                             )
                             return state.fail(state.steps_done, "streaming_utterance_discarded")
 
+                        has_pending_speech = False
                         if state.prefetched_proposal is not None:
                             frame, action_id, action, confirm_card = state.prefetched_proposal
                             state.prefetched_proposal = None
@@ -4379,7 +4382,7 @@ class MySkyController:
                             if prop_preempted:
                                 continue
                             assert proposal is not None
-                            action_id, action, confirm_card = proposal
+                            action_id, action, confirm_card, has_pending_speech = proposal
 
                         dispatched = await self._evaluate_and_dispatch_action(
                             ws, state, step, frame, action_id, action, confirm_card
@@ -4440,6 +4443,9 @@ class MySkyController:
                                 step += 1
                                 continue
                             if ctrl == "inspect" and state.streaming_init:
+                                if has_pending_speech:
+                                    step += 1
+                                    continue
                                 await self._send_cancel_best_effort(
                                     ws, state.revision, send_lock=state.ws_send_lock
                                 )

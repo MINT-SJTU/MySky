@@ -437,13 +437,17 @@ def _is_silent_gate_result(res: PlannerResult) -> bool:
     )
 
 
-def _expire_v32_pending_confirm(session: SessionState) -> None:
+def _expire_v32_pending_confirm(session: SessionState, *, ts_ms: int | None = None) -> None:
     card = session.v32_pending_confirm
-    if card is not None and card.expires_at_ms > 0 and now_ms() >= card.expires_at_ms:
-        session.v32_pending_confirm = None
+    if card is not None and card.expires_at_ms > 0:
+        now = now_ms() if ts_ms is None else ts_ms
+        if now >= card.expires_at_ms:
+            session.v32_pending_confirm = None
 
 
-def _is_v32_confirm_stale(session: SessionState, action: DesktopAction, ctx: TurnContext) -> bool:
+def _is_v32_confirm_stale(
+    session: SessionState, action: DesktopAction, ctx: TurnContext, *, ts_ms: int | None = None
+) -> bool:
     planned = ctx.pending_confirmation if isinstance(ctx, V32TurnContext) else None
     if (
         planned is None
@@ -452,7 +456,7 @@ def _is_v32_confirm_stale(session: SessionState, action: DesktopAction, ctx: Tur
         or action.kind is ActionKind.MOVE
     ):
         return False
-    _expire_v32_pending_confirm(session)
+    _expire_v32_pending_confirm(session, ts_ms=ts_ms)
     cur = session.v32_pending_confirm
     return cur is None or cur.card_id != planned.card_id
 
@@ -475,6 +479,8 @@ def _drop_v32_speech(
         session.v32_judged_speech -= max(0, min(end, session.v32_judged_speech) - start)
     if not session.v32_pending_speech:
         session.v32_pending_speech_since = 0.0
+    elif session.v32_pending_speech_since == 0.0:
+        session.v32_pending_speech_since = time.monotonic()
     return dropped
 
 
@@ -488,10 +494,15 @@ def _expire_v32_pending_speech(session: SessionState) -> None:
 
 
 def _create_v32_confirm_view(
-    session: SessionState, frame: FrameRecord, action: DesktopAction, raw_text: str
+    session: SessionState,
+    frame: FrameRecord,
+    action: DesktopAction,
+    raw_text: str,
+    *,
+    ts_ms: int | None = None,
 ) -> PendingConfirmView:
     session.v32_confirm_seq += 1
-    created_ms = now_ms()
+    created_ms = now_ms() if ts_ms is None else ts_ms
     timeout_ms = action.duration_ms if action.duration_ms > 0 else 3000
     target = (action.target.x, action.target.y) if action.target is not None else None
     summary = raw_text.strip().removeprefix("<|respond|>").strip()
@@ -518,7 +529,7 @@ def _apply_v32_plan_decision(
     res: PlannerResult,
     *,
     speech_n: int = 0,
-    judged_n: int = 0,
+    ts_ms: int | None = None,
 ) -> PlannerResult:
     """Commit v32-stream/1 goal, pending speech, and confirmation card state atomically."""
     action = res.action
@@ -530,12 +541,17 @@ def _apply_v32_plan_decision(
         return res
     if ctrl == "confirm_cancel":
         session.v32_pending_confirm = None
-        _drop_v32_speech(session, speech_n - judged_n, start=judged_n)
+        if speech_n > 0:
+            _drop_v32_speech(session, 1, start=speech_n - 1)
         return res
     if speech_n > 0:
         if ctrl == "inspect":
-            _drop_v32_speech(session, speech_n - judged_n, start=judged_n)
-            if not session.goal and session.v32_pending_speech:
+            _drop_v32_speech(session, 1, start=speech_n - 1)
+            if (
+                not session.goal
+                and session.v32_pending_speech
+                and len(session.v32_pending_speech) <= session.v32_judged_speech
+            ):
                 return replace(
                     res, action=DesktopAction(ActionKind.NOOP, reason="skydive_pending_speech")
                 )
@@ -557,11 +573,11 @@ def _apply_v32_plan_decision(
         and session.v32_pending_speech
     ):
         return replace(res, action=DesktopAction(ActionKind.NOOP, reason="skydive_pending_speech"))
-    if _is_v32_confirm_stale(session, action, ctx):
+    if _is_v32_confirm_stale(session, action, ctx, ts_ms=ts_ms):
         return replace(res, action=DesktopAction(ActionKind.NOOP, reason="skydive_confirm_expired"))
     if ctrl == "confirm":
         session.v32_pending_confirm = _create_v32_confirm_view(
-            session, ctx.frame, action, res.raw_text
+            session, ctx.frame, action, res.raw_text, ts_ms=ts_ms
         )
     elif action.kind is ActionKind.DONE:
         session.v32_pending_confirm = None
@@ -711,6 +727,7 @@ def _proposal_wire(
     model: str = "",
     raw_text: str = "",
     v32: bool = False,
+    ts_ms: int | None = None,
 ) -> dict[str, Any]:
     wire = ActionProposal(
         session_id=session.session_id,
@@ -723,9 +740,10 @@ def _proposal_wire(
         raw_text=raw_text,
     ).to_wire()
     if v32:
-        _expire_v32_pending_confirm(session)
+        _expire_v32_pending_confirm(session, ts_ms=ts_ms)
         card = session.v32_pending_confirm
         wire["goal"] = session.goal
+        wire["pending_speech"] = bool(session.v32_pending_speech)
         wire["confirm"] = (
             {"card_id": card.card_id, "reason": card.reason, "expires_at_ms": card.expires_at_ms}
             if card is not None
@@ -735,7 +753,12 @@ def _proposal_wire(
 
 
 def _build_plan_payload(
-    session: SessionState, ctx: TurnContext, res: PlannerResult, *, v32: bool = False
+    session: SessionState,
+    ctx: TurnContext,
+    res: PlannerResult,
+    *,
+    v32: bool = False,
+    ts_ms: int | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Return `(wire_payload, should_increment_step)` for a completed plan result."""
     if ctx.passive_frame and _is_silent_gate_result(res):
@@ -759,6 +782,7 @@ def _build_plan_payload(
         model=res.model,
         raw_text=res.raw_text,
         v32=v32,
+        ts_ms=ts_ms,
     )
     return wire, ctx.passive_frame
 
@@ -822,7 +846,6 @@ async def _run_plan_task(
     plan_seq: int,
     ctx: TurnContext,
     speech_n: int = 0,
-    judged_n: int = 0,
 ) -> None:
     current_task = asyncio.current_task()
     req_rev = ctx.revision
@@ -839,14 +862,15 @@ async def _run_plan_task(
             return
         async with session.ws_send_lock:
             if _is_plan_current(session, plan_seq=plan_seq, revision=req_rev):
+                commit_ms = now_ms() if v32 else None
                 effective_res = (
-                    _apply_v32_plan_decision(
-                        session, ctx, res, speech_n=speech_n, judged_n=judged_n
-                    )
+                    _apply_v32_plan_decision(session, ctx, res, speech_n=speech_n, ts_ms=commit_ms)
                     if v32
                     else res
                 )
-                payload, inc_step = _build_plan_payload(session, ctx, effective_res, v32=v32)
+                payload, inc_step = _build_plan_payload(
+                    session, ctx, effective_res, v32=v32, ts_ms=commit_ms
+                )
                 if inc_step:
                     session.step += 1
                 if payload.get("type") == "action.proposal":
@@ -893,12 +917,11 @@ def _start_plan_task(
     session.plan_seq += 1
     plan_seq = session.plan_seq
     v32 = _uses_v32_stream(state)
-    speech_n = judged_n = 0
+    speech_n = 0
     pending_speech: tuple[str, ...] = ()
     if v32:
         if not passive_frame and len(session.v32_pending_speech) > session.v32_judged_speech:
             speech_n = len(session.v32_pending_speech)
-            judged_n = min(session.v32_judged_speech, speech_n)
             pending_speech = tuple(session.v32_pending_speech[:-1])
             steering_text = session.v32_pending_speech[-1]
         else:
@@ -916,9 +939,7 @@ def _start_plan_task(
     )
     session.active_plan_is_passive = passive_frame
     session.active_plan_task = asyncio.create_task(
-        _run_plan_task(
-            ws, session, state, plan_seq=plan_seq, ctx=ctx, speech_n=speech_n, judged_n=judged_n
-        )
+        _run_plan_task(ws, session, state, plan_seq=plan_seq, ctx=ctx, speech_n=speech_n)
     )
 
 
@@ -969,6 +990,7 @@ async def _run_partial_plan_task(
         async with session.ws_send_lock:
             if session.partial_plan_seq != partial_seq or session.revision != req_rev:
                 return
+            commit_ms = now_ms() if v32 else None
             ctrl = v32_control(res.action)
             is_ctrl = ctrl == "hangup" or (v32 and ctrl in {"confirm", "confirm_cancel"})
             if not is_ctrl and res.action.kind in _PARTIAL_HOLD_KINDS:
@@ -978,11 +1000,15 @@ async def _run_partial_plan_task(
                 or res.action.risk == "destructive"
             ):
                 payload = _hold("unsafe_action", res)
-            elif v32 and _is_v32_confirm_stale(session, res.action, ctx):
+            elif v32 and _is_v32_confirm_stale(session, res.action, ctx, ts_ms=commit_ms):
                 payload = _hold("confirm_expired", res)
             else:
-                effective_res = _apply_v32_plan_decision(session, ctx, res) if v32 else res
-                payload, _ = _build_plan_payload(session, ctx, effective_res, v32=v32)
+                effective_res = (
+                    _apply_v32_plan_decision(session, ctx, res, ts_ms=commit_ms) if v32 else res
+                )
+                payload, _ = _build_plan_payload(
+                    session, ctx, effective_res, v32=v32, ts_ms=commit_ms
+                )
                 payload.update(speculative=True, partial_seq=client_seq, utterance_id=utterance_id)
                 if not is_ctrl:
                     session.step += 1
