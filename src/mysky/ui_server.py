@@ -3273,7 +3273,7 @@ class UiControlHub:
                 )
         if denied_req:
             await self._broadcast_confirm_resolved(denied_req, False)
-        if had_active:
+        if had_active and self._stuck_pointer_runtime is None:
             await self.broadcast(
                 {
                     "type": "notice",

@@ -1631,7 +1631,10 @@ async def test_rev3_ui_hub_stop_surfaces_stuck_retries_release_and_blocks_raced_
                 assert await hub.stop_goal("user") is True
                 assert created[0].up_attempts == 3 and created[0].sim_down is True
                 assert hub._stuck_pointer_runtime is created[0]
-                assert ("error", "pointer_release_failed") in notes
+                assert notes[-1] == ("error", "pointer_release_failed")
+                assert not any(
+                    kind == "info" and "已停止当前操作" in str(text) for kind, text in notes
+                )
 
                 # Idle second stop_goal retries release (#4 succeeds!)
                 assert await hub.stop_goal("emergency_stop") is True
