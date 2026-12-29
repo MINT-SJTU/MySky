@@ -26,6 +26,7 @@ from typing import Any, Literal
 import websockets
 
 from ..config import AppSettings, SafetySettings, same_gateway_origin
+from ..duplex.v32_stream import v32_control
 from ..protocol import (
     READ_ONLY_ACTIONS,
     SPECULATIVE_PARTIAL_ALLOWED_KINDS,
@@ -386,8 +387,6 @@ class _GoalLoopState:
     supports_duplex_streaming: bool = False
     v32_stream: bool = False
     streaming_init: bool = False
-    has_unjudged_steer: bool = False
-    v32_pending_confirm: DesktopAction | None = None
     action_seq: int = 0
     speculative_acted_digests: dict[str, set[str]] = field(default_factory=dict)
     steps_done: int = 0
@@ -409,7 +408,9 @@ class _GoalLoopState:
     needs_post_reset_frame: bool = False
     barge_in_sent_to_gateway: bool = False
     reobserve_identity: tuple[str, str, str] | None = None
-    prefetched_proposal: tuple[FrameRecord, str, DesktopAction] | None = None
+    prefetched_proposal: tuple[FrameRecord, str, DesktopAction, tuple[str, str] | None] | None = (
+        None
+    )
     drain_stale_wire: bool = False
     dropped_passive_frame_seqs: set[int] = field(default_factory=set)
     ws_send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -419,22 +420,6 @@ class _GoalLoopState:
     ws_wire_seq: int = 0
     ws_reader_closed: bool = False
     ws_reader_exc: Exception | None = None
-
-    @property
-    def last_pushed_digest(self) -> str:
-        return self.last_pushed.digest
-
-    @last_pushed_digest.setter
-    def last_pushed_digest(self, digest: str) -> None:
-        self.last_pushed = FrameVisual(digest)
-
-    @property
-    def last_static_wait_digest(self) -> str:
-        return self.last_static_wait.digest
-
-    @last_static_wait_digest.setter
-    def last_static_wait_digest(self, digest: str) -> None:
-        self.last_static_wait = FrameVisual(digest)
 
     @property
     def revision(self) -> int:
@@ -460,6 +445,7 @@ class _StepDispatchResult:
     summary: ControllerRunSummary | None = None
     reobserve: bool = False
     preempted: bool = False
+    approved_card_id: str = ""
 
 
 class ScreenMonitor:
@@ -604,7 +590,7 @@ class MySkyController:
         step: int,
         reply: dict[str, Any],
         frame: FrameRecord,
-        proposal: tuple[str, DesktopAction] | None,
+        proposal: tuple[str, DesktopAction, tuple[str, str] | None] | None,
         prop_err: str | None,
         speculative: bool = False,
         utterance_id: str = "",
@@ -911,7 +897,7 @@ class MySkyController:
             return None
         state.dropped_passive_frame_seqs.clear()
         state.prefetched_proposal = None
-        state.last_pushed_digest = ""
+        state.last_pushed = FrameVisual()
         state.last_frame = FrameVisual()
         state.pushed_frames_on_rev = False
         state.needs_post_reset_frame = True
@@ -920,7 +906,7 @@ class MySkyController:
         state.drain_stale_wire = True
         state.wait_screen_changed = False
         state.consecutive_static_waits = 0
-        state.last_static_wait_digest = ""
+        state.last_static_wait = FrameVisual()
         next_rev = self._bump_token_revision(state.token)
         await ws.send(json.dumps(self._build_goal_set_payload(state)))
         if send_barge_in and state.supports_live_steering and state.token.is_barge_in_active():
@@ -1183,9 +1169,9 @@ class MySkyController:
                 state.token.is_barge_in_active() or state.token.is_awaiting_confirmation()
             ):
                 return "skipped"
-            if only_if_unpushed and state.last_pushed_digest:
+            if only_if_unpushed and state.last_pushed.digest:
                 return "skipped"
-            if dedupe_same_digest and frame.digest == state.last_pushed_digest:
+            if dedupe_same_digest and frame.digest == state.last_pushed.digest:
                 return "skipped"
             payload = self._build_frame_push_payload(frame, trigger=trigger, revision=revision)
             raw = json.dumps(payload)
@@ -1293,6 +1279,7 @@ class MySkyController:
         wire_detail: str,
         blocked: bool,
         denied: bool,
+        card_id: str = "",
     ) -> None:
         local_receipt = ExecutionReceipt(
             action_id=action_id, ok=False, detail=reason, blocked=blocked, denied=denied
@@ -1312,7 +1299,10 @@ class MySkyController:
                 "detail": reason,
             }
         )
-        await self._ws_send_json(ws, state, {"type": "action.receipt", **wire_receipt.to_dict()})
+        wire_payload: dict[str, Any] = {"type": "action.receipt", **wire_receipt.to_dict()}
+        if card_id:
+            wire_payload["card_id"] = card_id
+        await self._ws_send_json(ws, state, wire_payload)
 
     async def _reject_action(
         self,
@@ -1324,6 +1314,7 @@ class MySkyController:
         *,
         blocked: bool = True,
         denied: bool = False,
+        card_id: str = "",
     ) -> ControllerRunSummary:
         await self._emit_rejected_receipt(
             ws,
@@ -1334,6 +1325,7 @@ class MySkyController:
             wire_detail=self._wire_rejection_code(reason, blocked=blocked, denied=denied),
             blocked=blocked,
             denied=denied,
+            card_id=card_id,
         )
         return state.fail(step, reason)
 
@@ -1396,9 +1388,6 @@ class MySkyController:
     _TITLE_CHANGED_PRE_DISPATCH = "blocked: foreground title changed during pre-dispatch check"
     _ZERO_PROGRESS_GENERIC_NOOP_REASONS = frozenset(
         {"", "noop", "noop_settled", "done", "completed"}
-    )
-    _V32_NON_STALL_NOOP_REASONS = frozenset(
-        {"skydive_inspect", "skydive_confirm_cancel", "skydive_pending_speech"}
     )
     _BARGE_IN_AUTO_RESUME_S = 20.0
     _STREAMING_INIT_IDLE_TIMEOUT_S = 20.0
@@ -2256,7 +2245,7 @@ class MySkyController:
         *,
         frame_seq: int,
         fallback_action_id: str,
-    ) -> tuple[tuple[str, DesktopAction] | None, str | None]:
+    ) -> tuple[tuple[str, DesktopAction, tuple[str, str] | None] | None, str | None]:
         prop_err = self._expect_wire(
             msg,
             "action.proposal",
@@ -2277,9 +2266,67 @@ class MySkyController:
             state.goal = msg["goal"]
             if state.goal.strip():
                 state.streaming_init = False
-            state.has_unjudged_steer = False
+        raw_c = msg.get("confirm")
+        confirm_card = (
+            (raw_c["card_id"].strip(), str(raw_c.get("reason") or "").strip())
+            if isinstance(raw_c, dict)
+            and isinstance(raw_c.get("card_id"), str)
+            and raw_c["card_id"].strip()
+            else None
+        )
         action_id = str(msg.get("action_id") or fallback_action_id)
-        return (action_id, action), None
+        return (action_id, action, confirm_card), None
+
+    async def _gate_confirm(
+        self,
+        ws: Any,
+        state: _GoalLoopState,
+        *,
+        step: int,
+        action_id: str,
+        action: DesktopAction,
+        confirm: tuple[str, str] | None,
+        speculative: bool = False,
+    ) -> tuple[
+        Literal["ok", "approved", "hold", "preempted", "rejected"],
+        ControllerRunSummary | None,
+    ]:
+        """Enforce gateway-attached v32 confirmation cards across both normal and live paths."""
+        if confirm is None or action.kind in READ_ONLY_ACTIONS or action.kind is ActionKind.MOVE:
+            return "ok", None
+        if speculative:
+            return "hold", None
+        card_id, raw_reason = confirm
+        confirm_reason = raw_reason or "Confirmation required for pending confirmation card"
+        reject_reason = ""
+        if self._confirm_callback is None:
+            reject_reason = f"Confirmation required: {confirm_reason}"
+        else:
+            state.token.set_awaiting_confirmation(True)
+            try:
+                approved = bool(
+                    await asyncio.to_thread(self._confirm_callback, action, confirm_reason)
+                )
+            finally:
+                state.token.set_awaiting_confirmation(False)
+            if state.token.is_cancelled():
+                return "rejected", await self._cancel_run(ws, state, step - 1)
+            if state.token.has_live_interrupt():
+                return "preempted", None
+            if not approved:
+                reject_reason = f"User denied pending confirmation: {confirm_reason}"
+        if reject_reason:
+            return "rejected", await self._reject_action(
+                ws,
+                state,
+                step,
+                action_id,
+                reject_reason,
+                blocked=True,
+                denied=True,
+                card_id=card_id,
+            )
+        return "approved", None
 
     @staticmethod
     def _discard_dropped_passive_seq(state: _GoalLoopState, msg: dict[str, Any]) -> None:
@@ -2728,24 +2775,13 @@ class MySkyController:
         )
         if prop_err is not None or proposal is None:
             return None
-        action_id, action = proposal
-        if (
-            action.kind is ActionKind.DONE
-            and (action.reason or "").strip().lower() == "skydive_hangup"
-        ):
-            state.v32_pending_confirm = None
+        action_id, action, confirm_card = proposal
+        ctrl = v32_control(action)
+        if ctrl == "hangup":
             await self._send_cancel_best_effort(ws, state.revision, send_lock=state.ws_send_lock)
             state.token.cancel()
-            return ControllerRunSummary(
-                goal=state.goal,
-                completed=False,
-                steps=state.steps_done,
-                revision=state.revision,
-                reason="skydive_hangup",
-                receipts=state.receipts,
-            )
-        if action.kind is ActionKind.ASK and action.label == "v32_confirm":
-            state.v32_pending_confirm = action
+            return state.fail(state.steps_done, "skydive_hangup")
+        if ctrl in {"confirm", "confirm_cancel"}:
             self._emit_proposal_trace(
                 step=spec_step,
                 reply=reply,
@@ -2756,19 +2792,18 @@ class MySkyController:
                 utterance_id=uid,
             )
             return None
-        if (
-            action.kind is ActionKind.NOOP
-            and (action.reason or "").strip().lower() == "skydive_confirm_cancel"
-        ):
-            state.v32_pending_confirm = None
-            self._emit_proposal_trace(
-                step=spec_step,
-                reply=reply,
-                frame=frame,
-                proposal=proposal,
-                prop_err=None,
-                speculative=True,
-                utterance_id=uid,
+        gate_status, _ = await self._gate_confirm(
+            ws,
+            state,
+            step=spec_step,
+            action_id=action_id,
+            action=action,
+            confirm=confirm_card,
+            speculative=True,
+        )
+        if gate_status == "hold":
+            self._emit_trace(
+                {"kind": "step.partial_hold", "utterance_id": uid, "reason": "confirm_required"}
             )
             return None
 
@@ -3027,21 +3062,16 @@ class MySkyController:
                     return None
 
             if (
-                state.streaming_init
+                not state.v32_stream
+                and state.streaming_init
                 and not state.goal.strip()
                 and not state.token.has_pending_steer()
             ):
                 await self._send_cancel_best_effort(
                     ws, state.revision, send_lock=state.ws_send_lock
                 )
-                return ControllerRunSummary(
-                    goal="",
-                    completed=False,
-                    steps=cur_steps,
-                    revision=state.revision,
-                    reason="streaming_utterance_discarded",
-                    receipts=state.receipts,
-                )
+                state.goal = ""
+                return state.fail(cur_steps, "streaming_utterance_discarded")
 
             if state.supports_live_steering:
                 async with state.ws_send_lock:
@@ -3066,7 +3096,7 @@ class MySkyController:
         finally:
             self._reset_barge_in_ephemeral_state(state)
             state.consecutive_static_waits = 0
-            state.last_static_wait_digest = ""
+            state.last_static_wait = FrameVisual()
             state.wait_screen_changed = False
             state.drain_stale_wire = True
 
@@ -3080,18 +3110,16 @@ class MySkyController:
         self._reset_barge_in_ephemeral_state(state)
         steering_text = "; ".join(steers)
         was_streaming_init = state.streaming_init and not state.goal.strip()
-        defer_v32_goal = state.v32_stream and state.supports_live_steering
-        if defer_v32_goal:
-            state.has_unjudged_steer = True
-        elif was_streaming_init:
-            state.goal = steering_text[-2000:]
-            state.streaming_init = False
-        else:
-            merged_goal = f"{state.goal} | {steering_text}"
-            state.goal = merged_goal[-2000:] if len(merged_goal) > 2000 else merged_goal
+        if not (state.v32_stream and state.supports_live_steering):
+            if was_streaming_init:
+                state.goal = steering_text[-2000:]
+                state.streaming_init = False
+            else:
+                merged_goal = f"{state.goal} | {steering_text}"
+                state.goal = merged_goal[-2000:] if len(merged_goal) > 2000 else merged_goal
         state.consecutive_noops = 0
         state.consecutive_static_waits = 0
-        state.last_static_wait_digest = ""
+        state.last_static_wait = FrameVisual()
         state.title_reobserve_count = 0
         state.window_reobserve_count = 0
         state.window_reobserve_eligible = False
@@ -3154,7 +3182,7 @@ class MySkyController:
         """Process any pending protection reset, barge-in pause, and/or live steering updates."""
         state.prefetched_proposal = None
         state.consecutive_static_waits = 0
-        state.last_static_wait_digest = ""
+        state.last_static_wait = FrameVisual()
         state.wait_screen_changed = False
         while not state.token.is_cancelled():
             if state.token.has_protection_reset():
@@ -3399,7 +3427,7 @@ class MySkyController:
                 if state.token.is_cancelled():
                     return
                 if (
-                    not state.last_pushed_digest
+                    not state.last_pushed.digest
                     or state.token.is_barge_in_active()
                     or state.token.is_awaiting_confirmation()
                     or state.token.has_protection_reset()
@@ -3407,7 +3435,7 @@ class MySkyController:
                     continue
                 pump_rev = state.revision
                 capture_action_seq = state.action_seq
-                last_digest = state.last_pushed_digest
+                last_digest = state.last_pushed.digest
                 seq = monitor.allocate_frame_seq()
                 try:
                     frame = await asyncio.to_thread(
@@ -3438,7 +3466,7 @@ class MySkyController:
                     or not frame.window_stable
                 ):
                     continue
-                if frame.digest == state.last_pushed_digest:
+                if frame.digest == state.last_pushed.digest:
                     continue
                 await self._ws_send_frame_push(
                     ws,
@@ -3538,7 +3566,9 @@ class MySkyController:
 
     async def _request_step_proposal(
         self, ws: Any, state: _GoalLoopState, step: int, frame: FrameRecord
-    ) -> tuple[tuple[str, DesktopAction] | None, ControllerRunSummary | None, bool]:
+    ) -> tuple[
+        tuple[str, DesktopAction, tuple[str, str] | None] | None, ControllerRunSummary | None, bool
+    ]:
         """Push the captured frame and validate the gateway's proposed action."""
         step_rev = state.revision
         trigger = "active" if state.supports_duplex_streaming else None
@@ -3710,7 +3740,7 @@ class MySkyController:
                 if prop_err is not None:
                     return state.fail(step, f"gateway_error: {prop_err}")
                 assert proposal is not None
-                state.prefetched_proposal = (frame, proposal[0], proposal[1])
+                state.prefetched_proposal = (frame, proposal[0], proposal[1], proposal[2])
                 return "proposal"
             if mtype == "turn.ignored":
                 continue
@@ -3865,6 +3895,7 @@ class MySkyController:
         frame: FrameRecord,
         action_id: str,
         action: DesktopAction,
+        confirm_card: tuple[str, str] | None = None,
     ) -> _StepDispatchResult:
         """Check live window/pointer/safety policy, confirm if needed, and execute one action."""
         if state.token.is_cancelled():
@@ -3955,59 +3986,17 @@ class MySkyController:
                 )
             )
 
-        if action.kind is ActionKind.ASK and action.label == "v32_confirm":
-            state.v32_pending_confirm = action
-        elif (
-            action.kind is ActionKind.NOOP
-            and (action.reason or "").strip().lower() == "skydive_confirm_cancel"
-        ):
-            state.v32_pending_confirm = None
-        elif (
-            state.v32_pending_confirm is not None
-            and is_mutating
-            and action.kind is not ActionKind.MOVE
-        ):
-            confirm_reason = (
-                state.v32_pending_confirm.reason
-                or "Confirmation required for pending confirmation card"
-            )
-            if self._confirm_callback is None:
-                state.v32_pending_confirm = None
-                return _StepDispatchResult(
-                    summary=await self._reject_action(
-                        ws,
-                        state,
-                        step,
-                        action_id,
-                        f"Confirmation required: {confirm_reason}",
-                        blocked=True,
-                        denied=True,
-                    )
-                )
-            state.token.set_awaiting_confirmation(True)
-            try:
-                approved = bool(
-                    await asyncio.to_thread(self._confirm_callback, action, confirm_reason)
-                )
-            finally:
-                state.token.set_awaiting_confirmation(False)
-            if state.token.is_cancelled():
-                return _StepDispatchResult(summary=await self._cancel_run(ws, state, step - 1))
-            if state.token.has_live_interrupt():
-                return _StepDispatchResult(preempted=True)
-            state.v32_pending_confirm = None
-            if not approved:
-                return _StepDispatchResult(
-                    summary=await self._reject_action(
-                        ws,
-                        state,
-                        step,
-                        action_id,
-                        f"User denied pending confirmation: {confirm_reason}",
-                        blocked=True,
-                        denied=True,
-                    )
-                )
+        gate_status, gate_summary = await self._gate_confirm(
+            ws, state, step=step, action_id=action_id, action=action, confirm=confirm_card
+        )
+        if gate_summary is not None:
+            return _StepDispatchResult(summary=gate_summary)
+        if gate_status == "preempted":
+            state.guard.restore_loop_state(loop_snapshot)
+            return _StepDispatchResult(preempted=True)
+        approved_card_id = (
+            confirm_card[0] if (gate_status == "approved" and confirm_card is not None) else ""
+        )
 
         if action.kind is ActionKind.WAIT:
             return await self._dispatch_wait_action(
@@ -4022,7 +4011,9 @@ class MySkyController:
                 live_title,
                 state.token,
                 expected_window=live_fg if is_mutating else None,
-                allow_focus_handoff_settle=(verdict.reason == "user_confirmed"),
+                allow_focus_handoff_settle=(
+                    verdict.reason == "user_confirmed" or bool(approved_card_id)
+                ),
             )
         )
         try:
@@ -4085,7 +4076,9 @@ class MySkyController:
         assert maybe_receipt is not None
         if not maybe_receipt.ok:
             state.guard.rollback_failed_dispatch(action, loop_snapshot)
-        return _StepDispatchResult(receipt=maybe_receipt, post_takeover=detail)
+        return _StepDispatchResult(
+            receipt=maybe_receipt, post_takeover=detail, approved_card_id=approved_card_id
+        )
 
     async def await_pending_dispatch_reconcile(self, timeout: float = 5.0) -> None:
         """Wait for an in-flight OS dispatch after cancel so executed steps are recorded."""
@@ -4121,6 +4114,7 @@ class MySkyController:
         send_ws: bool = True,
         speculative: bool = False,
         utterance_id: str = "",
+        approved_card_id: str = "",
     ) -> None:
         state.title_reobserve_count = 0
         state.window_reobserve_count = 0
@@ -4176,6 +4170,8 @@ class MySkyController:
                 wire_payload["speculative"] = True
                 if utterance_id:
                     wire_payload["utterance_id"] = utterance_id
+            if approved_card_id:
+                wire_payload.update(card_id=approved_card_id, approved=True)
             await self._ws_send_json(ws, state, wire_payload)
 
     def _handle_noop_outcome(
@@ -4222,24 +4218,24 @@ class MySkyController:
                     )
             else:
                 state.consecutive_static_waits = 0
-                state.last_static_wait_digest = ""
+                state.last_static_wait = FrameVisual()
             return None
 
         if action.kind is not ActionKind.NOOP:
             state.consecutive_noops = 0
             state.consecutive_static_waits = 0
-            state.last_static_wait_digest = ""
+            state.last_static_wait = FrameVisual()
             return None
 
         raw_reason = (action.reason or "").strip()
         norm_reason = raw_reason.lower()
-        if norm_reason in self._V32_NON_STALL_NOOP_REASONS:
+        if v32_control(action) in {"inspect", "confirm_cancel", "pending_speech"}:
             state.consecutive_static_waits = 0
-            state.last_static_wait_digest = ""
+            state.last_static_wait = FrameVisual()
             return None
 
         state.consecutive_static_waits = 0
-        state.last_static_wait_digest = ""
+        state.last_static_wait = FrameVisual()
         state.consecutive_noops += 1
         if state.consecutive_noops < self.settings.safety.noop_settle_limit:
             return None
@@ -4346,25 +4342,14 @@ class MySkyController:
                                 return int_summary
                             step = max(step, state.steps_done + 1)
                             continue
-                        if (
-                            state.streaming_init
-                            and not state.goal.strip()
-                            and not state.has_unjudged_steer
-                        ):
+                        if not state.v32_stream and state.streaming_init and not state.goal.strip():
                             await self._send_cancel_best_effort(
                                 ws, state.revision, send_lock=state.ws_send_lock
                             )
-                            return ControllerRunSummary(
-                                goal="",
-                                completed=False,
-                                steps=state.steps_done,
-                                revision=state.revision,
-                                reason="streaming_utterance_discarded",
-                                receipts=state.receipts,
-                            )
+                            return state.fail(state.steps_done, "streaming_utterance_discarded")
 
                         if state.prefetched_proposal is not None:
-                            frame, action_id, action = state.prefetched_proposal
+                            frame, action_id, action, confirm_card = state.prefetched_proposal
                             state.prefetched_proposal = None
                             state.wait_screen_changed = False
                         else:
@@ -4391,10 +4376,10 @@ class MySkyController:
                             if prop_preempted:
                                 continue
                             assert proposal is not None
-                            action_id, action = proposal
+                            action_id, action, confirm_card = proposal
 
                         dispatched = await self._evaluate_and_dispatch_action(
-                            ws, state, step, frame, action_id, action
+                            ws, state, step, frame, action_id, action, confirm_card
                         )
                         if dispatched.summary is not None:
                             return dispatched.summary
@@ -4413,39 +4398,49 @@ class MySkyController:
                             dispatched.receipt,
                             visual=FrameVisual.from_frame(frame),
                             send_ws=not token.is_cancelled(),
+                            approved_card_id=dispatched.approved_card_id,
                         )
                         if token.is_cancelled():
                             return await self._cancel_run(ws, state, step)
                         if dispatched.post_takeover:
                             return state.fail(step, dispatched.post_takeover)
-                        is_non_terminal_confirm = (
-                            action.kind is ActionKind.ASK and action.label == "v32_confirm"
-                        )
-                        is_hangup = (
+                        ctrl = v32_control(action)
+                        abort_done = ctrl == "hangup" or (
                             action.kind is ActionKind.DONE
-                            and (action.reason or "").strip().lower() == "skydive_hangup"
+                            and (action.reason or "").strip().lower()
+                            == "streaming_utterance_discarded"
                         )
-                        if action.kind in TERMINAL_ACTIONS and not is_non_terminal_confirm:
+                        if action.kind in TERMINAL_ACTIONS and ctrl != "confirm":
                             if (
-                                not is_hangup
+                                not abort_done
                                 and token.has_barge_in_or_steer()
                                 and step < self.settings.safety.max_steps
                             ):
                                 step += 1
                                 continue
-                            if is_hangup:
-                                state.v32_pending_confirm = None
+                            if abort_done:
                                 await self._send_cancel_best_effort(
                                     ws, state.revision, send_lock=state.ws_send_lock
                                 )
                             return ControllerRunSummary(
                                 goal=state.goal,
-                                completed=(action.kind is ActionKind.DONE and not is_hangup),
+                                completed=(action.kind is ActionKind.DONE and not abort_done),
                                 steps=step,
                                 revision=state.revision,
                                 reason=action.reason or action.kind.value,
                                 receipts=state.receipts,
                             )
+                        if state.v32_stream and not state.goal.strip():
+                            if ctrl == "pending_speech":
+                                if not token.has_pending_steer():
+                                    token.request_barge_in()
+                                step += 1
+                                continue
+                            if ctrl == "inspect" and state.streaming_init:
+                                await self._send_cancel_best_effort(
+                                    ws, state.revision, send_lock=state.ws_send_lock
+                                )
+                                return state.fail(step, "streaming_utterance_discarded")
                         noop_summary = self._handle_noop_outcome(
                             state,
                             step,
@@ -4461,7 +4456,7 @@ class MySkyController:
                                 step += 1
                                 continue
                             if state.prefetched_proposal is not None:
-                                _, pf_aid, pf_action = state.prefetched_proposal
+                                _, pf_aid, pf_action, _ = state.prefetched_proposal
                                 state.prefetched_proposal = None
                                 drop_receipt = ExecutionReceipt(
                                     action_id=pf_aid,

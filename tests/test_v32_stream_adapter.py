@@ -26,6 +26,7 @@ from mysky.duplex.v32_stream import (
     observation_from_context,
     parse_v32_stream_output,
     render_v32_observation,
+    v32_control,
     v32_decision_to_desktop_action,
     v32_stream_system_prompt,
 )
@@ -759,3 +760,230 @@ async def test_v32_controller_confirm_guard_and_cancel_lifecycle() -> None:
     p2 = bodies_ok[2]["messages"][-1]["content"][1]["text"]
     assert "Pending confirmation:" in p1 and "\nStep: 0\n" in p1
     assert "Pending confirmation:" not in p2 and "\nStep: 0\n" in p2
+
+
+async def test_v32_single_source_confirm_live_expiry_overlap_and_pending_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    import uvicorn
+
+    from mysky.client.controller import MySkyController
+    from mysky.config import SafetySettings
+    from mysky.gateway import server as gw_server
+    from mysky.protocol import DesktopAction
+    from mysky.runtime.virtual import VirtualDesktopRuntime
+
+    # 1. Single-source v32_control classification
+    assert v32_control(DesktopAction(ActionKind.ASK, label="v32_confirm")) == "confirm"
+    assert v32_control(DesktopAction(ActionKind.DONE, reason="skydive_hangup")) == "hangup"
+    assert (
+        v32_control(DesktopAction(ActionKind.NOOP, reason="skydive_confirm_cancel"))
+        == "confirm_cancel"
+    )
+    assert v32_control(DesktopAction(ActionKind.NOOP, reason="skydive_inspect")) == "inspect"
+    assert (
+        v32_control(DesktopAction(ActionKind.NOOP, reason="skydive_pending_speech"))
+        == "pending_speech"
+    )
+    assert v32_control(DesktopAction(ActionKind.CLICK, target=NormCoord(1, 2))) is None
+
+    async def _run_app(
+        transport_fn: Any,
+        *,
+        goal: str = "Clean up",
+        start_in_barge_in: bool = False,
+        **ctl_kwargs: Any,
+    ) -> tuple[Any, VirtualDesktopRuntime]:
+        dev = VirtualDesktopRuntime()
+        cfg = AppSettings(duplex=_SETTINGS, safety=SafetySettings(mode="autonomous", max_steps=10))
+        async with httpx.AsyncClient(transport=httpx.MockTransport(transport_fn)) as hc:
+            app = create_gateway_app(cfg, planner=VllmDuplexPlanner(_SETTINGS, client=hc))
+            server = uvicorn.Server(
+                uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error")
+            )
+            task = asyncio.create_task(server.serve())
+            try:
+                while not server.started:
+                    await asyncio.sleep(0.01)
+                port = server.servers[0].sockets[0].getsockname()[1]
+                ctl = MySkyController(dev, cfg, **ctl_kwargs)
+                summary = await asyncio.wait_for(
+                    ctl.run_goal(
+                        goal,
+                        gateway_url=f"ws://127.0.0.1:{port}/ws/session",
+                        start_in_barge_in=start_in_barge_in,
+                    ),
+                    10.0,
+                )
+                return summary, dev
+            finally:
+                server.should_exit = True
+                await task
+
+    def _sse(content: str, stop: int = 248046, rid: str = "r") -> httpx.Response:
+        ch = {
+            "index": 0,
+            "delta": {"content": content},
+            "finish_reason": "stop",
+            "stop_reason": stop,
+        }
+        body = f"data: {json.dumps({'id': rid, 'choices': [ch]})}\n\ndata: [DONE]\n\n"
+        return httpx.Response(200, content=body.encode())
+
+    # 2. Approved confirm card clears on gateway; expired confirm card does not block later click.
+    bodies_approve: list[dict[str, Any]] = []
+    q_approve = iter(
+        [
+            _sse("<|respond|>confirm 60000 500,500 : Delete?"),
+            _sse("<|respond|>move 500,500\nclick"),
+            _sse("<|respond|>stop"),
+        ]
+    )
+    sum_app, dev_app = await _run_app(
+        lambda r: (bodies_approve.append(json.loads(r.content)), next(q_approve))[1],
+        confirm_callback=lambda _a, _r: True,
+    )
+    assert sum_app.completed is True and dev_app.buttons[0].clicked_count == 1
+    assert "Pending confirmation:" in bodies_approve[1]["messages"][-1]["content"][1]["text"]
+    assert "Pending confirmation:" not in bodies_approve[2]["messages"][-1]["content"][1]["text"]
+
+    q_exp = iter(
+        [
+            _sse("<|respond|>confirm 100 440,440 : Brief?"),
+            _sse("<|respond|>sleep 250"),
+            _sse("<|respond|>move 500,500\nclick"),
+            _sse("<|respond|>stop"),
+        ]
+    )
+    sum_exp, dev_exp = await _run_app(lambda _r: next(q_exp), confirm_callback=None)
+    assert sum_exp.completed is True and dev_exp.buttons[0].clicked_count == 1
+
+    # 3. Live partial speech cannot click past an active gateway confirm card.
+    holds: list[str] = []
+    ctl_ref: list[MySkyController] = []
+    q_live = iter(
+        [
+            _sse("<|respond|>confirm 60000 500,500 : Save?"),
+            _sse("<|respond|>move 500,500\nclick"),
+        ]
+    )
+
+    def _on_live_step(n: int, _a: Any, _r: Any) -> None:
+        if n == 1:
+            ctl = ctl_ref[0]
+            ctl.barge_in()
+            ctl.hold_barge_in()
+            ctl.partial_steer("帮我点一下", utterance_id="u-live-card")
+
+    def _on_live_trace(ev: dict[str, Any]) -> None:
+        if ev.get("kind") == "step.partial_hold":
+            holds.append(str(ev.get("reason") or ""))
+            ctl_ref[0].cancel()
+
+    dev_live = VirtualDesktopRuntime()
+    cfg_live = AppSettings(duplex=_SETTINGS, safety=SafetySettings(mode="autonomous", max_steps=10))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: next(q_live))) as hc:
+        app = create_gateway_app(cfg_live, planner=VllmDuplexPlanner(_SETTINGS, client=hc))
+        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error"))
+        srv_task = asyncio.create_task(server.serve())
+        try:
+            while not server.started:
+                await asyncio.sleep(0.01)
+            port = server.servers[0].sockets[0].getsockname()[1]
+            ctl = MySkyController(
+                dev_live,
+                cfg_live,
+                on_step=_on_live_step,
+                on_trace=_on_live_trace,
+                confirm_callback=lambda _a, _r: False,
+            )
+            ctl_ref.append(ctl)
+            await asyncio.wait_for(
+                ctl.run_goal("Save", gateway_url=f"ws://127.0.0.1:{port}/ws/session"), 5.0
+            )
+        finally:
+            server.should_exit = True
+            await srv_task
+    assert dev_live.buttons[0].clicked_count == 0
+    assert holds == ["confirm_required"]
+
+    # 4. Overlapping final steer preserves the preempted clause in gateway queue.
+    overlap_bodies: list[dict[str, Any]] = []
+    overlap_ctl: list[MySkyController] = []
+
+    async def _overlap_handler(req: httpx.Request) -> httpx.Response:
+        overlap_bodies.append(json.loads(req.content))
+        idx = len(overlap_bodies)
+        if idx == 1:
+            return _sse("<|respond|>move 20,30")
+        if idx == 2:
+            await asyncio.sleep(0.08)
+            overlap_ctl[0].steer_goal("项目组")
+            await asyncio.sleep(1.0)
+        if idx == 3:
+            return _sse("<|respond|>move 40,50")
+        return _sse("<|respond|>stop")
+
+    dev_ov = VirtualDesktopRuntime()
+    cfg_ov = AppSettings(duplex=_SETTINGS, safety=SafetySettings(mode="autonomous", max_steps=10))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_overlap_handler)) as hc:
+        app = create_gateway_app(cfg_ov, planner=VllmDuplexPlanner(_SETTINGS, client=hc))
+        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error"))
+        srv_task = asyncio.create_task(server.serve())
+        try:
+            while not server.started:
+                await asyncio.sleep(0.01)
+            port = server.servers[0].sockets[0].getsockname()[1]
+            ctl = MySkyController(
+                dev_ov,
+                cfg_ov,
+                on_step=lambda n, _a, _r: ctl.steer_goal("把报告发给") if n == 1 else None,
+            )
+            overlap_ctl.append(ctl)
+            sum_ov = await asyncio.wait_for(
+                ctl.run_goal("打开文档", gateway_url=f"ws://127.0.0.1:{port}/ws/session"), 8.0
+            )
+        finally:
+            server.should_exit = True
+            await srv_task
+    assert sum_ov.completed is True
+    assert sum_ov.goal == "打开文档 | 把报告发给 | 项目组"
+    assert (
+        'Pending speech: ["把报告发给"]' in overlap_bodies[2]["messages"][-1]["content"][1]["text"]
+    )
+
+    # 5. Gateway-owned pending-speech timeout ends empty-goal session cleanly.
+    monkeypatch.setattr(gw_server, "_V32_PENDING_SPEECH_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(MySkyController, "_STREAMING_INIT_IDLE_TIMEOUT_S", 0.25)
+    dev_to = VirtualDesktopRuntime()
+    cfg_to = AppSettings(duplex=_SETTINGS, safety=SafetySettings(mode="autonomous", max_steps=10))
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: _sse("<|silent|>", stop=248070))
+    ) as hc:
+        app = create_gateway_app(cfg_to, planner=VllmDuplexPlanner(_SETTINGS, client=hc))
+        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error"))
+        srv_task = asyncio.create_task(server.serve())
+        try:
+            while not server.started:
+                await asyncio.sleep(0.01)
+            port = server.servers[0].sockets[0].getsockname()[1]
+            ctl_to = MySkyController(dev_to, cfg_to)
+
+            async def _send_half() -> None:
+                await asyncio.sleep(0.05)
+                ctl_to.steer_goal("帮我打开")
+
+            feeder = asyncio.create_task(_send_half())
+            sum_to = await asyncio.wait_for(
+                ctl_to.run_goal(
+                    "", gateway_url=f"ws://127.0.0.1:{port}/ws/session", start_in_barge_in=True
+                ),
+                5.0,
+            )
+            await feeder
+        finally:
+            server.should_exit = True
+            await srv_task
+    assert sum_to.completed is False and sum_to.reason == "streaming_utterance_discarded"

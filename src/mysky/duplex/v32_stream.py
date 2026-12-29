@@ -554,6 +554,23 @@ def v32_decision_to_desktop_action(decision: ParsedV32Decision) -> DesktopAction
     raise ProtocolError("Missing or invalid v32 decision")
 
 
+def v32_control(action: DesktopAction) -> str | None:
+    """Return the v32 control kind for `action`, or `None` for normal desktop actions."""
+    if action.kind is ActionKind.ASK and action.label == "v32_confirm":
+        return "confirm"
+    reason = (action.reason or "").strip().lower()
+    if action.kind is ActionKind.DONE and reason == "skydive_hangup":
+        return "hangup"
+    if action.kind is ActionKind.NOOP:
+        if reason == "skydive_confirm_cancel":
+            return "confirm_cancel"
+        if reason == "skydive_inspect":
+            return "inspect"
+        if reason == "skydive_pending_speech":
+            return "pending_speech"
+    return None
+
+
 def compute_canonical_action_arg(decision: ParsedV32Decision) -> str:
     return _action_arg(decision.desktop_action) if decision.desktop_action else ""
 
@@ -567,9 +584,6 @@ def _action_arg(action: DesktopAction) -> str:
         return f"{action.target.x},{action.target.y}"
     if action.kind is ActionKind.SCROLL:
         return f"{action.delta_y},{action.delta_x}"
-    if action.kind is ActionKind.WAIT:
-        wait_ms = getattr(action, "wait_ms", None)
-        return str(int(wait_ms)) if wait_ms is not None else ""
     return ""
 
 

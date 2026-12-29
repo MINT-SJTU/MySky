@@ -1129,11 +1129,11 @@ async def test_reenabling_window_protection_during_ax_capture_blocks_frame_push_
     err = await ctrl_direct._ws_send_frame_push(ws_direct, st, frame_direct, trigger="active")
     assert err == MySkyController._PROTECTED_FOREGROUND
     assert ws_direct.sent == []
-    assert st.last_pushed_digest == ""
+    assert st.last_pushed.digest == ""
     assert st.wait_screen_changed is False
     assert frame_direct.ax_tree == ""
 
-    # Passive WAIT frame push blocked under ws_send_lock must leave BOTH last_pushed_digest
+    # Passive WAIT frame push blocked under ws_send_lock must leave BOTH last_pushed
     # and wait_screen_changed untouched.
     frame_passive = rt_direct.capture_frame(2)
     err_passive = await ctrl_direct._ws_send_frame_push(
@@ -1141,7 +1141,7 @@ async def test_reenabling_window_protection_during_ax_capture_blocks_frame_push_
     )
     assert err_passive == MySkyController._PROTECTED_FOREGROUND
     assert ws_direct.sent == []
-    assert st.last_pushed_digest == ""
+    assert st.last_pushed.digest == ""
     assert st.wait_screen_changed is False
 
     # Contended ws_send_lock race on turn.request: protection is re-enabled while another

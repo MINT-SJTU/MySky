@@ -981,6 +981,7 @@ async def test_issue21_wait_resets_on_midwait_change_and_barge_in_resume() -> No
     from mysky.providers.mock import ScriptedPlanner
     from mysky.runtime.virtual import VirtualDesktopRuntime
     from mysky.safety import SafetyGuard
+    from mysky.visual import FrameVisual
 
     # 1. Unit checks for _handle_noop_outcome mid-wait signals (prefetch, stream/passive change, heartbeat WAIT).
     rt = VirtualDesktopRuntime()
@@ -999,21 +1000,21 @@ async def test_issue21_wait_resets_on_midwait_change_and_barge_in_resume() -> No
             goal="g", token=tok, guard=SafetyGuard(cfg.safety), platform_os="darwin"
         )
         st.consecutive_static_waits = 2
-        st.last_static_wait_digest = f1.digest
-        st.last_pushed_digest = f1.digest
+        st.last_static_wait = FrameVisual(f1.digest)
+        st.last_pushed = FrameVisual(f1.digest)
         return st
 
     # 1a) Prefetched CLICK on new frame f2 must NOT settle; resets counter cleanly.
     st_pf = _state_after_two_waits()
-    st_pf.last_pushed_digest = f2.digest
-    st_pf.prefetched_proposal = (f2, "a-4", click_act)
+    st_pf.last_pushed = FrameVisual(f2.digest)
+    st_pf.prefetched_proposal = (f2, "a-4", click_act, None)
     assert ctrl._handle_noop_outcome(st_pf, 3, wait_act, ok_receipt, frame_digest=f1.digest) is None
     assert st_pf.consecutive_static_waits == 0
     assert st_pf.prefetched_proposal is not None
 
     # 1b) Mid-wait stream / silent frame update (no prefetch) must NOT settle; resets counter cleanly.
     st_stream = _state_after_two_waits()
-    st_stream.last_pushed_digest = f2.digest
+    st_stream.last_pushed = FrameVisual(f2.digest)
     st_stream.wait_screen_changed = True
     assert (
         ctrl._handle_noop_outcome(st_stream, 3, wait_act, ok_receipt, frame_digest=f1.digest)
@@ -1023,7 +1024,7 @@ async def test_issue21_wait_resets_on_midwait_change_and_barge_in_resume() -> No
 
     # 1c) Same-digest heartbeat WAIT prefetch STILL halts at step 3 (honest incomplete cap).
     st_hb = _state_after_two_waits()
-    st_hb.prefetched_proposal = (f1, "a-4", wait_act)
+    st_hb.prefetched_proposal = (f1, "a-4", wait_act, None)
     settled = ctrl._handle_noop_outcome(st_hb, 3, wait_act, ok_receipt, frame_digest=f1.digest)
     assert settled is not None
     assert settled.completed is False

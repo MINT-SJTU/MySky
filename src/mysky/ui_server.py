@@ -81,6 +81,7 @@ from .config import (
     gateway_origin_key,
     parse_gateway_url,
 )
+from .duplex.v32_stream import v32_control
 from .protocol import ActionKind, DesktopAction, ExecutionReceipt, ProtocolError
 from .runtime import (
     DesktopRuntime,
@@ -1503,6 +1504,7 @@ _SAFE_TRACE_REASONS: frozenset[str] = frozenset(
         "incomplete_speech",
         "unsafe_action",
         "safety_held",
+        "confirm_required",
         "duplicate_frame_digest",
         "window_unverified",
         "planner_error",
@@ -2971,7 +2973,7 @@ class UiControlHub:
             if run_id != self._run_id:
                 return
             self._step = step
-            if action.kind is ActionKind.ASK and action.label != "v32_confirm":
+            if action.kind is ActionKind.ASK and v32_control(action) != "confirm":
                 last_ask.append(action.reason or "需要你补充信息或确认下一步")
             if action.kind in {ActionKind.DONE, ActionKind.ASK, ActionKind.NOOP}:
                 return

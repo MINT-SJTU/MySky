@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field, field_validator
 from .. import __version__
 from ..config import AppSettings
 from ..duplex import RealtimeDuplexPlanner, VllmDuplexPlanner
-from ..duplex.v32_stream import PendingConfirmView, V32TurnContext
+from ..duplex.v32_stream import PendingConfirmView, V32TurnContext, v32_control
 from ..protocol import (
     PROTOCOL_VERSION,
     SPECULATIVE_PARTIAL_ALLOWED_KINDS,
@@ -82,6 +82,8 @@ _ORIGINAL_GOAL_HEAD_CHARS = 240
 _VALID_FRAME_TRIGGERS: frozenset[str] = frozenset({"active", "passive", "stream"})
 _NON_MUTATING_RECEIPT_KINDS: frozenset[str] = frozenset({"wait", "annotate", "noop", "done", "ask"})
 _MAX_PROPOSAL_FRAMES = 32
+_MAX_V32_PENDING_SPEECH = 16
+_V32_PENDING_SPEECH_TIMEOUT_S = 20.0
 
 
 def _sanitize_json_utf8(obj: Any) -> Any:
@@ -105,8 +107,6 @@ def _sanitize_json_utf8(obj: Any) -> Any:
 class _ProposalFrameRef:
     visual: FrameVisual
     frame_seq: int = 0
-    captured_ms: int = 0
-    action_seq: int | None = None
 
 
 @dataclass(frozen=True)
@@ -114,7 +114,6 @@ class _EffectCheck:
     history_idx: int
     before: FrameVisual
     proposal_frame_seq: int = 0
-    proposal_captured_ms: int = 0
     action_seq: int | None = None
 
 
@@ -143,8 +142,8 @@ class SessionState:
     v32_pending_confirm: PendingConfirmView | None = None
     v32_confirm_seq: int = 0
     v32_pending_speech: list[str] = field(default_factory=list)
-    v32_pending_live_speech: list[str] = field(default_factory=list)
-    v32_active_live_text: str = ""
+    v32_judged_speech: int = 0
+    v32_pending_speech_since: float = 0.0
     active_plan_task: asyncio.Task[None] | None = None
     active_plan_is_passive: bool = False
     plan_seq: int = 0
@@ -290,8 +289,8 @@ def _reset_session(
     session.v32_pending_confirm = None
     session.v32_confirm_seq = 0
     session.v32_pending_speech.clear()
-    session.v32_pending_live_speech.clear()
-    session.v32_active_live_text = ""
+    session.v32_judged_speech = 0
+    session.v32_pending_speech_since = 0.0
     session.partial_utterance_id = ""
     session.partial_utterance_history.clear()
     session.speculative_proposal_utts.clear()
@@ -365,8 +364,6 @@ def _remember_proposal_frame(session: SessionState, action_id: str, frame: Frame
     session.proposal_frames[action_id] = _ProposalFrameRef(
         visual=FrameVisual.from_frame(frame),
         frame_seq=frame.frame_seq,
-        captured_ms=frame.captured_ms,
-        action_seq=frame.action_seq,
     )
     while len(session.proposal_frames) > _MAX_PROPOSAL_FRAMES:
         session.proposal_frames.pop(next(iter(session.proposal_frames)))
@@ -387,37 +384,11 @@ def _clear_partial_utterance_state(session: SessionState) -> None:
     session.partial_utterance_id = ""
     session.partial_utterance_history.clear()
     session.speculative_proposal_utts.clear()
-    session.v32_pending_live_speech.clear()
-    session.v32_active_live_text = ""
 
 
 def _should_suppress_unchanged_warning(session: SessionState) -> bool:
     start = max(session.steer_history_floor, max(0, len(session.history) - 8))
     return not last_mutating_action_unchanged(session.history[start:])
-
-
-async def _send_plan_payload(
-    ws: WebSocket,
-    session: SessionState,
-    *,
-    plan_seq: int,
-    revision: int,
-    payload: dict[str, Any],
-    increment_step: bool = False,
-    proposal_frame: FrameRecord | None = None,
-) -> bool:
-    async with session.ws_send_lock:
-        if not _is_plan_current(session, plan_seq=plan_seq, revision=revision):
-            return False
-        if increment_step:
-            session.step += 1
-        if proposal_frame is not None and payload.get("type") == "action.proposal":
-            _remember_proposal_frame(session, str(payload.get("action_id") or ""), proposal_frame)
-        try:
-            await ws.send_json(payload)
-        except (WebSocketDisconnect, RuntimeError):
-            return False
-        return True
 
 
 async def _cancel_active_plan(session: SessionState, planner: VisionPlanner) -> None:
@@ -456,34 +427,36 @@ def _is_silent_gate_result(res: PlannerResult) -> bool:
     )
 
 
-def _is_hangup_action(action: DesktopAction) -> bool:
-    return (
-        action.kind is ActionKind.DONE and (action.reason or "").strip().lower() == "skydive_hangup"
-    )
-
-
-def _is_v32_confirm_action(action: DesktopAction) -> bool:
-    return action.kind is ActionKind.ASK and action.label == "v32_confirm"
-
-
-def _is_v32_confirm_cancel_action(action: DesktopAction) -> bool:
-    return (
-        action.kind is ActionKind.NOOP
-        and (action.reason or "").strip().lower() == "skydive_confirm_cancel"
-    )
-
-
-def _is_v32_inspect_action(action: DesktopAction) -> bool:
-    return (
-        action.kind is ActionKind.NOOP
-        and (action.reason or "").strip().lower() == "skydive_inspect"
-    )
-
-
 def _expire_v32_pending_confirm(session: SessionState) -> None:
     card = session.v32_pending_confirm
     if card is not None and card.expires_at_ms > 0 and now_ms() >= card.expires_at_ms:
         session.v32_pending_confirm = None
+
+
+def _drop_v32_speech(session: SessionState, count: int | None = None) -> list[str]:
+    if count is None:
+        dropped = list(session.v32_pending_speech)
+        session.v32_pending_speech.clear()
+        session.v32_judged_speech = 0
+        session.v32_pending_speech_since = 0.0
+        return dropped
+    if count <= 0:
+        return []
+    dropped = session.v32_pending_speech[:count]
+    del session.v32_pending_speech[:count]
+    session.v32_judged_speech = max(0, session.v32_judged_speech - count)
+    if not session.v32_pending_speech:
+        session.v32_pending_speech_since = 0.0
+    return dropped
+
+
+def _expire_v32_pending_speech(session: SessionState) -> None:
+    if (
+        session.v32_pending_speech
+        and session.v32_pending_speech_since > 0.0
+        and (time.monotonic() - session.v32_pending_speech_since) >= _V32_PENDING_SPEECH_TIMEOUT_S
+    ):
+        _drop_v32_speech(session)
 
 
 def _create_v32_confirm_view(
@@ -512,31 +485,41 @@ def _create_v32_confirm_view(
 
 
 def _apply_v32_plan_decision(
-    session: SessionState, ctx: TurnContext, res: PlannerResult
+    session: SessionState, ctx: TurnContext, res: PlannerResult, *, speech_n: int = 0
 ) -> PlannerResult:
     """Commit v32-stream/1 goal, pending speech, and confirmation card state atomically."""
     action = res.action
-    steering = ctx.steering_text.strip()
-    if _is_hangup_action(action):
+    ctrl = v32_control(action)
+    if ctrl == "hangup":
         session.v32_pending_confirm = None
-        session.v32_pending_speech.clear()
+        _drop_v32_speech(session)
         return res
-    if _is_v32_confirm_cancel_action(action):
+    if ctrl == "confirm_cancel":
         session.v32_pending_confirm = None
+        _drop_v32_speech(session, speech_n)
         return res
-    if steering:
-        if _is_v32_inspect_action(action):
+    if speech_n > 0:
+        if ctrl == "inspect":
+            _drop_v32_speech(session, speech_n)
             return res
         if _is_silent_gate_result(res):
-            session.v32_pending_speech.append(steering)
+            session.v32_judged_speech = max(session.v32_judged_speech, speech_n)
+            if session.v32_pending_speech_since == 0.0:
+                session.v32_pending_speech_since = time.monotonic()
             return replace(
                 res, action=DesktopAction(ActionKind.NOOP, reason="skydive_pending_speech")
             )
-        for clause in (*session.v32_pending_speech, steering):
+        for clause in _drop_v32_speech(session, speech_n):
             session.goal = _merge_steered_goal(session.goal, clause)
-        session.v32_pending_speech.clear()
         session.streaming_init = False
-    if _is_v32_confirm_action(action):
+    elif (
+        _is_silent_gate_result(res)
+        and not ctx.passive_frame
+        and not ctx.streaming_partial
+        and session.v32_pending_speech
+    ):
+        return replace(res, action=DesktopAction(ActionKind.NOOP, reason="skydive_pending_speech"))
+    if ctrl == "confirm":
         session.v32_pending_confirm = _create_v32_confirm_view(
             session, ctx.frame, action, res.raw_text
         )
@@ -677,6 +660,39 @@ async def _handle_stateless_plan(
     return proposal.to_wire()
 
 
+def _proposal_wire(
+    session: SessionState,
+    revision: int,
+    frame_seq: int,
+    action: DesktopAction,
+    *,
+    latency_ms: float = 0.0,
+    model: str = "",
+    raw_text: str = "",
+    v32: bool = False,
+) -> dict[str, Any]:
+    wire = ActionProposal(
+        session_id=session.session_id,
+        revision=revision,
+        frame_seq=frame_seq,
+        action_id=f"act-{secrets.token_hex(6)}",
+        action=action,
+        latency_ms=latency_ms,
+        model=model,
+        raw_text=raw_text,
+    ).to_wire()
+    if v32:
+        _expire_v32_pending_confirm(session)
+        card = session.v32_pending_confirm
+        wire["goal"] = session.goal
+        wire["confirm"] = (
+            {"card_id": card.card_id, "reason": card.reason, "expires_at_ms": card.expires_at_ms}
+            if card is not None
+            else None
+        )
+    return wire
+
+
 def _build_plan_payload(
     session: SessionState, ctx: TurnContext, res: PlannerResult, *, v32: bool = False
 ) -> tuple[dict[str, Any], bool]:
@@ -693,20 +709,64 @@ def _build_plan_payload(
             },
             False,
         )
-    proposal = ActionProposal(
-        session_id=session.session_id,
-        revision=ctx.revision,
-        frame_seq=ctx.frame.frame_seq,
-        action_id=f"act-{secrets.token_hex(6)}",
-        action=res.action,
+    wire = _proposal_wire(
+        session,
+        ctx.revision,
+        ctx.frame.frame_seq,
+        res.action,
         latency_ms=res.latency_ms,
         model=res.model,
         raw_text=res.raw_text,
+        v32=v32,
     )
-    wire = proposal.to_wire()
-    if v32:
-        wire["goal"] = session.goal
     return wire, ctx.passive_frame
+
+
+def _build_turn_context(
+    session: SessionState,
+    *,
+    v32: bool,
+    frame: FrameRecord,
+    step: int,
+    passive_frame: bool = False,
+    streaming_partial: bool = False,
+    steering_text: str = "",
+    extra_instructions: str = "",
+    utterance_id: str = "",
+    pending_speech: tuple[str, ...] = (),
+) -> TurnContext:
+    if frame.ax_tree and format_platform_os_label(session.platform_os) == "Windows":
+        frame = replace(frame, ax_tree="")
+    hist = (
+        session.history
+        if v32
+        else (session.partial_utterance_history[-4:] if streaming_partial else session.history[-8:])
+    )
+    common: dict[str, Any] = {
+        "session_id": session.session_id,
+        "revision": session.revision,
+        "step": step,
+        "goal": session.goal if (v32 or not streaming_partial) else steering_text,
+        "frame": frame,
+        # The v32 step is the desktop receipt count, independent of the prompt window.
+        "history": tuple(hist),
+        "extra_instructions": extra_instructions,
+        "utterance_id": utterance_id,
+        "platform_os": (session.platform_os or "darwin") if v32 else session.platform_os,
+        "steering_text": steering_text if (v32 or not streaming_partial) else "",
+        "passive_frame": passive_frame,
+        "last_pointer_coord": session.last_pointer_coord,
+        "suppress_unchanged_warning": (
+            True if streaming_partial else _should_suppress_unchanged_warning(session)
+        ),
+        "streaming_partial": streaming_partial,
+    }
+    if not v32:
+        return TurnContext(**common)
+    _expire_v32_pending_confirm(session)
+    return V32TurnContext(
+        **common, pending_confirmation=session.v32_pending_confirm, pending_speech=pending_speech
+    )
 
 
 async def _run_plan_task(
@@ -716,25 +776,26 @@ async def _run_plan_task(
     *,
     plan_seq: int,
     ctx: TurnContext,
+    speech_n: int = 0,
 ) -> None:
     current_task = asyncio.current_task()
     req_rev = ctx.revision
     v32 = _uses_v32_stream(state)
     delivered = False
     try:
-        res = await state.planner.plan(ctx)
-    except PlannerError as exc:
-        await _send_plan_payload(
-            ws,
-            session,
-            plan_seq=plan_seq,
-            revision=req_rev,
-            payload={"type": "error", "detail": str(exc)},
-        )
-    else:
+        try:
+            res = await state.planner.plan(ctx)
+        except PlannerError as exc:
+            async with session.ws_send_lock:
+                if _is_plan_current(session, plan_seq=plan_seq, revision=req_rev):
+                    with contextlib.suppress(WebSocketDisconnect, RuntimeError):
+                        await ws.send_json({"type": "error", "detail": str(exc)})
+            return
         async with session.ws_send_lock:
             if _is_plan_current(session, plan_seq=plan_seq, revision=req_rev):
-                effective_res = _apply_v32_plan_decision(session, ctx, res) if v32 else res
+                effective_res = (
+                    _apply_v32_plan_decision(session, ctx, res, speech_n=speech_n) if v32 else res
+                )
                 payload, inc_step = _build_plan_payload(session, ctx, effective_res, v32=v32)
                 if inc_step:
                     session.step += 1
@@ -742,11 +803,8 @@ async def _run_plan_task(
                     _remember_proposal_frame(
                         session, str(payload.get("action_id") or ""), ctx.frame
                     )
-                try:
+                with contextlib.suppress(WebSocketDisconnect, RuntimeError):
                     await ws.send_json(payload)
-                except (WebSocketDisconnect, RuntimeError):
-                    delivered = False
-                else:
                     delivered = True
     finally:
         if session.active_plan_task is current_task:
@@ -780,53 +838,34 @@ def _start_plan_task(
     frame = session.latest_frame
     if frame is None:
         return
-    if frame.ax_tree and format_platform_os_label(session.platform_os) == "Windows":
-        frame = replace(frame, ax_tree="")
     if not passive_frame:
         session.step += 1
     session.plan_seq += 1
     plan_seq = session.plan_seq
     v32 = _uses_v32_stream(state)
-    ctx: TurnContext
+    speech_n = 0
+    pending_speech: tuple[str, ...] = ()
     if v32:
-        _expire_v32_pending_confirm(session)
-        ctx = V32TurnContext(
-            session_id=session.session_id,
-            revision=session.revision,
-            step=session.step,
-            goal=session.goal,
-            frame=frame,
-            # The v32 step is the desktop receipt count, independent of the prompt window.
-            history=tuple(session.history),
-            extra_instructions=extra_instructions,
-            utterance_id=utterance_id,
-            platform_os=session.platform_os or "darwin",
-            steering_text=steering_text,
-            passive_frame=passive_frame,
-            last_pointer_coord=session.last_pointer_coord,
-            suppress_unchanged_warning=_should_suppress_unchanged_warning(session),
-            pending_confirmation=session.v32_pending_confirm,
-            pending_speech=tuple(session.v32_pending_speech),
-        )
-    else:
-        ctx = TurnContext(
-            session_id=session.session_id,
-            revision=session.revision,
-            step=session.step,
-            goal=session.goal,
-            frame=frame,
-            history=tuple(session.history[-8:]),
-            extra_instructions=extra_instructions,
-            utterance_id=utterance_id,
-            platform_os=session.platform_os,
-            steering_text=steering_text,
-            passive_frame=passive_frame,
-            last_pointer_coord=session.last_pointer_coord,
-            suppress_unchanged_warning=_should_suppress_unchanged_warning(session),
-        )
+        if not passive_frame and len(session.v32_pending_speech) > session.v32_judged_speech:
+            speech_n = len(session.v32_pending_speech)
+            pending_speech = tuple(session.v32_pending_speech[:-1])
+            steering_text = session.v32_pending_speech[-1]
+        else:
+            pending_speech = tuple(session.v32_pending_speech)
+    ctx = _build_turn_context(
+        session,
+        v32=v32,
+        frame=frame,
+        step=session.step,
+        passive_frame=passive_frame,
+        steering_text=steering_text,
+        extra_instructions=extra_instructions,
+        utterance_id=utterance_id,
+        pending_speech=pending_speech,
+    )
     session.active_plan_is_passive = passive_frame
     session.active_plan_task = asyncio.create_task(
-        _run_plan_task(ws, session, state, plan_seq=plan_seq, ctx=ctx)
+        _run_plan_task(ws, session, state, plan_seq=plan_seq, ctx=ctx, speech_n=speech_n)
     )
 
 
@@ -846,108 +885,55 @@ async def _run_partial_plan_task(
     ctx: TurnContext,
 ) -> None:
     current_task = asyncio.current_task()
-    req_rev = ctx.revision
-    frame = ctx.frame
+    req_rev, frame = ctx.revision, ctx.frame
+
+    def _hold(reason: str, res: PlannerResult | None = None) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "type": "partial.hold",
+            "session_id": session.session_id,
+            "revision": req_rev,
+            "seq": client_seq,
+            "utterance_id": utterance_id,
+            "frame_seq": frame.frame_seq,
+            "reason": reason,
+        }
+        if res is not None:
+            out["latency_ms"] = round(res.latency_ms, 2)
+            out["model"] = res.model
+        return out
+
     try:
         try:
             res = await state.planner.plan(ctx)
         except PlannerError:
             async with session.ws_send_lock:
-                if session.partial_plan_seq != partial_seq or session.revision != req_rev:
-                    return
-                with contextlib.suppress(WebSocketDisconnect, RuntimeError):
-                    await ws.send_json(
-                        {
-                            "type": "partial.hold",
-                            "session_id": session.session_id,
-                            "revision": req_rev,
-                            "seq": client_seq,
-                            "utterance_id": utterance_id,
-                            "frame_seq": frame.frame_seq,
-                            "reason": "planner_error",
-                        }
-                    )
+                if session.partial_plan_seq == partial_seq and session.revision == req_rev:
+                    with contextlib.suppress(WebSocketDisconnect, RuntimeError):
+                        await ws.send_json(_hold("planner_error"))
             return
 
         v32 = _uses_v32_stream(state)
         async with session.ws_send_lock:
             if session.partial_plan_seq != partial_seq or session.revision != req_rev:
                 return
-            is_hangup = _is_hangup_action(res.action)
-            is_v32_confirm = v32 and _is_v32_confirm_action(res.action)
-            is_v32_confirm_cancel = v32 and _is_v32_confirm_cancel_action(res.action)
-            if is_hangup or is_v32_confirm or is_v32_confirm_cancel:
-                if is_hangup or is_v32_confirm_cancel:
-                    session.v32_pending_confirm = None
-                elif is_v32_confirm:
-                    session.v32_pending_confirm = _create_v32_confirm_view(
-                        session, frame, res.action, res.raw_text
-                    )
-                action_id = f"act-{secrets.token_hex(6)}"
-                proposal = ActionProposal(
-                    session_id=session.session_id,
-                    revision=req_rev,
-                    frame_seq=frame.frame_seq,
-                    action_id=action_id,
-                    action=res.action,
-                    latency_ms=res.latency_ms,
-                    model=res.model,
-                    raw_text=res.raw_text,
-                )
-                payload = proposal.to_wire()
-                payload["speculative"] = True
-                payload["partial_seq"] = client_seq
-                payload["utterance_id"] = utterance_id
-                if v32:
-                    payload["goal"] = session.goal
-            elif res.action.kind in _PARTIAL_HOLD_KINDS:
-                payload = {
-                    "type": "partial.hold",
-                    "session_id": session.session_id,
-                    "revision": req_rev,
-                    "seq": client_seq,
-                    "utterance_id": utterance_id,
-                    "frame_seq": frame.frame_seq,
-                    "reason": "incomplete_speech",
-                    "latency_ms": round(res.latency_ms, 2),
-                    "model": res.model,
-                }
-            elif (
+            ctrl = v32_control(res.action)
+            is_ctrl = ctrl == "hangup" or (v32 and ctrl in {"confirm", "confirm_cancel"})
+            if not is_ctrl and res.action.kind in _PARTIAL_HOLD_KINDS:
+                payload = _hold("incomplete_speech", res)
+            elif not is_ctrl and (
                 res.action.kind not in SPECULATIVE_PARTIAL_ALLOWED_KINDS
                 or res.action.risk == "destructive"
             ):
-                payload = {
-                    "type": "partial.hold",
-                    "session_id": session.session_id,
-                    "revision": req_rev,
-                    "seq": client_seq,
-                    "utterance_id": utterance_id,
-                    "frame_seq": frame.frame_seq,
-                    "reason": "unsafe_action",
-                    "latency_ms": round(res.latency_ms, 2),
-                    "model": res.model,
-                }
+                payload = _hold("unsafe_action", res)
             else:
-                session.step += 1
-                action_id = f"act-{secrets.token_hex(6)}"
-                proposal = ActionProposal(
-                    session_id=session.session_id,
-                    revision=req_rev,
-                    frame_seq=frame.frame_seq,
-                    action_id=action_id,
-                    action=res.action,
-                    latency_ms=res.latency_ms,
-                    model=res.model,
-                    raw_text=res.raw_text,
-                )
-                _remember_proposal_frame(session, action_id, frame)
-                _remember_speculative_proposal_utt(session, action_id, utterance_id)
-                payload = proposal.to_wire()
-                payload["speculative"] = True
-                payload["partial_seq"] = client_seq
-                payload["utterance_id"] = utterance_id
-                if v32:
-                    payload["goal"] = session.goal
+                effective_res = _apply_v32_plan_decision(session, ctx, res) if v32 else res
+                payload, _ = _build_plan_payload(session, ctx, effective_res, v32=v32)
+                payload.update(speculative=True, partial_seq=client_seq, utterance_id=utterance_id)
+                if not is_ctrl:
+                    session.step += 1
+                    action_id = str(payload.get("action_id") or "")
+                    _remember_proposal_frame(session, action_id, frame)
+                    _remember_speculative_proposal_utt(session, action_id, utterance_id)
             with contextlib.suppress(WebSocketDisconnect, RuntimeError):
                 await ws.send_json(payload)
     finally:
@@ -967,48 +953,19 @@ def _start_partial_plan_task(
     frame = session.latest_frame
     if frame is None:
         return
-    if frame.ax_tree and format_platform_os_label(session.platform_os) == "Windows":
-        frame = replace(frame, ax_tree="")
     session.partial_plan_seq += 1
     partial_seq = session.partial_plan_seq
     v32 = _uses_v32_stream(state)
-    ctx: TurnContext
-    if v32:
-        _expire_v32_pending_confirm(session)
-        ctx = V32TurnContext(
-            session_id=session.session_id,
-            revision=session.revision,
-            step=session.step + 1,
-            goal=session.goal,
-            frame=frame,
-            history=tuple(session.history),
-            utterance_id=utterance_id,
-            platform_os=session.platform_os or "darwin",
-            steering_text=partial_text,
-            passive_frame=False,
-            last_pointer_coord=session.last_pointer_coord,
-            suppress_unchanged_warning=True,
-            streaming_partial=True,
-            pending_confirmation=session.v32_pending_confirm,
-            pending_speech=tuple(session.v32_pending_speech),
-            pending_live_speech=tuple(session.v32_pending_live_speech),
-        )
-    else:
-        ctx = TurnContext(
-            session_id=session.session_id,
-            revision=session.revision,
-            step=session.step + 1,
-            goal=partial_text,
-            frame=frame,
-            history=tuple(session.partial_utterance_history[-4:]),
-            utterance_id=utterance_id,
-            platform_os=session.platform_os,
-            steering_text="",
-            passive_frame=False,
-            last_pointer_coord=session.last_pointer_coord,
-            suppress_unchanged_warning=True,
-            streaming_partial=True,
-        )
+    ctx = _build_turn_context(
+        session,
+        v32=v32,
+        frame=frame,
+        step=session.step + 1,
+        streaming_partial=True,
+        steering_text=partial_text,
+        utterance_id=utterance_id,
+        pending_speech=tuple(session.v32_pending_speech) if v32 else (),
+    )
     session.active_partial_task = asyncio.create_task(
         _run_partial_plan_task(
             ws,
@@ -1343,12 +1300,8 @@ async def _handle_goal_partial_steer(
             return
     _record_platform_os(session, msg)
     if utterance_id != session.partial_utterance_id:
-        if _uses_v32_stream(state) and session.v32_active_live_text:
-            session.v32_pending_live_speech.append(session.v32_active_live_text)
         session.partial_utterance_id = utterance_id
         session.partial_utterance_history.clear()
-    if _uses_v32_stream(state):
-        session.v32_active_live_text = partial_text
     await _cancel_active_partial(session)
     _start_partial_plan_task(
         ws,
@@ -1383,10 +1336,12 @@ async def _handle_goal_steer(
     session.pending_effect_check = None
     session.last_unchanged_effect = None
     session.proposal_frames.clear()
-    if _uses_v32_stream(state):
-        if session.pending_steering:
-            session.v32_pending_speech.append(session.pending_steering)
-        session.pending_steering = steer_text
+    v32 = _uses_v32_stream(state)
+    if v32:
+        _expire_v32_pending_speech(session)
+        session.v32_pending_speech.append(steer_text)
+        _drop_v32_speech(session, len(session.v32_pending_speech) - _MAX_V32_PENDING_SPEECH)
+        session.v32_pending_speech_since = time.monotonic()
     elif session.streaming_init and not session.goal:
         session.goal = steer_text[-_MAX_SESSION_GOAL_CHARS:]
         session.streaming_init = False
@@ -1407,8 +1362,9 @@ async def _handle_goal_steer(
         },
     )
     if msg.get("auto_plan") is True and session.latest_frame is not None:
-        steering_payload = session.pending_steering
-        session.pending_steering = ""
+        steering_payload = "" if v32 else session.pending_steering
+        if not v32:
+            session.pending_steering = ""
         _start_plan_task(
             ws,
             session,
@@ -1471,16 +1427,10 @@ def _reconcile_action_effect(session: SessionState, frame: FrameRecord, *, is_st
                 return
         elif frame.action_seq < check.action_seq:
             return
-    if (
+    elif (
         frame.frame_seq > 0
         and check.proposal_frame_seq > 0
         and frame.frame_seq < check.proposal_frame_seq
-    ):
-        return
-    if (
-        frame.captured_ms > 0
-        and check.proposal_captured_ms > 0
-        and frame.captured_ms < check.proposal_captured_ms
     ):
         return
     idx = check.history_idx
@@ -1548,8 +1498,17 @@ def _record_action_receipt(
             del session.partial_utterance_history[:-8]
     bound_ref = session.proposal_frames.pop(aid, None) if aid else None
     is_mutating = bool(act_kind and act_kind not in _NON_MUTATING_RECEIPT_KINDS)
-    if v32 and denied_val:
-        session.v32_pending_confirm = None
+    if v32:
+        _expire_v32_pending_confirm(session)
+        card = session.v32_pending_confirm
+        raw_cid = msg.get("card_id")
+        if (
+            card is not None
+            and isinstance(raw_cid, str)
+            and raw_cid == card.card_id
+            and (denied_val or (msg.get("approved") is True and ok_val and not blocked_val))
+        ):
+            session.v32_pending_confirm = None
     if msg.get("ok") is True and not blocked_val and not denied_val:
         _update_session_pointer_coord(session, act_summary)
         if is_mutating:
@@ -1560,15 +1519,12 @@ def _record_action_receipt(
                 bound_ref = _ProposalFrameRef(
                     visual=FrameVisual.from_frame(session.latest_frame),
                     frame_seq=session.latest_frame.frame_seq,
-                    captured_ms=session.latest_frame.captured_ms,
-                    action_seq=session.latest_frame.action_seq,
                 )
             session.pending_effect_check = (
                 _EffectCheck(
                     history_idx=len(session.history) - 1,
                     before=bound_ref.visual,
                     proposal_frame_seq=bound_ref.frame_seq,
-                    proposal_captured_ms=bound_ref.captured_ms,
                     action_seq=receipt_action_seq,
                 )
                 if bound_ref is not None and bound_ref.visual.digest
@@ -1586,7 +1542,10 @@ async def _handle_turn_request(
 ) -> None:
     if await _reject_if_stale(ws, session, msg, ignored_type="turn.ignored"):
         return
-    if not session.goal and not (_uses_v32_stream(state) and session.pending_steering):
+    v32 = _uses_v32_stream(state)
+    if v32:
+        _expire_v32_pending_speech(session)
+    if not session.goal and not (v32 and (session.v32_pending_speech or session.streaming_init)):
         await _send_ws_json(ws, session, {"type": "error", "detail": "No active goal set"})
         return
     if session.latest_frame is None:
@@ -1608,8 +1567,20 @@ async def _handle_turn_request(
     await _cancel_active_partial(session)
     session.barge_in_paused = False
     _record_platform_os(session, msg)
-    steering_text = session.pending_steering
-    session.pending_steering = ""
+    if v32 and not session.goal and len(session.v32_pending_speech) <= session.v32_judged_speech:
+        if not session.v32_pending_speech:
+            session.streaming_init = False
+            syn = DesktopAction(ActionKind.DONE, reason="streaming_utterance_discarded")
+        else:
+            syn = DesktopAction(ActionKind.NOOP, reason="skydive_pending_speech")
+        wire = _proposal_wire(
+            session, session.revision, session.latest_frame.frame_seq, syn, v32=True
+        )
+        await _send_ws_json(ws, session, wire)
+        return
+    steering_text = "" if v32 else session.pending_steering
+    if not v32:
+        session.pending_steering = ""
     _start_plan_task(
         ws,
         session,
