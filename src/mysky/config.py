@@ -14,7 +14,7 @@ from .protocol import DEFAULT_AX_MAX_DEPTH, MAX_AX_MAX_DEPTH
 
 SafetyMode = Literal["supervised", "guide", "autonomous"]
 ProviderKind = Literal["openai_compat", "mock", "duplex"]
-DuplexProfile = Literal["vllm_mysky", "aura_silent", "minicpm_tdm"]
+DuplexProfile = Literal["vllm_mysky"]
 PromptProtocol = Literal["skydive_17", "v32_stream"]
 ActionFormat = Literal["skydive_17", "json"]
 DenoiseMode = Literal["off", "balanced", "neural"]
@@ -493,9 +493,8 @@ class AxTreeSettings:
 class DuplexSettings:
     """Environment-driven settings for full-duplex vision-action backends.
 
-    Default `vllm_mysky` targets any stock OpenAI-compatible `vllm serve` endpoint over HTTP SSE
-    (`/v1/chat/completions`) with zero custom server patches. Legacy WebSocket Realtime profiles
-    (`aura_silent`, `minicpm_tdm`) remain supported via `MYSKY_DUPLEX_PROFILE`.
+    Targets any stock OpenAI-compatible `vllm serve` endpoint over HTTP SSE
+    (`/v1/chat/completions`) with zero custom server patches (`profile="vllm_mysky"`).
     """
 
     ws_url: str = DEFAULT_DUPLEX_WS_URL
@@ -509,13 +508,13 @@ class DuplexSettings:
     turn_timeout_s: float = 15.0
     max_parse_retries: int = 0
     persistent_session: bool = True
-    # WS rebases after this many turns. vLLM bounds retained turns (including images)
-    # and rebases only when the window cannot accommodate the visual history.
+    # vLLM bounds retained turns (including images) and rebases only when the
+    # window cannot accommodate the visual history.
     max_session_turns: int = 20
     evict_text_turns: int = field(default=6, kw_only=True)
     prompt_protocol: PromptProtocol = field(default="skydive_17", kw_only=True)
     action_format: ActionFormat = "skydive_17"
-    video_stream_fps: float = 1.5
+    video_stream_fps: float = 0.0
     base_url: str = DEFAULT_DUPLEX_BASE_URL
     max_image_rounds: int = field(default=DEFAULT_DUPLEX_MAX_IMAGE_ROUNDS, kw_only=True)
     evict_image_rounds: int = field(default=DEFAULT_DUPLEX_EVICT_IMAGE_ROUNDS, kw_only=True)
@@ -524,16 +523,11 @@ class DuplexSettings:
     enable_thinking: bool = field(default=False, kw_only=True)
     image_uuid_cache: bool = field(default=False, kw_only=True)
     memo_tokenizer_path: str = field(default="", kw_only=True)
-    allow_post_respond_think: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         _validate_api_key(self.api_key)
         if any(ord(ch) < 32 or ord(ch) == 127 for ch in self.memo_tokenizer_path):
             raise ValueError("Invalid memo_tokenizer_path: must not contain control characters")
-        if self.allow_post_respond_think and self.enable_thinking:
-            raise ValueError(
-                "allow_post_respond_think cannot be combined with enable_thinking=True"
-            )
         if type(self.evict_text_turns) is not int or self.evict_text_turns < 1:
             raise ValueError("evict_text_turns must be a positive integer")
         if isinstance(self.silent_token_id, bool) or self.silent_token_id < 0:
@@ -545,17 +539,13 @@ class DuplexSettings:
     def from_env(cls) -> DuplexSettings:
         profile = cast(
             DuplexProfile,
-            _env_choice(
-                "MYSKY_DUPLEX_PROFILE",
-                ("vllm_mysky", "aura_silent", "minicpm_tdm"),
-                "vllm_mysky",
-            ),
+            _env_choice("MYSKY_DUPLEX_PROFILE", ("vllm_mysky",), "vllm_mysky"),
         )
         action_format = cast(
             ActionFormat,
             _env_choice("MYSKY_DUPLEX_ACTION_FORMAT", ("skydive_17", "json"), "skydive_17"),
         )
-        raw_video_fps = _env_float("MYSKY_VIDEO_STREAM_FPS", 1.5)
+        raw_video_fps = _env_float("MYSKY_VIDEO_STREAM_FPS", 0.0)
         if not math.isfinite(raw_video_fps):
             raise ValueError(f"Invalid MYSKY_VIDEO_STREAM_FPS={raw_video_fps!r}; must be finite")
         video_stream_fps = max(0.0, min(4.0, raw_video_fps))
@@ -611,7 +601,6 @@ class DuplexSettings:
             enable_thinking=_env_bool("MYSKY_DUPLEX_ENABLE_THINKING", False),
             image_uuid_cache=_env_bool("MYSKY_DUPLEX_IMAGE_UUID_CACHE", False),
             memo_tokenizer_path=_env_str("MYSKY_DUPLEX_MEMO_TOKENIZER_PATH", ""),
-            allow_post_respond_think=_env_bool("MYSKY_DUPLEX_ALLOW_POST_RESPOND_THINK", False),
         )
 
 

@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from PIL import Image, ImageDraw
 
 from ..protocol import (
+    COORD_MAX,
+    COORD_MIN,
     DEFAULT_AX_MAX_DEPTH,
     ActionKind,
     DesktopAction,
@@ -19,7 +21,6 @@ from ..protocol import (
     truncate_ax_tree,
 )
 from .base import DesktopRuntime, PointerLease, PointerStuck, WindowInfo
-from .macos_ax import clean_ax_label, format_ax_line, normalize_ax_rect
 
 
 @dataclass
@@ -130,37 +131,33 @@ class VirtualDesktopRuntime(DesktopRuntime):
         ):
             return ""
 
-        bounds = (0, 0, self.width, self.height)
+        def _norm(val: float, extent: int) -> int:
+            return max(COORD_MIN, min(COORD_MAX, round(val * COORD_MAX / float(extent))))
+
         lines: list[str] = []
 
-        def _append_elem(
-            role: str, raw_label: str, rect: tuple[float, float, float, float]
-        ) -> None:
-            if len(lines) >= max_nodes:
+        def _append_elem(role: str, raw_label: str, x1: int, y1: int, x2: int, y2: int) -> None:
+            if len(lines) >= max_nodes or self.width <= 0 or self.height <= 0:
                 return
-            box = normalize_ax_rect(rect, bounds)
-            if box is None:
+            nx1, nx2 = _norm(max(0, x1), self.width), _norm(min(self.width, x2), self.width)
+            ny1, ny2 = _norm(max(0, y1), self.height), _norm(min(self.height, y2), self.height)
+            if nx2 <= nx1 or ny2 <= ny1:
                 return
+            cx = _norm((max(0, x1) + min(self.width, x2)) * 0.5, self.width)
+            cy = _norm((max(0, y1) + min(self.height, y2)) * 0.5, self.height)
+            clean = " ".join(raw_label.split())
+            quoted = f' "{clean}"' if clean else ""
             lines.append(
-                format_ax_line(
-                    len(lines) + 1,
-                    role,
-                    box,
-                    label=clean_ax_label(raw_label),
-                )
+                f"[e{len(lines) + 1}] {role}{quoted} @({cx},{cy}) [{nx1},{ny1},{nx2},{ny2}]"
             )
 
         if self.alert_banner:
-            _append_elem("text", self.alert_banner, (40.0, 46.0, float(self.width - 80), 54.0))
+            _append_elem("text", self.alert_banner, 40, 46, self.width - 40, 100)
         for btn in self.buttons:
             label = f"{btn.name} ({btn.clicked_count})" if btn.clicked_count else btn.name
-            _append_elem(
-                "button",
-                label,
-                (float(btn.x1), float(btn.y1), float(btn.x2 - btn.x1), float(btn.y2 - btn.y1)),
-            )
+            _append_elem("button", label, btn.x1, btn.y1, btn.x2, btn.y2)
         if self.typed_text:
-            _append_elem("text_field", "INPUT", (340.0, 460.0, 600.0, 60.0))
+            _append_elem("text_field", "INPUT", 340, 460, 940, 520)
 
         return truncate_ax_tree("\n".join(lines), max_chars=max_chars)
 

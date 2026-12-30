@@ -83,8 +83,7 @@ def test_windows_symbolic_hotkeys_and_open_app_dsl() -> None:
 
 
 def test_windows_prompt_injection_and_receipt_sanitization() -> None:
-    from mysky.config import DuplexSettings, ModelSettings
-    from mysky.duplex import RealtimeDuplexPlanner
+    from mysky.config import ModelSettings
     from mysky.gateway.server import _sanitize_receipt_detail
     from mysky.providers.base import TurnContext
     from mysky.providers.openai_compat import OpenAICompatPlanner
@@ -145,46 +144,8 @@ def test_windows_prompt_injection_and_receipt_sanitization() -> None:
     assert format_unchanged_action_warning("windows") == WINDOWS_UNCHANGED_ACTION_WARNING
     assert format_unchanged_action_warning("darwin") == UNCHANGED_ACTION_WARNING
 
-    # 3. Duplex full + delta turns (both skydive_17 and JSON) avoid macOS-only phrasing on Windows.
+    # 3. OpenAICompatPlanner injects the rich Windows Target OS line on Windows.
     frame = VirtualDesktopRuntime().capture_frame(1)
-    skydive_planner = RealtimeDuplexPlanner(
-        DuplexSettings(profile="aura_silent", action_format="skydive_17")
-    )
-    delta_win = skydive_planner._format_delta_turn(
-        TurnContext(
-            session_id="s-win-delta",
-            revision=1,
-            step=2,
-            goal="打开记事本",
-            frame=frame,
-            platform_os="windows",
-            history=unchanged_hist,
-        ),
-        "打开记事本",
-    )
-    assert win_line in delta_win
-    assert WINDOWS_UNCHANGED_ACTION_WARNING in delta_win
-    assert "{" not in delta_win and "}" not in delta_win
-
-    json_planner = RealtimeDuplexPlanner(
-        DuplexSettings(profile="aura_silent", action_format="json")
-    )
-    json_win_turn = json_planner._format_user_turn(
-        TurnContext(
-            session_id="s-win-json",
-            revision=1,
-            step=1,
-            goal="打开记事本",
-            frame=frame,
-            platform_os="windows",
-        ),
-        "打开记事本",
-    )
-    assert win_line in json_win_turn
-    assert "canonical macOS app name" not in json_win_turn
-    assert "Windows app name" in json_win_turn
-
-    # 4. OpenAICompatPlanner injects the rich Windows Target OS line on Windows.
     oai = OpenAICompatPlanner(
         ModelSettings(provider="openai_compat", base_url="http://127.0.0.1:8000/v1")
     )
@@ -320,7 +281,7 @@ def test_windows_dispatch_pointer_drag_scroll_type_hotkey_and_open_app(
     assert r_drag.ok and "win32 drag" in r_drag.detail
     assert events[1] == ("btn", ("left", True))
     assert events[-1] == ("btn", ("left", False))
-    assert len([e for e in events if e[0] == "move"]) == 9  # start + 8 interpolation steps
+    assert len([e for e in events if e[0] == "move"]) == 5  # start + 4 interpolation steps
 
     # 3. Targetless scroll with pinned foreground window bounds
     events.clear()
@@ -1283,8 +1244,7 @@ def test_windows_os_branched_system_prompts_and_ax_tree_suppression() -> None:
     from dataclasses import replace
 
     from mysky.config import AppSettings, AxTreeSettings, DuplexSettings, ModelSettings
-    from mysky.duplex import RealtimeDuplexPlanner, VllmDuplexPlanner
-    from mysky.duplex.realtime_adapter import _PersistentDuplexSession
+    from mysky.duplex import VllmDuplexPlanner
     from mysky.duplex.vllm_duplex import _VllmSession
     from mysky.gateway.server import (
         GatewayAppState,
@@ -1292,7 +1252,6 @@ def test_windows_os_branched_system_prompts_and_ax_tree_suppression() -> None:
         StatelessPlanRequest,
         _handle_frame_push,
         _handle_stateless_plan,
-        _start_partial_plan_task,
         _start_plan_task,
     )
     from mysky.protocol import DEFAULT_AX_TREE_HEADER
@@ -1409,33 +1368,7 @@ def test_windows_os_branched_system_prompts_and_ax_tree_suppression() -> None:
         )
         asyncio.run(vllm.close())
 
-    # 5. RealtimeDuplexPlanner (aura_silent & minicpm_tdm, skydive_17 & json): Windows prompts + AX + OS reset.
-    rt_profiles: tuple[Literal["aura_silent", "minicpm_tdm"], ...] = (
-        "aura_silent",
-        "minicpm_tdm",
-    )
-    for prof in rt_profiles:
-        for fmt, expected_sys in fmt_cases:
-            rt_plan = RealtimeDuplexPlanner(DuplexSettings(profile=prof, action_format=fmt))
-            for win_os in ("windows", "win32"):
-                upd = rt_plan._build_session_update(user_text="hi", platform_os=win_os)
-                assert upd["session"]["instructions"] == expected_sys
-                if prof == "aura_silent":
-                    assert upd["session"]["extra_body"]["aura_system_prompt"] == expected_sys
-                ctx_w = TurnContext("s-rt", 1, 1, "Open Edge", frame_with_ax, platform_os=win_os)
-                u_full = rt_plan._format_user_turn(ctx_w, "Open Edge")
-                u_delta = rt_plan._format_delta_turn(ctx_w, "Open Edge")
-                assert ax_sample not in u_full and ax_sample not in u_delta
-                assert SKYDIVE_AX_TREE_HEADER not in u_full and DEFAULT_AX_TREE_HEADER not in u_full
-            psess = _PersistentDuplexSession(ws=None, revision=1, platform_os_label="macOS")
-            assert rt_plan._can_reuse_session(
-                psess, revision=1, max_turns=8, platform_os_label="macOS"
-            )
-            assert not rt_plan._can_reuse_session(
-                psess, revision=1, max_turns=8, platform_os_label="Windows"
-            )
-
-    # 6. Gateway HTTP /v1/plan and WS frame.push / TurnContext suppress AX tree on Windows.
+    # 5. Gateway HTTP /v1/plan and WS frame.push / TurnContext suppress AX tree on Windows.
     seen_contexts: list[TurnContext] = []
 
     class _CapturePlanner(VisionPlanner):
@@ -1504,13 +1437,14 @@ def test_windows_os_branched_system_prompts_and_ax_tree_suppression() -> None:
         _start_plan_task(ws, sess, gw_state, passive_frame=False)  # type: ignore[arg-type]
         assert sess.active_plan_task is not None
         await sess.active_plan_task
-        _start_partial_plan_task(
+        _start_plan_task(
             ws,  # type: ignore[arg-type]
             sess,
             gw_state,
+            partial=True,
             client_seq=1,
             utterance_id="u1",
-            partial_text="Open Edge",
+            steering_text="Open Edge",
         )
         assert sess.active_partial_task is not None
         await sess.active_partial_task

@@ -1064,10 +1064,8 @@ def test_legacy_confirm_destructive_ignored_and_supervised_confirm_enforced(
 async def test_ui_direct_duplex_probe_no_mode_exposure_and_e2e_run(
     tmp_path: pathlib.Path,
 ) -> None:
-    import websockets as ws_lib
-
     from mysky.config import DuplexSettings, ModelSettings, SafetySettings
-    from mysky.duplex import RealtimeDuplexPlanner
+    from mysky.duplex import VllmDuplexPlanner
 
     # 1. Local UI settings/status/WS snapshot never expose duplex_mode or grounding_model,
     #    and legacy disk files containing stale duplex_mode keys load cleanly.
@@ -1095,91 +1093,85 @@ async def test_ui_direct_duplex_probe_no_mode_exposure_and_e2e_run(
     assert rec.work_mode == "step"
     assert not hasattr(rec, "duplex_mode")
 
-    # 2. Live gateway probe + E2E full-duplex AURA Skydive-17 run via UiControlHub.
-    async def _aura_handler(ws: Any) -> None:
-        user_text = ""
-        async for raw in ws:
-            msg = json.loads(raw)
-            mtype = msg.get("type")
-            if mtype == "session.update":
-                eb = msg["session"]["extra_body"]
-                user_text = str(eb.get("aura_user_text") or "")
-                await ws.send(json.dumps({"type": "session.updated", "session": msg["session"]}))
-            elif mtype == "input_audio_buffer.commit":
-                delta = (
-                    "<|respond|>move 500,500\nclick"
-                    if "Step: 1" in user_text
-                    else "<|respond|>stop"
-                )
-                await ws.send(
-                    json.dumps({"type": "response.output_audio_transcript.delta", "delta": delta})
-                )
-                await ws.send(
-                    json.dumps({"type": "response.done", "response": {"status": "completed"}})
-                )
+    # 2. Live gateway probe + E2E full-duplex vllm_mysky Skydive-17 run via UiControlHub.
+    call_n = 0
 
-    async with ws_lib.serve(_aura_handler, "127.0.0.1", 0) as aura_srv:
-        aura_port = aura_srv.sockets[0].getsockname()[1]
-        duplex_cfg = DuplexSettings(
-            ws_url=f"ws://127.0.0.1:{aura_port}/v1/realtime?duplex=1",
-            model="AURA_2",
-            profile="aura_silent",
+    def _vllm_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_n
+        call_n += 1
+        out = (
+            "<|respond|>move 500,500\nclick<|im_end|>"
+            if call_n == 1
+            else "<|respond|>stop<|im_end|>"
         )
-        gw_cfg = AppSettings(
-            model=ModelSettings(provider="duplex"),
-            duplex=duplex_cfg,
+        sse = (
+            f"data: {json.dumps({'choices': [{'index': 0, 'delta': {'content': out}, 'finish_reason': 'stop', 'stop_reason': 248046}]})}\n\n"
+            "data: [DONE]\n\n"
+        ).encode()
+        return httpx.Response(200, content=sse)
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(_vllm_handler))
+    duplex_cfg = DuplexSettings(
+        base_url="http://127.0.0.1:8001/v1",
+        model="MySky-9B-test",
+        profile="vllm_mysky",
+    )
+    gw_cfg = AppSettings(
+        model=ModelSettings(provider="duplex"),
+        duplex=duplex_cfg,
+        safety=SafetySettings(mode="autonomous"),
+    )
+    gw_app = create_gateway_app(gw_cfg, planner=VllmDuplexPlanner(duplex_cfg, client=mock_client))
+    gw_srv = uvicorn.Server(uvicorn.Config(gw_app, host="127.0.0.1", port=0, log_level="error"))
+    gw_task = asyncio.create_task(gw_srv.serve())
+    while not gw_srv.started:
+        await asyncio.sleep(0.01)
+    try:
+        gw_port = gw_srv.servers[0].sockets[0].getsockname()[1]
+        gw_url = f"ws://127.0.0.1:{gw_port}/ws/session"
+        e2e_cfg = replace(
+            AppSettings(),
+            gateway_url=gw_url,
             safety=SafetySettings(mode="autonomous"),
         )
-        gw_app = create_gateway_app(gw_cfg, planner=RealtimeDuplexPlanner(duplex_cfg))
-        gw_srv = uvicorn.Server(uvicorn.Config(gw_app, host="127.0.0.1", port=0, log_level="error"))
-        gw_task = asyncio.create_task(gw_srv.serve())
-        while not gw_srv.started:
-            await asyncio.sleep(0.01)
-        try:
-            gw_port = gw_srv.servers[0].sockets[0].getsockname()[1]
-            gw_url = f"ws://127.0.0.1:{gw_port}/ws/session"
-            e2e_cfg = replace(
-                AppSettings(),
-                gateway_url=gw_url,
-                safety=SafetySettings(mode="autonomous"),
-            )
-            rt = VirtualDesktopRuntime()
-            e2e_ui = create_ui_app(
-                e2e_cfg,
-                virtual_runtime=True,
-                runtime_factory=lambda: rt,
-                state_dir=tmp_path / "e2e_ui",
-            )
+        rt = VirtualDesktopRuntime()
+        e2e_ui = create_ui_app(
+            e2e_cfg,
+            virtual_runtime=True,
+            runtime_factory=lambda: rt,
+            state_dir=tmp_path / "e2e_ui",
+        )
 
-            # Verify /api/gateway/probe returns clean duplex metadata without mode fields.
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=e2e_ui), base_url="http://127.0.0.1"
-            ) as probe_client:
-                probe = await probe_client.post(
-                    "/api/gateway/probe",
-                    headers=_auth_headers(e2e_ui),
-                    json={"gateway_url": gw_url},
-                )
-                assert probe.status_code == 200
-                pdata = probe.json()
-                assert pdata["ok"] is True
-                assert pdata["provider"] == "duplex"
-                assert pdata["model"] == "AURA_2"
-                assert pdata["duplex_profile"] == "aura_silent"
-                assert pdata["action_format"] == "skydive_17"
-                assert "duplex_mode" not in pdata
-                assert "duplex_modes" not in pdata
-                assert "grounding_model" not in pdata
+        # Verify /api/gateway/probe returns clean duplex metadata without mode fields.
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=e2e_ui), base_url="http://127.0.0.1"
+        ) as probe_client:
+            probe = await probe_client.post(
+                "/api/gateway/probe",
+                headers=_auth_headers(e2e_ui),
+                json={"gateway_url": gw_url},
+            )
+            assert probe.status_code == 200
+            pdata = probe.json()
+            assert pdata["ok"] is True
+            assert pdata["provider"] == "duplex"
+            assert pdata["model"] == "MySky-9B-test"
+            assert pdata["duplex_profile"] == "vllm_mysky"
+            assert pdata["action_format"] == "skydive_17"
+            assert "duplex_mode" not in pdata
+            assert "duplex_modes" not in pdata
+            assert "grounding_model" not in pdata
 
-            hub = e2e_ui.state.mysky_ui_hub
-            await hub.start_goal("Click CONFIRM")
-            assert hub._task is not None
-            await asyncio.wait_for(hub._task, timeout=5.0)
-            assert rt.buttons[0].clicked_count == 1
-            await hub.close()
-        finally:
-            gw_srv.should_exit = True
-            await gw_task
+        hub = e2e_ui.state.mysky_ui_hub
+        await hub.start_goal("Click CONFIRM")
+        assert hub._task is not None
+        await asyncio.wait_for(hub._task, timeout=5.0)
+        assert rt.buttons[0].clicked_count == 1
+        await hub.close()
+    finally:
+        gw_srv.should_exit = True
+        await gw_task
+        await mock_client.aclose()
 
 
 @pytest.mark.asyncio

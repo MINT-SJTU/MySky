@@ -26,12 +26,10 @@ from mysky.config import (
     validate_http_base_url,
 )
 from mysky.duplex import (
-    RealtimeDuplexPlanner,
     VllmDuplexPlanner,
     is_silent_output,
     strip_duplex_control_tags,
 )
-from mysky.duplex.bench import run_duplex_bench
 from mysky.gateway import create_gateway_app
 from mysky.protocol import ActionKind, FrameRecord
 from mysky.providers import PlannerError, TurnContext
@@ -185,12 +183,6 @@ def test_vllm_mysky_config_env_cli_and_url_fail_closed(monkeypatch: pytest.Monke
         DuplexSettings.from_env()
     monkeypatch.delenv("MYSKY_DUPLEX_SILENT_TOKEN_ID")
 
-    # Profile mismatch fail-fast
-    with pytest.raises(ValueError, match="vllm_mysky"):
-        RealtimeDuplexPlanner(DuplexSettings(profile="vllm_mysky"))
-    with pytest.raises(ValueError, match="vllm_mysky"):
-        VllmDuplexPlanner(DuplexSettings(profile="aura_silent"))
-
     # Endpoint resolution & URL fail-closed validation (strictly base_url; never hijacked by ws_url)
     p_default = VllmDuplexPlanner(DuplexSettings())
     assert p_default.endpoint == "http://127.0.0.1:8000/v1/chat/completions"
@@ -243,9 +235,6 @@ def test_vllm_mysky_config_env_cli_and_url_fail_closed(monkeypatch: pytest.Monke
     )
     assert gw_args.duplex_profile == "vllm_mysky"
     assert gw_args.duplex_base_url == "http://127.0.0.1:8000/v1"
-
-    bench_defaults = parser.parse_args(["duplex-bench"])
-    assert bench_defaults.profile == "vllm_mysky"
 
     assert main(["gateway", "--duplex-base-url", "ws://127.0.0.1:8000/v1"]) == 2
     assert (
@@ -670,17 +659,6 @@ def test_vllm_mysky_sync_hooks_without_loop_lru_cap_and_push_video_dedup() -> No
     assert "lru-0" not in planner._sessions
     assert f"lru-{_MAX_SESSIONS + 4}" in planner._sessions
 
-    # push_video_frame deduplicates digests without creating session turns
-    f1 = _mk_frame(1, payload=b"img-a")
-    f2 = _mk_frame(2, payload=b"img-b")
-    f_empty = _mk_frame(3, payload=b"")
-    assert asyncio.run(planner.push_video_frame("stateless", f1)) is False
-    assert asyncio.run(planner.push_video_frame("s-vid", f_empty)) is False
-    assert asyncio.run(planner.push_video_frame("s-vid", f1)) is True
-    assert asyncio.run(planner.push_video_frame("s-vid", f1)) is False
-    assert asyncio.run(planner.push_video_frame("s-vid", f2)) is True
-    assert "s-vid" not in planner._sessions
-
 
 @pytest.mark.asyncio
 async def test_vllm_mysky_fail_closed_errors_never_mutate_history() -> None:
@@ -873,26 +851,9 @@ async def test_vllm_mysky_streaming_partial_isolation_and_parse_retry_safety() -
     await client.aclose()
 
 
-def test_vllm_mysky_cli_duplex_bench_exit_zero() -> None:
-    assert main(["duplex-bench", "--profile", "vllm_mysky", "--action-format", "skydive_17"]) == 0
-    assert main(["duplex-bench", "--profile", "vllm_mysky", "--action-format", "json"]) == 0
-
-
 @pytest.mark.asyncio
-async def test_vllm_mysky_gateway_e2e_and_offline_bench() -> None:
-    # 1) Offline duplex-bench for both skydive_17 and json
-    for fmt in ("skydive_17", "json"):
-        report = await run_duplex_bench(profile="vllm_mysky", action_format=fmt)
-        assert report["profile"] == "vllm_mysky"
-        assert report["action_format"] == fmt
-        assert report["silent_gate_noop"] is True
-        assert report["step1_action"] == "click"
-        assert report["step2_action"] == "done"
-        assert report["confirm_clicks"] == 1
-        assert report["http_requests"] == 3
-        assert report["ws_connections"] == 0
-
-    # 2) Gateway /healthz default check
+async def test_vllm_mysky_gateway_e2e() -> None:
+    # 1) Gateway /healthz default check
     with TestClient(create_gateway_app(AppSettings())) as tc:
         health = tc.get("/healthz").json()
         assert health["ok"] is True
@@ -1257,7 +1218,6 @@ async def test_vllm_mysky_parse_error_offline_diagnostics_without_str_leak(
         DuplexSettings(
             profile="vllm_mysky",
             prompt_protocol="v32_stream",
-            allow_post_respond_think=True,
         ),
         client=client_cache,
     )

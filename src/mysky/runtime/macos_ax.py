@@ -1,35 +1,22 @@
-"""Zero-dependency macOS `AXUIElement` accessibility tree extraction and direct activation.
+"""Zero-dependency macOS `AXUIElement` direct point activation (`AXPress`) via `ctypes`.
 
 Uses macOS native `ApplicationServices` and `CoreFoundation` frameworks via `ctypes`
-(zero extra third-party packages) to extract a compact, normalized `[0, 1000]` UI
-element tree for the verified foreground application window, and to activate verified
-targets directly via `AXPress` without moving or warping the macOS system pointer.
+(zero extra third-party packages) to warm browser lazy accessibility trees on demand
+and activate verified foreground targets directly via `AXPress` without moving or
+warping the macOS system pointer.
 
 Security and stability invariants:
-- `extract_macos_ax_tree` is strictly read-only and never mutates target application
-  accessibility attributes; `activate_macos_ax_at_point` only sets browser lazy-AX flags
+- `activate_macos_ax_at_point` only sets browser lazy-AX flags
   (`AXEnhancedUserInterface` / `AXManualAccessibility`) on demand and invokes a single
   `AXPress` after target, window, security, and cancellation checks pass.
 - Strict window binding: verifies `CGWindowID` (via optional `_AXUIElementGetWindow`) and
-  `expected_window_title` before emitting any nodes (exact match when `CGWindowID` is absent;
+  `expected_window_title` before pressing (exact match when `CGWindowID` is absent;
   verified `CGWindowID` also permits browser/app title suffixes and primary transient-overlay
-  segments); fails closed (`""`) on mismatch or title-query IPC errors so another window of
-  the same PID is never leaked.
-- Strict coordinate alignment: normalizes global Quartz logical-point rectangles
-  (`AXFrame` or `AXPosition` + `AXSize`) against the active monitor's `CGDisplayBounds`,
-  clipping off-screen and zero-area elements.
-- Zero credential leakage:
-  - Never reads `AXValue`, `AXTitle`, `AXDescription`, `AXPlaceholderValue`, or children of
-    any `AXSecureTextField` (by role or subrole), or any editable text input whose `AXSubrole`
-    query fails (fail-closed -> `secure_field`).
-  - Editable text inputs (`AXTextField`/`AXTextArea`/`AXComboBox`/`AXSearchField`) never read
-    `AXValue`, never fetch or recurse into child nodes, and never hoist child static text.
-  - Window/overlay containers (`AXWindow`/`AXSheet`/`AXDialog`/`AXPopover`) independently check
-    both `AXTitle` and `AXDescription` (without short-circuiting) and abort the entire tree on
-    protected match or attribute-query IPC error.
-- Per-handle Mach IPC timeout & traversal budgets: applies `AXUIElementSetMessagingTimeout` to
-  every `AXUIElementRef` handle (app, windows, focused element, and every child), and caps wall
-  time (`timeout_ms`), depth (`max_depth`), nodes (`max_nodes`), visited count, and output chars.
+  segments); fails closed on mismatch or title-query IPC errors.
+- Zero credential leakage: refuses `AXSecureTextField` (by role or subrole), editable text
+  inputs whose `AXSubrole` query fails, and any protected/unreadable enclosing container.
+- Per-handle Mach IPC timeout: applies `AXUIElementSetMessagingTimeout` to every
+  `AXUIElementRef` handle returned across IPC.
 """
 
 from __future__ import annotations
@@ -40,12 +27,10 @@ import re
 import sys
 import threading
 import time
-import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from ..protocol import COORD_MAX, COORD_MIN, DEFAULT_AX_MAX_DEPTH, truncate_ax_tree
 from .base import DispatchAborted
 
 _K_CF_STRING_ENCODING_UTF8 = 0x08000100
@@ -73,27 +58,18 @@ _K_AX_VALUE_CGPOINT = 1
 _K_AX_VALUE_CGSIZE = 2
 _K_AX_VALUE_CGRECT = 3
 
-_MAX_LABEL_CHARS = 64
-_MAX_CHILDREN_PER_NODE = 48
-_MAX_CANDIDATE_WINDOWS = 16
-_MAX_VISUAL_INDENT = 3
 _MAX_CFSTRING_FAST_UNITS = 2048
 _MAX_CFSTRING_SLICE_UNITS = 256
-_MIN_VISIBLE_EXTENT_PX = 4.0
 
 _MACOS_WINDOW_ID_RE = re.compile(
     r"^(?:(?:cgwin|macos):([1-9]\d*):([1-9]\d*)|cgdesktop:([1-9]\d*))$"
 )
-_WHITESPACE_RE = re.compile(r"\s+")
-_ASCII_ALNUM_RE = re.compile(r"[0-9a-z]")
-_THOUSANDS_COMMA_RE = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
 _TITLE_APP_SEPARATORS: tuple[str, ...] = (" - ", " \u2014 ", " \u2013 ")
 
-# Roles whose text/value/children must NEVER be read under any circumstance.
+# Roles whose text/value/children must NEVER be read or activated under any circumstance.
 _SECURE_ROLES: frozenset[str] = frozenset({"AXSecureTextField"})
 _SECURE_SUBROLES: frozenset[str] = frozenset({"AXSecureTextField"})
 
-# Editable text inputs: never read AXValue, never fetch/recurse children, never hoist child text.
 _TEXT_INPUT_ROLES: frozenset[str] = frozenset(
     {"AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"}
 )
@@ -105,60 +81,6 @@ _WINDOW_CONTAINER_ROLES: frozenset[str] = frozenset(
 _WINDOW_CONTAINER_SUBROLES: frozenset[str] = frozenset(
     {"AXDialog", "AXSystemDialog", "AXSheet", "AXPopover", "AXFloatingWindow"}
 )
-
-# Container roles that prefer `AXVisibleChildren` before falling back to `AXChildren`.
-_SCROLLABLE_CONTAINER_ROLES: frozenset[str] = frozenset(
-    {"AXScrollArea", "AXTable", "AXOutline", "AXList", "AXBrowser", "AXWebArea"}
-)
-
-# Landmark roles that contribute a single indentation level for child readability.
-_LANDMARK_ROLES: frozenset[str] = frozenset(
-    {
-        "AXToolbar",
-        "AXTabGroup",
-        "AXSheet",
-        "AXDialog",
-        "AXPopover",
-        "AXMenu",
-        "AXList",
-        "AXOutline",
-        "AXTable",
-        "AXWebArea",
-    }
-)
-
-_INTERACTIVE_ROLE_MAP: dict[str, str] = {
-    "AXButton": "button",
-    "AXLink": "link",
-    "AXTextField": "text_field",
-    "AXSearchField": "search_field",
-    "AXTextArea": "text_area",
-    "AXComboBox": "combo_box",
-    "AXPopUpButton": "popup_button",
-    "AXMenuButton": "menu_button",
-    "AXMenuItem": "menu_item",
-    "AXMenuBarItem": "menu_bar_item",
-    "AXCheckBox": "checkbox",
-    "AXRadioButton": "radio",
-    "AXTab": "tab",
-    "AXSlider": "slider",
-    "AXIncrementor": "stepper",
-    "AXDisclosureTriangle": "disclosure",
-    "AXSegmentedControl": "segmented",
-    "AXColorWell": "color_well",
-}
-
-_CHECKABLE_ROLES: frozenset[str] = frozenset({"AXCheckBox", "AXRadioButton"})
-
-_SEMANTIC_TEXT_ROLE_MAP: dict[str, str] = {
-    "AXStaticText": "text",
-    "AXHeading": "heading",
-    "AXImage": "image",
-}
-
-# Controls whose emitted non-empty label already summarizes descendant decorative text/images.
-_LABELED_CONTROL_ROLES: frozenset[str] = frozenset({"AXLink", "AXButton"})
-_REDUNDANT_DECORATIVE_ROLES: frozenset[str] = frozenset({"AXStaticText", "AXImage"})
 
 # Independent zero-pointer-movement AXPress activation bounds and role guards.
 _MAX_PRESS_ANCESTOR_DEPTH = 8
@@ -324,10 +246,6 @@ def warm_ax_for_pid_from_provider(
         provider.release(app_node)
 
 
-class _ProtectedWindowAbort(Exception):
-    """Internal signal to abort AX extraction immediately on protected or unreadable containers."""
-
-
 class _CGPoint(ctypes.Structure):
     _fields_ = (("x", ctypes.c_double), ("y", ctypes.c_double))
 
@@ -373,18 +291,6 @@ class ElementAttrResult:
 
 
 @dataclass(frozen=True)
-class NormalizedBox:
-    """Normalized `[0, 1000]` center and bounding box aligned with `NormCoord`."""
-
-    cx: int
-    cy: int
-    x1: int
-    y1: int
-    x2: int
-    y2: int
-
-
-@dataclass(frozen=True)
 class AXActivationResult:
     """Result of direct zero-pointer-movement macOS Accessibility `AXPress` activation."""
 
@@ -396,8 +302,8 @@ class AXActivationResult:
     ax_error: int = 0
 
 
-class AXNodeProvider(Protocol):
-    """Minimal read-only accessibility provider contract (implemented natively via `ctypes`)."""
+class AXActionProvider(Protocol):
+    """Accessibility provider contract supporting hit-testing and `AXPress` activation."""
 
     def is_trusted(self) -> bool: ...
 
@@ -407,13 +313,7 @@ class AXNodeProvider(Protocol):
 
     def app_element(self, pid: int, *, ipc_timeout_s: float) -> Any | None: ...
 
-    def focused_element(self, app_node: Any) -> Any | None: ...
-
     def focused_window(self, app_node: Any) -> Any | None: ...
-
-    def main_window(self, app_node: Any) -> Any | None: ...
-
-    def windows(self, app_node: Any, *, limit: int = _MAX_CANDIDATE_WINDOWS) -> list[Any]: ...
 
     def role(self, node: Any) -> str: ...
 
@@ -423,31 +323,13 @@ class AXNodeProvider(Protocol):
 
     def description_status(self, node: Any) -> AttrResult: ...
 
-    def placeholder_status(self, node: Any) -> AttrResult: ...
-
-    def static_value_text(self, node: Any) -> str: ...
-
-    def checked_state(self, node: Any) -> bool | None: ...
-
     def is_enabled(self, node: Any) -> bool | None: ...
 
-    def is_focused(self, node: Any) -> bool: ...
-
-    def is_selected(self, node: Any) -> bool: ...
-
     def frame(self, node: Any) -> tuple[float, float, float, float] | None: ...
-
-    def children(
-        self, node: Any, *, prefer_visible: bool = False, limit: int = _MAX_CHILDREN_PER_NODE
-    ) -> list[Any]: ...
 
     def is_same(self, a: Any, b: Any) -> bool: ...
 
     def release(self, node: Any) -> None: ...
-
-
-class AXActionProvider(AXNodeProvider, Protocol):
-    """Extended accessibility provider contract supporting hit-testing and `AXPress` activation."""
 
     def supports_point_activation(self) -> bool: ...
 
@@ -478,140 +360,6 @@ def parse_macos_window_identity(window_id: str) -> tuple[int, int | None] | None
     if match.group(3) is not None:
         return (int(match.group(3)), None)
     return None
-
-
-def normalize_ax_rect(
-    rect: tuple[float, float, float, float],
-    screen_bounds: tuple[int, int, int, int],
-) -> NormalizedBox | None:
-    """Clip a logical-point `(x, y, w, h)` rect to `screen_bounds` and normalize to `[0, 1000]`."""
-    ex, ey, ew, eh = rect
-    ox, oy, sw, sh = screen_bounds
-    if sw <= 0 or sh <= 0:
-        return None
-    if not all(math.isfinite(v) for v in (ex, ey, ew, eh)):
-        return None
-    if ew <= 0.0 or eh <= 0.0:
-        return None
-
-    x1 = max(ex, float(ox))
-    y1 = max(ey, float(oy))
-    x2 = min(ex + ew, float(ox + sw))
-    y2 = min(ey + eh, float(oy + sh))
-    if (x2 - x1) < _MIN_VISIBLE_EXTENT_PX or (y2 - y1) < _MIN_VISIBLE_EXTENT_PX:
-        return None
-
-    def _norm(val: float, origin: int, extent: int) -> int:
-        scaled = round((val - float(origin)) * COORD_MAX / float(extent))
-        return max(COORD_MIN, min(COORD_MAX, int(scaled)))
-
-    nx1 = _norm(x1, ox, sw)
-    ny1 = _norm(y1, oy, sh)
-    nx2 = _norm(x2, ox, sw)
-    ny2 = _norm(y2, oy, sh)
-    if nx2 <= nx1 or ny2 <= ny1:
-        return None
-    cx = _norm((x1 + x2) * 0.5, ox, sw)
-    cy = _norm((y1 + y2) * 0.5, oy, sh)
-    return NormalizedBox(cx=cx, cy=cy, x1=nx1, y1=ny1, x2=nx2, y2=ny2)
-
-
-def _rect_intersects_screen(
-    rect: tuple[float, float, float, float],
-    screen_bounds: tuple[int, int, int, int],
-) -> bool:
-    ex, ey, ew, eh = rect
-    ox, oy, sw, sh = screen_bounds
-    if not all(math.isfinite(v) for v in (ex, ey, ew, eh)):
-        return True
-    # Containers with 0x0 bounds (common in WebKit/Electron AXGroup wrappers) still hold visible kids.
-    if ew <= 0.0 or eh <= 0.0:
-        return True
-    return (
-        (ex + ew) > float(ox)
-        and ex < float(ox + sw)
-        and (ey + eh) > float(oy)
-        and ey < float(oy + sh)
-    )
-
-
-def clean_ax_label(raw: str, *, max_len: int = _MAX_LABEL_CHARS) -> str:
-    """Collapse control chars/whitespace into a single compact quoted-safe label."""
-    if not raw:
-        return ""
-    cleaned = "".join(" " if ord(ch) < 32 or ord(ch) == 127 else ch for ch in raw)
-    cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip()
-    if not cleaned:
-        return ""
-    if len(cleaned) > max_len:
-        cleaned = cleaned[: max(1, max_len - 3)].rstrip() + "..."
-    return cleaned.replace("\\", "\\\\").replace('"', '\\"')
-
-
-def format_ax_line(
-    index: int,
-    role: str,
-    box: NormalizedBox,
-    *,
-    label: str = "",
-    flags: tuple[str, ...] = (),
-    indent_level: int = 0,
-) -> str:
-    """Format one compact accessibility element line (e.g. `[e1] button "Search" @(412,88) ...`)."""
-    indent = "  " * max(0, min(_MAX_VISUAL_INDENT, indent_level))
-    quoted = f' "{label}"' if label else ""
-    flag_suffix = f" {' '.join(flags)}" if flags else ""
-    return (
-        f"{indent}[e{index}] {role}{quoted} "
-        f"@({box.cx},{box.cy}) [{box.x1},{box.y1},{box.x2},{box.y2}]{flag_suffix}"
-    )
-
-
-def _resolve_compact_role(ax_role: str, ax_subrole: str) -> tuple[str | None, bool]:
-    """Return `(compact_role, is_interactive)` for an AX role/subrole, or `(None, False)`."""
-    if ax_role in _SECURE_ROLES or ax_subrole in _SECURE_SUBROLES:
-        return ("secure_field", True)
-    if ax_role == "AXTextField" and ax_subrole == "AXSearchField":
-        return ("search_field", True)
-    if ax_role == "AXCheckBox" and ax_subrole in {"AXSwitch", "AXToggle"}:
-        return ("switch", True)
-    if ax_role == "AXRadioButton" and ax_subrole == "AXTabButton":
-        return ("tab", True)
-    if ax_role in _INTERACTIVE_ROLE_MAP:
-        return (_INTERACTIVE_ROLE_MAP[ax_role], True)
-    if ax_role in _SEMANTIC_TEXT_ROLE_MAP:
-        return (_SEMANTIC_TEXT_ROLE_MAP[ax_role], False)
-    return (None, False)
-
-
-def _box_contains_center(outer: NormalizedBox, inner: NormalizedBox) -> bool:
-    return outer.x1 <= inner.cx <= outer.x2 and outer.y1 <= inner.cy <= outer.y2
-
-
-def _normalize_dedup_key(text: str) -> str:
-    """Normalize a label for dedup comparison only (NFKC + casefold, drop thousands commas)."""
-    return _THOUSANDS_COMMA_RE.sub("", unicodedata.normalize("NFKC", text).casefold())
-
-
-def _is_redundant_decorative_label(child_cf: str, parent_cf: str) -> bool:
-    """Return True when a child text/image label is already represented by its parent control label."""
-    child_key = _normalize_dedup_key(child_cf)
-    parent_key = _normalize_dedup_key(parent_cf)
-    if not child_key or not parent_key:
-        return False
-    if child_key == parent_key or child_key in parent_key.split():
-        return True
-    if len(child_key) < 2 or child_key not in parent_key:
-        return False
-    if _ASCII_ALNUM_RE.search(child_key):
-        return (
-            re.search(
-                rf"(?<![0-9a-z])(?<!\d[.,]){re.escape(child_key)}(?![0-9a-z])(?![.,]\d)",
-                parent_key,
-            )
-            is not None
-        )
-    return True
 
 
 def _title_matches_expected(
@@ -645,556 +393,6 @@ def _title_matches_expected(
         ):
             return True
     return False
-
-
-class _AXTreeCollector:
-    """Stateful single-pass accessibility tree collector enforcing safety, binding, and budgets."""
-
-    def __init__(
-        self,
-        provider: AXNodeProvider,
-        *,
-        pid: int,
-        screen_bounds: tuple[int, int, int, int],
-        expected_window_id: int | None = None,
-        expected_window_title: str = "",
-        max_nodes: int = 120,
-        max_depth: int = DEFAULT_AX_MAX_DEPTH,
-        timeout_ms: int = 80,
-        max_chars: int = 3200,
-        is_protected_title: Callable[[str], bool] | None = None,
-        clock: Callable[[], float] = time.monotonic,
-    ) -> None:
-        self._provider = provider
-        self._pid = pid
-        self._screen_bounds = screen_bounds
-        self._expected_window_id = expected_window_id
-        self._expected_window_title = (expected_window_title or "").strip()
-        self._max_nodes = max_nodes
-        self._max_depth = max_depth
-        self._timeout_ms = timeout_ms
-        self._max_chars = max_chars
-        self._is_protected_title = is_protected_title
-        self._clock = clock
-        self._deadline = clock() + (max(1, timeout_ms) / 1000.0)
-        self._focused_node: Any | None = None
-        self._lines: list[str] = []
-        self._emitted_chars = 0
-        self._visited = 0
-        self._max_visited = max(max_nodes * 6, 400)
-        self._truncated = False
-
-    def _is_timed_out(self) -> bool:
-        return self._clock() >= self._deadline
-
-    def _budget_exhausted(self) -> bool:
-        return (
-            len(self._lines) >= self._max_nodes
-            or self._visited >= self._max_visited
-            or self._emitted_chars >= self._max_chars
-            or self._is_timed_out()
-        )
-
-    def _is_protected(self, text: str) -> bool:
-        return bool(
-            text and self._is_protected_title is not None and self._is_protected_title(text)
-        )
-
-    def _check_container_dual_fields(self, node: Any) -> tuple[AttrResult, AttrResult]:
-        """Independently query BOTH `AXTitle` and `AXDescription` (no short-circuiting)."""
-        title_res = self._provider.title_status(node)
-        desc_res = self._provider.description_status(node)
-        if title_res.failed or desc_res.failed:
-            raise _ProtectedWindowAbort()
-        if self._is_protected(title_res.value) or self._is_protected(desc_res.value):
-            raise _ProtectedWindowAbort()
-        return title_res, desc_res
-
-    def _window_matches_expected(self, win: Any, title_res: AttrResult) -> bool:
-        wid_matched = False
-        if self._expected_window_id is not None:
-            if not self._provider.supports_window_id():
-                return False
-            actual_wid = self._provider.window_id(win)
-            if self._is_timed_out() or actual_wid != self._expected_window_id:
-                return False
-            wid_matched = True
-        if not self._expected_window_title:
-            return True
-        return title_res.ok and _title_matches_expected(
-            title_res.value,
-            self._expected_window_title,
-            allow_app_suffix=wid_matched,
-        )
-
-    def _select_root_window(self, app_node: Any) -> Any | None:
-        """Select the exact window matching `expected_window_id` / `expected_window_title`, or fail closed."""
-        if self._expected_window_id is not None and not self._provider.supports_window_id():
-            return None
-        self._check_container_dual_fields(app_node)
-        if self._is_timed_out():
-            return None
-
-        owned: list[Any] = []
-        selected_idx: int | None = None
-        try:
-            focused = self._provider.focused_window(app_node)
-            if focused is not None:
-                focused_idx = len(owned)
-                owned.append(focused)
-                if self._is_timed_out():
-                    return None
-                # Focused window must never be protected or unreadable (even while searching AXWindows).
-                f_title, _ = self._check_container_dual_fields(focused)
-                if self._is_timed_out():
-                    return None
-                if self._window_matches_expected(focused, f_title):
-                    selected_idx = focused_idx
-                    return focused
-
-            candidates: list[tuple[int, Any]] = []
-            main_win = self._provider.main_window(app_node)
-            if main_win is not None:
-                main_idx = len(owned)
-                owned.append(main_win)
-                if not any(self._provider.is_same(main_win, prev) for prev in owned[:-1]):
-                    candidates.append((main_idx, main_win))
-
-            for win in self._provider.windows(app_node, limit=_MAX_CANDIDATE_WINDOWS):
-                win_idx = len(owned)
-                owned.append(win)
-                if not any(self._provider.is_same(win, prev) for prev in owned[:-1]):
-                    candidates.append((win_idx, win))
-
-            for cand_idx, cand in candidates:
-                if self._is_timed_out():
-                    return None
-                c_title = self._provider.title_status(cand)
-                c_desc = self._provider.description_status(cand)
-                if self._is_timed_out():
-                    return None
-                if c_title.failed or c_desc.failed:
-                    if self._expected_window_id is None and not self._expected_window_title:
-                        raise _ProtectedWindowAbort()
-                    continue
-                if self._is_protected(c_title.value) or self._is_protected(c_desc.value):
-                    continue
-                if self._window_matches_expected(cand, c_title):
-                    selected_idx = cand_idx
-                    return cand
-            return None
-        finally:
-            for idx, handle in enumerate(owned):
-                if idx != selected_idx:
-                    self._provider.release(handle)
-
-    def _collect_flags(self, node: Any, *, ax_role: str, is_secure: bool) -> tuple[str, ...]:
-        flags: list[str] = []
-        if (
-            self._focused_node is not None and self._provider.is_same(node, self._focused_node)
-        ) or (self._provider.is_focused(node)):
-            flags.append("focused")
-        if not is_secure and self._provider.is_selected(node):
-            flags.append("selected")
-        if (
-            not is_secure
-            and ax_role in _CHECKABLE_ROLES
-            and self._provider.checked_state(node) is True
-        ):
-            flags.append("checked")
-        if self._provider.is_enabled(node) is False:
-            flags.append("disabled")
-        return tuple(flags)
-
-    def _emit_line(self, line: str) -> bool:
-        if self._is_timed_out():
-            self._truncated = True
-            return False
-        extra = len(line) + (1 if self._lines else 0)
-        if self._emitted_chars + extra > self._max_chars:
-            self._truncated = True
-            return False
-        self._lines.append(line)
-        self._emitted_chars += extra
-        return True
-
-    def _emit_secure_field(
-        self, node: Any, *, ax_role: str, box: NormalizedBox | None, indent_level: int
-    ) -> None:
-        if box is None:
-            return
-        if self._is_timed_out():
-            self._truncated = True
-            return
-        flags = self._collect_flags(node, ax_role=ax_role, is_secure=True)
-        if self._is_timed_out():
-            self._truncated = True
-            return
-        line = format_ax_line(
-            len(self._lines) + 1,
-            "secure_field",
-            box,
-            label="",
-            flags=flags,
-            indent_level=indent_level,
-        )
-        self._emit_line(line)
-
-    def _handle_text_input(
-        self,
-        node: Any,
-        *,
-        ax_role: str,
-        compact_role: str,
-        box: NormalizedBox | None,
-        indent_level: int,
-    ) -> None:
-        """Emit an editable text input using metadata only — zero AXValue, zero child traversal."""
-        title_res = self._provider.title_status(node)
-        if self._is_timed_out():
-            self._truncated = True
-            return
-        desc_res = self._provider.description_status(node)
-        if self._is_timed_out():
-            self._truncated = True
-            return
-        ph_res = self._provider.placeholder_status(node)
-        if self._is_timed_out():
-            self._truncated = True
-            return
-        desc_failed = desc_res.failed and not (
-            ax_role == "AXTextArea" and desc_res.error_code == _K_AX_ERROR_FAILURE
-        )
-        if (
-            title_res.failed
-            or desc_failed
-            or ph_res.failed
-            or any(
-                self._is_protected(cand) for cand in (title_res.value, desc_res.value, ph_res.value)
-            )
-        ):
-            self._emit_secure_field(node, ax_role=ax_role, box=box, indent_level=indent_level)
-            return
-        if box is None:
-            return
-        label = clean_ax_label(title_res.value or desc_res.value or ph_res.value)
-        flags = self._collect_flags(node, ax_role=ax_role, is_secure=False)
-        if self._is_timed_out():
-            self._truncated = True
-            return
-        line = format_ax_line(
-            len(self._lines) + 1,
-            compact_role,
-            box,
-            label=label,
-            flags=flags,
-            indent_level=indent_level,
-        )
-        self._emit_line(line)
-
-    def _hoist_child_static_text(self, child_nodes: list[Any], parent_box: NormalizedBox) -> str:
-        """For unlabeled buttons/links, borrow an immediate on-screen `AXStaticText` child label."""
-        for child in child_nodes[:4]:
-            if self._is_timed_out():
-                self._truncated = True
-                return ""
-            c_role = self._provider.role(child)
-            if c_role in _SECURE_ROLES or c_role in _TEXT_INPUT_ROLES:
-                return ""
-            c_sub = self._provider.subrole_status(child)
-            if c_sub.failed or c_sub.value in _SECURE_SUBROLES:
-                return ""
-            if c_role != "AXStaticText":
-                continue
-            c_rect = self._provider.frame(child)
-            if c_rect is None:
-                continue
-            c_box = normalize_ax_rect(c_rect, self._screen_bounds)
-            if c_box is None or not _box_contains_center(parent_box, c_box):
-                continue
-            raw_txt = (
-                self._provider.static_value_text(child)
-                or self._provider.title_status(child).value
-                or self._provider.description_status(child).value
-            )
-            cleaned = clean_ax_label(raw_txt)
-            if cleaned:
-                return cleaned
-        return ""
-
-    def _read_non_input_label(self, node: Any, *, ax_role: str) -> str:
-        if ax_role == "AXStaticText":
-            raw_txt = (
-                self._provider.static_value_text(node)
-                or self._provider.title_status(node).value
-                or self._provider.description_status(node).value
-            )
-            return clean_ax_label(raw_txt)
-        return clean_ax_label(
-            self._provider.title_status(node).value
-            or self._provider.description_status(node).value
-            or self._provider.placeholder_status(node).value
-        )
-
-    def _visit(
-        self,
-        node: Any,
-        *,
-        depth: int,
-        indent_level: int,
-        parent_label_cf: str = "",
-        parent_box: NormalizedBox | None = None,
-        inside_labeled_control: bool = False,
-    ) -> None:
-        if depth > self._max_depth or self._budget_exhausted():
-            if depth <= self._max_depth and self._budget_exhausted():
-                self._truncated = True
-            return
-        self._visited += 1
-
-        ax_role = self._provider.role(node)
-        if self._is_timed_out():
-            self._truncated = True
-            return
-        if not ax_role:
-            if depth == 0:
-                raise _ProtectedWindowAbort()
-            return
-
-        subrole_res = self._provider.subrole_status(node)
-        if self._is_timed_out():
-            self._truncated = True
-            return
-
-        # 1. Hard privacy redline: secure roles/subroles or failed subrole query on text inputs.
-        if (
-            ax_role in _SECURE_ROLES
-            or subrole_res.value in _SECURE_SUBROLES
-            or (ax_role in _TEXT_INPUT_ROLES and subrole_res.failed)
-        ):
-            raw_rect = self._provider.frame(node)
-            sec_box = (
-                normalize_ax_rect(raw_rect, self._screen_bounds) if raw_rect is not None else None
-            )
-            self._emit_secure_field(node, ax_role=ax_role, box=sec_box, indent_level=indent_level)
-            return
-
-        # 2. Full-node fail-closed on non-missing AXSubrole IPC error (abort tree on window containers).
-        if subrole_res.failed:
-            if ax_role in _WINDOW_CONTAINER_ROLES or depth == 0:
-                raise _ProtectedWindowAbort()
-            return
-
-        # 3. Hard protected-window/overlay redline: check BOTH title & description; abort on error.
-        if ax_role in _WINDOW_CONTAINER_ROLES or subrole_res.value in _WINDOW_CONTAINER_SUBROLES:
-            self._check_container_dual_fields(node)
-            if self._is_timed_out():
-                self._truncated = True
-                return
-
-        compact_role, is_interactive = _resolve_compact_role(ax_role, subrole_res.value)
-
-        # 4. Coarse screen-bounds pruning for off-screen nodes and <4px viewport-clamped concrete controls.
-        raw_rect = self._provider.frame(node)
-        if self._is_timed_out():
-            self._truncated = True
-            return
-        if raw_rect is not None and not _rect_intersects_screen(raw_rect, self._screen_bounds):
-            return
-
-        box = normalize_ax_rect(raw_rect, self._screen_bounds) if raw_rect is not None else None
-        if (
-            compact_role is not None
-            and box is None
-            and raw_rect is not None
-            and raw_rect[2] > 0.0
-            and raw_rect[3] > 0.0
-        ):
-            return
-
-        # 5. Editable text inputs: NEVER read AXValue, NEVER fetch/recurse children, NEVER hoist text.
-        if ax_role in _TEXT_INPUT_ROLES:
-            self._handle_text_input(
-                node,
-                ax_role=ax_role,
-                compact_role=compact_role or "text_field",
-                box=box,
-                indent_level=indent_level,
-            )
-            return
-
-        label = self._read_non_input_label(node, ax_role=ax_role) if compact_role else ""
-        if self._is_timed_out():
-            self._truncated = True
-            return
-
-        should_recurse = compact_role is None or is_interactive
-        if should_recurse and depth < self._max_depth and self._budget_exhausted():
-            self._truncated = True
-
-        can_recurse = depth < self._max_depth and not self._budget_exhausted()
-        child_nodes: list[Any] = []
-        if can_recurse and should_recurse:
-            child_nodes = self._provider.children(
-                node,
-                prefer_visible=(ax_role in _SCROLLABLE_CONTAINER_ROLES),
-                limit=_MAX_CHILDREN_PER_NODE,
-            )
-
-        try:
-            if self._is_timed_out():
-                self._truncated = True
-                return
-
-            emitted_here = False
-            next_parent_label_cf = parent_label_cf
-            next_parent_box = parent_box
-
-            if compact_role is not None and box is not None:
-                if is_interactive and not label and child_nodes:
-                    label = self._hoist_child_static_text(child_nodes, box)
-                    if self._is_timed_out():
-                        self._truncated = True
-                        return
-
-                if is_interactive or label:
-                    flags = self._collect_flags(node, ax_role=ax_role, is_secure=False)
-                    if self._is_timed_out():
-                        self._truncated = True
-                        return
-                    label_cf = label.casefold() if label else ""
-                    in_parent_box = (
-                        bool(label_cf)
-                        and bool(parent_label_cf)
-                        and parent_box is not None
-                        and _box_contains_center(parent_box, box)
-                    )
-                    skip_emit = (
-                        inside_labeled_control
-                        and ax_role in _REDUNDANT_DECORATIVE_ROLES
-                        and not flags
-                        and in_parent_box
-                        and _is_redundant_decorative_label(label_cf, parent_label_cf)
-                    ) or (
-                        ax_role == "AXStaticText"
-                        and not flags
-                        and in_parent_box
-                        and label_cf == parent_label_cf
-                    )
-                    if not skip_emit:
-                        line = format_ax_line(
-                            len(self._lines) + 1,
-                            compact_role,
-                            box,
-                            label=label,
-                            flags=flags,
-                            indent_level=indent_level,
-                        )
-                        if not self._emit_line(line):
-                            return
-                        emitted_here = True
-                        next_parent_label_cf = label_cf
-                        next_parent_box = box
-
-            if not child_nodes:
-                return
-
-            next_indent = indent_level + (1 if (emitted_here or ax_role in _LANDMARK_ROLES) else 0)
-            if (
-                ax_role in _WINDOW_CONTAINER_ROLES
-                or subrole_res.value in _WINDOW_CONTAINER_SUBROLES
-            ):
-                next_parent_label_cf = ""
-                next_parent_box = None
-                next_inside_labeled = False
-            elif emitted_here:
-                next_inside_labeled = ax_role in _LABELED_CONTROL_ROLES and bool(label)
-            else:
-                next_inside_labeled = inside_labeled_control
-            for child in child_nodes:
-                if self._budget_exhausted():
-                    self._truncated = True
-                    break
-                self._visit(
-                    child,
-                    depth=depth + 1,
-                    indent_level=next_indent,
-                    parent_label_cf=next_parent_label_cf,
-                    parent_box=next_parent_box,
-                    inside_labeled_control=next_inside_labeled,
-                )
-        finally:
-            for child in child_nodes:
-                self._provider.release(child)
-
-    def collect(self) -> str:
-        if self._pid <= 0 or self._max_nodes <= 0 or self._max_depth <= 0 or self._max_chars <= 0:
-            return ""
-        if self._expected_window_title and self._is_protected(self._expected_window_title):
-            return ""
-        if not self._provider.is_trusted():
-            return ""
-
-        ipc_timeout_s = max(0.01, min(self._timeout_ms / 1000.0, 0.2))
-        app_node = self._provider.app_element(self._pid, ipc_timeout_s=ipc_timeout_s)
-        if app_node is None:
-            return ""
-
-        root_win: Any | None = None
-        try:
-            root_win = self._select_root_window(app_node)
-            if root_win is None or self._is_timed_out():
-                return ""
-            self._focused_node = self._provider.focused_element(app_node)
-            if self._is_timed_out():
-                return ""
-            self._visit(root_win, depth=0, indent_level=0)
-        except _ProtectedWindowAbort:
-            return ""
-        finally:
-            if self._focused_node is not None:
-                self._provider.release(self._focused_node)
-                self._focused_node = None
-            if root_win is not None:
-                self._provider.release(root_win)
-            self._provider.release(app_node)
-
-        if not self._lines:
-            return ""
-        out = "\n".join(self._lines)
-        if self._truncated and len(out) + 16 <= self._max_chars:
-            out = f"{out}\n... (truncated)"
-        return truncate_ax_tree(out, max_chars=self._max_chars)
-
-
-def extract_ax_tree_from_provider(
-    provider: AXNodeProvider,
-    *,
-    pid: int,
-    screen_bounds: tuple[int, int, int, int],
-    expected_window_id: int | None = None,
-    expected_window_title: str = "",
-    max_nodes: int = 120,
-    max_depth: int = DEFAULT_AX_MAX_DEPTH,
-    timeout_ms: int = 80,
-    max_chars: int = 3200,
-    is_protected_title: Callable[[str], bool] | None = None,
-    clock: Callable[[], float] = time.monotonic,
-) -> str:
-    """Traverse a foreground application's AX hierarchy under strict safety and latency budgets."""
-    return _AXTreeCollector(
-        provider,
-        pid=pid,
-        screen_bounds=screen_bounds,
-        expected_window_id=expected_window_id,
-        expected_window_title=expected_window_title,
-        max_nodes=max_nodes,
-        max_depth=max_depth,
-        timeout_ms=timeout_ms,
-        max_chars=max_chars,
-        is_protected_title=is_protected_title,
-        clock=clock,
-    ).collect()
 
 
 def _frame_contains_point(
@@ -2295,27 +1493,6 @@ class _MacOSCTypesAXProvider:
         res = self._copy_element_attr_status(node, attr_name)
         return int(res.value) if res.ok and res.value is not None else None
 
-    def _copy_element_array(self, node: Any, attr_name: str, *, limit: int) -> list[Any]:
-        arr_ref = self._copy_attr(node, attr_name)
-        if arr_ref is None:
-            return []
-        out: list[Any] = []
-        try:
-            if int(self._cf.CFGetTypeID(arr_ref)) != self._cf_array_type_id:
-                return []
-            count = int(self._cf.CFArrayGetCount(arr_ref))
-            for idx in range(min(count, max(0, limit))):
-                item = self._cf.CFArrayGetValueAtIndex(arr_ref, idx)
-                if item and int(self._cf.CFGetTypeID(item)) == self._ax_element_type_id:
-                    retained = self._cf.CFRetain(item)
-                    if retained:
-                        ptr = int(retained)
-                        self._apply_timeout(ptr)
-                        out.append(ptr)
-            return out
-        finally:
-            self.release(arr_ref)
-
     def is_trusted(self) -> bool:
         return bool(self._as.AXIsProcessTrusted())
 
@@ -2340,17 +1517,8 @@ class _MacOSCTypesAXProvider:
         self._apply_timeout(ptr)
         return ptr
 
-    def focused_element(self, app_node: Any) -> Any | None:
-        return self._copy_element_attr(app_node, "AXFocusedUIElement")
-
     def focused_window(self, app_node: Any) -> Any | None:
         return self._copy_element_attr(app_node, "AXFocusedWindow")
-
-    def main_window(self, app_node: Any) -> Any | None:
-        return self._copy_element_attr(app_node, "AXMainWindow")
-
-    def windows(self, app_node: Any, *, limit: int = _MAX_CANDIDATE_WINDOWS) -> list[Any]:
-        return self._copy_element_array(app_node, "AXWindows", limit=limit)
 
     def role(self, node: Any) -> str:
         return self._copy_str_status(node, "AXRole").value
@@ -2364,23 +1532,8 @@ class _MacOSCTypesAXProvider:
     def description_status(self, node: Any) -> AttrResult:
         return self._copy_str_status(node, "AXDescription")
 
-    def placeholder_status(self, node: Any) -> AttrResult:
-        return self._copy_str_status(node, "AXPlaceholderValue")
-
-    def static_value_text(self, node: Any) -> str:
-        return self._copy_str_status(node, "AXValue").value
-
-    def checked_state(self, node: Any) -> bool | None:
-        return self._copy_bool_attr(node, "AXValue")
-
     def is_enabled(self, node: Any) -> bool | None:
         return self._copy_bool_attr(node, "AXEnabled")
-
-    def is_focused(self, node: Any) -> bool:
-        return self._copy_bool_attr(node, "AXFocused") is True
-
-    def is_selected(self, node: Any) -> bool:
-        return self._copy_bool_attr(node, "AXSelected") is True
 
     def frame(self, node: Any) -> tuple[float, float, float, float] | None:
         frame_ref = self._copy_attr(node, "AXFrame")
@@ -2431,15 +1584,6 @@ class _MacOSCTypesAXProvider:
             return (float(pt.x), float(pt.y), float(sz.width), float(sz.height))
         finally:
             self.release(size_ref)
-
-    def children(
-        self, node: Any, *, prefer_visible: bool = False, limit: int = _MAX_CHILDREN_PER_NODE
-    ) -> list[Any]:
-        if prefer_visible:
-            vis = self._copy_element_array(node, "AXVisibleChildren", limit=limit)
-            if vis:
-                return vis
-        return self._copy_element_array(node, "AXChildren", limit=limit)
 
     def is_same(self, a: Any, b: Any) -> bool:
         if not a or not b:
@@ -2561,39 +1705,6 @@ def macos_ax_is_trusted() -> bool:
         return provider.is_trusted()
     except Exception:
         return False
-
-
-def extract_macos_ax_tree(
-    *,
-    pid: int,
-    screen_bounds: tuple[int, int, int, int],
-    expected_window_id: int | None = None,
-    expected_window_title: str = "",
-    max_nodes: int = 120,
-    max_depth: int = DEFAULT_AX_MAX_DEPTH,
-    timeout_ms: int = 80,
-    max_chars: int = 3200,
-    is_protected_title: Callable[[str], bool] | None = None,
-) -> str:
-    """Extract a compact normalized `[0, 1000]` macOS AX tree; degrades cleanly to `""` on errors."""
-    provider = _get_native_provider()
-    if provider is None:
-        return ""
-    try:
-        return extract_ax_tree_from_provider(
-            provider,
-            pid=pid,
-            screen_bounds=screen_bounds,
-            expected_window_id=expected_window_id,
-            expected_window_title=expected_window_title,
-            max_nodes=max_nodes,
-            max_depth=max_depth,
-            timeout_ms=timeout_ms,
-            max_chars=max_chars,
-            is_protected_title=is_protected_title,
-        )
-    except Exception:
-        return ""
 
 
 def warm_macos_ax_for_pid(pid: int, *, timeout_ms: int = 40) -> bool:

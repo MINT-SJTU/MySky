@@ -728,11 +728,7 @@ def test_standalone_release_maps_to_noop_and_keeps_invalid_release_combos_closed
 
 def test_issue20_and_21_os_normalization_completion_rule_and_delta_prompt() -> None:
     """Issues #20 & #21: darwin->macOS normalization, cmd reinforcement, and stop completion rule."""
-    from mysky.config import DuplexSettings
-    from mysky.duplex import RealtimeDuplexPlanner
     from mysky.protocol import format_platform_os_label
-    from mysky.providers.base import TurnContext
-    from mysky.runtime.virtual import VirtualDesktopRuntime
 
     assert format_platform_os_label("darwin") == "macOS"
     assert format_platform_os_label("Darwin") == "macOS"
@@ -765,62 +761,6 @@ def test_issue20_and_21_os_normalization_completion_rule_and_delta_prompt() -> N
         has_progress=True,
     )
     assert "IMMEDIATELY emit `stop`" in u_progress
-
-    planner = RealtimeDuplexPlanner(
-        DuplexSettings(profile="aura_silent", action_format="skydive_17")
-    )
-    frame = VirtualDesktopRuntime().capture_frame(2)
-    delta = planner._format_delta_turn(
-        TurnContext(
-            session_id="s-20-21",
-            revision=1,
-            step=2,
-            goal="打开chrome",
-            frame=frame,
-            platform_os="darwin",
-            history=({"kind": "open_app", "app": "Chrome", "ok": True},),
-        ),
-        "打开chrome",
-        last_goal="打开chrome",
-    )
-    assert "Target OS: macOS (use `cmd`, never `ctrl`, for shortcuts)" in delta
-    assert "emit `stop` immediately" in delta
-    assert "{" not in delta and "}" not in delta
-
-    # Active live steering must not append completion stop/done reminder in delta turn.
-    delta_steered = planner._format_delta_turn(
-        TurnContext(
-            session_id="s-20-21",
-            revision=1,
-            step=2,
-            goal="打开chrome",
-            frame=frame,
-            platform_os="darwin",
-            steering_text="点右上角设置",
-            history=({"kind": "open_app", "app": "Chrome", "ok": True},),
-        ),
-        "打开chrome",
-        last_goal="打开chrome",
-    )
-    assert "emit `stop` immediately" not in delta_steered
-
-    # Direct JSON full user turn instructs {"action":"done"} when visibly complete.
-    json_planner = RealtimeDuplexPlanner(
-        DuplexSettings(profile="aura_silent", action_format="json")
-    )
-    json_turn = json_planner._format_user_turn(
-        TurnContext(
-            session_id="s-json",
-            revision=1,
-            step=2,
-            goal="打开chrome",
-            frame=frame,
-            platform_os="darwin",
-            history=({"action": {"kind": "click", "x": 500, "y": 500}, "ok": True},),
-        ),
-        "打开chrome",
-    )
-    assert '{"action":"done"}' in json_turn
 
     # Session trace telemetry classifies wait_without_progress alongside noop_without_progress.
     from mysky.ui_server import _classify_end_reason_code
@@ -1097,8 +1037,7 @@ async def test_issue22_window_focus_prompt_unchanged_receipt_and_no_false_wait_s
     import uvicorn
 
     from mysky.client.controller import MySkyController
-    from mysky.config import AppSettings, DuplexSettings, SafetySettings
-    from mysky.duplex import RealtimeDuplexPlanner
+    from mysky.config import AppSettings, SafetySettings
     from mysky.gateway.server import create_gateway_app
     from mysky.protocol import WIRE_REJECTION_CODES
     from mysky.providers.base import PlannerResult, TurnContext, VisionPlanner
@@ -1156,26 +1095,6 @@ async def test_issue22_window_focus_prompt_unchanged_receipt_and_no_false_wait_s
     assert UNCHANGED_ACTION_WARNING in u_warn
     assert "IMMEDIATELY emit `stop`" not in u_warn
     assert "{" not in u_warn and "}" not in u_warn
-
-    planner = RealtimeDuplexPlanner(
-        DuplexSettings(profile="aura_silent", action_format="skydive_17")
-    )
-    frame = VirtualDesktopRuntime().capture_frame(2)
-    delta_warn = planner._format_delta_turn(
-        TurnContext(
-            session_id="s-22",
-            revision=1,
-            step=2,
-            goal="chrome打开小红书",
-            frame=frame,
-            platform_os="darwin",
-            history=(misfire,),
-        ),
-        "chrome打开小红书",
-        last_goal="chrome打开小红书",
-    )
-    assert UNCHANGED_ACTION_WARNING in delta_warn
-    assert "emit `stop` immediately" not in delta_warn
 
     # 4. E2E gateway + controller: misfired hotkey (zero screen/window change) + 3 static WAITs
     #    must annotate history with screen_changed=False AND settle as completed=False (NOT wait_settled).
@@ -1403,7 +1322,6 @@ async def test_issue22_window_focus_prompt_unchanged_receipt_and_no_false_wait_s
 
     # Stream-only proposal bound to f_br even when latest_frame is None.
     sess_stream = SessionState(session_id="s-r11-stream", goal="voice tab")
-    sess_stream.latest_stream_frame = f_br
     _remember_proposal_frame(sess_stream, "act-voice", f_br)
     _record_action_receipt(
         sess_stream,

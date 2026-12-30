@@ -1185,11 +1185,12 @@ async def test_v32_single_commit_clock_snapshot(monkeypatch: pytest.MonkeyPatch)
             armed[0] = True
             ws.payload = None
             if live:
-                await gw_server._run_partial_plan_task(
+                await gw_server._run_plan_task(
                     ws,  # type: ignore[arg-type]
                     sess,
                     state,
-                    partial_seq=sess.partial_plan_seq,
+                    plan_seq=sess.partial_plan_seq,
+                    partial=True,
                     client_seq=1,
                     utterance_id="u1",
                     ctx=ctx,

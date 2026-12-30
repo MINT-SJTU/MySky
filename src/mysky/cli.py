@@ -23,7 +23,6 @@ from .config import (
     AppSettings,
     same_gateway_origin,
 )
-from .duplex.bench import run_duplex_bench
 from .gateway import create_gateway_app
 from .protocol import DesktopAction
 from .runtime import LocalDesktopRuntime, VirtualDesktopRuntime, doctor_checks
@@ -143,7 +142,7 @@ def build_parser() -> argparse.ArgumentParser:
     gw.add_argument("--duplex-model", default=None, help="External full-duplex model name")
     gw.add_argument(
         "--duplex-profile",
-        choices=["vllm_mysky", "aura_silent", "minicpm_tdm"],
+        choices=["vllm_mysky"],
         default=None,
     )
     gw.add_argument(
@@ -197,7 +196,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--duplex-video-stream-fps",
         type=float,
         default=None,
-        help="Live desktop video frame push rate in FPS, clamped to 0.0..4.0 (default: env or 1.5)",
+        help="Live desktop video frame push rate in FPS, clamped to 0.0..4.0 (default: env or 0.0)",
     )
 
     run = sub.add_parser(
@@ -217,29 +216,6 @@ def build_parser() -> argparse.ArgumentParser:
             "Enable or disable foreground UI accessibility tree context "
             "(default: disabled / pure-screenshot; overrides MYSKY_AX_TREE_ENABLED)"
         ),
-    )
-
-    bench = sub.add_parser(
-        "duplex-bench", help="Run a synthetic offline full-duplex benchmark", allow_abbrev=False
-    )
-    bench.add_argument(
-        "--profile",
-        choices=["vllm_mysky", "aura_silent", "minicpm_tdm"],
-        default="vllm_mysky",
-    )
-    bench.add_argument(
-        "--action-format",
-        "--duplex-action-format",
-        dest="duplex_action_format",
-        choices=["skydive_17", "json"],
-        default="skydive_17",
-        help="Duplex action format to benchmark (default: skydive_17)",
-    )
-    bench.add_argument(
-        "--duplex-video-stream-fps",
-        type=float,
-        default=1.5,
-        help="Video stream FPS setting in benchmark, clamped to 0.0..4.0 (default: 1.5)",
     )
 
     ui = sub.add_parser(
@@ -444,37 +420,6 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return rc
 
-    if args.command == "duplex-bench":
-        if not math.isfinite(args.duplex_video_stream_fps) or not (
-            0.0 <= args.duplex_video_stream_fps <= 4.0
-        ):
-            print(
-                "Configuration error: --duplex-video-stream-fps must be within 0.0..4.0",
-                file=sys.stderr,
-            )
-            return 2
-        report = asyncio.run(
-            run_duplex_bench(
-                profile=args.profile,
-                action_format=args.duplex_action_format,
-                video_stream_fps=args.duplex_video_stream_fps,
-            )
-        )
-        print(json.dumps(report, ensure_ascii=False, indent=2))
-        transport_ok = (
-            report.get("http_requests") == 3
-            if args.profile == "vllm_mysky"
-            else report.get("ws_connections") == 1
-        )
-        ok = (
-            report["silent_gate_noop"]
-            and report["confirm_clicks"] == 1
-            and report["step1_action"] == "click"
-            and report["step2_action"] == "done"
-            and transport_ok
-        )
-        return 0 if ok else 1
-
     if args.command == "gateway":
         if args.duplex_max_session_turns is not None and args.duplex_max_session_turns < 1:
             print("Configuration error: --duplex-max-session-turns must be >= 1", file=sys.stderr)
@@ -539,8 +484,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(
                     "Configuration error: --duplex-url with a non-HTTP(S) URL is not valid for "
-                    "profile='vllm_mysky'; pass --duplex-base-url http(s)://... or select "
-                    "--duplex-profile aura_silent|minicpm_tdm",
+                    "profile='vllm_mysky'; pass --duplex-base-url http(s)://...",
                     file=sys.stderr,
                 )
                 return 2

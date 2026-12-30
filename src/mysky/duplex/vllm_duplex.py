@@ -13,7 +13,6 @@ from __future__ import annotations
 import asyncio
 import codecs
 import contextlib
-import hashlib
 import importlib
 import json
 import pathlib
@@ -31,7 +30,6 @@ from ..config import DuplexSettings, validate_http_base_url
 from ..protocol import (
     ActionKind,
     DesktopAction,
-    FrameRecord,
     ProtocolError,
     format_platform_os_label,
     sanitize_ax_tree_for_prompt,
@@ -324,7 +322,6 @@ class VllmDuplexPlanner(VisionPlanner):
         self._client = client or httpx.AsyncClient(timeout=timeout, follow_redirects=False)
         self._closed = False
         self._sessions: OrderedDict[str, _VllmSession] = OrderedDict()
-        self._last_stream_digests: OrderedDict[str, str] = OrderedDict()
         self._bg_close_tasks: set[asyncio.Task[None]] = set()
 
     @property
@@ -343,21 +340,6 @@ class VllmDuplexPlanner(VisionPlanner):
             return False
         sid = (ctx.session_id or "").strip()
         return bool(self.settings.persistent_session and sid and sid != "stateless")
-
-    async def push_video_frame(self, session_id: str, frame: FrameRecord) -> bool:
-        """Lightweight digest deduplication without storing frames or bloating image budget."""
-        sid = (session_id or "").strip()
-        if self._closed or not sid or sid == "stateless" or not frame.jpeg_bytes:
-            return False
-        digest = frame.digest.strip() or hashlib.sha256(frame.jpeg_bytes).hexdigest()[:16]
-        if self._last_stream_digests.get(sid) == digest:
-            self._last_stream_digests.move_to_end(sid)
-            return False
-        self._last_stream_digests[sid] = digest
-        self._last_stream_digests.move_to_end(sid)
-        while len(self._last_stream_digests) > _MAX_SESSIONS:
-            self._last_stream_digests.popitem(last=False)
-        return True
 
     def _schedule_close_response(self, resp: httpx.Response | None) -> None:
         if resp is None:
@@ -390,11 +372,9 @@ class VllmDuplexPlanner(VisionPlanner):
 
     def on_revision_reset(self, session_id: str, revision: int) -> None:
         _ = revision
-        self._last_stream_digests.pop(session_id, None)
         self._evict_session_sync(session_id)
 
     def on_session_close(self, session_id: str) -> None:
-        self._last_stream_digests.pop(session_id, None)
         self._evict_session_sync(session_id)
 
     async def cancel_inflight(self, session_id: str) -> None:
@@ -415,7 +395,6 @@ class VllmDuplexPlanner(VisionPlanner):
         self._closed = True
         sessions = list(self._sessions.values())
         self._sessions.clear()
-        self._last_stream_digests.clear()
         close_coros: list[Any] = []
         for sess in sessions:
             sess.closed = True
@@ -862,14 +841,7 @@ class VllmDuplexPlanner(VisionPlanner):
                 )
             ):
                 raise PlannerError("Incomplete v32 stream or invalid stop reason")
-            framed = strip_duplex_control_tags(
-                raw_text,
-                preserve_framing=True,
-                allow_post_respond_think=self.settings.allow_post_respond_think,
-                reserved_tokens=(
-                    self._reserved_tokens if self.settings.allow_post_respond_think else None
-                ),
-            )
+            framed = strip_duplex_control_tags(raw_text, preserve_framing=True)
             if not any(ord(ch) < 32 and ch != "\n" for ch in framed) and framed.lstrip().startswith(
                 "<|respond|>"
             ):
