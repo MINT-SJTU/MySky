@@ -1295,10 +1295,15 @@ class LocalDesktopRuntime(DesktopRuntime):
             with self._release_pointer_on_error():
                 ex, ey = self._to_drag_screen(action.end_target, bounds)
                 if (ex, ey) != (sx, sy):
-                    if self.system == "darwin" and not self._sleep_dispatch_settle(
-                        _MACOS_DRAG_DOWN_SETTLE_S
-                    ):
-                        raise DispatchAborted("cancelled", "cancelled")
+                    if self.system == "darwin":
+                        if not self._sleep_dispatch_settle(_MACOS_DRAG_DOWN_SETTLE_S):
+                            raise DispatchAborted("cancelled", "cancelled")
+                        self._recheck_before_input(None)
+                        self._macos_assert_bound_targets_unchanged(
+                            bound_targets, bounds=bounds, ignored_backdrops=ignored_backdrops
+                        )
+                        if self._is_dispatch_cancelled():
+                            raise DispatchAborted("cancelled", "cancelled")
                     self._os_drag_move(btn, (sx, sy), (ex, ey))
                 self._pointer_lease.touch(cur_gen, action.end_target, (ex, ey))
             if release_after:

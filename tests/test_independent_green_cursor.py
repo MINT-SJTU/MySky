@@ -4159,3 +4159,201 @@ async def test_macos26_backdrop_tuple_wid_reuse_blocks_and_dedups_quartz_snapsho
         )
         assert err is None and bound2 and ignored2 == ignored
         assert snapshot_calls[0] == 2
+
+
+@pytest.mark.asyncio
+async def test_macos_drag_post_press_settle_rechecks_targets_focus_and_pointer_takeover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mid-settle overlay, focus change, or human pointer drift aborts drag before any drag event."""
+    monkeypatch.delenv("MYSKY_MACOS_STRICT_INDEPENDENT_CURSOR", raising=False)
+    monkeypatch.setenv("MYSKY_SHELL_PID", "777")
+
+    cursor_px = [(110, 115)]
+    posted: list[tuple[str, tuple[float, float], int]] = []
+    fg_base = WindowInfo(
+        title="Untitled",
+        app_name="TextEdit",
+        owner_name="TextEdit",
+        window_id="cgwin:200:1001",
+        readable=True,
+        bounds=(100, 80, 950, 650),
+        bundle_id="com.apple.TextEdit",
+    )
+    fg_ref = [fg_base]
+
+    def _base_wins() -> list[dict[str, Any]]:
+        return [
+            {
+                "kCGWindowNumber": 1001,
+                "kCGWindowOwnerPID": 200,
+                "kCGWindowLayer": 0,
+                "kCGWindowAlpha": 1.0,
+                "kCGWindowOwnerName": "TextEdit",
+                "kCGWindowName": "Untitled",
+                "kCGWindowBounds": {"X": 100.0, "Y": 80.0, "Width": 950.0, "Height": 650.0},
+            },
+            {
+                "kCGWindowNumber": 7002,
+                "kCGWindowOwnerPID": 500,
+                "kCGWindowLayer": 0,
+                "kCGWindowAlpha": 1.0,
+                "kCGWindowOwnerName": "Google Chrome",
+                "kCGWindowName": "Tab",
+                "kCGWindowBounds": {"X": 1300.0, "Y": 55.0, "Width": 1150.0, "Height": 1120.0},
+            },
+        ]
+
+    windows_ref = _base_wins()
+    pid_apps = {
+        200: ("TextEdit", "com.apple.TextEdit"),
+        500: ("Google Chrome", "com.google.Chrome"),
+    }
+    monkeypatch.setattr(desktop_mod, "_macos_app_info_for_pid", lambda pid: pid_apps.get(pid))
+
+    fake_quartz = SimpleNamespace(
+        kCGWindowListOptionOnScreenOnly=1,
+        kCGNullWindowID=0,
+        kCGCursorWindowLevelKey=19,
+        kCGDockWindowLevelKey=7,
+        CGWindowLevelForKey=lambda k: 2147483630 if k == 19 else (20 if k == 7 else 0),
+        CGWindowListCopyWindowInfo=lambda _o, _n: list(windows_ref),
+        kCGMouseButtonLeft=0,
+        kCGMouseButtonRight=1,
+        kCGMouseButtonCenter=2,
+        kCGHIDEventTap=0,
+        kCGEventMouseMoved="mouse_moved",
+        kCGEventLeftMouseDown="left_down",
+        kCGEventLeftMouseDragged="left_drag",
+        kCGEventLeftMouseUp="left_up",
+        CGEventCreateMouseEvent=lambda _s, typ, pt, b: (typ, pt, b),
+        CGEventPost=lambda _tap, ev: posted.append(ev),
+        CGWarpMouseCursorPosition=lambda pt: (
+            cursor_px.__setitem__(0, (round(pt[0]), round(pt[1]))),
+            0,
+        )[1],
+        CGAssociateMouseAndMouseCursorPosition=lambda _yes: 0,
+    )
+
+    class _Rt(LocalDesktopRuntime):
+        def __init__(self) -> None:
+            super().__init__(independent_cursor=True)
+            self.system = "darwin"
+
+        def screen_bounds(self) -> tuple[int, int, int, int]:
+            return (0, 0, 2560, 1440)
+
+        def foreground_window(self) -> WindowInfo:
+            return fg_ref[0]
+
+        def pointer_position(self) -> tuple[int, int] | None:
+            return cursor_px[0]
+
+    rt = _Rt()
+    cfg = AppSettings(safety=SafetySettings(mode="autonomous", takeover_mouse_threshold_px=40))
+    ctrl = MySkyController(rt, cfg)
+    tok = _RunToken(1, asyncio.get_running_loop(), guard=ctrl.guard)
+    ctrl._active_token = tok
+
+    settle_hook: list[Callable[[], None] | None] = [None]
+
+    def _settle_with_hook(duration_s: float, *, poll_s: float = 0.01) -> bool:
+        _ = (duration_s, poll_s)
+        if settle_hook[0] is not None:
+            settle_hook[0]()
+        return not rt._is_dispatch_cancelled()
+
+    monkeypatch.setattr(rt, "_sleep_dispatch_settle", _settle_with_hook)
+
+    vault_win = {
+        "kCGWindowNumber": 8001,
+        "kCGWindowOwnerPID": 900,
+        "kCGWindowLayer": 0,
+        "kCGWindowAlpha": 1.0,
+        "kCGWindowOwnerName": "1Password",
+        "kCGWindowName": "Vault",
+        "kCGWindowBounds": {"X": 1300.0, "Y": 55.0, "Width": 1150.0, "Height": 1120.0},
+    }
+    mail_win = {
+        "kCGWindowNumber": 8003,
+        "kCGWindowOwnerPID": 903,
+        "kCGWindowLayer": 0,
+        "kCGWindowAlpha": 1.0,
+        "kCGWindowOwnerName": "Mail",
+        "kCGWindowName": "Inbox",
+        "kCGWindowBounds": {"X": 1300.0, "Y": 55.0, "Width": 1150.0, "Height": 1120.0},
+    }
+    vault_fg = WindowInfo(
+        title="Vault",
+        app_name="1Password",
+        owner_name="1Password",
+        window_id="cgwin:900:8001",
+        readable=True,
+        bounds=(1300, 55, 1150, 1120),
+        bundle_id="com.1password.1password",
+    )
+
+    def _mut_vault() -> None:
+        windows_ref.insert(0, vault_win)
+
+    def _mut_mail() -> None:
+        windows_ref.insert(0, mail_win)
+
+    def _mut_focus() -> None:
+        windows_ref.insert(0, vault_win)
+        fg_ref[0] = vault_fg
+
+    def _mut_pointer_72px() -> None:
+        cursor_px[0] = (cursor_px[0][0] + 72, cursor_px[0][1])
+
+    start_c = NormCoord(150, 230)
+    end_c = NormCoord(650, 230)
+
+    with patch.dict(sys.modules, {"Quartz": fake_quartz}):
+        for label, hook, expected_substr in (
+            ("vault", _mut_vault, "protected target window"),
+            ("mail", _mut_mail, "target window changed"),
+            ("focus", _mut_focus, "protected"),
+            ("takeover_72px", _mut_pointer_72px, "takeover"),
+        ):
+            for kind in (ActionKind.DRAG, ActionKind.DRAG_START):
+                windows_ref[:] = _base_wins()
+                fg_ref[0] = fg_base
+                posted.clear()
+                cursor_px[0] = (110, 115)
+                ctrl.guard.record_dispatched_pointer((110, 115))
+                settle_hook[0] = hook
+                out, _rec, det = await asyncio.to_thread(
+                    ctrl._safe_dispatch_sync,
+                    DesktopAction(kind=kind, target=start_c, end_target=end_c),
+                    f"settle-{label}-{kind.value}",
+                    "Untitled",
+                    tok,
+                    expected_window=fg_base,
+                )
+                assert out is _DispatchOutcome.BLOCKED, (label, kind, out, det)
+                assert expected_substr in det.lower(), (label, kind, det)
+                assert not any(ev[0] == "left_drag" for ev in posted), (label, kind, posted)
+                downs = [ev for ev in posted if ev[0] == "left_down"]
+                ups = [ev for ev in posted if ev[0] == "left_up"]
+                assert len(downs) == 1 and len(ups) == 1 and ups[0][1] == downs[0][1]
+                assert rt.held_pointer is None and rt.pointer_stuck is False
+
+        # Stable control passes cleanly with drag events landing at end target.
+        windows_ref[:] = _base_wins()
+        fg_ref[0] = fg_base
+        posted.clear()
+        cursor_px[0] = (110, 115)
+        ctrl.guard.record_dispatched_pointer((110, 115))
+        settle_hook[0] = None
+        out_ok, rec_ok, det_ok = await asyncio.to_thread(
+            ctrl._safe_dispatch_sync,
+            DesktopAction(kind=ActionKind.DRAG, target=start_c, end_target=end_c),
+            "settle-control-ok",
+            "Untitled",
+            tok,
+            expected_window=fg_base,
+        )
+        assert out_ok is _DispatchOutcome.DISPATCHED and rec_ok is not None and rec_ok.ok
+        assert det_ok == "" and any(ev[0] == "left_drag" for ev in posted)
+        assert rt.held_pointer is None and rt.pointer_stuck is False
