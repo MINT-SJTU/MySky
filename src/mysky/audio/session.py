@@ -291,6 +291,9 @@ class AudioStreamSession:
                             # Interim partial errors degrade silently without disrupting finals
                             # or blocking subsequent pending partials from draining.
                             partial_text = ""
+                        if not getattr(self._asr, "supports_rolling_context", False):
+                            self._clear_rolling_context()
+                            rolling_ctx = ""
                         if partial_text and is_asr_hallucination(
                             partial_text,
                             prompt_hints=self._prompt_hints,
@@ -400,6 +403,9 @@ class AudioStreamSession:
                 return
         if self._closed or gen != self._generation:
             return
+        if not getattr(self._asr, "supports_rolling_context", False):
+            self._clear_rolling_context()
+            rolling_ctx = ""
         hallucinated = bool(
             transcript
             and is_asr_hallucination(

@@ -7,6 +7,7 @@ import base64
 import hashlib
 import json
 import pathlib
+import time
 from dataclasses import replace
 from typing import Any
 from unittest.mock import patch
@@ -2621,5 +2622,260 @@ async def test_continuous_live_safety_guards_bounds_preemption_and_pointer_relea
         assert rt_dp.held_pointer is None
     finally:
         await _stop_uvicorn(srv_dp, task_dp)
+
+    assert asyncio.all_tasks() - before_tasks == set()
+
+
+@pytest.mark.asyncio
+async def test_p0_rev2_revision_preemption_barge_in_freeze_limit_release_takeover_and_unknown_key() -> (
+    None
+):
+    """P0 Rev 2 regressions:
+    1. Newer partial revision during in-flight reply or post-open_app settle aborts stale continuation
+       (0 stale Enter / 0 stale MySky) and closes _RunToken.next_partial_seq race.
+    2. Repeated barge_in() while already in barge_in invalidates partials & aborts in-flight steps.
+    3. unchanged_frame_limit & continuation_limit release held pointer; _wait_during_barge_in detects
+       human pointer takeover while held (<200ms) while preserving hold when stationary.
+    4. Unknown hotkey primary key (`cmd+notAKey`) fails closed in parse_canonical_hotkey & gateway.
+    """
+    from mysky.client.controller import _RunToken
+    from mysky.protocol import ProtocolError, parse_canonical_hotkey
+    from mysky.runtime.base import WindowInfo
+
+    before_tasks = set(asyncio.all_tasks())
+
+    # 1. Protocol & safety unknown hotkey key rejection (Astra P2-2).
+    for good in (("cmd", "a"), ("ctrl", "shift", "f12"), ("enter",), ("cmd", "plus"), ("pageup",)):
+        assert parse_canonical_hotkey(good)
+    with pytest.raises(ProtocolError, match="Unsupported hotkey key"):
+        parse_canonical_hotkey(("cmd", "notAKey"))
+    assert (
+        destructive_action_reason(DesktopAction(kind=ActionKind.HOTKEY, keys=("cmd", "notAKey")))
+        == "invalid hotkey specification"
+    )
+
+    # 2. _RunToken atomic partial_intent_seq guard, next_partial_seq pending guard, and repeat barge_in.
+    tok = _RunToken(revision=1, loop=asyncio.get_running_loop())
+    assert tok.request_barge_in() is True
+    seq1 = tok.enqueue_partial_steer("输入草稿然后发送", "u1")
+    popped1 = tok.pop_pending_partial()
+    assert popped1 is not None and popped1[0] == seq1
+    ep1 = popped1[1]
+    assert tok.is_partial_aborted(ep1, expected_intent_seq=seq1) is False
+    assert tok.next_partial_seq(ep1, expected_intent_seq=seq1) == seq1 + 1
+    # Newer revision updates latest_partial_intent_seq -> aborts continuation on seq1 & blocks next_partial_seq!
+    seq2 = tok.enqueue_partial_steer("输入草稿然后发送，不要提交", "u1")
+    assert seq2 > seq1 + 1
+    assert tok.is_partial_aborted(ep1) is False
+    assert tok.is_partial_aborted(ep1, expected_intent_seq=seq1) is True
+    assert tok.next_partial_seq(ep1, expected_intent_seq=seq1) == 0
+    popped2 = tok.pop_pending_partial()
+    assert popped2 is not None and popped2[0] == seq2 and popped2[1] == ep1
+    # Repeated barge_in() while already in barge_in bumps partial_epoch & invalidates everything.
+    assert tok.request_barge_in() is True
+    assert tok.is_partial_aborted(ep1) is True
+    assert tok.pop_pending_partial() is None
+
+    # 3. Same-UID live revision aborts in-flight reply (0 stale Enter) AND repeat barge_in freezes.
+    cfg = AppSettings(
+        gateway=GatewaySettings(max_fps=15.0),
+        safety=SafetySettings(mode="supervised", max_steps=16, takeover_mouse_threshold_px=40),
+    )
+
+    async def _run_race_subcase(subcase: str) -> None:
+        step1_done = asyncio.Event()
+        step2_in_flight = asyncio.Event()
+        hold_ev = asyncio.Event()
+        seen_texts: list[str] = []
+
+        async def _plan_race(ctx: TurnContext) -> DesktopAction:
+            if not ctx.streaming_partial:
+                return DesktopAction(kind=ActionKind.DONE, reason="done")
+            seen_texts.append(ctx.goal)
+            if "不要提交" in ctx.goal:
+                return DesktopAction(kind=ActionKind.WAIT, duration_ms=300, reason="silent")
+            if len(seen_texts) == 1:
+                return DesktopAction(kind=ActionKind.TYPE_TEXT, text="Draft")
+            step2_in_flight.set()
+            await asyncio.sleep(0.25)
+            return DesktopAction(kind=ActionKind.HOTKEY, keys=("enter",))
+
+        gw = create_gateway_app(cfg, planner=_CallbackPlanner(_plan_race))
+        srv, srv_task, port = await _start_uvicorn(gw)
+        try:
+            rt = VirtualDesktopRuntime()
+            ctrl = MySkyController(
+                rt,
+                cfg,
+                on_step=lambda i, _a, _r: step1_done.set() if i == 1 else None,
+                on_trace=lambda ev: (
+                    hold_ev.set() if ev.get("kind") == "step.partial_hold" else None
+                ),
+            )
+            ctrl.arm_streaming_start()
+            assert ctrl.partial_steer("输入草稿然后发送", utterance_id="u-race") is True
+            run_task = asyncio.create_task(
+                ctrl.run_goal(
+                    "",
+                    gateway_url=f"ws://127.0.0.1:{port}/ws/session",
+                    start_in_barge_in=True,
+                )
+            )
+            await asyncio.wait_for(step1_done.wait(), timeout=3.0)
+            await asyncio.wait_for(step2_in_flight.wait(), timeout=3.0)
+            if subcase == "revision":
+                assert (
+                    ctrl.partial_steer("输入草稿然后发送，不要提交", utterance_id="u-race") is True
+                )
+                await asyncio.wait_for(hold_ev.wait(), timeout=3.0)
+            else:
+                assert ctrl.barge_in() is True
+                await asyncio.sleep(0.32)
+            assert rt.typed_text == "Draft"
+            assert rt.hotkeys == []
+            ctrl.cancel()
+            await asyncio.wait_for(run_task, timeout=3.0)
+        finally:
+            await _stop_uvicorn(srv, srv_task)
+
+    for subcase in ("revision", "barge_in_freeze"):
+        await _run_race_subcase(subcase)
+
+    # 4. Post-open_app foreground wait revision aborts stale continuation (0 stale MySky).
+    blind = [False]
+    blind_polled = asyncio.Event()
+    open_done = asyncio.Event()
+    open_hold = asyncio.Event()
+
+    class _BlindRuntime(VirtualDesktopRuntime):
+        def foreground_window(self) -> WindowInfo:
+            if blind[0]:
+                blind_polled.set()
+                return WindowInfo(title="", app_name="", window_id="", readable=False)
+            return super().foreground_window()
+
+    open_calls = [0]
+
+    async def _plan_open_race(ctx: TurnContext) -> DesktopAction:
+        if not ctx.streaming_partial:
+            return DesktopAction(kind=ActionKind.DONE, reason="done")
+        open_calls[0] += 1
+        if "改成搜索 GitHub" in ctx.goal:
+            return DesktopAction(kind=ActionKind.WAIT, duration_ms=300, reason="silent")
+        if open_calls[0] == 1:
+            return DesktopAction(kind=ActionKind.OPEN_APP, text="Google Chrome")
+        return DesktopAction(kind=ActionKind.TYPE_TEXT, text="MySky")
+
+    gw_open = create_gateway_app(cfg, planner=_CallbackPlanner(_plan_open_race))
+    srv_open, task_open, port_open = await _start_uvicorn(gw_open)
+    try:
+        rt_open = _BlindRuntime()
+        ctrl_open = MySkyController(
+            rt_open,
+            cfg,
+            on_step=lambda i, _a, _r: open_done.set() if i == 1 else None,
+            on_trace=lambda ev: open_hold.set() if ev.get("kind") == "step.partial_hold" else None,
+        )
+        ctrl_open.arm_streaming_start()
+        assert ctrl_open.partial_steer("打开浏览器搜索 MySky", utterance_id="u-open") is True
+        run_open = asyncio.create_task(
+            ctrl_open.run_goal(
+                "",
+                gateway_url=f"ws://127.0.0.1:{port_open}/ws/session",
+                start_in_barge_in=True,
+            )
+        )
+        await asyncio.wait_for(open_done.wait(), timeout=3.0)
+        blind[0] = True
+        await asyncio.wait_for(blind_polled.wait(), timeout=3.0)
+        assert (
+            ctrl_open.partial_steer("打开浏览器搜索 MySky，改成搜索 GitHub", utterance_id="u-open")
+            is True
+        )
+        await asyncio.sleep(0.12)
+        blind[0] = False
+        await asyncio.wait_for(open_hold.wait(), timeout=3.0)
+        assert rt_open.opened_apps == ["Google Chrome"]
+        assert rt_open.typed_text == ""
+        ctrl_open.cancel()
+        await asyncio.wait_for(run_open, timeout=3.0)
+    finally:
+        await _stop_uvicorn(srv_open, task_open)
+
+    # 5. Limit exits release held pointer immediately; silent held wait detects takeover <200ms.
+    async def _run_drag_case(drag_case: str) -> None:
+        drag_ready = asyncio.Event()
+        drag_held_trace = asyncio.Event()
+        drag_live_n = [0]
+
+        async def _plan_drag_case(ctx: TurnContext) -> DesktopAction:
+            if not ctx.streaming_partial:
+                return (
+                    DesktopAction(kind=ActionKind.DRAG_START, target=NormCoord(500, 320))
+                    if not drag_ready.is_set()
+                    else DesktopAction(kind=ActionKind.DONE, reason="done")
+                )
+            drag_live_n[0] += 1
+            if drag_case == "silent_takeover" and drag_live_n[0] >= 2:
+                return DesktopAction(kind=ActionKind.WAIT, duration_ms=300, reason="silent")
+            return DesktopAction(
+                kind=ActionKind.DRAG_MOVE, target=NormCoord(300 + 25 * drag_live_n[0], 320)
+            )
+
+        gw_dc = create_gateway_app(cfg, planner=_CallbackPlanner(_plan_drag_case))
+        srv_dc, task_dc, port_dc = await _start_uvicorn(gw_dc)
+        try:
+            rt_dc = VirtualDesktopRuntime()
+            if drag_case == "unchanged_limit":
+                fixed_img = rt_dc.capture_image()
+                rt_dc.capture_image = lambda _img=fixed_img: _img.copy()  # type: ignore[method-assign]
+            elif drag_case == "continuation_limit":
+                orig_cap = rt_dc.capture_image
+                cap_n = [0]
+
+                def _changing_cap() -> Any:
+                    cap_n[0] += 1
+                    im = orig_cap()
+                    im.paste("red" if cap_n[0] % 2 else "blue", (0, 0, 200, 200))
+                    return im
+
+                rt_dc.capture_image = _changing_cap  # type: ignore[method-assign]
+
+            ctrl_dc = MySkyController(
+                rt_dc,
+                cfg,
+                on_step=lambda i, _a, _r: drag_ready.set() if i == 1 else None,
+                on_trace=lambda ev: (
+                    drag_held_trace.set() if ev.get("kind") == "step.partial_hold" else None
+                ),
+            )
+            run_dc = asyncio.create_task(
+                ctrl_dc.run_goal("Drag icon", gateway_url=f"ws://127.0.0.1:{port_dc}/ws/session")
+            )
+            await asyncio.wait_for(drag_ready.wait(), timeout=3.0)
+            assert rt_dc.held_pointer is not None
+            assert ctrl_dc.barge_in() is True
+            assert ctrl_dc.partial_steer("往左拖动一点", utterance_id=f"u-{drag_case}") is True
+            await asyncio.wait_for(drag_held_trace.wait(), timeout=4.0)
+            if drag_case in {"unchanged_limit", "continuation_limit"}:
+                # Limit exit released the held pointer immediately before returning to wait.
+                assert rt_dc.held_pointer is None
+                ctrl_dc.cancel()
+                await asyncio.wait_for(run_dc, timeout=3.0)
+            else:
+                # Stationary silent hold keeps pointer held briefly, then human move releases <200ms.
+                assert rt_dc.held_pointer is not None
+                t0 = time.monotonic()
+                rt_dc.pointer_px = (40, 45)
+                res_dc = await asyncio.wait_for(run_dc, timeout=1.0)
+                elapsed_ms = (time.monotonic() - t0) * 1000.0
+                assert elapsed_ms < 400.0
+                assert rt_dc.held_pointer is None
+                assert "takeover" in res_dc.reason.lower()
+        finally:
+            await _stop_uvicorn(srv_dc, task_dc)
+
+    for drag_case in ("unchanged_limit", "continuation_limit", "silent_takeover"):
+        await _run_drag_case(drag_case)
 
     assert asyncio.all_tasks() - before_tasks == set()

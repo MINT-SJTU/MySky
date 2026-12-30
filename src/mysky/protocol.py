@@ -80,6 +80,47 @@ _KEY_ALIASES: dict[str, str] = {
     "+": "plus",
 }
 
+SUPPORTED_NAMED_KEYS: frozenset[str] = frozenset(
+    {
+        "enter",
+        "backspace",
+        "delete",
+        "tab",
+        "esc",
+        "space",
+        "up",
+        "down",
+        "left",
+        "right",
+        "home",
+        "end",
+        "pageup",
+        "page_up",
+        "pgup",
+        "pagedown",
+        "page_down",
+        "pgdn",
+        "help",
+        "capslock",
+        "caps_lock",
+        "insert",
+        "printscreen",
+        "print_screen",
+        "prtsc",
+        "pause",
+        "plus",
+        "minus",
+        *(f"f{i}" for i in range(1, 25)),
+    }
+)
+
+
+def is_supported_hotkey_key(key: str) -> bool:
+    """Return True iff canonical key name is a supported modifier, named key, or printable ASCII."""
+    if key in MODIFIER_KEYS or key in SUPPORTED_NAMED_KEYS:
+        return True
+    return len(key) == 1 and key.isascii() and key.isprintable() and not key.isspace()
+
 
 def normalize_key_name(key: str) -> str:
     """Canonicalize modifier and control key aliases shared by safety and runtimes."""
@@ -170,6 +211,8 @@ def parse_canonical_hotkey(raw_keys: Any) -> tuple[str, ...]:
             )
     if len(canonical) > 1 and canonical[-1] in MODIFIER_KEYS:
         raise ProtocolError(f"Multi-key hotkey must end with a primary key, got {canonical!r}")
+    if not is_supported_hotkey_key(canonical[-1]):
+        raise ProtocolError(f"Unsupported hotkey key: {canonical[-1]!r}")
     return canonical
 
 

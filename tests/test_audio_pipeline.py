@@ -4025,8 +4025,10 @@ def test_p0_qwen3_mlx_rolling_context_hotwords_ttl_reset_and_echo_guard(
             await legacy_sess.close()
         assert len(legacy_calls) == 2
 
-        # 5. Qwen3MlxLocalASRBackend degrades cleanly when generate() does not accept system_prompt.
+        # 5. Qwen3MlxLocalASRBackend degrades cleanly when generate() does not accept system_prompt,
+        #    disabling rolling-context echo suppression so repeated long commands are preserved.
         legacy_gen_calls: list[tuple[int, str]] = []
+        compat_reply = ["打开这个 GitHub issue 看看详细描述"]
 
         class _NoSystemPromptGen:
             def generate(
@@ -4040,18 +4042,45 @@ def test_p0_qwen3_mlx_rolling_context_hotwords_ttl_reset_and_echo_guard(
             ) -> object:
                 _ = (temperature, max_tokens, hotwords)
                 legacy_gen_calls.append((int(audio.size), language))
-                return SimpleNamespace(text="打开 GitHub")
+                return SimpleNamespace(text=compat_reply[0])
 
         compat_backend = Qwen3MlxLocalASRBackend(
             model="qwen3_asr_06b",
             model_dir=str(qwen_dir),
             model_loader=lambda _p: _NoSystemPromptGen(),
         )
+        compat_msgs: list[dict[str, object]] = []
+        compat_flushed = asyncio.Event()
+
+        async def _send_compat(msg: dict[str, object]) -> None:
+            if msg.get("type") == "audio.flushed":
+                compat_flushed.set()
+            else:
+                compat_msgs.append(msg)
+
+        compat_sess = AudioStreamSession(
+            send_json=_send_compat, asr=compat_backend, sample_rate=16000
+        )
         try:
-            res = await compat_backend.transcribe(voiced_pcm, sample_rate=16000, context="前文提示")
-            assert res == "打开 GitHub"
-            assert len(legacy_gen_calls) == 1
+            for uid_idx in (1, 2):
+                compat_flushed.clear()
+                await compat_sess.emit(
+                    AudioEvent(kind="utterance_end", pcm16=voiced_pcm, utterance_id=uid_idx),
+                    active=True,
+                )
+                await compat_sess.emit_flushed()
+                await asyncio.wait_for(compat_flushed.wait(), timeout=2.0)
+            assert compat_backend.supports_rolling_context is False
+            assert compat_sess._active_rolling_context() == ""
+            assert len(legacy_gen_calls) == 2
+            finals = [m for m in compat_msgs if m.get("type") == "transcript.final"]
+            assert len(finals) == 2
+            assert finals[0]["text"] == "打开这个 GitHub issue 看看详细描述"
+            assert finals[0]["suppressed"] is False
+            assert finals[1]["text"] == "打开这个 GitHub issue 看看详细描述"
+            assert finals[1]["suppressed"] is False
         finally:
+            await compat_sess.close()
             await compat_backend.close()
 
     asyncio.run(_exercise())

@@ -1818,6 +1818,7 @@ class Qwen3MlxLocalASRBackend(_LocalASRBackendBase):
         self.max_tokens = max(32, min(1024, int(max_tokens)))
         self._model_loader = model_loader
         self._mx_module: Any | None = None
+        self.supports_rolling_context = True
 
     def _release_resources_sync(self) -> None:
         super()._release_resources_sync()
@@ -1953,7 +1954,7 @@ class Qwen3MlxLocalASRBackend(_LocalASRBackendBase):
             "language": self.language,
             "hotwords": list(self.hotwords) if self.hotwords else None,
         }
-        clean_context = _sanitize_rolling_context(context)
+        clean_context = _sanitize_rolling_context(context) if self.supports_rolling_context else ""
         if clean_context:
             gen_kwargs["system_prompt"] = clean_context
         try:
@@ -1961,6 +1962,7 @@ class Qwen3MlxLocalASRBackend(_LocalASRBackendBase):
         except TypeError as exc:
             if "system_prompt" not in gen_kwargs or "system_prompt" not in str(exc):
                 raise
+            self.supports_rolling_context = False
             gen_kwargs.pop("system_prompt")
             res = rec.generate(wav16, **gen_kwargs)
         if self._closed:

@@ -277,34 +277,45 @@ export function isLiveActWhileSpeakingBargeIn(params: {
   statusBargeIn?: boolean;
   bargeInActive?: boolean;
   actWhileSpeaking?: boolean;
+  statusActWhileSpeaking?: boolean;
   voiceAutoSend?: boolean;
   holdReason?: BargeInHoldReason | null;
+  stopPreviewFrozen?: boolean;
   voiceActive?: boolean;
 }): boolean {
   const isBargeIn = Boolean(params.statusActive && (params.statusBargeIn || params.bargeInActive));
   return Boolean(
     isBargeIn &&
       params.actWhileSpeaking &&
+      params.statusActWhileSpeaking !== false &&
       params.voiceAutoSend &&
       !params.holdReason &&
+      !params.stopPreviewFrozen &&
       params.voiceActive !== false,
   );
 }
 
 /**
  * Resolve the concise HUD hint copy for an active barge-in window:
- * draft/error holds or disabled `act_while_speaking` keep paused copy, while live
- * `act_while_speaking` keeps reassuring non-paused live execution copy.
+ * draft/error holds, stop-preview freeze, or disabled/unsupported `act_while_speaking`
+ * keep paused copy, while live `act_while_speaking` keeps reassuring non-paused copy.
  */
 export function resolveBargeInVoiceHint(params: {
   actWhileSpeaking: boolean;
+  statusActWhileSpeaking?: boolean;
   voiceAutoSend: boolean;
   holdReason?: BargeInHoldReason | null;
+  stopPreviewFrozen?: boolean;
   voiceActive?: boolean;
 }): string {
   if (params.holdReason === "draft") return BARGE_IN_DRAFT_HINT;
-  if (params.holdReason === "error") return BARGE_IN_VOICE_HINT;
-  if (params.actWhileSpeaking && params.voiceAutoSend && params.voiceActive !== false) {
+  if (params.holdReason === "error" || params.stopPreviewFrozen) return BARGE_IN_VOICE_HINT;
+  if (
+    params.actWhileSpeaking &&
+    params.statusActWhileSpeaking !== false &&
+    params.voiceAutoSend &&
+    params.voiceActive !== false
+  ) {
     return LIVE_ACT_VOICE_HINT;
   }
   return BARGE_IN_VOICE_HINT;

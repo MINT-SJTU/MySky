@@ -550,6 +550,8 @@ export function HudApp() {
   const statusBargeIn = Boolean(status?.barge_in);
   const statusRunId = status?.run_id;
   const statusStopEpoch = status?.stop_epoch;
+  const statusActWhileSpeaking =
+    status?.streaming_init === true || status?.act_while_speaking !== false;
   const actWhileSpeakingEnabled = settings?.act_while_speaking !== false;
   const voiceAutoSendEnabled = settings?.voice_auto_send !== false;
   const isRunning = Boolean(status?.active && status?.state === "running");
@@ -563,6 +565,7 @@ export function HudApp() {
     statusBargeIn,
     statusRunId,
     statusStopEpoch,
+    statusActWhileSpeaking,
     actWhileSpeaking: actWhileSpeakingEnabled,
     voiceAutoSend: voiceAutoSendEnabled,
     isRunning,
@@ -588,6 +591,7 @@ export function HudApp() {
     micStartingRef,
     bargeInActive,
     bargeInHoldReason,
+    stopPreviewFrozen,
     liveActWhileSpeaking,
     audioLevel,
     voiceHint,
@@ -1354,8 +1358,10 @@ export function HudApp() {
     ? "上一句识别中，暂未收音…"
     : resolveBargeInVoiceHint({
         actWhileSpeaking: actWhileSpeakingEnabled,
+        statusActWhileSpeaking,
         voiceAutoSend: voiceAutoSendEnabled,
         holdReason: bargeInHoldReason,
+        stopPreviewFrozen,
         voiceActive,
       });
   const briefText = deriveBriefText({

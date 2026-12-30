@@ -98,6 +98,9 @@ class _DispatchPreempted(DispatchAborted):
         super().__init__("cancelled", reason)
 
 
+_PartialScope = int | tuple[int, int | None]
+
+
 class _RunToken:
     """Per-run isolated cancellation, safety, and live-steering state."""
 
@@ -124,6 +127,7 @@ class _RunToken:
         self.steering_queue: list[str] = []
         self.partial_seq: int = 0
         self.partial_epoch: int = 0
+        self.latest_partial_intent_seq: int = 0
         self.act_while_speaking_enabled: bool = bool(act_while_speaking_enabled)
         self.pending_partial: tuple[int, str, str] | None = None
         self.active_partial_utterance_id: str = ""
@@ -132,6 +136,7 @@ class _RunToken:
     def _invalidate_partials_locked(self) -> None:
         self.partial_seq += 1
         self.partial_epoch += 1
+        self.latest_partial_intent_seq = 0
         self.pending_partial = None
         self.active_partial_utterance_id = ""
 
@@ -172,7 +177,7 @@ class _RunToken:
                 return False
             if not self.barge_in_active:
                 self.barge_in_hold = False
-                self._invalidate_partials_locked()
+            self._invalidate_partials_locked()
             self.barge_in_active = True
         self._signal_steer_wakeup()
         return True
@@ -257,6 +262,7 @@ class _RunToken:
                 return 0
             self.partial_seq += 1
             seq = self.partial_seq
+            self.latest_partial_intent_seq = seq
             self.active_partial_utterance_id = uid
             self.pending_partial = (seq, uid, clean)
         self._signal_steer_wakeup()
@@ -288,7 +294,9 @@ class _RunToken:
             seq, uid, clean = item
             return seq, self.partial_epoch, uid, clean
 
-    def next_partial_seq(self, expected_epoch: int) -> int:
+    def next_partial_seq(
+        self, expected_epoch: int, *, expected_intent_seq: int | None = None
+    ) -> int:
         """Allocate the next strictly increasing client `seq` for a live continuation step."""
         with self._state_lock:
             if (
@@ -298,12 +306,19 @@ class _RunToken:
                 or not self.act_while_speaking_enabled
                 or bool(self.steering_queue)
                 or self.protection_reset_pending
+                or self.pending_partial is not None
+                or (
+                    expected_intent_seq is not None
+                    and self.latest_partial_intent_seq != expected_intent_seq
+                )
             ):
                 return 0
             self.partial_seq += 1
             return self.partial_seq
 
-    def is_partial_aborted(self, expected_epoch: int) -> bool:
+    def is_partial_aborted(
+        self, expected_epoch: int, *, expected_intent_seq: int | None = None
+    ) -> bool:
         with self._state_lock:
             return (
                 self.flag.is_set()
@@ -312,6 +327,13 @@ class _RunToken:
                 or not self.act_while_speaking_enabled
                 or bool(self.steering_queue)
                 or self.protection_reset_pending
+                or (
+                    expected_intent_seq is not None
+                    and (
+                        self.latest_partial_intent_seq != expected_intent_seq
+                        or self.pending_partial is not None
+                    )
+                )
             )
 
     def has_final_interrupt(self) -> bool:
@@ -805,6 +827,7 @@ class MySkyController:
     def barge_in(self) -> bool:
         """Pause the active run for live voice interruption without cancelling or bumping revision."""
         with self._lock:
+            self._prestart_partial = None
             token = self._active_token
         if token is None:
             return False
@@ -1469,6 +1492,7 @@ class MySkyController:
     _LIVE_POST_OPEN_APP_SETTLE_S = 0.25
     _LIVE_UNSTABLE_FRAME_RETRIES = 2
     _LIVE_UNSTABLE_RETRY_WAIT_S = 0.05
+    _HELD_POINTER_TAKEOVER_POLL_S = 0.05
     _MIN_PASSIVE_WAIT_BUDGET_S: float = 0.8
     _STALE_PREEMPT_WIRE_TYPES = frozenset(
         {
@@ -1489,8 +1513,13 @@ class MySkyController:
     )
 
     @staticmethod
-    def _is_dispatch_preempted(token: _RunToken, *, partial_epoch: int | None = None) -> bool:
+    def _is_dispatch_preempted(
+        token: _RunToken, *, partial_epoch: _PartialScope | None = None
+    ) -> bool:
         if partial_epoch is not None:
+            if isinstance(partial_epoch, tuple):
+                ep, intent_seq = partial_epoch
+                return token.is_partial_aborted(ep, expected_intent_seq=intent_seq)
             return token.is_partial_aborted(partial_epoch)
         return token.has_barge_in_or_steer()
 
@@ -1512,7 +1541,7 @@ class MySkyController:
         token: _RunToken,
         deadline: float,
         *,
-        partial_epoch: int | None = None,
+        partial_epoch: _PartialScope | None = None,
     ) -> tuple[_DispatchOutcome, str]:
         """Wait up to `deadline` for a transitioning app's Layer-0 window to become readable.
 
@@ -1522,7 +1551,7 @@ class MySkyController:
             if token.is_cancelled():
                 return _DispatchOutcome.CANCELLED, "cancelled"
             if (
-                token.is_partial_aborted(partial_epoch)
+                self._is_dispatch_preempted(token, partial_epoch=partial_epoch)
                 if partial_epoch is not None
                 else token.has_live_interrupt()
             ):
@@ -1533,7 +1562,7 @@ class MySkyController:
             if self._window_is_protected(guard, fg) is not None:
                 return _DispatchOutcome.BLOCKED, self._PROTECTED_FOREGROUND
             if (
-                token.is_partial_aborted(partial_epoch)
+                self._is_dispatch_preempted(token, partial_epoch=partial_epoch)
                 if partial_epoch is not None
                 else token.has_live_interrupt()
             ):
@@ -1641,7 +1670,7 @@ class MySkyController:
         check_pointer: bool = False,
         prev_ptr: tuple[int, int] | None = None,
         last_ptr_out: list[tuple[int, int] | None] | None = None,
-        partial_epoch: int | None = None,
+        partial_epoch: _PartialScope | None = None,
     ) -> tuple[_DispatchOutcome, str]:
         """Wait briefly only while an auxiliary HUD yields OS focus to `expected_target`."""
         target_id, target_owner = expected_target
@@ -1815,7 +1844,7 @@ class MySkyController:
         anchor_ptr: tuple[int, int] | None,
         ptr_before: tuple[int, int] | None,
         ptr_after: tuple[int, int] | None,
-        partial_epoch: int | None = None,
+        partial_epoch: _PartialScope | None = None,
     ) -> tuple[_DispatchOutcome, str, tuple[int, int] | None]:
         """Wait for a verified transient HUD focus handoff back to `expected_window`."""
         expected_owner = expected_window.owner_name or expected_window.app_name
@@ -1857,7 +1886,7 @@ class MySkyController:
         sampled_ptr_out: list[tuple[int, int] | None] | None = None,
         anchor_ptr: tuple[int, int] | None = None,
         allow_focus_handoff_settle: bool = False,
-        partial_epoch: int | None = None,
+        partial_epoch: _PartialScope | None = None,
     ) -> tuple[_DispatchOutcome, str]:
         """Verify live pointer and foreground window identity within the staleness cap.
 
@@ -1966,7 +1995,7 @@ class MySkyController:
         *,
         pre_ptr: tuple[int, int] | None,
         token: _RunToken,
-        partial_epoch: int | None = None,
+        partial_epoch: _PartialScope | None = None,
     ) -> tuple[int, int] | None:
         """Read post-dispatch pointer, briefly waiting only while async OS events report `pre_ptr`."""
 
@@ -2013,7 +2042,7 @@ class MySkyController:
         exc: DispatchAborted,
         token: _RunToken,
         *,
-        partial_epoch: int | None = None,
+        partial_epoch: _PartialScope | None = None,
     ) -> tuple[_DispatchOutcome, str]:
         if token.is_cancelled():
             return _DispatchOutcome.CANCELLED, "cancelled"
@@ -2033,7 +2062,7 @@ class MySkyController:
         token: _RunToken,
         bound_window: WindowInfo | None,
         *,
-        partial_epoch: int | None = None,
+        partial_epoch: _PartialScope | None = None,
     ) -> tuple[_DispatchOutcome, tuple[int, int, int, int] | None, dict[str, Any], str]:
         """Resolve display bounds and run non-input action preparation before live checks."""
         try:
@@ -2076,7 +2105,7 @@ class MySkyController:
         *,
         expected_window: WindowInfo | None = None,
         allow_focus_handoff_settle: bool = False,
-        partial_epoch: int | None = None,
+        partial_epoch: _PartialScope | None = None,
     ) -> tuple[_DispatchOutcome, ExecutionReceipt | None, str]:
         """Resolve display geometry first, verify fresh live invariants & cancel, then dispatch."""
         guard = token.guard or self.guard
@@ -2548,6 +2577,7 @@ class MySkyController:
             "timeout",
             "gateway_error",
             "partial_steer",
+            "takeover",
         ],
         str,
     ]:
@@ -2591,6 +2621,14 @@ class MySkyController:
                     return "timeout", ""
                 wait_timeout = remaining
 
+            poll_takeover = (
+                self.settings.safety.takeover_mouse_threshold_px > 0
+                and self.runtime.held_pointer is not None
+            )
+            if poll_takeover:
+                cap = self._HELD_POINTER_TAKEOVER_POLL_S
+                wait_timeout = cap if wait_timeout is None else min(wait_timeout, cap)
+
             kind, _wire_seq, raw_msg = await self._dequeue_ws_msg(
                 state, wait_on_steer=True, timeout=wait_timeout
             )
@@ -2627,6 +2665,15 @@ class MySkyController:
                 exit_reason = self._barge_in_exit_reason(token)
                 if exit_reason is not None:
                     return exit_reason, ""
+                if (
+                    self.settings.safety.takeover_mouse_threshold_px > 0
+                    and self.runtime.held_pointer is not None
+                ):
+                    live_ptr = await asyncio.to_thread(self.runtime.pointer_position)
+                    if token.is_cancelled():
+                        return "cancelled", ""
+                    if state.guard.detect_human_takeover(live_ptr):
+                        return "takeover", "Human pointer takeover detected; yielding control"
                 if token.is_barge_in_held() or asyncio.get_running_loop().time() < deadline:
                     continue
                 return "timeout", ""
@@ -2638,6 +2685,7 @@ class MySkyController:
         expected_types: frozenset[str],
         frame_seq: int,
         partial_epoch: int,
+        partial_intent_seq: int | None = None,
         partial_seq: int | None = None,
         ws: Any = None,
     ) -> tuple[dict[str, Any] | None, str]:
@@ -2647,13 +2695,13 @@ class MySkyController:
         while True:
             if token.is_cancelled():
                 return None, "cancelled"
-            if token.is_partial_aborted(partial_epoch):
+            if token.is_partial_aborted(partial_epoch, expected_intent_seq=partial_intent_seq):
                 state.drain_stale_wire = True
                 return None, "preempted"
             token.steer_wakeup.clear()
             if token.is_cancelled():
                 return None, "cancelled"
-            if token.is_partial_aborted(partial_epoch):
+            if token.is_partial_aborted(partial_epoch, expected_intent_seq=partial_intent_seq):
                 state.drain_stale_wire = True
                 return None, "preempted"
             remaining = deadline - asyncio.get_running_loop().time()
@@ -2666,7 +2714,7 @@ class MySkyController:
             )
             if kind == "cancelled" or token.is_cancelled():
                 return None, "cancelled"
-            if token.is_partial_aborted(partial_epoch):
+            if token.is_partial_aborted(partial_epoch, expected_intent_seq=partial_intent_seq):
                 state.drain_stale_wire = True
                 return None, "preempted"
             if kind == "timeout":
@@ -2805,6 +2853,7 @@ class MySkyController:
         state: _GoalLoopState,
         *,
         expected_epoch: int,
+        expected_intent_seq: int | None = None,
         seconds: float,
         wake_on_new_partial: bool = True,
     ) -> Literal["ready", "new_partial", "aborted", "cancelled"]:
@@ -2814,10 +2863,10 @@ class MySkyController:
         def _status_now() -> Literal["new_partial", "aborted", "cancelled"] | None:
             if token.is_cancelled():
                 return "cancelled"
-            if token.is_partial_aborted(expected_epoch):
-                return "aborted"
             if wake_on_new_partial and token.has_pending_partial():
                 return "new_partial"
+            if token.is_partial_aborted(expected_epoch, expected_intent_seq=expected_intent_seq):
+                return "aborted"
             return None
 
         early = _status_now()
@@ -2846,9 +2895,11 @@ class MySkyController:
         *,
         monitor: ScreenMonitor,
         expected_epoch: int,
+        expected_intent_seq: int | None = None,
         uid: str,
     ) -> tuple[FrameRecord | None, ControllerRunSummary | None]:
         """Settle post-open-app focus and capture one stable non-protected frame for live speech."""
+        partial_guard: _PartialScope = (expected_epoch, expected_intent_seq)
         if state.post_open_app_settle:
             settle_deadline = time.monotonic() + self._POST_OPEN_APP_SETTLE_S
             settle_outcome, _settle_err = await asyncio.to_thread(
@@ -2856,7 +2907,7 @@ class MySkyController:
                 state.guard,
                 state.token,
                 settle_deadline,
-                partial_epoch=expected_epoch,
+                partial_epoch=partial_guard,
             )
             if settle_outcome is _DispatchOutcome.CANCELLED:
                 state.post_open_app_settle = False
@@ -2885,7 +2936,9 @@ class MySkyController:
             cand.action_seq = capture_action_seq
             if state.token.is_cancelled():
                 return None, await self._cancel_run(ws, state, state.steps_done)
-            if state.token.is_partial_aborted(expected_epoch):
+            if state.token.is_partial_aborted(
+                expected_epoch, expected_intent_seq=expected_intent_seq
+            ):
                 return None, None
             last_frame_err = self._frame_window_violation(state.guard, cand)
             if last_frame_err == self._PROTECTED_FOREGROUND:
@@ -2904,6 +2957,7 @@ class MySkyController:
                 retry_wait = await self._sleep_partial_settle(
                     state,
                     expected_epoch=expected_epoch,
+                    expected_intent_seq=expected_intent_seq,
                     seconds=self._LIVE_UNSTABLE_RETRY_WAIT_S,
                     wake_on_new_partial=False,
                 )
@@ -2930,12 +2984,19 @@ class MySkyController:
         *,
         p_seq: int,
         expected_epoch: int,
+        expected_intent_seq: int | None = None,
         uid: str,
         p_text: str,
         frame: FrameRecord,
     ) -> tuple[ControllerRunSummary | None, DesktopAction | None, ExecutionReceipt | None]:
         """Evaluate and safely execute one non-destructive live step for `(uid, p_text)`."""
         sent_partial_to_gw = False
+        partial_guard: _PartialScope = (expected_epoch, expected_intent_seq)
+
+        def _aborted() -> bool:
+            return state.token.is_partial_aborted(
+                expected_epoch, expected_intent_seq=expected_intent_seq
+            )
 
         async def _abort_in_flight_partial() -> None:
             state.drain_stale_wire = True
@@ -2954,11 +3015,11 @@ class MySkyController:
             ax_tree = await asyncio.to_thread(self._capture_ax_tree_safe, state.guard, frame)
             if state.token.is_cancelled():
                 return await self._cancel_run(ws, state, state.steps_done), None, None
-            if state.token.is_partial_aborted(expected_epoch):
+            if _aborted():
                 return None, None, None
             frame.ax_tree = ax_tree if self.ax_tree_enabled else ""
 
-        if state.token.is_partial_aborted(expected_epoch):
+        if _aborted():
             return None, None, None
         push_err = await self._ws_send_frame_push(
             ws, state, frame, trigger="active", expected_revision=state.revision
@@ -2970,11 +3031,12 @@ class MySkyController:
             expected_types=frozenset({"frame.ack"}),
             frame_seq=frame.frame_seq,
             partial_epoch=expected_epoch,
+            partial_intent_seq=expected_intent_seq,
             ws=ws,
         )
         if ack_status == "cancelled":
             return await self._cancel_run(ws, state, state.steps_done), None, None
-        if ack_status != "ok" or state.token.is_partial_aborted(expected_epoch):
+        if ack_status != "ok" or _aborted():
             return None, None, None
 
         sent_partial_to_gw = True
@@ -2997,12 +3059,13 @@ class MySkyController:
             expected_types=frozenset({"partial.hold", "partial.ignored", "action.proposal"}),
             frame_seq=frame.frame_seq,
             partial_epoch=expected_epoch,
+            partial_intent_seq=expected_intent_seq,
             partial_seq=p_seq,
             ws=ws,
         )
         if reply_status == "cancelled":
             return await self._cancel_run(ws, state, state.steps_done), None, None
-        if reply_status != "ok" or reply is None or state.token.is_partial_aborted(expected_epoch):
+        if reply_status != "ok" or reply is None or _aborted():
             await _abort_in_flight_partial()
             return None, None, None
 
@@ -3027,7 +3090,7 @@ class MySkyController:
 
         if state.token.is_cancelled():
             return await self._cancel_run(ws, state, state.steps_done), None, None
-        if state.token.is_partial_aborted(expected_epoch):
+        if _aborted():
             await _abort_in_flight_partial()
             return None, None, None
 
@@ -3113,7 +3176,7 @@ class MySkyController:
         live_fg = await asyncio.to_thread(self.runtime.foreground_window)
         if state.token.is_cancelled():
             return await self._cancel_run(ws, state, state.steps_done), None, None
-        if state.token.is_partial_aborted(expected_epoch):
+        if _aborted():
             await _abort_in_flight_partial()
             return None, None, None
         require_wid = self.runtime.requires_stable_window_id()
@@ -3152,7 +3215,7 @@ class MySkyController:
         )
         if state.token.is_cancelled():
             return await self._cancel_run(ws, state, state.steps_done), None, None
-        if state.token.is_partial_aborted(expected_epoch):
+        if _aborted():
             state.guard.restore_loop_state(loop_snapshot)
             await _abort_in_flight_partial()
             return None, None, None
@@ -3186,7 +3249,7 @@ class MySkyController:
                 live_title,
                 state.token,
                 expected_window=live_fg,
-                partial_epoch=expected_epoch,
+                partial_epoch=partial_guard,
             )
         )
         try:
@@ -3276,21 +3339,28 @@ class MySkyController:
         if item is None:
             return None
         p_seq, expected_epoch, uid, p_text = item
+        base_intent_seq = p_seq
         auto_steps = 0
         unchanged_streak = 0
         prev_step_visual: FrameVisual | None = None
         monitor = state.token.monitor or self.monitor
 
         while True:
+            step_intent_seq = base_intent_seq if auto_steps > 0 else None
             if state.token.is_cancelled():
                 return await self._cancel_run(ws, state, state.steps_done)
-            if state.token.is_partial_aborted(expected_epoch):
+            if state.token.is_partial_aborted(expected_epoch, expected_intent_seq=step_intent_seq):
                 return None
             if state.steps_done >= self.settings.safety.max_steps:
                 return None
 
             frame, frame_summary = await self._capture_live_partial_frame(
-                ws, state, monitor=monitor, expected_epoch=expected_epoch, uid=uid
+                ws,
+                state,
+                monitor=monitor,
+                expected_epoch=expected_epoch,
+                expected_intent_seq=step_intent_seq,
+                uid=uid,
             )
             if frame_summary is not None:
                 return frame_summary
@@ -3301,6 +3371,7 @@ class MySkyController:
                 if prev_step_visual.changed(frame) is False:
                     unchanged_streak += 1
                     if unchanged_streak > self._LIVE_UNCHANGED_FRAME_LIMIT:
+                        stuck = await self._ensure_pointer_released(state)
                         self._emit_trace(
                             {
                                 "kind": "step.partial_hold",
@@ -3308,6 +3379,12 @@ class MySkyController:
                                 "reason": "unchanged_frame_limit",
                             }
                         )
+                        if stuck:
+                            await self._send_cancel_best_effort(
+                                ws, state.revision, send_lock=state.ws_send_lock
+                            )
+                            state.token.cancel()
+                            return state.fail(state.steps_done, "pointer_release_failed")
                         return None
                 else:
                     unchanged_streak = 0
@@ -3317,6 +3394,7 @@ class MySkyController:
                 state,
                 p_seq=p_seq,
                 expected_epoch=expected_epoch,
+                expected_intent_seq=step_intent_seq,
                 uid=uid,
                 p_text=p_text,
                 frame=frame,
@@ -3330,6 +3408,7 @@ class MySkyController:
             next_item = state.token.pop_pending_partial()
             if next_item is not None:
                 p_seq, expected_epoch, uid, p_text = next_item
+                base_intent_seq = p_seq
                 auto_steps = 0
                 unchanged_streak = 0
                 prev_step_visual = None
@@ -3342,10 +3421,13 @@ class MySkyController:
                 not receipt.ok
                 or is_release_noop
                 or state.steps_done >= self.settings.safety.max_steps
-                or state.token.is_partial_aborted(expected_epoch)
+                or state.token.is_partial_aborted(
+                    expected_epoch, expected_intent_seq=base_intent_seq
+                )
             ):
                 return None
             if auto_steps + 1 >= self._LIVE_CONTINUATION_MAX_STEPS:
+                stuck = await self._ensure_pointer_released(state)
                 self._emit_trace(
                     {
                         "kind": "step.partial_hold",
@@ -3353,6 +3435,12 @@ class MySkyController:
                         "reason": "continuation_limit",
                     }
                 )
+                if stuck:
+                    await self._send_cancel_best_effort(
+                        ws, state.revision, send_lock=state.ws_send_lock
+                    )
+                    state.token.cancel()
+                    return state.fail(state.steps_done, "pointer_release_failed")
                 return None
 
             settle_s = (
@@ -3364,7 +3452,10 @@ class MySkyController:
                 )
             )
             settle_status = await self._sleep_partial_settle(
-                state, expected_epoch=expected_epoch, seconds=settle_s
+                state,
+                expected_epoch=expected_epoch,
+                expected_intent_seq=base_intent_seq,
+                seconds=settle_s,
             )
             if settle_status == "cancelled":
                 return await self._cancel_run(ws, state, state.steps_done)
@@ -3375,13 +3466,24 @@ class MySkyController:
                 if next_item is None:
                     return None
                 p_seq, expected_epoch, uid, p_text = next_item
+                base_intent_seq = p_seq
                 auto_steps = 0
                 unchanged_streak = 0
                 prev_step_visual = None
                 continue
 
-            next_seq = state.token.next_partial_seq(expected_epoch)
+            next_seq = state.token.next_partial_seq(
+                expected_epoch, expected_intent_seq=base_intent_seq
+            )
             if next_seq <= 0:
+                next_item = state.token.pop_pending_partial()
+                if next_item is not None:
+                    p_seq, expected_epoch, uid, p_text = next_item
+                    base_intent_seq = p_seq
+                    auto_steps = 0
+                    unchanged_streak = 0
+                    prev_step_visual = None
+                    continue
                 return None
             p_seq = next_seq
             auto_steps += 1
@@ -3458,6 +3560,19 @@ class MySkyController:
             cur_steps = max(steps_done, state.steps_done)
             if outcome == "cancelled":
                 return await self._cancel_run(ws, state, cur_steps)
+            if outcome == "takeover":
+                stuck = await self._ensure_pointer_released(state)
+                state.token.clear_barge_in()
+                if self._on_barge_in_change is not None:
+                    with contextlib.suppress(Exception):
+                        self._on_barge_in_change(False)
+                await self._send_cancel_best_effort(
+                    ws, state.revision, send_lock=state.ws_send_lock
+                )
+                reason_msg = err_detail or "Human pointer takeover detected; yielding control"
+                if stuck:
+                    reason_msg = f"pointer_release_failed:{reason_msg}"
+                return state.fail(cur_steps, reason_msg)
             if outcome == "gateway_error":
                 state.token.clear_barge_in()
                 if self._on_barge_in_change is not None:

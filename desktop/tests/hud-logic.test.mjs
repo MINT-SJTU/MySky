@@ -8206,4 +8206,86 @@ test("act_while_speaking HUD keeps live-act copy and non-paused visual states wh
   assert.match(hudAppSrc, /resolveBargeInVoiceHint\(/);
   assert.match(hudAppSrc, /pausedBargeIn/);
   assert.match(hudAppSrc, /liveActWhileSpeaking/);
+  assert.match(hudAppSrc, /statusActWhileSpeaking/);
+  assert.match(voiceHookSrc, /stopPreviewFrozenKeysRef/);
+  assert.match(voiceHookSrc, /isStopLikePartial/);
+
+  // 6. P0 Rev 2: Non-duplex gateway (`status.act_while_speaking === false` on active non-streaming_init)
+  //    and ambiguous stop-preview freeze (`"停"`/`"取消"`/`"stop"`/`"停一下"`) fall back to paused HUD/Overlay.
+  assert.equal(
+    isLiveActWhileSpeakingBargeIn({
+      statusActive: true,
+      statusBargeIn: true,
+      bargeInActive: true,
+      actWhileSpeaking: true,
+      statusActWhileSpeaking: false,
+      voiceAutoSend: true,
+      holdReason: null,
+      voiceActive: true,
+    }),
+    false,
+  );
+  assert.equal(
+    resolveBargeInVoiceHint({
+      actWhileSpeaking: true,
+      statusActWhileSpeaking: false,
+      voiceAutoSend: true,
+      holdReason: null,
+      voiceActive: true,
+    }),
+    BARGE_IN_VOICE_HINT,
+  );
+  assert.equal(
+    isLiveActWhileSpeakingBargeIn({
+      statusActive: true,
+      statusBargeIn: true,
+      bargeInActive: true,
+      actWhileSpeaking: true,
+      statusActWhileSpeaking: true,
+      voiceAutoSend: true,
+      holdReason: null,
+      stopPreviewFrozen: true,
+      voiceActive: true,
+    }),
+    false,
+  );
+  assert.equal(
+    resolveBargeInVoiceHint({
+      actWhileSpeaking: true,
+      statusActWhileSpeaking: true,
+      voiceAutoSend: true,
+      holdReason: null,
+      stopPreviewFrozen: true,
+      voiceActive: true,
+    }),
+    BARGE_IN_VOICE_HINT,
+  );
+
+  // Ambiguous stop opener `"停一下"` freezes first, then `"停一下，我想改成搜索 GitHub"` continues to steer without false stop!
+  const pStop = updateUtteranceStopPreview(undefined, "停一下", isEmergencyStopUtterance, {
+    voicedMs: 420,
+  });
+  assert.ok(pStop && !pStop.sawNonStopContinuation);
+  assert.equal(isEmergencyStopUtterance("停一下", { partial: true }), false);
+  const pCont = updateUtteranceStopPreview(
+    pStop,
+    "停一下，我想改成搜索 GitHub",
+    isEmergencyStopUtterance,
+    { voicedMs: 920 },
+  );
+  assert.ok(pCont && pCont.sawNonStopContinuation);
+  assert.equal(
+    isAmbiguousStopDraft("停一下，我想改成搜索 GitHub", { sawStopPreview: true }),
+    false,
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "停一下，我想改成搜索 GitHub",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: isEmergencyStopUtterance("停一下，我想改成搜索 GitHub"),
+    }),
+    "steer",
+  );
 });
