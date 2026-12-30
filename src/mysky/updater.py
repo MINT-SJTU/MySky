@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import hashlib
 import io
 import json
@@ -66,6 +67,7 @@ _GIT_STRIP_ENV = frozenset(
 )
 _MAX_NOTES, _MAX_HTTP_BYTES = 4000, 512 * 1024
 _MSG_BUSY = "当前有任务正在运行，请停止后再更新。"
+_MSG_PENDING_DIST = "前端构建产物待修复，请点击「立即更新」重试完成。"
 _NONE_KEYS = ("latest_version", "latest_tag", "latest_commit", "latest_released_at", "release_url")
 
 
@@ -112,19 +114,39 @@ def _resolve_git_dir(repo_root: pathlib.Path) -> pathlib.Path | None:
     return None
 
 
+_BUSY_ERRNOS = frozenset(
+    e
+    for name in ("EACCES", "EAGAIN", "EWOULDBLOCK", "EDEADLK")
+    if (e := getattr(errno, name, None)) is not None
+)
+
+
 def _try_open_lock(path: pathlib.Path, *, exclusive: bool) -> tuple[str, int | None]:
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+        if sys.platform != "win32" and path.is_dir():
+            fd = os.open(str(path), os.O_RDONLY)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
     except OSError:
         return "unwritable", None
     try:
         _os_flock(fd, exclusive=exclusive)
         return "ok", fd
-    except OSError:
+    except OSError as exc:
         with contextlib.suppress(OSError):
             os.close(fd)
-        return "busy", None
+        if isinstance(exc, BlockingIOError) or exc.errno in _BUSY_ERRNOS:
+            return "busy", None
+        return "unwritable", None
+
+
+def _close_lock_fds(fds: list[int]) -> None:
+    for fd in fds:
+        with contextlib.suppress(OSError):
+            _os_flock(fd, unlock=True)
+        with contextlib.suppress(OSError):
+            os.close(fd)
 
 
 def _probe_dir_writable(path: pathlib.Path) -> None:
@@ -143,25 +165,26 @@ class _RepoLock:
 
     def __init__(self) -> None:
         self._mu, self._readers, self._writer = threading.Lock(), 0, False
-        self._fd: int | None = None
+        self._fds: list[int] = []
 
     def acquire(self, paths: tuple[pathlib.Path, ...], *, exclusive: bool) -> bool:
         with self._mu:
             if self._writer or (exclusive and self._readers > 0):
                 return False
             if exclusive or self._readers == 0:
-                acquired_fd: int | None = None
-                opened = False
+                acquired: list[int] = []
                 for path in paths:
                     status, fd = _try_open_lock(path, exclusive=exclusive)
-                    if status == "ok":
-                        acquired_fd, opened = fd, True
-                        break
-                    if status == "busy":
+                    if status == "ok" and fd is not None:
+                        acquired.append(fd)
+                        if not exclusive:
+                            break
+                    elif status == "busy":
+                        _close_lock_fds(acquired)
                         return False
-                if not opened and exclusive:
+                if not acquired and exclusive:
                     return False
-                self._fd = acquired_fd
+                self._fds = acquired
             self._writer = exclusive or self._writer
             self._readers += 0 if exclusive else 1
             return True
@@ -174,12 +197,9 @@ class _RepoLock:
                 return
             self._writer = False if exclusive else self._writer
             self._readers -= 0 if exclusive else 1
-            if (exclusive or self._readers == 0) and self._fd is not None:
-                with contextlib.suppress(OSError):
-                    _os_flock(self._fd, unlock=True)
-                with contextlib.suppress(OSError):
-                    os.close(self._fd)
-                self._fd = None
+            if (exclusive or self._readers == 0) and self._fds:
+                _close_lock_fds(self._fds)
+                self._fds = []
 
 
 _REPO_LOCKS_MU = threading.Lock()
@@ -465,14 +485,19 @@ class UpdateManager:
             self._repo_lock = _REPO_LOCKS.setdefault(str(self._repo_root), _RepoLock())
         repo_h = hashlib.sha256(str(self._repo_root).encode("utf-8")).hexdigest()[:16]
         fallback_lock = (
-            (state_dir / f".repo_{repo_h}.lock")
+            (state_dir.resolve() / f".repo_{repo_h}.lock")
             if state_dir is not None
-            else (pathlib.Path(tempfile.gettempdir()) / f"mysky_repo_{repo_h}.lock")
+            else (pathlib.Path(tempfile.gettempdir()).resolve() / f"mysky_repo_{repo_h}.lock")
         )
         git_dir = _resolve_git_dir(self._repo_root)
-        self._repo_lock_paths: tuple[pathlib.Path, ...] = (
-            (git_dir / "mysky.updater.lock", fallback_lock)
+        primary = (
+            (git_dir if sys.platform != "win32" else (git_dir / "mysky.updater.lock"))
             if git_dir is not None
+            else None
+        )
+        self._repo_lock_paths: tuple[pathlib.Path, ...] = (
+            (primary, fallback_lock)
+            if primary is not None and primary != fallback_lock
             else (fallback_lock,)
         )
         self._is_busy_cb = is_busy or (lambda: False)
@@ -574,13 +599,32 @@ class UpdateManager:
             with contextlib.suppress(OSError):
                 _write_json_atomic(self._state_path, payload)
 
+    def _active_pending_dist(self) -> str | None:
+        with self._lock:
+            pending = self._pending_dist_commit
+        if not pending:
+            return None
+        if (self._repo_root / "desktop" / "dist").is_dir() and (
+            _read_git_head(self._repo_root) == pending
+        ):
+            return pending
+        self._set_pending_dist(None)
+        return None
+
     def _fail(self, code: str, msg: str, **kw: Any) -> UpdateStatusSnapshot:
         kw.update(state="error", restart_required=False, busy_deferred=False, message=msg)
         return self._patch(persist=True, error=code, **kw)
 
     def _fail_exc(self, exc: _UpdateError) -> UpdateStatusSnapshot:
+        with self._lock:
+            has_pending = bool(self._pending_dist_commit)
+        kw: dict[str, Any] = {"update_available": True} if has_pending else {}
         return self._fail(
-            exc.code, exc.user_message, can_auto_apply=exc.can_apply, dirty_working_tree=exc.dirty
+            exc.code,
+            exc.user_message,
+            can_auto_apply=exc.can_apply,
+            dirty_working_tree=exc.dirty,
+            **kw,
         )
 
     def _channel_aborted(self) -> UpdateStatusSnapshot:
@@ -613,12 +657,28 @@ class UpdateManager:
                 if isinstance(raw_pend, str) and _SHA_RE.fullmatch(raw_pend.strip())
                 else None
             )
+            has_dist = (self._repo_root / "desktop" / "dist").is_dir()
+            if pend and (not has_dist or _read_git_head(self._repo_root) != pend):
+                pend = None
             self._pending_dist_commit = pend
+            err, msg = "", ""
             cmp = compare_versions(self._build_info.version, ver) if ver else None
             done = bool(cur_c and commit == cur_c) or bool(
                 cmp is not None and cmp >= 0 and not (cur_c and commit)
             )
-            if req and done and not pend:
+            if pend and not req:
+                avail = True
+                if st in {"idle", "up_to_date", "checking", "updating"}:
+                    st = "update_available"
+                if st == "error":
+                    raw_err, raw_msg = raw.get("error"), raw.get("message")
+                    err = (
+                        raw_err if isinstance(raw_err, str) and raw_err else "desktop_build_failed"
+                    )
+                    msg = raw_msg if isinstance(raw_msg, str) and raw_msg else _MSG_PENDING_DIST
+                else:
+                    msg = _MSG_PENDING_DIST
+            elif req and done and not pend:
                 st, req, avail = "up_to_date", False, False
             elif req:
                 st, avail = "restart_required", False
@@ -638,6 +698,8 @@ class UpdateManager:
                 last_checked_at=format_iso_utc(chk),
                 next_check_at=nxt,
                 last_updated_at=format_iso_utc(parse_iso_utc(raw.get("last_updated_at"))),
+                error=err,
+                message=msg,
             )
 
     def configure(
@@ -657,8 +719,9 @@ class UpdateManager:
                 self._target = None
                 self._config_gen += 1
             persist = changed and not cur.restart_required and not self._applying
+            reset_remote = persist and not self._pending_dist_commit
             en, iv = bool(enabled), int(interval_hours)
-            kw: dict[str, Any] = _remote() if persist else {"busy_deferred": False}
+            kw: dict[str, Any] = _remote() if reset_remote else {"busy_deferred": False}
             nxt = self._next_check(parse_iso_utc(cur.last_checked_at), en, iv)
             kw.update(
                 channel=channel,
@@ -810,6 +873,22 @@ class UpdateManager:
             return self._patch(persist=True, last_checked_at=format_iso_utc(now), next_check_at=nxt)
         is_git, dirty, branch = await asyncio.to_thread(self._inspect_repo)
         can_apply = is_git and branch == "main"
+        if await asyncio.to_thread(self._active_pending_dist) is not None:
+            now = self._now_fn()
+            nxt = self._next_check(now, cur.auto_update_enabled, cur.auto_update_interval_hours)
+            return self._patch(
+                persist=True,
+                state="error",
+                error="desktop_build_failed",
+                update_available=True,
+                restart_required=False,
+                can_auto_apply=can_apply,
+                dirty_working_tree=dirty,
+                busy_deferred=False,
+                last_checked_at=format_iso_utc(now),
+                next_check_at=nxt,
+                message=_MSG_PENDING_DIST,
+            )
         self._patch(state="checking", can_auto_apply=can_apply, dirty_working_tree=dirty, error="")
         try:
             fields, target_ref, exp = await asyncio.wait_for(
@@ -981,13 +1060,23 @@ class UpdateManager:
                 raise _ChannelSwitchedError()
 
     def _heal_pending_dist(self, head: str) -> BuildInfo:
+        if self._validate_clean_main_repo() != head:
+            raise _UpdateError("fast_forward_failed", "更新期间本地提交已变化，已取消修复。")
+        if self._is_busy():
+            raise UpdateBusyError(self.snapshot())
+        self._check_channel_unmodified()
         _probe_dir_writable(self._repo_root / "desktop")
         stage_root, stage_dist = self._stage_desktop_dist(head)
         try:
+            if self._is_busy():
+                raise UpdateBusyError(self.snapshot())
+            if self._validate_clean_main_repo() != head:
+                raise _UpdateError("fast_forward_failed", "更新期间本地提交已变化，已取消修复。")
+            self._check_channel_unmodified()
             self._install_staged_dist(stage_dist)
+            self._set_pending_dist(None)
         finally:
             shutil.rmtree(stage_root, ignore_errors=True)
-        self._set_pending_dist(None)
         return resolve_build_info(self._repo_root)
 
     def _execute_git_ff_sync(self, fetch_ref: str, expected_commit: str | None) -> BuildInfo | None:
@@ -1078,10 +1167,7 @@ class UpdateManager:
             fresh = await self._check_once()
             with self._lock:
                 checked = self._target
-                pending = self._pending_dist_commit
             if not fresh.update_available or checked is None:
-                if pending and fresh.state == "up_to_date":
-                    return (checked[1] if checked else "refs/heads/main"), None
                 return None, None
             new_t = (fresh.latest_tag, fresh.latest_version, fresh.latest_commit)
             if shown is not None and new_t != shown:
@@ -1123,6 +1209,7 @@ class UpdateManager:
         fetch_ref: str,
         exp: str | None,
         worker_state: list[bool] | None = None,
+        heal_commit: str | None = None,
     ) -> tuple[str, UpdateStatusSnapshot]:
         if worker_state is not None:
             with self._lock:
@@ -1131,7 +1218,11 @@ class UpdateManager:
                 worker_state[0] = True
         prev_head = _read_git_head(self._repo_root)
         try:
-            new_info = self._execute_git_ff_sync(fetch_ref, exp)
+            new_info = (
+                self._heal_pending_dist(heal_commit)
+                if heal_commit is not None
+                else self._execute_git_ff_sync(fetch_ref, exp)
+            )
             if new_info is None:
                 kw: dict[str, Any] = {
                     "state": "up_to_date",
@@ -1157,14 +1248,23 @@ class UpdateManager:
             return "snap", self._fail_exc(exc)
         except Exception as exc:
             cur_head = _read_git_head(self._repo_root)
-            if prev_head and cur_head and cur_head != prev_head:
+            with self._lock:
+                has_pending = bool(self._pending_dist_commit)
+            if not has_pending and prev_head and cur_head and cur_head != prev_head:
                 info = resolve_build_info(self._repo_root)
                 return "snap", self._finish_applied(info, fetch_ref, exp)
-            return "snap", self._fail("apply_failed", f"应用更新失败（{type(exc).__name__}）。")
+            err_kw: dict[str, Any] = {"update_available": True} if has_pending else {}
+            return "snap", self._fail(
+                "apply_failed", f"应用更新失败（{type(exc).__name__}）。", **err_kw
+            )
         finally:
             with self._lock:
                 self._applying, self._apply_ctx = False, None
                 self._repo_lock.release(exclusive=True)
+
+    def _preflight_apply(self, *, check_pending: bool) -> str | None:
+        self._validate_clean_main_repo()
+        return self._active_pending_dist() if check_pending else None
 
     async def apply_update(self, *, target_ref: str | None = None) -> UpdateStatusSnapshot:
         """Apply a manual git fast-forward update; raises `UpdateBusyError` if a task is active."""
@@ -1189,8 +1289,18 @@ class UpdateManager:
             if cur.restart_required:
                 return cur
             try:
-                await asyncio.to_thread(self._validate_clean_main_repo)
-                fetch_ref, exp = await self._resolve_target(target_ref)
+                heal_commit = await asyncio.to_thread(
+                    self._preflight_apply, check_pending=target_ref is None
+                )
+                fetch_ref: str | None
+                exp: str | None
+                if heal_commit is not None:
+                    fetch_ref, exp = (
+                        (f"refs/tags/{cur.latest_tag}" if cur.latest_tag else ""),
+                        None,
+                    )
+                else:
+                    fetch_ref, exp = await self._resolve_target(target_ref)
                 if fetch_ref is None:
                     return self.snapshot()
             except _UpdateError as exc:
@@ -1232,7 +1342,7 @@ class UpdateManager:
             worker_state = [False, False]
             try:
                 kind, snap = await asyncio.to_thread(
-                    self._run_apply_worker, cur, fetch_ref, exp, worker_state
+                    self._run_apply_worker, cur, fetch_ref, exp, worker_state, heal_commit
                 )
             except BaseException:
                 with self._lock:

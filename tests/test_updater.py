@@ -1143,3 +1143,179 @@ async def test_rev4_dist_install_self_heal_linked_worktree_and_readonly_git(
             m_ro.release_task_lock()
         finally:
             (ro_repo / ".git").chmod(0o755)
+
+
+async def test_rev5_pure_local_pending_heal_recheck_crash_reload_and_git_perm_restore(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+
+    # 1. Pure local pending_dist_commit repair: ZERO HTTP, ZERO git fetch even if remote returns
+    # 404 (gone) or advances to v100.0.0; check_for_updates keeps repair entry visible; crash
+    # reload with state="updating" restores update_available=True; pre-install dirty check blocks.
+    d1 = tmp_path / "heal"
+    d1.mkdir()
+    local, remote, _s0 = _init_repo_with_origin(d1)
+    (local / ".gitignore").write_text("desktop/dist/\n", encoding="utf-8")
+    _git(local, "add", ".gitignore")
+    _git(local, "commit", "-m", "ignore dist")
+    _git(local, "push", "origin", "main")
+    dist = local / "desktop" / "dist"
+    dist.mkdir(parents=True)
+    (dist / "settings.html").write_text("v1", encoding="utf-8")
+    sha2 = _push_remote_commit(
+        d1, remote, filename="desktop/src/item.ts", content="v2", tag="v99.0.0"
+    )
+    sha3 = _push_remote_commit(
+        d1, remote, filename="desktop/src/item.ts", content="main-only", tag="v100.0.0"
+    )
+    assert sha2 != sha3
+
+    remote_mode = {"state": "v99", "hits": 0}
+
+    def _stub(req: httpx.Request) -> httpx.Response:
+        remote_mode["hits"] += 1
+        if remote_mode["state"] == "404":
+            return httpx.Response(404, json={})
+        if remote_mode["state"] == "v100":
+            return httpx.Response(200, json={"tag_name": "v100.0.0", "target_commitish": sha3})
+        return httpx.Response(200, json={"tag_name": "v99.0.0", "target_commitish": sha2})
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda *a, **kw: real_client(*a, transport=httpx.MockTransport(_stub), **kw),
+    )
+
+    orig_run = subprocess.run
+    fetches: list[str] = []
+    dirty_during_build = {"enable": False}
+
+    def _fake_build(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(cmd, list) and "fetch" in cmd:
+            fetches.append(str(cmd[-1]))
+        if isinstance(cmd, list) and "build:web" in cmd:
+            if dirty_during_build["enable"]:
+                (local / "notes.tmp").write_text("dirty during heal\n", encoding="utf-8")
+            out_dir = pathlib.Path(kwargs["cwd"]) / cmd[cmd.index("--outDir") + 1]
+            out_dir.mkdir(parents=True, exist_ok=True)
+            src_txt = (pathlib.Path(kwargs["cwd"]) / "src" / "item.ts").read_text(encoding="utf-8")
+            (out_dir / "settings.html").write_text(src_txt, encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "ok", "")
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _fake_build)
+    st_dir = d1 / "state"
+    m1 = UpdateManager(UpdateSettings(channel="release"), state_dir=st_dir, repo_root=local)
+    chk = await m1.check_for_updates()
+    assert chk.update_available and chk.latest_tag == "v99.0.0"
+
+    # Simulate post-merge _install_staged_dist failure leaving HEAD=v2, dist=v1, pending=sha2.
+    def _fail_install(_stage_dist: pathlib.Path) -> None:
+        from mysky.updater import _UpdateError
+
+        raise _UpdateError("desktop_build_failed", "simulated post-merge swap failure")
+
+    m1._install_staged_dist = _fail_install  # type: ignore[method-assign]
+    first = await m1.apply_update()
+    assert (first.state, first.error, first.update_available) == (
+        "error",
+        "desktop_build_failed",
+        True,
+    )
+    assert _git(local, "rev-parse", "HEAD") == sha2
+    assert (dist / "settings.html").read_text(encoding="utf-8") == "v1"
+
+    # Crash reload while state="updating" preserves update_available=True (button stays visible).
+    state_file = st_dir / "update_state.json"
+    saved = json.loads(state_file.read_text(encoding="utf-8"))
+    assert saved["pending_dist_commit"] == sha2
+    saved["state"] = "updating"
+    saved["update_available"] = False
+    state_file.write_text(json.dumps(saved), encoding="utf-8")
+    m_crash = UpdateManager(UpdateSettings(channel="release"), state_dir=st_dir, repo_root=local)
+    assert m_crash.snapshot().state == "update_available"
+    assert m_crash.snapshot().update_available is True
+
+    # Recheck keeps repair entry visible (never hides behind up_to_date) and makes ZERO HTTP calls.
+    remote_mode.update(state="404", hits=0)
+    rechecked = await m_crash.check_for_updates()
+    assert (rechecked.state, rechecked.error, rechecked.update_available) == (
+        "error",
+        "desktop_build_failed",
+        True,
+    )
+    assert rechecked.latest_tag == "v99.0.0"
+    assert remote_mode["hits"] == 0
+
+    # Pre-install clean-tree re-check aborts heal if user creates files during npm build.
+    dirty_during_build["enable"] = True
+    dirty_heal = await m_crash.apply_update()
+    assert dirty_heal.error == "dirty_working_tree"
+    assert (dist / "settings.html").read_text(encoding="utf-8") == "v1"
+    (local / "notes.tmp").unlink()
+    dirty_during_build["enable"] = False
+
+    # Even when remote moves to v100.0.0, pure local heal makes 0 HTTP & 0 git fetch and installs v2.
+    remote_mode.update(state="v100", hits=0)
+    fetches.clear()
+    m_reload = UpdateManager(UpdateSettings(channel="release"), state_dir=st_dir, repo_root=local)
+    healed = await m_reload.apply_update()
+    assert remote_mode["hits"] == 0
+    assert fetches == []
+    assert (healed.state, healed.error, healed.restart_required, healed.update_available) == (
+        "restart_required",
+        "",
+        True,
+        False,
+    )
+    assert healed.latest_tag == "v99.0.0"
+    assert _git(local, "rev-parse", "HEAD") == sha2
+    assert (dist / "settings.html").read_text(encoding="utf-8") == "v2"
+    assert "pending_dist_commit" not in json.loads(state_file.read_text(encoding="utf-8"))
+    monkeypatch.setattr(subprocess, "run", orig_run)
+
+    # 2. Cross-process lock remains mutually exclusive across .git/ 0o555 -> 0o755 restore
+    # even with separate state_dir and separate TMPDIR.
+    if sys.platform != "win32" and os.geteuid() != 0:
+        d2 = tmp_path / "perm_restore"
+        d2.mkdir()
+        l2, r2, s2_1 = _init_repo_with_origin(d2)
+        _push_remote_commit(d2, r2, content="v2\n")
+        sep_tmp = d2 / "sep_tmp"
+        sep_tmp.mkdir()
+        holder = (
+            "import pathlib, sys; "
+            "from mysky.config import UpdateSettings; "
+            "from mysky.updater import UpdateManager; "
+            "m = UpdateManager(UpdateSettings(channel='main'), "
+            "repo_root=pathlib.Path(sys.argv[1]), state_dir=pathlib.Path(sys.argv[2])); "
+            "print(m.acquire_task_lock(), flush=True); input(); m.release_task_lock()"
+        )
+        m_parent = UpdateManager(UpdateSettings(channel="main"), state_dir=d2 / "one", repo_root=l2)
+        (l2 / ".git").chmod(0o555)
+        proc = subprocess.Popen(
+            [sys.executable, "-c", holder, str(l2), str(d2 / "two")],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            env={
+                **os.environ,
+                "TMPDIR": str(sep_tmp),
+                "PYTHONPATH": str(pathlib.Path(__file__).resolve().parents[1] / "src"),
+            },
+        )
+        try:
+            assert proc.stdout is not None and proc.stdout.readline().strip() == "True"
+            (l2 / ".git").chmod(0o755)
+            snap_blocked = await m_parent.apply_update()
+            assert (snap_blocked.state, snap_blocked.error, snap_blocked.restart_required) == (
+                "error",
+                "update_in_progress",
+                False,
+            )
+            assert _git(l2, "rev-parse", "HEAD") == s2_1
+        finally:
+            (l2 / ".git").chmod(0o755)
+            proc.communicate("\n", timeout=5)
