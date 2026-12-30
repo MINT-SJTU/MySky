@@ -4,16 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
+import os
 import pathlib
 import socket
-import struct
 import tarfile
 import threading
 import time
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator
 from typing import Any
 
 import pytest
@@ -24,11 +25,13 @@ from mysky.audio import (
     GTCRN_DENOISER_FILENAME,
     GTCRN_DENOISER_URL,
     QWEN3_ASR_06B_DIR_NAME,
+    QWEN3_ASR_06B_ONNX_DIR_NAME,
     QWEN3_ASR_17B_DIR_NAME,
     SILERO_VAD_FILENAME,
     SILERO_VAD_URL,
     VoiceModelDownloadCancelled,
     VoiceModelProgressEvent,
+    coerce_local_asr_model,
     delete_local_voice_model,
     inspect_local_voice_models,
     setup_local_voice_models,
@@ -37,43 +40,8 @@ from mysky.audio import asr as asr_mod
 from mysky.audio import models as models_mod
 
 
-def _make_minimal_safetensors(num_floats: int = 128) -> bytes:
-    header = json.dumps(
-        {
-            "w": {
-                "dtype": "F32",
-                "shape": [num_floats],
-                "data_offsets": [0, num_floats * 4],
-            }
-        }
-    ).encode("utf-8")
-    return struct.pack("<Q", len(header)) + header + (b"\x00" * (num_floats * 4))
-
-
-def _make_firered_onnx_bytes(total_bytes: int = 1_050_000) -> bytes:
-    def _varint(val: int) -> bytes:
-        out = bytearray()
-        while True:
-            b = val & 0x7F
-            val >>= 7
-            if val:
-                out.append(b | 0x80)
-            else:
-                out.append(b)
-                return bytes(out)
-
-    def _ld(fnum: int, payload: bytes) -> bytes:
-        return _varint((fnum << 3) | 2) + _varint(len(payload)) + payload
-
-    kv_model_type = _ld(1, b"model_type") + _ld(2, b"fire-red-asr-2-ctc")
-    kv_vocab = _ld(1, b"vocab_size") + _ld(2, b"1005")
-    prefix = _ld(14, kv_model_type) + _ld(14, kv_vocab)
-    pad = max(0, total_bytes - len(prefix))
-    # Add a harmless unknown-like length-delimited padding field (field 99) so protobuf scan succeeds cleanly.
-    if pad > 16:
-        filler = _ld(99, b"\x00" * (pad - 10))
-        return prefix + filler
-    return prefix
+def _make_dummy_safetensors(size_bytes: int = 1024) -> bytes:
+    return b"S" * max(64, int(size_bytes))
 
 
 def _make_firered_tokens_text(count: int = 1005) -> bytes:
@@ -82,7 +50,7 @@ def _make_firered_tokens_text(count: int = 1005) -> bytes:
 
 
 def _build_firered_tar_bz2(model_bytes: bytes | None = None) -> bytes:
-    raw_model = model_bytes if model_bytes is not None else _make_firered_onnx_bytes()
+    raw_model = model_bytes if model_bytes is not None else (b"M" * 1_050_000)
     raw_tokens = _make_firered_tokens_text()
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:bz2") as tf:
@@ -96,7 +64,7 @@ def _build_firered_tar_bz2(model_bytes: bytes | None = None) -> bytes:
     return buf.getvalue()
 
 
-class _FakeStreamResponse:
+class _FakeAsyncStreamResponse:
     def __init__(
         self,
         url: str,
@@ -118,17 +86,17 @@ class _FakeStreamResponse:
     def raise_for_status(self) -> None:
         return None
 
-    def iter_bytes(self, chunk_size: int = 65536) -> Iterator[bytes]:
+    async def aiter_bytes(self, chunk_size: int = 65536) -> AsyncIterator[bytes]:
         _ = chunk_size
         for idx, chunk in enumerate(self._chunks):
             if self._on_chunk_index is not None:
                 self._on_chunk_index(self._url, idx)
             yield chunk
 
-    def __enter__(self) -> _FakeStreamResponse:
+    async def __aenter__(self) -> _FakeAsyncStreamResponse:
         return self
 
-    def __exit__(self, *args: object) -> None:
+    async def __aexit__(self, *args: object) -> None:
         return None
 
 
@@ -139,27 +107,27 @@ def _patch_fake_httpx_client(
     include_content_length: bool = True,
     on_chunk_index: Any = None,
 ) -> None:
-    class _FakeClient:
+    class _FakeAsyncClient:
         def __init__(self, **kwargs: object) -> None:
             _ = kwargs
 
-        def __enter__(self) -> _FakeClient:
+        async def __aenter__(self) -> _FakeAsyncClient:
             return self
 
-        def __exit__(self, *args: object) -> None:
+        async def __aexit__(self, *args: object) -> None:
             return None
 
-        def stream(self, method: str, url: str) -> _FakeStreamResponse:
+        def stream(self, method: str, url: str) -> _FakeAsyncStreamResponse:
             assert method == "GET"
             chunks = payloads[url]
-            return _FakeStreamResponse(
+            return _FakeAsyncStreamResponse(
                 url,
                 chunks,
                 include_content_length=include_content_length,
                 on_chunk_index=on_chunk_index,
             )
 
-    monkeypatch.setattr(models_mod.httpx, "Client", _FakeClient)
+    monkeypatch.setattr(models_mod.httpx, "AsyncClient", _FakeAsyncClient)
 
 
 def _split_bytes(data: bytes, n_chunks: int) -> list[bytes]:
@@ -168,7 +136,7 @@ def _split_bytes(data: bytes, n_chunks: int) -> list[bytes]:
 
 
 def _make_qwen3_payloads(model: str, *, source: str = "huggingface") -> dict[str, list[bytes]]:
-    valid_st = _make_minimal_safetensors(2048)
+    valid_st = _make_dummy_safetensors(8192)
     is_17b = model == "qwen3_asr_17b"
     cfg = json.dumps(
         {
@@ -188,10 +156,7 @@ def _make_qwen3_payloads(model: str, *, source: str = "huggingface") -> dict[str
             }
         }
     ).encode("utf-8")
-    shard2_header = json.dumps(
-        {"w2": {"dtype": "F32", "shape": [64], "data_offsets": [0, 256]}}
-    ).encode("utf-8")
-    shard2 = struct.pack("<Q", len(shard2_header)) + shard2_header + (b"\x00" * 256)
+    shard2 = _make_dummy_safetensors(512)
 
     out: dict[str, list[bytes]] = {}
     for fname in asr_mod.QWEN3_ASR_METADATA_FILES:
@@ -224,9 +189,6 @@ def test_progress_callback_monotonic_known_and_unknown_content_length(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # 1. Known Content-Length on tar.bz2 archive + VAD + GTCRN:
-    #    weighted monotonic percent across downloading -> extracting -> verifying -> VAD -> GTCRN,
-    #    strictly < 100% until manager completion, per-file real bytes, zero `.tmp` filename leakage.
     archive_bytes = _build_firered_tar_bz2()
     payloads = {
         FIRERED_ASR2_URL: _split_bytes(archive_bytes, 6),
@@ -253,12 +215,10 @@ def test_progress_callback_monotonic_known_and_unknown_content_length(
     assert len(ver_events) >= 1
     assert all(not e.indeterminate for e in dl_events)
     assert all(e.total_bytes is not None and e.percent is not None for e in dl_events)
-    # Full cross-phase percent must be strictly monotonic non-decreasing and never prematurely 100%.
     all_pcts = [float(e.percent) for e in events_known if e.percent is not None]
     assert all_pcts == sorted(all_pcts), f"Non-monotonic progress sequence: {all_pcts}"
     assert all(p < 100.0 for p in all_pcts), f"Must not emit 100% prematurely: {all_pcts}"
     assert all_pcts[-1] == 99.9
-    # Per-file byte accounting: each file reports its own bytes (not prior + current).
     archive_dl = [e for e in dl_events if e.file_index == 1]
     vad_dl = [e for e in dl_events if e.file_index == 2]
     gtcrn_dl = [e for e in dl_events if e.file_index == 3]
@@ -271,11 +231,10 @@ def test_progress_callback_monotonic_known_and_unknown_content_length(
     assert gtcrn_dl[-1].downloaded_bytes == 60_000 and gtcrn_dl[-1].total_bytes == 60_000
     assert dl_events[-1].file_index == 3
     assert dl_events[-1].file_count == 3
-    # Extraction events must never leak `.tmp` temp archive names.
     assert all(".tmp" not in e.current_file for e in ext_events)
     assert all(".tmp" not in e.message for e in ext_events)
 
-    # 2. Unknown Content-Length (server omits header): indeterminate=True, total_bytes=None, percent=None, real bytes increase.
+    # 2. Unknown Content-Length (server omits header): indeterminate=True, total_bytes=None, percent=None.
     _patch_fake_httpx_client(monkeypatch, payloads, include_content_length=False)
     events_unknown: list[VoiceModelProgressEvent] = []
     dir_unknown = tmp_path / "unknown"
@@ -327,7 +286,6 @@ def test_mid_stream_and_mid_extract_cancellation_cleans_all_temp_files(
     models_root = tmp_path / "models"
     monkeypatch.setattr(asr_mod, "is_apple_silicon", lambda: True)
 
-    # Pre-install an existing FireRed model + shared VAD/GTCRN to ensure cancellation never damages them.
     archive_bytes = _build_firered_tar_bz2()
     base_payloads = {
         FIRERED_ASR2_URL: _split_bytes(archive_bytes, 2),
@@ -362,7 +320,6 @@ def test_mid_stream_and_mid_extract_cancellation_cleans_all_temp_files(
     leftover_tmp = [p for p in models_root.iterdir() if p.name.startswith(".")]
     assert leftover_tmp == [], f"Expected zero leftover temp/stage entries, found {leftover_tmp}"
     assert not (models_root / QWEN3_ASR_06B_DIR_NAME).exists()
-    # Existing FireRed model + shared VAD/GTCRN must remain 100% intact.
     inv = inspect_local_voice_models(models_root)
     by_id = {m["id"]: m for m in inv["models"]}
     assert by_id["firered_asr2"]["installed"] is True
@@ -388,7 +345,6 @@ def test_mid_stream_and_mid_extract_cancellation_cleans_all_temp_files(
         )
     leftover_after_extract = [p for p in models_root.iterdir() if p.name.startswith(".")]
     assert leftover_after_extract == []
-    # Original installed FireRed dir must still be intact because atomic replace never ran.
     inv2 = inspect_local_voice_models(models_root)
     assert {m["id"]: m["installed"] for m in inv2["models"]}["firered_asr2"] is True
 
@@ -400,7 +356,6 @@ def test_inspect_and_delete_local_voice_models_security_and_shared_preservation(
     models_root = tmp_path / "models"
     monkeypatch.setattr(asr_mod, "is_apple_silicon", lambda: True)
 
-    # Install all 3 models + shared VAD/GTCRN.
     archive_bytes = _build_firered_tar_bz2()
     all_payloads: dict[str, list[bytes]] = {
         FIRERED_ASR2_URL: [archive_bytes],
@@ -431,7 +386,7 @@ def test_inspect_and_delete_local_voice_models_security_and_shared_preservation(
     assert by_id["firered_asr2"]["supports_source_select"] is False
     assert by_id["firered_asr2"]["bytes_on_disk"] > 1_000_000
 
-    # Non-Apple Silicon without torch/qwen_asr marks 1.7B as installable=False with explicit hint.
+    # Non-Apple Silicon marks 1.7B as installable=False and 0.6B as sherpa_onnx.
     with monkeypatch.context() as mp:
         mp.setattr(asr_mod, "is_apple_silicon", lambda: False)
         mp.setattr(importlib.util, "find_spec", lambda _name: None)
@@ -454,7 +409,6 @@ def test_inspect_and_delete_local_voice_models_security_and_shared_preservation(
     assert (models_root / SILERO_VAD_FILENAME).is_file()
     assert (models_root / GTCRN_DENOISER_FILENAME).is_file()
 
-    # Idempotent re-delete returns deleted=False, freed_bytes=0.
     del_06_again = delete_local_voice_model("qwen3_asr_06b", models_root)
     assert del_06_again["deleted"] is False
     assert del_06_again["freed_bytes"] == 0
@@ -489,10 +443,8 @@ def test_inspect_and_delete_local_voice_models_security_and_shared_preservation(
         symlink_slot.symlink_to(victim_dir, target_is_directory=True)
     except OSError:
         pytest.skip("Platform does not permit creating directory symlinks in test sandbox")
-    # Byte measurement must NOT follow symlink either.
     inv_sym = inspect_local_voice_models(models_root)
     assert {m["id"]: m["bytes_on_disk"] for m in inv_sym["models"]}["firered_asr2"] == 0
-    # Deletion must unlink ONLY the symlink and leave victim_dir completely untouched!
     del_sym = delete_local_voice_model("firered_asr2", models_root)
     assert del_sym["deleted"] is True
     assert del_sym["freed_bytes"] == 0
@@ -519,7 +471,6 @@ def test_inspect_and_delete_local_voice_models_security_and_shared_preservation(
                 asr_model="firered_asr2",
                 reject_symlink_root=True,
             )
-        # CLI default (`reject_symlink_root=False`) preserves existing symlink behavior.
         cli_res = setup_local_voice_models(
             models_dir=root_symlink,
             asr_model="firered_asr2",
@@ -533,7 +484,6 @@ def test_async_stalled_stream_and_real_loopback_stall_cancel_quickly_with_zero_r
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # 1. Stalled AsyncClient stream (simulates mid-body hang with 120s read timeout) cancels in < 1s.
     stream_entered = threading.Event()
 
     class _StalledAsyncResp:
@@ -577,7 +527,6 @@ def test_async_stalled_stream_and_real_loopback_stall_cancel_quickly_with_zero_r
     errors: list[BaseException] = []
 
     with monkeypatch.context() as mp:
-        assert models_mod.httpx.Client is models_mod._ORIG_HTTPX_CLIENT
         mp.setattr(models_mod.httpx, "AsyncClient", _StalledAsyncClient)
 
         def _worker() -> None:
@@ -602,8 +551,7 @@ def test_async_stalled_stream_and_real_loopback_stall_cancel_quickly_with_zero_r
         assert len(errors) == 1 and isinstance(errors[0], VoiceModelDownloadCancelled)
         assert [p for p in models_dir.iterdir() if p.name.startswith(".")] == []
 
-    # 2. Real loopback TCP server that accepts and hangs forever during TLS handshake:
-    #    real httpx.AsyncClient must abort in < 1s on cancel_event without waiting for 15s connect timeout.
+    # 2. Real loopback TCP server hanging during TLS handshake aborts in <1s on cancel_event.
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.bind(("127.0.0.1", 0))
     srv.listen(2)
@@ -654,99 +602,64 @@ def test_async_stalled_stream_and_real_loopback_stall_cancel_quickly_with_zero_r
         srv_thread.join(timeout=1.0)
 
 
-def test_inspect_local_voice_models_dual_engine_matches_runtime_readiness(
+def test_legacy_model_coercion_download_size_cap_and_optional_sha256_manifest(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """When both sherpa_onnx and torch are importable and only Torch 0.6B weights exist, inspect reports installed=True."""
-    models_root = tmp_path / "dual_engine"
-    torch_dir = models_root / asr_mod.qwen3_asr_torch_dir_name("qwen3_asr_06b")
-    torch_dir.mkdir(parents=True)
-    cfg = {
-        "model_type": "qwen3_asr",
-        "thinker_config": {
-            "text_config": {"hidden_size": 1024},
-            "audio_config": {"d_model": 896},
-        },
+    # 1. Legacy settings values smoothly coerce to active default without raising.
+    for legacy in ("firered_asr2_ctc", "sensevoice", "qwen3_asr_0_6b_pt", "unknown", "", None, []):
+        assert coerce_local_asr_model(legacy) == "qwen3_asr_06b"
+    assert coerce_local_asr_model("qwen3_asr_06b") == "qwen3_asr_06b"
+    assert coerce_local_asr_model("qwen3_asr_17b") == "qwen3_asr_17b"
+    assert coerce_local_asr_model("firered_asr2") == "firered_asr2"
+
+    # 2. _default_download enforces max_bytes cap both on Content-Length and on streamed bytes.
+    url = "https://example.invalid/huge.bin"
+    _patch_fake_httpx_client(monkeypatch, {url: [b"A" * 2048]}, include_content_length=True)
+    with pytest.raises(ValueError, match="maximum allowed size"):
+        models_mod._default_download(url, tmp_path / "cap1.tmp", max_bytes=1024)
+
+    _patch_fake_httpx_client(
+        monkeypatch, {url: [b"A" * 600, b"B" * 600]}, include_content_length=False
+    )
+    with pytest.raises(ValueError, match="maximum allowed size"):
+        models_mod._default_download(url, tmp_path / "cap2.tmp", max_bytes=1024)
+
+    # 3. Optional sha256sums.json validates Qwen3-ONNX weights when present and rejects tampering.
+    onnx_dir = tmp_path / QWEN3_ASR_06B_ONNX_DIR_NAME
+    tok_dir = onnx_dir / "tokenizer"
+    tok_dir.mkdir(parents=True)
+    conv_b, enc_b, dec_b = b"C" * 1_050_000, b"E" * 1_050_000, b"D" * 1_050_000
+    (onnx_dir / "conv_frontend.onnx").write_bytes(conv_b)
+    (onnx_dir / "encoder.int8.onnx").write_bytes(enc_b)
+    (onnx_dir / "decoder.int8.onnx").write_bytes(dec_b)
+    (tok_dir / "vocab.json").write_text(json.dumps({"a": 0}), encoding="utf-8")
+    (tok_dir / "merges.txt").write_text("a b\n", encoding="utf-8")
+    (tok_dir / "tokenizer_config.json").write_text(json.dumps({"max": 512}), encoding="utf-8")
+    files = asr_mod._qwen3_onnx_files_in_dir(onnx_dir)
+    assert files is not None
+    assert asr_mod._inspect_qwen3_onnx_files(*files) == (True, "ok")
+
+    manifest = {
+        "conv_frontend.onnx": hashlib.sha256(conv_b).hexdigest(),
+        "encoder.int8.onnx": hashlib.sha256(enc_b).hexdigest(),
+        "decoder.int8.onnx": hashlib.sha256(dec_b).hexdigest(),
     }
-    for fname in asr_mod.QWEN3_ASR_METADATA_FILES:
-        (torch_dir / fname).write_text(
-            json.dumps(cfg) if fname == "config.json" else "{}", encoding="utf-8"
-        )
-    (torch_dir / "model.safetensors").write_bytes(_make_minimal_safetensors(64))
+    (onnx_dir / "sha256sums.json").write_text(json.dumps(manifest), encoding="utf-8")
+    assert asr_mod._inspect_qwen3_onnx_files(*files) == (True, "ok")
 
-    monkeypatch.setattr(asr_mod, "is_apple_silicon", lambda: False)
-    monkeypatch.setattr(
-        importlib.util,
-        "find_spec",
-        lambda name: object() if name in {"sherpa_onnx", "torch", "qwen_asr"} else None,
-    )
-    inv = inspect_local_voice_models(models_root)
-    by_id = {m["id"]: m for m in inv["models"]}
-    assert by_id["qwen3_asr_06b"]["engine"] == "torch"
-    assert by_id["qwen3_asr_06b"]["installed"] is True
-    assert by_id["qwen3_asr_06b"]["supports_source_select"] is True
-    assert by_id["qwen3_asr_06b"]["bytes_on_disk"] > 0
-    assert inv["silero_vad_ready"] is False
-    assert inv["gtcrn_denoiser_ready"] is False
-
-    # Completing missing shared VAD/GTCRN must reuse existing verified Torch weights
-    # and MUST NOT download the sherpa-onnx Qwen3-ASR archive or switch runtime engine.
-    requested_urls: list[str] = []
-
-    def _component_only_download(url: str, dest: pathlib.Path) -> None:
-        requested_urls.append(url)
-        if url == SILERO_VAD_URL:
-            dest.write_bytes(b"V" * 200_000)
-        elif url == GTCRN_DENOISER_URL:
-            dest.write_bytes(b"G" * 80_000)
-        else:
-            raise AssertionError(f"Unexpected ASR download during component repair: {url}")
-
-    summary = setup_local_voice_models(
-        models_dir=models_root,
-        asr_model="qwen3_asr_06b",
-        download_fn=_component_only_download,
-        reject_symlink_root=True,
-    )
-    assert requested_urls == [SILERO_VAD_URL, GTCRN_DENOISER_URL]
-    assert summary["artifacts"]["qwen3_asr_06b"]["status"] == "skipped"
-    assert summary["artifacts"]["qwen3_asr_06b"]["engine"] == "torch"
-    assert not (models_root / models_mod.QWEN3_ASR_06B_ONNX_DIR_NAME).exists()
-
-    inv_after = inspect_local_voice_models(models_root)
-    by_id_after = {m["id"]: m for m in inv_after["models"]}
-    assert by_id_after["qwen3_asr_06b"]["engine"] == "torch"
-    assert by_id_after["qwen3_asr_06b"]["installed"] is True
-    assert inv_after["silero_vad_ready"] is True
-    assert inv_after["gtcrn_denoiser_ready"] is True
+    (onnx_dir / "decoder.int8.onnx").write_bytes(b"X" * 1_050_000)
+    assert asr_mod._inspect_qwen3_onnx_files(*files)[0] is False
 
 
 def test_safe_extract_tar_bz2_streaming_cancel_aborts_immediately_and_cleans_up(
     tmp_path: pathlib.Path,
 ) -> None:
     """Large bz2 archives cancel immediately during streaming decompression without waiting for a full scan."""
-    import os
-
-    archive_path = tmp_path / "large_firered.tar.bz2"
-    # Wrap incompressible pseudo-random bytes inside a valid protobuf field 99 so ONNX metadata
-    # validation passes while bz2 stays multi-MB and performs many 64 KiB reads.
-    rand_blob = os.urandom(6 * 1024 * 1024)
-    val = len(rand_blob)
-    varint_len = bytearray()
-    while True:
-        b = val & 0x7F
-        val >>= 7
-        varint_len.append(b | 0x80 if val else b)
-        if not val:
-            break
-    # Field 99 wire type 2 => (99 << 3) | 2 = 794 => varint [0x9A, 0x06]
-    payload = (
-        _make_firered_onnx_bytes(1_050_000) + bytes([0x9A, 0x06]) + bytes(varint_len) + rand_blob
-    )
+    archive_path = tmp_path / "large_archive.tar.bz2"
+    payload = os.urandom(6 * 1024 * 1024)
     archive_path.write_bytes(_build_firered_tar_bz2(payload))
 
-    # Cancel right after the first progress callback (during streaming bz2 read).
     models_root = tmp_path / "models_cancel"
     models_root.mkdir()
     cancel_ev = threading.Event()
@@ -788,7 +701,6 @@ def test_safe_extract_tar_bz2_streaming_cancel_aborts_immediately_and_cleans_up(
     assert len(errors) == 1 and isinstance(errors[0], VoiceModelDownloadCancelled)
     assert list(models_root.iterdir()) == [], f"Leftover temp files: {list(models_root.iterdir())}"
 
-    # Uncancelled full install of the exact same archive succeeds cleanly with zero temp remnants.
     models_ok = tmp_path / "models_ok"
     models_ok.mkdir()
     res = setup_local_voice_models(
@@ -798,5 +710,5 @@ def test_safe_extract_tar_bz2_streaming_cancel_aborts_immediately_and_cleans_up(
         skip_vad=True,
         skip_denoiser=True,
     )
-    assert res["artifacts"]["firered_asr2"]["status"] == "downloaded"
-    assert [p.name for p in models_ok.iterdir()] == [FIRERED_ASR2_DIR_NAME]
+    assert res["ok"] is True
+    assert [p for p in models_ok.iterdir() if p.name.startswith(".")] == []

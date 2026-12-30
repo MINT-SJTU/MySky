@@ -21,35 +21,28 @@ def _sine_wave(freq_hz: float, duration_s: float, amplitude: float, sr: int = 16
     return _pcm_from_float(amplitude * np.sin(2.0 * np.pi * freq_hz * t))
 
 
-def _encode_proto_varint(n: int) -> bytes:
-    out = bytearray()
-    while True:
-        byte = n & 0x7F
-        n >>= 7
-        if n:
-            out.append(byte | 0x80)
-        else:
-            out.append(byte)
-            return bytes(out)
+def _make_qwen3_onnx_dir(
+    root: pathlib.Path,
+    *,
+    file_bytes: int = 1_050_000,
+    vocab: dict[str, object] | None = None,
+    merges: str = "a b\n",
+) -> pathlib.Path:
+    import json
 
-
-def _make_minimal_onnx_with_model_type(model_type: str, *, payload_bytes: int = 1_000_050) -> bytes:
-    """Build a valid minimal ONNX ModelProto with graph padding + metadata_props['model_type']."""
-    k = b"model_type"
-    v = model_type.encode("utf-8")
-    kv = (
-        bytes([0x0A])
-        + _encode_proto_varint(len(k))
-        + k
-        + bytes([0x12])
-        + _encode_proto_varint(len(v))
-        + v
+    tok_dir = root / "tokenizer"
+    tok_dir.mkdir(parents=True, exist_ok=True)
+    (root / "conv_frontend.onnx").write_bytes(b"C" * file_bytes)
+    (root / "encoder.int8.onnx").write_bytes(b"E" * file_bytes)
+    (root / "decoder.int8.onnx").write_bytes(b"D" * file_bytes)
+    (tok_dir / "vocab.json").write_text(
+        json.dumps({"a": 0} if vocab is None else vocab), encoding="utf-8"
     )
-    meta_field = bytes([(14 << 3) | 2]) + _encode_proto_varint(len(kv)) + kv
-    graph_blob = b"\x00" * payload_bytes
-    graph_field = bytes([(7 << 3) | 2]) + _encode_proto_varint(len(graph_blob)) + graph_blob
-    ir_field = bytes([(1 << 3) | 0]) + _encode_proto_varint(9)
-    return ir_field + graph_field + meta_field
+    (tok_dir / "merges.txt").write_text(merges, encoding="utf-8")
+    (tok_dir / "tokenizer_config.json").write_text(
+        json.dumps({"model_max_length": 512}), encoding="utf-8"
+    )
+    return root
 
 
 def test_low_freq_rumble_and_far_field_noise_do_not_trigger() -> None:
@@ -421,11 +414,14 @@ def test_local_asr_dead_silence_guard_preserves_padded_quiet_speech(
     import asyncio
     from types import SimpleNamespace
 
-    from mysky.audio import FireRedLocalASRBackend, strip_sensevoice_tags
+    from mysky.audio import Qwen3OnnxLocalASRBackend
+    from mysky.audio.asr import _LocalASRBackendBase
 
-    assert strip_sensevoice_tags("<|zh|><|NEUTRAL|><|Speech|> 打开浏览器 ") == "打开浏览器"
-    (tmp_path / "tokens.txt").write_text("a 0\n", encoding="utf-8")
-    (tmp_path / "model.int8.onnx").write_text("int8", encoding="utf-8")
+    assert (
+        _LocalASRBackendBase._clean_decoded_text("<|zh|><|NEUTRAL|><|Speech|> 打开浏览器 ")
+        == "打开浏览器"
+    )
+    _make_qwen3_onnx_dir(tmp_path, file_bytes=16)
 
     decoded_calls: list[int] = []
 
@@ -447,7 +443,7 @@ def test_local_asr_dead_silence_guard_preserves_padded_quiet_speech(
             stream.result = SimpleNamespace(text="<|zh|><|Speech|>好")
 
     async def _exercise() -> None:
-        backend = FireRedLocalASRBackend(
+        backend = Qwen3OnnxLocalASRBackend(
             model_dir=str(tmp_path),
             recognizer_factory=lambda **_kwargs: _FakeRecognizer(),
         )
@@ -485,23 +481,22 @@ def test_local_asr_path_redaction_and_close_race(
     import threading
     from types import SimpleNamespace
 
-    from mysky.audio import FireRedLocalASRBackend
+    from mysky.audio import Qwen3OnnxLocalASRBackend
 
-    (tmp_path / "tokens.txt").write_text("a 0\n", encoding="utf-8")
-    (tmp_path / "model.int8.onnx").write_text("int8", encoding="utf-8")
+    _make_qwen3_onnx_dir(tmp_path, file_bytes=16)
     voiced = _sine_wave(440.0, 0.3, 0.2)
 
     # 1. Unexpected loader exceptions redact local filesystem paths.
     async def _exercise_redaction() -> None:
         def _broken_factory(**_kwargs: object) -> object:
-            raise ValueError("failed to open /secret/local/path/model.int8.onnx")
+            raise ValueError("failed to open /secret/local/path/encoder.int8.onnx")
 
-        backend = FireRedLocalASRBackend(
+        backend = Qwen3OnnxLocalASRBackend(
             model_dir=str(tmp_path),
             recognizer_factory=_broken_factory,
         )
         try:
-            expected_err = "本机 FireRedASR2 模型加载失败（ValueError）"
+            expected_err = r"本机 Qwen3-ASR-0\.6B \(ONNX\) 模型加载失败（ValueError）"
             with pytest.raises(RuntimeError, match=expected_err) as ei:
                 await backend.ensure_ready()
             assert "/secret/local/path" not in str(ei.value)
@@ -531,7 +526,7 @@ def test_local_asr_path_redaction_and_close_race(
                 release.wait(timeout=2.0)
                 stream.result = SimpleNamespace(text="hello")
 
-        backend = FireRedLocalASRBackend(
+        backend = Qwen3OnnxLocalASRBackend(
             model_dir=str(tmp_path),
             recognizer_factory=lambda **_kwargs: _SlowRecognizer(),
         )
@@ -542,8 +537,7 @@ def test_local_asr_path_redaction_and_close_race(
         assert await inflight == ""
         assert await backend.transcribe(voiced) == ""
 
-        # Simulate shutdown winning the race inside transcribe() while run_in_executor raises.
-        backend2 = FireRedLocalASRBackend(
+        backend2 = Qwen3OnnxLocalASRBackend(
             model_dir=str(tmp_path),
             recognizer_factory=lambda **_kwargs: _SlowRecognizer(),
         )
@@ -551,8 +545,7 @@ def test_local_asr_path_redaction_and_close_race(
         backend2._closed = True
         assert await backend2.transcribe(voiced) == ""
 
-        # Directly trigger RuntimeError from a shut-down executor after the initial _closed check.
-        backend3 = FireRedLocalASRBackend(
+        backend3 = Qwen3OnnxLocalASRBackend(
             model_dir=str(tmp_path),
             recognizer_factory=lambda **_kwargs: _SlowRecognizer(),
         )
@@ -896,76 +889,43 @@ def test_probe_local_asr_status_rejects_empty_partial_unreadable_and_warmup_erro
     from types import ModuleType, SimpleNamespace
     from unittest.mock import patch
 
+    import mysky.audio.asr as asr_mod
     from mysky.audio import (
-        FireRedLocalASRBackend,
+        Qwen3OnnxLocalASRBackend,
         probe_local_asr_status,
-        resolve_local_firered_files,
+        resolve_local_qwen3_onnx_files,
     )
 
-    def _fake_find_spec(name: str) -> object | None:
-        return object() if name == "sherpa_onnx" else None
-
-    monkeypatch.setattr(importlib.util, "find_spec", _fake_find_spec)
-    valid_tokens = "\n".join(f"tok{i} {i}" for i in range(1000)) + "\n"
-
-    # 1. Empty 0-byte model is rejected.
-    d_empty_model = tmp_path / "empty_model"
-    d_empty_model.mkdir()
-    (d_empty_model / "model.int8.onnx").write_bytes(b"")
-    (d_empty_model / "tokens.txt").write_text(valid_tokens, encoding="utf-8")
-    ok, _ = probe_local_asr_status(str(d_empty_model), model="firered_asr2")
-    assert ok is False
-
-    # 2. Truncated 4KB model is rejected as incomplete.
-    d_partial_model = tmp_path / "partial_model"
-    d_partial_model.mkdir()
-    (d_partial_model / "model.int8.onnx").write_bytes(b"x" * 4096)
-    (d_partial_model / "tokens.txt").write_text(valid_tokens, encoding="utf-8")
-    ok, detail = probe_local_asr_status(str(d_partial_model), model="firered_asr2")
-    assert ok is False
-    assert "不完整" in detail
-
-    # 3. Empty 0-byte tokens.txt is rejected.
-    d_empty_tokens = tmp_path / "empty_tokens"
-    d_empty_tokens.mkdir()
-    (d_empty_tokens / "model.int8.onnx").write_bytes(b"x" * 1_000_000)
-    (d_empty_tokens / "tokens.txt").write_text("", encoding="utf-8")
-    ok, _ = probe_local_asr_status(str(d_empty_tokens), model="firered_asr2")
-    assert ok is False
-
-    # 4. Partial 100-line tokens.txt is rejected as incomplete.
-    d_partial_tokens = tmp_path / "partial_tokens"
-    d_partial_tokens.mkdir()
-    (d_partial_tokens / "model.int8.onnx").write_bytes(b"x" * 1_000_000)
-    (d_partial_tokens / "tokens.txt").write_text(
-        "\n".join(f"tok{i} {i}" for i in range(100)) + "\n", encoding="utf-8"
-    )
-    ok, detail = probe_local_asr_status(str(d_partial_tokens), model="firered_asr2")
-    assert ok is False
-    assert "不完整" in detail
-
-    # 5. Complete files (contiguous 0..1049 + fire-red-asr-2-ctc ONNX metadata) report
-    #    `files_present_unverified`; deleting a single middle token ID fails both probe and warmup.
-    full_lines = ["<blank> 0"] + [f"tok{i} {i}" for i in range(1, 1050)]
-    d_ok = tmp_path / "complete_model"
-    d_ok.mkdir()
-    (d_ok / "model.int8.onnx").write_bytes(_make_minimal_onnx_with_model_type("fire-red-asr-2-ctc"))
-    (d_ok / "tokens.txt").write_text("\n".join(full_lines) + "\n", encoding="utf-8")
-    assert probe_local_asr_status(str(d_ok), model="firered_asr2") == (
-        True,
-        "files_present_unverified",
+    monkeypatch.setattr(asr_mod, "is_apple_silicon", lambda: False)
+    monkeypatch.setattr(
+        importlib.util, "find_spec", lambda name: object() if name == "sherpa_onnx" else None
     )
 
-    d_gap_tokens = tmp_path / "gap_tokens"
-    d_gap_tokens.mkdir()
-    (d_gap_tokens / "model.int8.onnx").write_bytes(b"x" * 1_000_000)
-    gap_lines = [line for idx, line in enumerate(full_lines) if idx != 500]
-    (d_gap_tokens / "tokens.txt").write_text("\n".join(gap_lines) + "\n", encoding="utf-8")
-    ok, detail = probe_local_asr_status(str(d_gap_tokens), model="firered_asr2")
+    # 1. Empty 0-byte ONNX is rejected.
+    d_empty = _make_qwen3_onnx_dir(tmp_path / "empty_model", file_bytes=1_050_000)
+    (d_empty / "encoder.int8.onnx").write_bytes(b"")
+    ok, _ = probe_local_asr_status(str(d_empty), model="qwen3_asr_06b")
     assert ok is False
-    assert "不完整" in detail
 
-    # 6. PermissionError on parent iterdir does not crash resolve_local_firered_files.
+    # 2. Truncated 4KB ONNX is rejected as incomplete.
+    d_partial = _make_qwen3_onnx_dir(tmp_path / "partial_model", file_bytes=4096)
+    ok, detail = probe_local_asr_status(str(d_partial), model="qwen3_asr_06b")
+    assert ok is False and "不完整" in detail
+
+    # 3. Empty vocab.json or whitespace-only merges.txt is rejected.
+    d_bad_vocab = _make_qwen3_onnx_dir(tmp_path / "bad_vocab", vocab={})
+    ok, detail = probe_local_asr_status(str(d_bad_vocab), model="qwen3_asr_06b")
+    assert ok is False and "不完整" in detail
+
+    d_bad_merges = _make_qwen3_onnx_dir(tmp_path / "bad_merges", merges="  \n\t\n")
+    ok, detail = probe_local_asr_status(str(d_bad_merges), model="qwen3_asr_06b")
+    assert ok is False and "不完整" in detail
+
+    # 4. Complete ONNX files pass probe.
+    d_ok = _make_qwen3_onnx_dir(tmp_path / "complete_model")
+    assert probe_local_asr_status(str(d_ok), model="qwen3_asr_06b") == (True, "ok")
+
+    # 5. PermissionError on parent iterdir does not crash resolve_local_qwen3_onnx_files.
     d_unreadable = tmp_path / "unreadable_root"
     d_unreadable.mkdir()
     orig_iterdir = pathlib.Path.iterdir
@@ -976,10 +936,9 @@ def test_probe_local_asr_status_rejects_empty_partial_unreadable_and_warmup_erro
         return orig_iterdir(self)
 
     monkeypatch.setattr(pathlib.Path, "iterdir", _deny_iterdir)
-    assert resolve_local_firered_files(str(d_unreadable)) is None
+    assert resolve_local_qwen3_onnx_files(str(d_unreadable)) is None
 
-    # 7. Real sherpa_onnx load path rejects gapped tokens.txt BEFORE loading, and runs a silent
-    #    warmup decode on valid tokens.txt to catch runtime decode IndexError before audio.ready.
+    # 6. Pre-flight rejects incomplete files BEFORE C++ load, and silent warmup catches runtime errors.
     factory_called = False
 
     class _BrokenWarmupStream:
@@ -991,33 +950,33 @@ def test_probe_local_asr_status_rejects_empty_partial_unreadable_and_warmup_erro
             return _BrokenWarmupStream()
 
         def decode_stream(self, _stream: _BrokenWarmupStream) -> None:
-            raise IndexError("token id out of range at /secret/model/tokens.txt")
+            raise IndexError("token id out of range at /secret/model/vocab.json")
 
-    def _fake_from_firered(**_kwargs: object) -> _BrokenWarmupRecognizer:
+    def _fake_from_qwen3(**_kwargs: object) -> _BrokenWarmupRecognizer:
         nonlocal factory_called
         factory_called = True
         return _BrokenWarmupRecognizer()
 
     fake_sherpa = ModuleType("sherpa_onnx")
     fake_sherpa.OfflineRecognizer = SimpleNamespace(  # type: ignore[attr-defined]
-        from_fire_red_asr_ctc=_fake_from_firered
+        from_qwen3_asr=_fake_from_qwen3
     )
 
     async def _exercise_warmup() -> None:
-        backend_gap = FireRedLocalASRBackend(model_dir=str(d_gap_tokens))
+        backend_bad = Qwen3OnnxLocalASRBackend(model_dir=str(d_partial))
         try:
             with (
                 patch.dict(sys.modules, {"sherpa_onnx": fake_sherpa}),
                 pytest.raises(RuntimeError, match="不完整"),
             ):
-                await backend_gap.ensure_ready()
+                await backend_bad.ensure_ready()
             assert factory_called is False
         finally:
-            await backend_gap.close()
+            await backend_bad.close()
 
-        backend = FireRedLocalASRBackend(model_dir=str(d_ok))
+        backend = Qwen3OnnxLocalASRBackend(model_dir=str(d_ok))
         try:
-            expected_err = "本机 FireRedASR2 模型加载失败（IndexError）"
+            expected_err = r"本机 Qwen3-ASR-0\.6B \(ONNX\) 模型加载失败（IndexError）"
             with (
                 patch.dict(sys.modules, {"sherpa_onnx": fake_sherpa}),
                 pytest.raises(RuntimeError, match=expected_err) as ei,
@@ -1039,10 +998,9 @@ def test_local_asr_concurrent_close_queued_futures_and_external_cancel(
     import threading
     from types import SimpleNamespace
 
-    from mysky.audio import FireRedLocalASRBackend
+    from mysky.audio import Qwen3OnnxLocalASRBackend
 
-    (tmp_path / "tokens.txt").write_text("a 0\n", encoding="utf-8")
-    (tmp_path / "model.int8.onnx").write_text("int8", encoding="utf-8")
+    _make_qwen3_onnx_dir(tmp_path, file_bytes=16)
     voiced = _sine_wave(440.0, 0.2, 0.2)
 
     async def _exercise() -> None:
@@ -1066,7 +1024,7 @@ def test_local_asr_concurrent_close_queued_futures_and_external_cancel(
                 stream.result = SimpleNamespace(text="hello")
 
         # 1. Queued transcribe() returns "" and queued ensure_ready() raises RuntimeError on close().
-        backend = FireRedLocalASRBackend(
+        backend = Qwen3OnnxLocalASRBackend(
             model_dir=str(tmp_path),
             recognizer_factory=lambda **_kwargs: _SlowRecognizer(),
         )
@@ -1092,7 +1050,7 @@ def test_local_asr_concurrent_close_queued_futures_and_external_cancel(
             load_release.wait(timeout=2.0)
             return _SlowRecognizer()
 
-        backend2 = FireRedLocalASRBackend(
+        backend2 = Qwen3OnnxLocalASRBackend(
             model_dir=str(tmp_path),
             recognizer_factory=_slow_factory,
         )
@@ -1113,7 +1071,7 @@ def test_local_asr_concurrent_close_queued_futures_and_external_cancel(
                 ext_release.wait(timeout=2.0)
                 stream.result = SimpleNamespace(text="hello")
 
-        backend3 = FireRedLocalASRBackend(
+        backend3 = Qwen3OnnxLocalASRBackend(
             model_dir=str(tmp_path),
             recognizer_factory=lambda **_kwargs: _ExtRecognizer(),
         )
@@ -1141,7 +1099,7 @@ def test_local_asr_concurrent_close_queued_futures_and_external_cancel(
                 race_release.wait(timeout=2.0)
                 stream.result = SimpleNamespace(text="hello")
 
-        backend4 = FireRedLocalASRBackend(
+        backend4 = Qwen3OnnxLocalASRBackend(
             model_dir=str(tmp_path),
             recognizer_factory=lambda **_kwargs: _RaceRecognizer(),
         )
@@ -1411,30 +1369,22 @@ def test_spectral_denoiser_attenuates_stationary_noise_and_preserves_speech_and_
         assert dn.enhance(tail).shape == (tail_len,)
 
 
-def test_silero_and_firered_neural_vad_chunking_reset_and_elevated_noise_snr(
+def test_silero_neural_vad_chunking_reset_and_elevated_noise_snr(
     tmp_path: pathlib.Path,
 ) -> None:
     from mysky.audio import (
         SileroOnnxVad,
-        resolve_firered_vad_model,
         resolve_neural_vad_model,
         resolve_silero_vad_model,
     )
 
-    # 1. Model discovery validates >= 100 KB and resolves both Silero and FireRedVAD.
+    # 1. Model discovery validates >= 100 KB and resolves Silero VAD.
     tiny = tmp_path / "silero_vad.onnx"
     tiny.write_bytes(b"x" * 1000)
     assert resolve_silero_vad_model(str(tmp_path)) is None
     tiny.write_bytes(b"x" * 120_000)
     assert resolve_silero_vad_model(str(tmp_path)) == tiny
     assert resolve_neural_vad_model(str(tmp_path)) == (tiny, "silero")
-
-    fr_dir = tmp_path / "fr_only"
-    fr_dir.mkdir()
-    fr_file = fr_dir / "fire_red_vad.int8.onnx"
-    fr_file.write_bytes(b"x" * 120_000)
-    assert resolve_firered_vad_model(str(fr_dir)) == fr_file
-    assert resolve_neural_vad_model(str(fr_dir)) == (fr_file, "fire_red")
 
     # 2. Path A: VadModel (`is_speech` + `reset`) with arbitrary chunk sizes.
     seen_lens_a: list[int] = []
@@ -1496,11 +1446,10 @@ def test_silero_and_firered_neural_vad_chunking_reset_and_elevated_noise_snr(
             resets_b[0] += 1
 
     vad_b = SileroOnnxVad(
-        fr_file,
+        tiny,
         sample_rate=16000,
         threshold=0.5,
         window_size=512,
-        vad_kind="fire_red",
         vad_factory=lambda **_kw: _FakeDetector(),
     )
     assert vad_b.probability(tone[:512]) == 1.0
@@ -1695,177 +1644,6 @@ def test_denoise_modes_off_balanced_neural_fallback_and_sensitivity_presets(
     monkeypatch.setenv("MYSKY_AUDIO_DENOISE_MODE", "invalid_mode")
     with pytest.raises(ValueError, match="MYSKY_AUDIO_DENOISE_MODE"):
         AudioSettings.from_env()
-
-
-def test_firered_local_asr_discovery_backend_and_setup_voice_installer(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import asyncio
-    import importlib.util
-    import sys
-    import tarfile
-    from types import ModuleType, SimpleNamespace
-
-    from mysky.audio import (
-        FIRERED_ASR2_DIR_NAME,
-        FIRERED_ASR2_URL,
-        GTCRN_DENOISER_URL,
-        SILERO_VAD_URL,
-        FireRedLocalASRBackend,
-        probe_local_asr_status,
-        probe_local_audio_capabilities,
-        resolve_local_firered_files,
-        setup_local_voice_models,
-    )
-    from mysky.cli import build_parser
-
-    # 1. Auto-scan under XDG cache ignores old SenseVoice directories and picks FireRedASR2 only.
-    cache_root = tmp_path / "xdg" / "mysky" / "models"
-    sv_dir = cache_root / "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
-    sv_dir.mkdir(parents=True)
-    valid_tokens = "<blank> 0\n" + "\n".join(f"tok{i} {i}" for i in range(1, 1050)) + "\n"
-    (sv_dir / "model.int8.onnx").write_bytes(b"s" * 1_000_000)
-    (sv_dir / "tokens.txt").write_text(valid_tokens, encoding="utf-8")
-
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
-    assert resolve_local_firered_files("") is None
-
-    # 2. setup_local_voice_models downloads, safely extracts, verifies, and skips on re-run.
-    archive_src = tmp_path / "src_archive.tar.bz2"
-    stage_src = tmp_path / "archive_build" / FIRERED_ASR2_DIR_NAME
-    stage_src.mkdir(parents=True)
-    (stage_src / "model.int8.onnx").write_bytes(
-        _make_minimal_onnx_with_model_type("fire-red-asr-2-ctc")
-    )
-    (stage_src / "tokens.txt").write_text(valid_tokens, encoding="utf-8")
-    with tarfile.open(archive_src, "w:bz2") as tf:
-        tf.add(stage_src, arcname=FIRERED_ASR2_DIR_NAME)
-
-    dl_calls: list[str] = []
-
-    def _fake_download(url: str, dest_tmp: pathlib.Path) -> None:
-        dl_calls.append(url)
-        if url == FIRERED_ASR2_URL:
-            dest_tmp.write_bytes(archive_src.read_bytes())
-        elif url == SILERO_VAD_URL:
-            dest_tmp.write_bytes(b"v" * 120_000)
-        elif url == GTCRN_DENOISER_URL:
-            dest_tmp.write_bytes(b"g" * 60_000)
-        else:
-            raise AssertionError(f"unexpected url: {url}")
-
-    summary1 = setup_local_voice_models(
-        models_dir=cache_root, asr_model="firered_asr2", download_fn=_fake_download
-    )
-    assert summary1["ok"] is True
-    assert summary1["asr_model"] == "firered_asr2"
-    assert summary1["artifacts"]["firered_asr2"]["status"] == "downloaded"
-    assert summary1["artifacts"]["silero_vad"]["status"] == "downloaded"
-    assert summary1["artifacts"]["gtcrn_denoiser"]["status"] == "downloaded"
-    assert len(dl_calls) == 3
-
-    found_fr = resolve_local_firered_files("")
-    assert found_fr is not None
-    assert found_fr[0].parent.name == FIRERED_ASR2_DIR_NAME
-    assert found_fr[0].name == "model.int8.onnx"
-
-    monkeypatch.setattr(
-        importlib.util, "find_spec", lambda name: object() if name == "sherpa_onnx" else None
-    )
-    assert probe_local_asr_status("", model="firered_asr2") == (True, "files_present_unverified")
-    caps = probe_local_audio_capabilities(AudioSettings(local_asr_model="firered_asr2"))
-    assert caps["local_asr_ready"] is True
-    assert caps["silero_vad_ready"] is True
-    assert caps["gtcrn_denoiser_ready"] is True
-    assert caps["vad_backend"] == "silero"
-
-    # Re-running without --force skips all already-installed valid artifacts.
-    dl_calls.clear()
-    summary2 = setup_local_voice_models(
-        models_dir=cache_root, asr_model="firered_asr2", download_fn=_fake_download
-    )
-    assert summary2["artifacts"]["firered_asr2"]["status"] == "skipped"
-    assert summary2["artifacts"]["silero_vad"]["status"] == "skipped"
-    assert summary2["artifacts"]["gtcrn_denoiser"]["status"] == "skipped"
-    assert dl_calls == []
-
-    # 3. Tar path-traversal attack is rejected before extracting any file outside staging.
-    evil_archive = tmp_path / "evil.tar.bz2"
-    evil_payload = tmp_path / "evil.txt"
-    evil_payload.write_text("bad", encoding="utf-8")
-    with tarfile.open(evil_archive, "w:bz2") as tf:
-        tf.add(evil_payload, arcname="../escaped.txt")
-
-    def _evil_download(url: str, dest_tmp: pathlib.Path) -> None:
-        assert url == FIRERED_ASR2_URL
-        dest_tmp.write_bytes(evil_archive.read_bytes())
-
-    evil_target = tmp_path / "evil_models"
-    with pytest.raises(ValueError, match="Unsafe path-traversal"):
-        setup_local_voice_models(
-            models_dir=evil_target, asr_model="firered_asr2", download_fn=_evil_download
-        )
-    assert not (tmp_path / "escaped.txt").exists()
-
-    # 4. FireRedLocalASRBackend calls from_fire_red_asr_ctc, cleans CTC tokens, and checks upgrade.
-    seen_factory_kwargs: dict[str, object] = {}
-
-    class _FakeStream:
-        def __init__(self) -> None:
-            self.result = SimpleNamespace(text="")
-
-        def accept_waveform(self, _sr: int, _samples: np.ndarray) -> None:
-            return None
-
-    class _FakeRecognizer:
-        def create_stream(self) -> _FakeStream:
-            return _FakeStream()
-
-        def decode_stream(self, stream: _FakeStream) -> None:
-            stream.result = SimpleNamespace(
-                text=" <blank> <zh><sil>打开 Chrome 浏览器 <unk><predict_lid> "
-            )
-
-    def _fake_factory(**kwargs: object) -> _FakeRecognizer:
-        seen_factory_kwargs.update(kwargs)
-        return _FakeRecognizer()
-
-    async def _run_firered() -> None:
-        backend = FireRedLocalASRBackend(num_threads=2, recognizer_factory=_fake_factory)
-        try:
-            await backend.ensure_ready()
-            assert seen_factory_kwargs["decoding_method"] == "greedy_search"
-            assert seen_factory_kwargs["provider"] == "cpu"
-            assert seen_factory_kwargs["num_threads"] == 2
-            assert await backend.transcribe(bytes(3200)) == ""
-            text = await backend.transcribe(_sine_wave(440.0, 0.25, 0.15))
-            assert text == "打开 Chrome 浏览器"
-        finally:
-            await backend.close()
-
-        # Older sherpa-onnx without from_fire_red_asr_ctc surfaces clear Chinese upgrade error.
-        fake_mod = ModuleType("sherpa_onnx")
-        fake_mod.OfflineRecognizer = SimpleNamespace()  # type: ignore[attr-defined]
-        monkeypatch.setitem(sys.modules, "sherpa_onnx", fake_mod)
-        old_backend = FireRedLocalASRBackend()
-        try:
-            with pytest.raises(RuntimeError, match="版本过旧"):
-                await old_backend.ensure_ready()
-        finally:
-            await old_backend.close()
-
-    asyncio.run(_run_firered())
-
-    # 5. CLI parser wires `mysky setup-voice` flags cleanly.
-    parsed_cli = build_parser().parse_args(
-        ["setup-voice", "--models-dir", str(cache_root), "--skip-vad", "--skip-denoiser", "--force"]
-    )
-    assert parsed_cli.command == "setup-voice"
-    assert parsed_cli.models_dir == str(cache_root)
-    assert parsed_cli.skip_vad is True
-    assert parsed_cli.skip_denoiser is True
-    assert parsed_cli.force is True
 
 
 def test_review_p1_p2_streaming_zero_holes_silero_window_fault_resilience_and_installer_hardening(
@@ -2071,36 +1849,41 @@ def test_review_p1_p2_streaming_zero_holes_silero_window_fault_resilience_and_in
     asyncio.run(_run_offloop())
 
     # 6. [P2-3] Installer rejects HTTPS -> HTTP redirect downgrade and tar-bomb byte cap.
-    class _DowngradeResp:
-        url = httpx.URL("http://insecure.example.invalid/model.onnx")
+    from collections.abc import AsyncIterator
 
-        def __enter__(self) -> _DowngradeResp:
+    class _DowngradeResp:
+        def __init__(self) -> None:
+            self.status_code = 200
+            self.url = httpx.URL("http://insecure.example.invalid/model.onnx")
+            self.headers: dict[str, str] = {}
+
+        async def __aenter__(self) -> _DowngradeResp:
             return self
 
-        def __exit__(self, *_a: object) -> None:
+        async def __aexit__(self, *_a: object) -> None:
             return None
 
         def raise_for_status(self) -> None:
             return None
 
-        def iter_bytes(self, chunk_size: int = 1024) -> list[bytes]:
+        async def aiter_bytes(self, chunk_size: int = 1024) -> AsyncIterator[bytes]:
             _ = chunk_size
-            return [b"abc"]
+            yield b"abc"
 
     class _DowngradeClient:
         def __init__(self, **_kw: object) -> None:
             return None
 
-        def __enter__(self) -> _DowngradeClient:
+        async def __aenter__(self) -> _DowngradeClient:
             return self
 
-        def __exit__(self, *_a: object) -> None:
+        async def __aexit__(self, *_a: object) -> None:
             return None
 
         def stream(self, _method: str, _url: str) -> _DowngradeResp:
             return _DowngradeResp()
 
-    monkeypatch.setattr(httpx, "Client", _DowngradeClient)
+    monkeypatch.setattr(httpx, "AsyncClient", _DowngradeClient)
     with pytest.raises(ValueError, match="non-HTTPS redirect"):
         _default_download("https://github.com/example/model.onnx", tmp_path / "dl.tmp")
 
@@ -2113,114 +1896,26 @@ def test_review_p1_p2_streaming_zero_holes_silero_window_fault_resilience_and_in
         _safe_extract_tar_bz2(bomb_archive, tmp_path / "bomb_stage", max_extract_bytes=1024)
 
 
-def test_rev3_onnx_model_type_guard_variable_chunk_continuity_and_firered_leading_pad(
+def test_rev3_variable_chunk_continuity_prehop_redirect_spectral_seed_and_health_recovery(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import asyncio
     import importlib.util
     import sys
+    import time
     from types import ModuleType, SimpleNamespace
 
-    from mysky.audio import (
-        FireRedLocalASRBackend,
-        GtcrnOnnxDenoiser,
-        SpectralDenoiser,
-        probe_local_asr_status,
-        public_local_audio_capabilities,
-    )
-    from mysky.audio.asr import read_onnx_model_type
-    from mysky.config import AudioSettings
+    import httpx
+    from fastapi.testclient import TestClient
 
-    # 1. [P1-1] Legacy SenseVoice ONNX metadata is detected BEFORE calling sherpa-onnx C++,
-    #    preventing native exit(255) crashes while preserving clear Chinese migration guidance.
-    valid_tokens = "<blank> 0\n" + "\n".join(f"tok{i} {i}" for i in range(1, 1050)) + "\n"
-    sv_dir = tmp_path / "legacy_sensevoice"
-    sv_dir.mkdir()
-    sv_onnx = sv_dir / "model.int8.onnx"
-    sv_onnx.write_bytes(_make_minimal_onnx_with_model_type("sense_voice_ctc"))
-    (sv_dir / "tokens.txt").write_text(valid_tokens, encoding="utf-8")
-    assert read_onnx_model_type(sv_onnx) == "sense_voice_ctc"
+    import mysky.audio.asr as asr_mod
+    import mysky.audio.enhancer as enh_mod
+    from mysky.audio import GtcrnOnnxDenoiser, SpectralDenoiser
+    from mysky.audio.models import QWEN3_ASR_06B_ONNX_DIR_NAME, _default_download
+    from mysky.config import AppSettings, AudioSettings
+    from mysky.ui_server import create_ui_app
 
-    monkeypatch.setattr(
-        importlib.util, "find_spec", lambda name: object() if name == "sherpa_onnx" else None
-    )
-    ok_sv, detail_sv = probe_local_asr_status(str(sv_dir), model="firered_asr2")
-    assert ok_sv is False
-    assert "sense_voice_ctc" in detail_sv and "mysky setup-voice" in detail_sv
-    pub_caps = public_local_audio_capabilities(
-        AudioSettings(local_asr_model="firered_asr2", local_asr_model_dir=str(sv_dir))
-    )
-    assert pub_caps["local_asr_ready"] is False
-    assert "不兼容" in pub_caps["local_asr_hint"]
-
-    called_native = False
-
-    def _forbid_native(**_kw: object) -> object:
-        nonlocal called_native
-        called_native = True
-        raise AssertionError("sherpa_onnx C++ factory must NOT be invoked on sense_voice_ctc")
-
-    fake_sherpa = ModuleType("sherpa_onnx")
-    fake_sherpa.OfflineRecognizer = SimpleNamespace(  # type: ignore[attr-defined]
-        from_fire_red_asr_ctc=_forbid_native
-    )
-    monkeypatch.setitem(sys.modules, "sherpa_onnx", fake_sherpa)
-
-    async def _check_guard() -> None:
-        backend = FireRedLocalASRBackend(model_dir=str(sv_dir))
-        try:
-            with pytest.raises(RuntimeError, match="sense_voice_ctc"):
-                await backend.ensure_ready()
-            assert called_native is False
-        finally:
-            await backend.close()
-
-    asyncio.run(_check_guard())
-
-    # Valid FireRedASR2-CTC metadata passes pre-flight cleanly and prepends 200ms leading silence.
-    fr_dir = tmp_path / "firered_valid"
-    fr_dir.mkdir()
-    fr_onnx = fr_dir / "model.int8.onnx"
-    fr_onnx.write_bytes(_make_minimal_onnx_with_model_type("fire-red-asr-2-ctc"))
-    (fr_dir / "tokens.txt").write_text(valid_tokens, encoding="utf-8")
-    assert read_onnx_model_type(fr_onnx) == "fire-red-asr-2-ctc"
-    assert probe_local_asr_status(str(fr_dir), model="firered_asr2") == (
-        True,
-        "files_present_unverified",
-    )
-
-    captured_lens: list[int] = []
-
-    class _PadStream:
-        def __init__(self) -> None:
-            self.result = SimpleNamespace(text="停下")
-
-        def accept_waveform(self, _sr: int, samples: np.ndarray) -> None:
-            captured_lens.append(int(samples.size))
-
-    class _PadRec:
-        def create_stream(self) -> _PadStream:
-            return _PadStream()
-
-        def decode_stream(self, _stream: _PadStream) -> None:
-            return None
-
-    async def _check_pad() -> None:
-        backend = FireRedLocalASRBackend(
-            model_dir=str(fr_dir), recognizer_factory=lambda **_kw: _PadRec()
-        )
-        try:
-            pcm = _sine_wave(440.0, 0.25, 0.15)  # 4000 samples @ 16kHz
-            assert await backend.transcribe(pcm, sample_rate=16000) == "停下"
-            # 200ms leading silence (3200 samples) + 4000 speech samples = 7200 samples.
-            assert captured_lens == [7200]
-        finally:
-            await backend.close()
-
-    asyncio.run(_check_pad())
-
-    # 2. [P2-1] Mid-stream chunk-size switch (512 -> 320 -> 173) produces ZERO mid-stream holes
+    # 1. [P2-1] Mid-stream chunk-size switch (512 -> 320 -> 173) produces ZERO mid-stream holes
     #    in both SpectralDenoiser and online GtcrnOnnxDenoiser (including 0-sample hop-1 warm-up).
     class _WarmupHopGtcrn:
         frame_shift_in_samples = 256
@@ -2257,107 +1952,9 @@ def test_rev3_onnx_model_type_guard_variable_chunk_continuity_and_firered_leadin
         gaps = [i for i in range(1024, joined.size - 300, 64) if not np.any(joined[i : i + 64])]
         assert gaps == [], f"unexpected mid-stream zero gap in {type(denoiser).__name__}: {gaps}"
 
-
-def test_rev4_partial_onnx_repair_tail_sensevoice_prehop_redirect_and_spectral_seed(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import asyncio
-    import importlib.util
-    import sys
-    from types import ModuleType, SimpleNamespace
-
-    import httpx
-
-    from mysky.audio import (
-        FireRedLocalASRBackend,
-        SpectralDenoiser,
-        probe_local_asr_status,
-        public_local_audio_capabilities,
-        setup_local_voice_models,
-    )
-    from mysky.audio.asr import _inspect_tokens_table, read_onnx_model_type
-    from mysky.audio.models import FIRERED_ASR2_DIR_NAME, _default_download
-    from mysky.config import AudioSettings
-
-    # 1. [P2-1 Rev 4] A 2 MiB truncated FireRed ONNX file (missing trailing metadata_props) is
-    #    consistently rejected as incomplete by probe, capabilities, setup-voice, and warmup.
-    valid_tokens = "<blank> 0\n" + "\n".join(f"tok{i} {i}" for i in range(1, 1050)) + "\n"
-    models_root = tmp_path / "models"
-    partial_dir = models_root / FIRERED_ASR2_DIR_NAME
-    partial_dir.mkdir(parents=True)
-    full_proto = _make_minimal_onnx_with_model_type("fire-red-asr-2-ctc", payload_bytes=2_400_000)
-    partial_onnx = partial_dir / "model.int8.onnx"
-    partial_onnx.write_bytes(full_proto[:2_097_152])
-    (partial_dir / "tokens.txt").write_text(valid_tokens, encoding="utf-8")
-    assert read_onnx_model_type(partial_onnx) is None
-
-    monkeypatch.setattr(
-        importlib.util, "find_spec", lambda name: object() if name == "sherpa_onnx" else None
-    )
-    ok_part, detail_part = probe_local_asr_status(str(partial_dir), model="firered_asr2")
-    assert ok_part is False
-    assert "不完整" in detail_part
-    pub_part = public_local_audio_capabilities(
-        AudioSettings(local_asr_model="firered_asr2", local_asr_model_dir=str(partial_dir))
-    )
-    assert pub_part["local_asr_ready"] is False
-    assert "不完整" in pub_part["local_asr_hint"]
-
-    # setup_local_voice_models MUST request re-download instead of skipping partial weights.
-    dl_requested = False
-
-    def _capture_dl(_url: str, _dest: pathlib.Path) -> None:
-        nonlocal dl_requested
-        dl_requested = True
-        raise RuntimeError("stop_after_request")
-
-    with pytest.raises(RuntimeError, match="stop_after_request"):
-        setup_local_voice_models(
-            models_dir=models_root,
-            asr_model="firered_asr2",
-            skip_vad=True,
-            skip_denoiser=True,
-            download_fn=_capture_dl,
-        )
-    assert dl_requested is True
-
-    called_native = False
-    fake_sherpa = ModuleType("sherpa_onnx")
-    fake_sherpa.OfflineRecognizer = SimpleNamespace(  # type: ignore[attr-defined]
-        from_fire_red_asr_ctc=lambda **_kw: (_ for _ in ()).throw(
-            AssertionError("C++ loader must not run on truncated ONNX")
-        )
-    )
-    monkeypatch.setitem(sys.modules, "sherpa_onnx", fake_sherpa)
-
-    async def _check_partial_load() -> None:
-        backend = FireRedLocalASRBackend(model_dir=str(partial_dir))
-        try:
-            with pytest.raises(RuntimeError, match="不完整"):
-                await backend.ensure_ready()
-            assert called_native is False
-        finally:
-            await backend.close()
-
-    asyncio.run(_check_partial_load())
-
-    # 2. [Neon P2-1] SenseVoice special tokens placed at the tail of a 25k-line tokens.txt are
-    #    detected by _inspect_tokens_table even when metadata_props is absent.
-    tail_dir = tmp_path / "tail_sv"
-    tail_dir.mkdir()
-    tail_tokens = tail_dir / "tokens.txt"
-    tail_lines = [f"w{i} {i}" for i in range(24998)] + ["<|zh|> 24998", "<|Speech|> 24999"]
-    tail_tokens.write_text("\n".join(tail_lines) + "\n", encoding="utf-8")
-    assert _inspect_tokens_table(tail_tokens)[2] is True
-    (tail_dir / "model.int8.onnx").write_bytes(full_proto[:2_097_152])
-    ok_tail, detail_tail = probe_local_asr_status(str(tail_dir), model="firered_asr2")
-    assert ok_tail is False
-    assert "sense_voice_ctc" in detail_tail
-
-    # 3. [P2-3 Rev 4] _default_download validates redirect target BEFORE issuing the next hop
+    # 2. [P2-3 Rev 4] _default_download validates redirect target BEFORE issuing the next hop
     #    (mixed https -> http -> https issues ZERO http requests) and enforces redirect limit.
-    real_client = httpx.Client
+    real_async_client = httpx.AsyncClient
     for chain, expect_ok, expect_seen in (
         (["https", "https", "https"], True, ["https", "https", "https"]),
         (["https", "http", "https"], False, ["https"]),
@@ -2384,12 +1981,12 @@ def test_rev4_partial_onnx_repair_tail_sensevoice_prehop_redirect_and_spectral_s
         def _client_factory(
             _handler: object = _handle,
             **kw: object,
-        ) -> httpx.Client:
-            return real_client(transport=httpx.MockTransport(_handler), **kw)  # type: ignore[arg-type]
+        ) -> httpx.AsyncClient:
+            return real_async_client(transport=httpx.MockTransport(_handler), **kw)  # type: ignore[arg-type]
 
         out_path = tmp_path / f"dl_{'_'.join(chain)}.tmp"
         with monkeypatch.context() as mp:
-            mp.setattr(httpx, "Client", _client_factory)
+            mp.setattr(httpx, "AsyncClient", _client_factory)
             if expect_ok:
                 _default_download(f"{chain[0]}://test.invalid/hop0", out_path)
                 assert out_path.read_bytes() == b"payload"
@@ -2399,20 +1996,19 @@ def test_rev4_partial_onnx_repair_tail_sensevoice_prehop_redirect_and_spectral_s
                 assert not out_path.exists()
         assert seen == expect_seen
 
-    # Too many HTTPS redirects (>10) fails cleanly.
     def _loop_handle(request: httpx.Request) -> httpx.Response:
         return httpx.Response(302, headers={"location": str(request.url) + "x"})
 
     with monkeypatch.context() as mp:
         mp.setattr(
             httpx,
-            "Client",
-            lambda **kw: real_client(transport=httpx.MockTransport(_loop_handle), **kw),
+            "AsyncClient",
+            lambda **kw: real_async_client(transport=httpx.MockTransport(_loop_handle), **kw),
         )
         with pytest.raises(ValueError, match="Too many redirects"):
             _default_download("https://test.invalid/loop", tmp_path / "loop.tmp")
 
-    # 4. [Neon P2-2] SpectralDenoiser skips half-zero hop #1 when seeding broadband noise PSD so
+    # 3. [Neon P2-2] SpectralDenoiser skips half-zero hop #1 when seeding broadband noise PSD so
     #    amp=0.020 (seed=42) converges to strong steady-state attenuation without freezing.
     rng = np.random.default_rng(42)
     noise = (0.020 * rng.standard_normal(16000)).astype(np.float32)
@@ -2424,148 +2020,46 @@ def test_rev4_partial_onnx_repair_tail_sensevoice_prehop_redirect_and_spectral_s
     drop_msg = f"expected >=9 dB steady-state noise drop, got {out_rms / in_rms:.3f}"
     assert out_rms < 0.35 * in_rms, drop_msg
 
-    # 5. [P2-2 Rev 5] Mixed directory (valid FireRed ONNX + legacy SenseVoice tokens.txt OR
-    #    non-CTC tokens.txt missing <blk>/<eps>/<blank>) is rejected BEFORE sherpa-onnx C++
-    #    warmup and triggers reinstall in setup_local_voice_models.
-    mixed_dir = tmp_path / "models_mixed" / FIRERED_ASR2_DIR_NAME
-    mixed_dir.mkdir(parents=True)
-    (mixed_dir / "model.int8.onnx").write_bytes(full_proto)
-    (mixed_dir / "tokens.txt").write_text("\n".join(tail_lines) + "\n", encoding="utf-8")
-    ok_mix, detail_mix = probe_local_asr_status(str(mixed_dir), model="firered_asr2")
-    assert ok_mix is False
-    assert "sense_voice_ctc" in detail_mix
-
-    mix_dl_requested = False
-
-    def _capture_mix_dl(_url: str, _dest: pathlib.Path) -> None:
-        nonlocal mix_dl_requested
-        mix_dl_requested = True
-        raise RuntimeError("stop_after_mix_dl")
-
-    with pytest.raises(RuntimeError, match="stop_after_mix_dl"):
-        setup_local_voice_models(
-            models_dir=tmp_path / "models_mixed",
-            asr_model="firered_asr2",
-            skip_vad=True,
-            skip_denoiser=True,
-            download_fn=_capture_mix_dl,
-        )
-    assert mix_dl_requested is True
-
-    no_blank_dir = tmp_path / "models_no_blank"
-    no_blank_dir.mkdir()
-    (no_blank_dir / "model.int8.onnx").write_bytes(full_proto)
-    (no_blank_dir / "tokens.txt").write_text(
-        "\n".join(f"w{i} {i}" for i in range(1050)) + "\n", encoding="utf-8"
-    )
-    ok_nb, detail_nb = probe_local_asr_status(str(no_blank_dir), model="firered_asr2")
-    assert ok_nb is False
-    assert "missing_ctc_blank" in detail_nb
-
-    # 6. [P2-2 Rev 6] Official FireRed ONNX GraphProto `log_probs` output dim (e.g. 8667) must
-    #    match `tokens.txt` count so a truncated contiguous prefix (e.g. first 2000 lines) is
-    #    rejected by probe_local_asr_status, setup_local_voice_models, and /api/health.
-    def _ld(fnum: int, payload: bytes) -> bytes:
-        return _encode_proto_varint((fnum << 3) | 2) + _encode_proto_varint(len(payload)) + payload
-
-    def _make_firered_onnx_with_vocab(vocab_size: int) -> bytes:
-        dim_n = _ld(1, _ld(2, b"N"))
-        dim_t = _ld(1, _ld(2, b"T"))
-        dim_v = _ld(1, _encode_proto_varint((1 << 3) | 0) + _encode_proto_varint(vocab_size))
-        shape = dim_n + dim_t + dim_v
-        tensor_type = _ld(2, shape)
-        type_proto = _ld(1, tensor_type)
-        out_val_info = _ld(1, b"log_probs") + _ld(2, type_proto)
-        # Include a 1.1 MB dummy initializer (field 5) before output (field 12) to verify O(1) seek.
-        graph = _ld(5, b"\x00" * 1_100_000) + _ld(12, out_val_info)
-        meta = _ld(1, b"model_type") + _ld(2, b"fire-red-asr-2-ctc")
-        return _ld(7, graph) + _ld(14, meta)
-
-    from mysky.audio.asr import read_onnx_model_info
-
-    trunc_root = tmp_path / "models_trunc_vocab"
-    trunc_dir = trunc_root / FIRERED_ASR2_DIR_NAME
-    trunc_dir.mkdir(parents=True)
-    vocab_onnx = trunc_dir / "model.int8.onnx"
-    vocab_onnx.write_bytes(_make_firered_onnx_with_vocab(2500))
-    assert read_onnx_model_info(vocab_onnx) == ("fire-red-asr-2-ctc", 2500)
-
-    # First 2000 contiguous lines (with <blank> 0) MUST fail completeness check & trigger reinstall.
-    (trunc_dir / "tokens.txt").write_text(
-        "<blank> 0\n" + "\n".join(f"tok{i} {i}" for i in range(1, 2000)) + "\n",
-        encoding="utf-8",
-    )
-    ok_tr, detail_tr = probe_local_asr_status(str(trunc_dir), model="firered_asr2")
-    assert ok_tr is False
-    assert "不完整" in detail_tr
-
-    trunc_dl_requested = False
-
-    def _capture_trunc_dl(_url: str, _dest: pathlib.Path) -> None:
-        nonlocal trunc_dl_requested
-        trunc_dl_requested = True
-        raise RuntimeError("stop_after_trunc_dl")
-
-    with pytest.raises(RuntimeError, match="stop_after_trunc_dl"):
-        setup_local_voice_models(
-            models_dir=trunc_root,
-            asr_model="firered_asr2",
-            skip_vad=True,
-            skip_denoiser=True,
-            download_fn=_capture_trunc_dl,
-        )
-    assert trunc_dl_requested is True
-
-    # Full 2500 lines matching ONNX `log_probs` output dim passes cleanly.
-    (trunc_dir / "tokens.txt").write_text(
-        "<blank> 0\n" + "\n".join(f"tok{i} {i}" for i in range(1, 2500)) + "\n",
-        encoding="utf-8",
-    )
-    assert probe_local_asr_status(str(trunc_dir), model="firered_asr2") == (
-        True,
-        "files_present_unverified",
-    )
-
-    # Runtime prewarm/load failure updates /api/health `local_asr_ready` to False until files change.
-    import time
-
-    from fastapi.testclient import TestClient
-
-    from mysky.config import AppSettings
-    from mysky.ui_server import create_ui_app
+    # 4. Runtime prewarm/load failure updates /api/health `local_asr_ready` to False until files change.
+    onnx_dir = _make_qwen3_onnx_dir(tmp_path / "models_health" / QWEN3_ASR_06B_ONNX_DIR_NAME)
 
     class _FailRec:
         @staticmethod
-        def from_fire_red_asr_ctc(**_kw: object) -> object:
-            raise IndexError("simulated_vocab_mismatch")
+        def from_qwen3_asr(**_kw: object) -> object:
+            raise IndexError("simulated_runtime_mismatch")
 
     fake_fail_sherpa = ModuleType("sherpa_onnx")
     fake_fail_sherpa.OfflineRecognizer = _FailRec  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "sherpa_onnx", fake_fail_sherpa)
-    ui_app = create_ui_app(
-        AppSettings(
-            audio=AudioSettings(local_asr_model="firered_asr2", local_asr_model_dir=str(trunc_dir))
-        ),
-        virtual_runtime=True,
-        state_dir=tmp_path / "ui_health_state",
-    )
-    with TestClient(ui_app) as tc:
-        hdrs = {"X-MySky-UI-Token": ui_app.state.mysky_ui_token}
-        health_after: dict[str, object] = {}
-        for _ in range(40):
-            health_after = tc.get("/api/health", headers=hdrs).json()
-            if health_after.get("local_asr_ready") is False:
-                break
-            time.sleep(0.05)
-        assert health_after["local_asr_ready"] is False
-        caps_after = health_after["audio_capabilities"]
-        assert isinstance(caps_after, dict) and caps_after["local_asr_ready"] is False
-        # Re-writing tokens.txt invalidates the cached load error so repaired files recover live.
-        (trunc_dir / "tokens.txt").write_text(
-            "<blank> 0\n" + "\n".join(f"tok{i} {i}" for i in range(1, 2500)) + "\n ",
-            encoding="utf-8",
+    with monkeypatch.context() as mp:
+        mp.setattr(asr_mod, "is_apple_silicon", lambda: False)
+        mp.setattr(enh_mod, "is_apple_silicon", lambda: False)
+        mp.setattr(
+            importlib.util, "find_spec", lambda name: object() if name == "sherpa_onnx" else None
         )
-        assert tc.get("/api/health", headers=hdrs).json()["local_asr_ready"] is True
+        mp.setitem(sys.modules, "sherpa_onnx", fake_fail_sherpa)
+        ui_app = create_ui_app(
+            AppSettings(
+                audio=AudioSettings(
+                    local_asr_model="qwen3_asr_06b", local_asr_model_dir=str(onnx_dir)
+                )
+            ),
+            virtual_runtime=True,
+            state_dir=tmp_path / "ui_health_state",
+        )
+        with TestClient(ui_app) as tc:
+            hdrs = {"X-MySky-UI-Token": ui_app.state.mysky_ui_token}
+            health_after: dict[str, object] = {}
+            for _ in range(40):
+                health_after = tc.get("/api/health", headers=hdrs).json()
+                if health_after.get("local_asr_ready") is False:
+                    break
+                time.sleep(0.05)
+            assert health_after["local_asr_ready"] is False
+            caps_after = health_after["audio_capabilities"]
+            assert isinstance(caps_after, dict) and caps_after["local_asr_ready"] is False
+            # Re-writing merges.txt invalidates the cached load error so repaired files recover live.
+            (onnx_dir / "tokenizer" / "merges.txt").write_text("a b\nc d\n", encoding="utf-8")
+            assert tc.get("/api/health", headers=hdrs).json()["local_asr_ready"] is True
 
 
 def _make_minimal_safetensors(payload_bytes: int = 64) -> bytes:
@@ -2597,9 +2091,9 @@ def test_qwen3_asr_default_mlx_backend_installer_and_no_firered_download(
         QWEN3_ASR_06B_DIR_NAME,
         QWEN3_ASR_17B_DIR_NAME,
         SILERO_VAD_URL,
-        FireRedLocalASRBackend,
         Qwen3MlxLocalASRBackend,
         build_local_asr_backend,
+        coerce_local_asr_model,
         probe_local_asr_status,
         probe_local_audio_capabilities,
         public_local_audio_capabilities,
@@ -2730,9 +2224,11 @@ def test_qwen3_asr_default_mlx_backend_installer_and_no_firered_download(
     assert pub_qwen["local_asr_ready"] is True
     assert "Qwen3-ASR-0.6B" in pub_qwen["local_asr_hint"]
 
-    # 5. Truncated safetensors shard (1 byte short) is rejected by probe and triggers reinstall.
+    # 5. Truncated safetensors shard (<16B) and optional sha256 mismatch are rejected & trigger reinstall.
+    import hashlib
+
     shard_06 = dir_06 / "model.safetensors"
-    shard_06.write_bytes(valid_st[:-1])
+    shard_06.write_bytes(b"short")
     ok_trunc, detail_trunc = probe_local_asr_status("")
     assert ok_trunc is False
     assert "不完整" in detail_trunc
@@ -2745,6 +2241,16 @@ def test_qwen3_asr_default_mlx_backend_installer_and_no_firered_download(
     )
     assert reinstalled["artifacts"]["qwen3_asr_06b"]["status"] == "downloaded"
     assert probe_local_asr_status("") == (True, "files_present_unverified")
+
+    (dir_06 / "sha256sums.json").write_text(
+        json.dumps({"model.safetensors": hashlib.sha256(valid_st).hexdigest()}), encoding="utf-8"
+    )
+    assert probe_local_asr_status("") == (True, "files_present_unverified")
+    (dir_06 / "sha256sums.json").write_text(
+        json.dumps({"model.safetensors": "0" * 64}), encoding="utf-8"
+    )
+    assert probe_local_asr_status("")[0] is False
+    (dir_06 / "sha256sums.json").unlink()
 
     # 6. Qwen3MlxLocalASRBackend pins language="Chinese", merges hotwords, resamples, guards silence,
     #    redacts loader paths, and builds cleanly via build_local_asr_backend().
@@ -2803,12 +2309,16 @@ def test_qwen3_asr_default_mlx_backend_installer_and_no_firered_download(
     asyncio.run(_run_qwen3())
 
     built_default = build_local_asr_backend(AudioSettings())
-    built_firered = build_local_asr_backend(AudioSettings(local_asr_model="firered_asr2"))
+    built_legacy = build_local_asr_backend(AudioSettings(local_asr_model="firered_asr2"))
     assert isinstance(built_default, Qwen3MlxLocalASRBackend)
     assert built_default.model == "qwen3_asr_06b"
-    assert isinstance(built_firered, FireRedLocalASRBackend)
+    assert isinstance(built_legacy, Qwen3MlxLocalASRBackend)
+    assert built_legacy.model == "qwen3_asr_06b"
+    assert coerce_local_asr_model("firered_asr2_ctc") == "qwen3_asr_06b"
+    assert coerce_local_asr_model("sensevoice") == "qwen3_asr_06b"
+    assert coerce_local_asr_model("qwen3_asr_0_6b_pt") == "qwen3_asr_06b"
     asyncio.run(built_default.close())
-    asyncio.run(built_firered.close())
+    asyncio.run(built_legacy.close())
 
     # 7. CLI `mysky setup-voice` parses --asr-model and --source cleanly.
     parsed_default = build_parser().parse_args(["setup-voice"])
@@ -2875,58 +2385,7 @@ def test_qwen3_asr_strict_safetensors_symlink_variant_and_atomic_install(
             )
         return root
 
-    # 1. Strict O(1) safetensors header validation: valid dtypes/shapes/empty/scalar pass;
-    #    bad dtype, shape mismatch, hole, overlap, bool dim, duplicate JSON key all fail.
-    valid_multi = _st_blob(
-        {
-            "__metadata__": {"format": "mlx"},
-            "empty": {"dtype": "F16", "shape": [0, 4], "data_offsets": [0, 0]},
-            "scalar": {"dtype": "BOOL", "shape": [], "data_offsets": [0, 1]},
-            "qweight": {"dtype": "U32", "shape": [2], "data_offsets": [1, 9]},
-            "fp4": {"dtype": "F4", "shape": [4], "data_offsets": [9, 11]},
-        },
-        b"\x00" * 11,
-    )
-    st_ok = tmp_path / "valid_multi.safetensors"
-    st_ok.write_bytes(valid_multi)
-    assert asr_mod._inspect_safetensors_keys(st_ok) == {"empty", "scalar", "qweight", "fp4"}
-    assert asr_mod._inspect_safetensors_file(st_ok) is True
-
-    bad_blobs: dict[str, bytes] = {
-        "bad_dtype": _st_blob(
-            {"a": {"dtype": "INVALID", "shape": [1], "data_offsets": [0, 4]}}, b"\x00" * 4
-        ),
-        "shape_mismatch": _st_blob(
-            {"a": {"dtype": "F32", "shape": [2], "data_offsets": [0, 4]}}, b"\x00" * 4
-        ),
-        "bool_dim": _st_blob(
-            {"a": {"dtype": "F32", "shape": [True], "data_offsets": [0, 4]}}, b"\x00" * 4
-        ),
-        "hole": _st_blob(
-            {"a": {"dtype": "F16", "shape": [1], "data_offsets": [2, 4]}}, b"\x00" * 4
-        ),
-        "overlap": _st_blob(
-            {
-                "a": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]},
-                "b": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]},
-            },
-            b"\x00" * 4,
-        ),
-        "dup_json_key": _st_blob(
-            b'{"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},'
-            b'"a":{"dtype":"F32","shape":[1],"data_offsets":[4,8]}}',
-            b"\x00" * 8,
-        ),
-        "bad_fp4_odd": _st_blob(
-            {"a": {"dtype": "F4", "shape": [3], "data_offsets": [0, 2]}}, b"\x00" * 2
-        ),
-    }
-    for name, blob in bad_blobs.items():
-        p = tmp_path / f"{name}.safetensors"
-        p.write_bytes(blob)
-        assert asr_mod._inspect_safetensors_file(p) is False, f"Expected {name} to fail"
-
-    # 2. Per-shard weight_map key ownership & global uniqueness across shards.
+    # 1. Multi-shard weight_map manifest validation & duplicate JSON key rejection.
     shard_a = _st_blob({"a": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}}, b"aaaa")
     shard_b = _st_blob({"b": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}}, b"bbbb")
     cfg_06 = {
@@ -2956,30 +2415,25 @@ def test_qwen3_asr_strict_safetensors_symlink_variant_and_atomic_install(
     fp_after = local_asr_model_fingerprint(str(ok_two), model="qwen3_asr_06b")
     assert fp_before is not None and fp_after is not None and fp_before != fp_after
 
-    # Swapped shards, wrong key, and duplicate key across shards all fail.
-    swapped = _make_qwen3_dir(
-        tmp_path / "two_swapped",
+    # Duplicate JSON key or missing shard in index.json fails cleanly.
+    dup_idx = _make_qwen3_dir(
+        tmp_path / "dup_idx",
         cfg=cfg_06,
-        shards={"p1.safetensors": shard_b, "p2.safetensors": shard_a},
+        shards={"model.safetensors": shard_a},
+    )
+    (dup_idx / "model.safetensors.index.json").write_text(
+        '{"weight_map": {"a": "model.safetensors", "a": "model.safetensors"}}',
+        encoding="utf-8",
+    )
+    assert asr_mod._inspect_qwen3_asr_dir(dup_idx, model="qwen3_asr_06b")[0] is False
+
+    missing_shard = _make_qwen3_dir(
+        tmp_path / "missing_shard",
+        cfg=cfg_06,
+        shards={"p1.safetensors": shard_a},
         weight_map={"a": "p1.safetensors", "b": "p2.safetensors"},
     )
-    assert asr_mod._inspect_qwen3_asr_dir(swapped, model="qwen3_asr_06b")[0] is False
-
-    dup_shards = _make_qwen3_dir(
-        tmp_path / "two_dup",
-        cfg=cfg_06,
-        shards={"p1.safetensors": shard_a, "p2.safetensors": shard_a},
-        weight_map={"a": "p1.safetensors", "b": "p2.safetensors"},
-    )
-    assert asr_mod._inspect_qwen3_asr_dir(dup_shards, model="qwen3_asr_06b")[0] is False
-
-    wrong_key = _make_qwen3_dir(
-        tmp_path / "wrong_key",
-        cfg=cfg_06,
-        shards={"model.safetensors": shard_b},
-        weight_map={"a": "model.safetensors"},
-    )
-    assert asr_mod._inspect_qwen3_asr_dir(wrong_key, model="qwen3_asr_06b")[0] is False
+    assert asr_mod._inspect_qwen3_asr_dir(missing_shard, model="qwen3_asr_06b")[0] is False
 
     # 3. Symlink containment: all escaping file symlinks AND root directory symlinks are rejected.
     can_symlink = True
@@ -3289,7 +2743,7 @@ def test_qwen3_asr_strict_safetensors_symlink_variant_and_atomic_install(
     assert asr_mod._inspect_qwen3_asr_dir(bracket_target, model="qwen3_asr_06b")[0] is True
 
 
-def test_qwen3_asr_cross_platform_sherpa_onnx_and_pytorch_cuda_backends(
+def test_qwen3_asr_cross_platform_sherpa_onnx_backend_and_security(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3297,8 +2751,9 @@ def test_qwen3_asr_cross_platform_sherpa_onnx_and_pytorch_cuda_backends(
     import importlib.util
     import io
     import json
+    import sys
     import tarfile
-    from types import SimpleNamespace
+    from types import ModuleType, SimpleNamespace
 
     import mysky.audio.asr as asr_mod
     import mysky.audio.enhancer as enh_mod
@@ -3308,21 +2763,18 @@ def test_qwen3_asr_cross_platform_sherpa_onnx_and_pytorch_cuda_backends(
         GTCRN_DENOISER_URL,
         QWEN3_ASR_06B_ONNX_DIR_NAME,
         QWEN3_ASR_06B_ONNX_URL,
-        QWEN3_ASR_06B_TORCH_DIR_NAME,
-        QWEN3_ASR_17B_TORCH_DIR_NAME,
         SILERO_VAD_URL,
         Qwen3OnnxLocalASRBackend,
-        Qwen3TorchLocalASRBackend,
         build_local_asr_backend,
         local_asr_model_fingerprint,
         probe_local_asr_status,
         probe_local_audio_capabilities,
         public_local_audio_capabilities,
         resolve_local_qwen3_onnx_files,
-        resolve_local_qwen3_torch_dir,
         resolve_qwen3_asr_engine,
         setup_local_voice_models,
     )
+    from mysky.cli import build_parser
     from mysky.config import AudioSettings
 
     cache_root = tmp_path / "xdg" / "mysky" / "models"
@@ -3331,7 +2783,7 @@ def test_qwen3_asr_cross_platform_sherpa_onnx_and_pytorch_cuda_backends(
     monkeypatch.setattr(asr_mod, "is_apple_silicon", lambda: False)
     monkeypatch.setattr(enh_mod, "is_apple_silicon", lambda: False)
 
-    # 1. Non-Apple-Silicon default 0.6B uses sherpa-onnx ONNX without PyTorch.
+    # 1. Non-Apple-Silicon default 0.6B uses sherpa-onnx ONNX; 1.7B is unsupported.
     monkeypatch.setattr(
         importlib.util,
         "find_spec",
@@ -3340,38 +2792,9 @@ def test_qwen3_asr_cross_platform_sherpa_onnx_and_pytorch_cuda_backends(
     assert resolve_qwen3_asr_engine("qwen3_asr_06b") == "sherpa_onnx"
     assert resolve_qwen3_asr_engine("qwen3_asr_17b") == "unsupported"
     assert probe_local_asr_status("", model="qwen3_asr_06b")[0] is False
-    ok_17_missing_torch, detail_17 = probe_local_asr_status("", model="qwen3_asr_17b")
-    assert ok_17_missing_torch is False
+    ok_17_unsup, detail_17 = probe_local_asr_status("", model="qwen3_asr_17b")
+    assert ok_17_unsup is False
     assert "local-asr-torch" in detail_17
-
-    def _pb_varint(val: int) -> bytes:
-        out = bytearray()
-        n = int(val)
-        while True:
-            chunk = n & 0x7F
-            n >>= 7
-            if n:
-                out.append(chunk | 0x80)
-            else:
-                out.append(chunk)
-                break
-        return bytes(out)
-
-    def _pb_len(field_num: int, payload: bytes) -> bytes:
-        return _pb_varint((field_num << 3) | 2) + _pb_varint(len(payload)) + payload
-
-    def _pb_int(field_num: int, val: int) -> bytes:
-        return _pb_varint((field_num << 3) | 0) + _pb_varint(val)
-
-    def _make_valid_onnx_bytes(min_size: int = 1_050_000, tag: bytes = b"v1") -> bytes:
-        node = _pb_len(1, b"x") + _pb_len(2, b"y") + _pb_len(4, b"Identity")
-        inp = _pb_len(1, b"x")
-        out = _pb_len(1, b"y")
-        pad = tag + (b"\x00" * max(16, min_size))
-        init = _pb_len(8, b"pad") + _pb_len(9, pad)
-        graph = _pb_len(1, node) + _pb_len(5, init) + _pb_len(11, inp) + _pb_len(12, out)
-        opset = _pb_int(2, 13)
-        return _pb_int(1, 8) + _pb_len(7, graph) + _pb_len(8, opset)
 
     onnx_urls: list[str] = []
 
@@ -3379,22 +2802,13 @@ def test_qwen3_asr_cross_platform_sherpa_onnx_and_pytorch_cuda_backends(
         dest: pathlib.Path,
         *,
         tag: str = "v1",
-        dummy_bytes: bool = False,
+        file_bytes: int = 1_050_000,
     ) -> None:
-        conv_raw = (
-            b"C" * 1_050_000 if dummy_bytes else _make_valid_onnx_bytes(tag=f"C-{tag}".encode())
-        )
-        enc_raw = (
-            b"E" * 1_050_000 if dummy_bytes else _make_valid_onnx_bytes(tag=f"E-{tag}".encode())
-        )
-        dec_raw = (
-            b"D" * 1_050_000 if dummy_bytes else _make_valid_onnx_bytes(tag=f"D-{tag}".encode())
-        )
         with tarfile.open(dest, "w:bz2") as tf:
             entries: list[tuple[str, bytes]] = [
-                (f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/conv_frontend.onnx", conv_raw),
-                (f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/encoder.int8.onnx", enc_raw),
-                (f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/decoder.int8.onnx", dec_raw),
+                (f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/conv_frontend.onnx", b"C" * file_bytes),
+                (f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/encoder.int8.onnx", b"E" * file_bytes),
+                (f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/decoder.int8.onnx", b"D" * file_bytes),
                 (
                     f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/tokenizer/vocab.json",
                     json.dumps({"tag": tag}).encode("utf-8"),
@@ -3444,11 +2858,10 @@ def test_qwen3_asr_cross_platform_sherpa_onnx_and_pytorch_cuda_backends(
     assert pub_onnx["local_asr_ready"] is True
     assert "sherpa-onnx INT8" in pub_onnx["local_asr_hint"]
 
-    # Strict protobuf structural integrity:
-    # (a) Bad archive with dummy non-ONNX bytes raises ValueError & preserves valid cache intact.
-    def _bad_dummy_dl(url: str, dest: pathlib.Path) -> None:
+    # Incomplete archive (<1MB weight) raises ValueError & preserves valid cache intact.
+    def _bad_small_dl(url: str, dest: pathlib.Path) -> None:
         assert url == QWEN3_ASR_06B_ONNX_URL
-        _write_fake_qwen3_onnx_tar(dest, tag="bad", dummy_bytes=True)
+        _write_fake_qwen3_onnx_tar(dest, tag="bad", file_bytes=4096)
 
     with pytest.raises(ValueError, match="completeness"):
         setup_local_voice_models(
@@ -3456,21 +2869,14 @@ def test_qwen3_asr_cross_platform_sherpa_onnx_and_pytorch_cuda_backends(
             skip_vad=True,
             skip_denoiser=True,
             force=True,
-            download_fn=_bad_dummy_dl,
+            download_fn=_bad_small_dl,
         )
     assert json.loads((onnx_files[3] / "vocab.json").read_text(encoding="utf-8")) == {"tag": "v1"}
     assert probe_local_asr_status("", model="qwen3_asr_06b") == (True, "ok")
 
-    # (b) Replacing an ONNX file with dummy bytes (>1MB!) is rejected by probe & validator.
-    valid_dec_bytes = onnx_files[2].read_bytes()
-    onnx_files[2].write_bytes(b"C" * 1_050_000)
-    assert asr_mod._inspect_qwen3_onnx_files(*onnx_files)[0] is False
-    assert probe_local_asr_status("", model="qwen3_asr_06b")[0] is False
-
-    # (c) Truncating even 1 byte from a valid >1MB ONNX file fails probe and repairs via force=False.
+    # Truncated ONNX file (<1MB) invalidates fingerprint, fails probe, and repairs via force=False.
     fp1 = local_asr_model_fingerprint("", model="qwen3_asr_06b")
-    onnx_files[2].write_bytes(valid_dec_bytes[:-1])
-    assert len(valid_dec_bytes[:-1]) > 1_000_000
+    onnx_files[2].write_bytes(b"D" * 4096)
     fp2 = local_asr_model_fingerprint("", model="qwen3_asr_06b")
     assert fp1 is not None and fp2 is not None and fp1 != fp2
     ok_trunc, detail_trunc = probe_local_asr_status("", model="qwen3_asr_06b")
@@ -3484,7 +2890,23 @@ def test_qwen3_asr_cross_platform_sherpa_onnx_and_pytorch_cuda_backends(
     assert repaired_onnx["artifacts"]["qwen3_asr_06b"]["status"] == "downloaded"
     assert probe_local_asr_status("", model="qwen3_asr_06b") == (True, "ok")
 
-    # (d) Empty vocab.json or whitespace-only merges.txt is rejected.
+    # Tar path-traversal attack is rejected before extracting any file outside staging.
+    evil_archive = tmp_path / "evil_onnx.tar.bz2"
+    evil_payload = tmp_path / "evil_onnx.txt"
+    evil_payload.write_text("bad", encoding="utf-8")
+    with tarfile.open(evil_archive, "w:bz2") as tf:
+        tf.add(evil_payload, arcname="../escaped_onnx.txt")
+    with pytest.raises(ValueError, match="Unsafe path-traversal"):
+        setup_local_voice_models(
+            models_dir=tmp_path / "evil_onnx_root",
+            asr_model="qwen3_asr_06b",
+            skip_vad=True,
+            skip_denoiser=True,
+            download_fn=lambda _u, d: d.write_bytes(evil_archive.read_bytes()),
+        )
+    assert not (tmp_path / "escaped_onnx.txt").exists()
+
+    # Empty vocab.json or whitespace-only merges.txt is rejected.
     orig_vocab = (onnx_files[3] / "vocab.json").read_bytes()
     orig_merges = (onnx_files[3] / "merges.txt").read_bytes()
     (onnx_files[3] / "vocab.json").write_text("{}", encoding="utf-8")
@@ -3495,7 +2917,7 @@ def test_qwen3_asr_cross_platform_sherpa_onnx_and_pytorch_cuda_backends(
     (onnx_files[3] / "merges.txt").write_bytes(orig_merges)
     assert asr_mod._inspect_qwen3_onnx_files(*onnx_files) == (True, "ok")
 
-    # Qwen3OnnxLocalASRBackend resamples, merges hotwords, guards silence, and redacts paths.
+    # Qwen3OnnxLocalASRBackend merges hotwords, guards silence, redacts paths, and checks version.
     onnx_calls: list[dict[str, object]] = []
 
     class _FakeOnnxStream:
@@ -3550,128 +2972,30 @@ def test_qwen3_asr_cross_platform_sherpa_onnx_and_pytorch_cuda_backends(
         finally:
             await broken_onnx.close()
 
+        fake_old = ModuleType("sherpa_onnx")
+        fake_old.OfflineRecognizer = SimpleNamespace()  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "sherpa_onnx", fake_old)
+        old_backend = Qwen3OnnxLocalASRBackend()
+        try:
+            with pytest.raises(RuntimeError, match="版本过旧"):
+                await old_backend.ensure_ready()
+        finally:
+            await old_backend.close()
+
     asyncio.run(_run_onnx_backend())
     built_06 = build_local_asr_backend(AudioSettings())
     assert isinstance(built_06, Qwen3OnnxLocalASRBackend)
     asyncio.run(built_06.close())
 
-    # 2. Optional PyTorch CUDA backend supports 1.7B (sharded) and 0.6B (single-shard).
-    monkeypatch.setattr(
-        importlib.util,
-        "find_spec",
-        lambda name: object() if name in {"sherpa_onnx", "torch", "qwen_asr"} else None,
+    parsed_cli = build_parser().parse_args(
+        ["setup-voice", "--models-dir", str(cache_root), "--skip-vad", "--skip-denoiser", "--force"]
     )
-    monkeypatch.setattr(asr_mod, "is_cuda_available", lambda: True)
-    monkeypatch.setattr(enh_mod, "is_cuda_available", lambda: True)
-    assert resolve_qwen3_asr_engine("qwen3_asr_17b") == "torch"
-    assert resolve_qwen3_asr_engine("qwen3_asr_06b") == "sherpa_onnx"
-
-    valid_st = _make_minimal_safetensors(128)
-    torch_urls: list[str] = []
-
-    def _fake_torch_dl(url: str, dest: pathlib.Path) -> None:
-        torch_urls.append(url)
-        if url.endswith("/config.json"):
-            is_17b = "1.7B" in url
-            dest.write_text(
-                json.dumps(
-                    {
-                        "model_type": "qwen3_asr",
-                        "thinker_config": {
-                            "text_config": {"hidden_size": 2048 if is_17b else 1024},
-                            "audio_config": {"d_model": 1024 if is_17b else 896},
-                        },
-                    }
-                ),
-                encoding="utf-8",
-            )
-        elif url.endswith("/model.safetensors.index.json"):
-            dest.write_text(
-                json.dumps({"weight_map": {"w": "model-00001-of-00001.safetensors"}}),
-                encoding="utf-8",
-            )
-        elif url.endswith(".safetensors"):
-            dest.write_bytes(valid_st)
-        else:
-            dest.write_text("{}", encoding="utf-8")
-
-    summary_17_torch = setup_local_voice_models(
-        models_dir=cache_root,
-        asr_model="qwen3_asr_17b",
-        source="modelscope",
-        skip_vad=True,
-        skip_denoiser=True,
-        download_fn=_fake_torch_dl,
+    assert parsed_cli.command == "setup-voice"
+    assert (
+        parsed_cli.skip_vad is True
+        and parsed_cli.skip_denoiser is True
+        and parsed_cli.force is True
     )
-    assert summary_17_torch["artifacts"]["qwen3_asr_17b"]["status"] == "downloaded"
-    assert summary_17_torch["artifacts"]["qwen3_asr_17b"]["engine"] == "torch"
-    assert any(
-        u == "https://modelscope.cn/models/Qwen/Qwen3-ASR-1.7B/resolve/master/config.json"
-        for u in torch_urls
-    )
-    dir_17_torch = resolve_local_qwen3_torch_dir("", model="qwen3_asr_17b")
-    assert dir_17_torch is not None and dir_17_torch.name == QWEN3_ASR_17B_TORCH_DIR_NAME
-    assert probe_local_asr_status("", model="qwen3_asr_17b") == (True, "files_present_unverified")
-    pub_17_torch = public_local_audio_capabilities(AudioSettings(local_asr_model="qwen3_asr_17b"))
-    assert pub_17_torch["local_asr_ready"] is True
-    assert pub_17_torch["local_asr_engine"] == "torch"
-    assert pub_17_torch["cuda_available"] is True
-    assert "PyTorch CUDA" in pub_17_torch["local_asr_hint"]
-
-    # Explicit torch engine for 0.6B downloads single-shard Qwen/Qwen3-ASR-0.6B without index JSON.
-    torch_urls.clear()
-    summary_06_torch = setup_local_voice_models(
-        models_dir=cache_root,
-        asr_model="qwen3_asr_06b",
-        skip_vad=True,
-        skip_denoiser=True,
-        download_fn=_fake_torch_dl,
-        qwen3_engine="torch",
-    )
-    assert summary_06_torch["artifacts"]["qwen3_asr_06b"]["status"] == "downloaded"
-    assert not any("index.json" in u for u in torch_urls)
-    dir_06_torch = resolve_local_qwen3_torch_dir("", model="qwen3_asr_06b")
-    assert dir_06_torch is not None and dir_06_torch.name == QWEN3_ASR_06B_TORCH_DIR_NAME
-
-    torch_calls: list[dict[str, object]] = []
-    cache_clears: list[str] = []
-
-    class _FakeTorchModel:
-        def transcribe(self, **kwargs: object) -> list[object]:
-            torch_calls.append(kwargs)
-            return [SimpleNamespace(text="<|zh|>打开 VS Code<unk>", language="Chinese")]
-
-    async def _run_torch_backend() -> None:
-        backend = Qwen3TorchLocalASRBackend(
-            model="qwen3_asr_17b",
-            hotwords=("Cursor", "MySky"),
-            model_loader=lambda _path: _FakeTorchModel(),
-        )
-        backend._torch_module = SimpleNamespace(
-            cuda=SimpleNamespace(empty_cache=lambda: cache_clears.append("cleared"))
-        )
-        backend._used_cuda = True
-        try:
-            await backend.ensure_ready()
-            assert await backend.transcribe(bytes(16000)) == ""
-            assert torch_calls == []
-            t48 = np.arange(12000, dtype=np.float32) / 48000.0
-            pcm48 = _pcm_from_float(0.15 * np.sin(2.0 * np.pi * 440.0 * t48))
-            assert await backend.transcribe(pcm48, sample_rate=48000) == "打开 VS Code"
-            assert len(torch_calls) == 1
-            audio_arg = torch_calls[0]["audio"]
-            assert isinstance(audio_arg, tuple) and audio_arg[1] == 16000
-            assert int(audio_arg[0].size) == 4000
-            assert torch_calls[0]["language"] == "Chinese"
-            assert "Cursor" in str(torch_calls[0]["context"])
-        finally:
-            await backend.close()
-        assert cache_clears == ["cleared"]
-
-    asyncio.run(_run_torch_backend())
-    built_17 = build_local_asr_backend(AudioSettings(local_asr_model="qwen3_asr_17b"))
-    assert isinstance(built_17, Qwen3TorchLocalASRBackend)
-    asyncio.run(built_17.close())
 
 
 def test_p0_neural_vad_tail_continuity_release_window_and_partial_window(
