@@ -3921,7 +3921,7 @@ def test_macos_drag_post_press_settle_and_cancel_immediate_release(
     monkeypatch.setattr(rt, "_sleep_dispatch_settle", _fake_settle)
 
     with patch.dict(sys.modules, {"Quartz": fake_quartz}):
-        # 1. Normal single-turn DRAG warps before MouseMoved, then settles hover, down, and up.
+        # 1. Normal single-turn DRAG warps before MouseMoved, settles hover & down, then releases immediately.
         rec_ok = rt.dispatch(
             DesktopAction(
                 kind=ActionKind.DRAG,
@@ -3938,7 +3938,6 @@ def test_macos_drag_post_press_settle_and_cancel_immediate_release(
         settle_idx = timeline.index(("settle", desktop_mod._MACOS_DRAG_DOWN_SETTLE_S))
         first_drag_idx = timeline.index("left_drag")
         last_drag_idx = len(timeline) - 1 - timeline[::-1].index("left_drag")
-        up_settle_idx = timeline.index(("settle", desktop_mod._MACOS_DRAG_UP_SETTLE_S))
         up_idx = timeline.index("left_up")
         assert (
             warp_idx
@@ -3948,25 +3947,14 @@ def test_macos_drag_post_press_settle_and_cancel_immediate_release(
             < settle_idx
             < first_drag_idx
             <= last_drag_idx
-            < up_settle_idx
             < up_idx
         )
-
-        # 2. Cross-turn DRAG_START skips the single-turn up-settle.
-        timeline.clear()
-        rec_open = rt.dispatch(
-            DesktopAction(
-                kind=ActionKind.DRAG_START,
-                target=NormCoord(200, 300),
-                end_target=NormCoord(600, 300),
-            ),
-            "drag-start-no-up-settle",
+        # Zero post-drag up-settle between final drag and mouse-up.
+        assert not any(
+            isinstance(ev, tuple) and ev[0] == "settle" for ev in timeline[last_drag_idx:]
         )
-        assert rec_open.ok is True and rt.held_pointer is not None
-        assert ("settle", desktop_mod._MACOS_DRAG_UP_SETTLE_S) not in timeline
-        rt.release_held_pointer()
 
-        # 3. Cancellation during pre-down hover settle aborts BEFORE pressing the mouse button.
+        # 2. Cancellation during pre-down hover settle aborts BEFORE pressing the mouse button.
         cancel_on_duration[0] = desktop_mod._MACOS_DRAG_HOVER_SETTLE_S
         for kind in (ActionKind.DRAG, ActionKind.DRAG_START):
             timeline.clear()
@@ -3982,7 +3970,7 @@ def test_macos_drag_post_press_settle_and_cancel_immediate_release(
             assert "left_down" not in timeline and "left_drag" not in timeline
             assert "left_up" not in timeline and rt.held_pointer is None
 
-        # 4. Cancellation during post-press settle aborts before any drag and immediately releases!
+        # 3. Cancellation during post-press settle aborts before any drag and immediately releases!
         cancel_on_duration[0] = desktop_mod._MACOS_DRAG_DOWN_SETTLE_S
         for kind in (ActionKind.DRAG, ActionKind.DRAG_START):
             timeline.clear()
@@ -3998,22 +3986,6 @@ def test_macos_drag_post_press_settle_and_cancel_immediate_release(
             assert "left_drag" not in timeline
             assert timeline.index("left_down") < timeline.index("left_up")
             assert rt.held_pointer is None
-
-        # 5. Cancellation during pre-release up-settle safely releases at endpoint (zero stuck key).
-        cancel_on_duration[0] = desktop_mod._MACOS_DRAG_UP_SETTLE_S
-        timeline.clear()
-        rec_up_cancel = rt.dispatch(
-            DesktopAction(
-                kind=ActionKind.DRAG,
-                target=NormCoord(200, 300),
-                end_target=NormCoord(600, 300),
-            ),
-            "drag-up-settle-cancel",
-        )
-        assert rec_up_cancel.ok is False and "cancelled" in rec_up_cancel.detail.lower()
-        assert "left_drag" in timeline and "left_up" in timeline
-        assert timeline.index("left_down") < timeline.index("left_drag") < timeline.index("left_up")
-        assert rt.held_pointer is None and rt.pointer_stuck is False
 
 
 @pytest.mark.asyncio
@@ -4555,14 +4527,40 @@ def test_macos_open_app_waits_for_readable_focus_window(
         rec = rt.dispatch(DesktopAction(kind=ActionKind.OPEN_APP, text="Calculator"), "oa-cold")
     assert rec.ok is True and fg_calls[0] == 4 and len(sleeps) == 3
 
-    # 1b. Cold start with no cached pre_fg: 2x readable=False/window_id="", ready on 3rd poll -> returns!
-    fg_seq[:] = [half_calc, half_calc, ready_calc]
+    # 1b. Bare cold start (no cached pre_fg) with old Notes + transient Mail + unreadable waits for Calculator!
+    mail_win = WindowInfo(
+        title="Inbox",
+        app_name="Mail",
+        owner_name="Mail",
+        window_id="cgwin:300:5",
+        readable=True,
+        bundle_id="com.apple.mail",
+    )
+    fg_seq[:] = [notes_win, mail_win, half_calc, ready_calc]
     fg_calls[0] = 0
     sleeps.clear()
-    rec_nocache = rt.dispatch(
-        DesktopAction(kind=ActionKind.OPEN_APP, text="Calculator"), "oa-cold-nocache"
+    rec_bare = rt.dispatch(
+        DesktopAction(kind=ActionKind.OPEN_APP, text="Calculator"), "oa-cold-bare"
     )
-    assert rec_nocache.ok is True and fg_calls[0] == 3 and len(sleeps) == 2
+    assert rec_bare.ok is True and fg_calls[0] == 4 and len(sleeps) == 3
+
+    # 1c. URL open still completes as soon as foreground changes to any new readable window.
+    ready_chrome = WindowInfo(
+        title="Home",
+        app_name="Google Chrome",
+        owner_name="Google Chrome",
+        window_id="cgwin:500:7002",
+        readable=True,
+        bundle_id="com.google.Chrome",
+    )
+    fg_seq[:] = [notes_win, ready_chrome]
+    fg_calls[0] = 0
+    sleeps.clear()
+    with rt.pin_action_prep({"_expected_window": notes_win, "_is_cancelled": lambda: cancelled[0]}):
+        rec_url = rt.dispatch(
+            DesktopAction(kind=ActionKind.OPEN_APP, text="https://example.com"), "oa-url"
+        )
+    assert rec_url.ok is True and fg_calls[0] == 2 and len(sleeps) == 1
 
     # 2. Target already in foreground (English or localized query -> Calculator.app): 0ms wait (0 sleeps).
     for target_name in ("Calculator", "计算器"):
@@ -4585,14 +4583,6 @@ def test_macos_open_app_waits_for_readable_focus_window(
         window_id="cgdesktop:659",
         readable=True,
         bundle_id="com.apple.finder",
-    )
-    ready_chrome = WindowInfo(
-        title="Home",
-        app_name="Google Chrome",
-        owner_name="Google Chrome",
-        window_id="cgwin:500:7002",
-        readable=True,
-        bundle_id="com.google.Chrome",
     )
     fg_seq[:] = [finder_bg_chrome, ready_chrome]
     fg_calls[0] = 0

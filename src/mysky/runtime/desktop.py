@@ -196,7 +196,6 @@ _DRAG_INTERP_STEPS = 4
 _DRAG_INTERP_SLEEP_S = 0.004
 _MACOS_DRAG_HOVER_SETTLE_S = 0.015
 _MACOS_DRAG_DOWN_SETTLE_S = 0.03
-_MACOS_DRAG_UP_SETTLE_S = 0.02
 _MACOS_OPEN_APP_FOCUS_TIMEOUT_S = 0.5
 _MACOS_OPEN_APP_FOCUS_POLL_S = 0.025
 _ENV_PROTECTION_LOCK = threading.Lock()
@@ -1311,12 +1310,6 @@ class LocalDesktopRuntime(DesktopRuntime):
                         if self._is_dispatch_cancelled():
                             raise DispatchAborted("cancelled", "cancelled")
                     self._os_drag_move(btn, (sx, sy), (ex, ey))
-                    if (
-                        self.system == "darwin"
-                        and release_after
-                        and not self._sleep_dispatch_settle(_MACOS_DRAG_UP_SETTLE_S)
-                    ):
-                        raise DispatchAborted("cancelled", "cancelled")
                 self._pointer_lease.touch(cur_gen, action.end_target, (ex, ey))
             if release_after:
                 self._pointer_lease.release_all(target_px=(ex, ey), suppress_stuck=False)
@@ -3691,8 +3684,9 @@ class LocalDesktopRuntime(DesktopRuntime):
                 return
             if not callable(getattr(Quartz, "CGWindowListCopyWindowInfo", None)):
                 return
+        is_url = "://" in (raw_target or "").strip()
+        pre_wid = pre_fg.window_id if is_url and pre_fg is not None and pre_fg.readable else ""
         deadline = time.monotonic() + _MACOS_OPEN_APP_FOCUS_TIMEOUT_S
-        pre_wid = pre_fg.window_id if pre_fg is not None and pre_fg.readable else ""
         while True:
             if self._is_dispatch_cancelled():
                 raise DispatchAborted("cancelled", "cancelled")
@@ -3706,9 +3700,9 @@ class LocalDesktopRuntime(DesktopRuntime):
                 fg.readable
                 and fg.window_id
                 and (
-                    not pre_wid
-                    or fg.window_id != pre_wid
-                    or self._macos_window_matches_open_target(fg, raw_target, cmd)
+                    (not pre_wid or fg.window_id != pre_wid)
+                    if is_url
+                    else self._macos_window_matches_open_target(fg, raw_target, cmd)
                 )
             ):
                 return
