@@ -198,7 +198,6 @@ export function buildSparsePatch(
 const ASR_DESC: Record<LocalAsrModel, string> = {
   qwen3_asr_06b: "默认 · 跨平台推荐（Apple Silicon 走 MLX 8bit，Windows / Linux 走 sherpa-onnx INT8），中英专有名词与口音表现大幅领先",
   qwen3_asr_17b: "高精档（Apple Silicon 走 MLX 4bit；Windows / Linux 装 local-asr-torch 后可走 CUDA / PyTorch），强噪与中英混说准确率最高",
-  firered_asr2: "CPU 离线备选（sherpa-onnx INT8）；运行 mysky setup-voice --asr-model firered_asr2 可按需安装",
 };
 const DENOISE_DESC: Record<VoiceDenoiseMode, string> = {
   off: "关闭浏览器与后端降噪，仅保留 80 Hz 低频滤除，适合安静房间或已开启系统语音突显",
@@ -232,9 +231,7 @@ export function describeLocalAudioCapabilities(
   const fallbackHint =
     effectiveModel === "qwen3_asr_17b"
       ? "运行 mysky setup-voice --asr-model qwen3_asr_17b 可一键下载 Qwen3-ASR-1.7B + VAD + GTCRN"
-      : effectiveModel === "firered_asr2"
-        ? "运行 mysky setup-voice --asr-model firered_asr2 可下载备选模型"
-        : "运行 mysky setup-voice 可一键下载默认 Qwen3-ASR-0.6B + VAD + GTCRN 本地模型包";
+      : "运行 mysky setup-voice 可一键下载默认 Qwen3-ASR-0.6B + VAD + GTCRN 本地模型包";
   const asrHint = draftDiffers
     ? "本地语音模型已更改，点击底部「保存」后将自动检测并切换"
     : !caps.local_asr_ready
@@ -298,7 +295,7 @@ export function describeUpdateState(status: UpdateStatusSnapshot | null | undefi
 }
 
 export const getVoiceModelDisplayName = (model: LocalAsrModel): string =>
-  model === "qwen3_asr_17b" ? "Qwen3-ASR-1.7B" : model === "firered_asr2" ? "FireRedASR2-CTC" : "Qwen3-ASR-0.6B";
+  model === "qwen3_asr_17b" ? "Qwen3-ASR-1.7B" : "Qwen3-ASR-0.6B";
 
 export function formatBytes(rawBytes: number | null | undefined): string {
   if (typeof rawBytes !== "number" || !Number.isFinite(rawBytes) || rawBytes <= 0) return "0 B";

@@ -392,3 +392,154 @@ def test_hub_injects_authoritative_voice_routing_fields_and_preserves_stale_guar
     hub.apply_audio_final_guard(stale_stop, session_id="as-1")
     assert stale_stop["is_stop"] is True
     assert stale_stop["voice_route"] == "stop"
+
+
+def test_trailing_le_particle_alignment_and_suanle_stop() -> None:
+    """Neon P2-1: trailing '了' is stripped for draft checks without breaking '算了' stop."""
+    c_stop_draft = classify_voice_utterance("屏重停了", active=True)
+    assert c_stop_draft.is_stop is False
+    assert c_stop_draft.is_ambiguous_stop_draft is True
+    assert c_stop_draft.voice_route == "draft"
+
+    c_short_draft = classify_voice_utterance("打开页面了", active=True)
+    assert c_short_draft.is_stop is False
+    assert c_short_draft.is_short_active_draft is True
+    assert c_short_draft.voice_route == "draft"
+
+    c_suanle = classify_voice_utterance("算了", active=True)
+    assert c_suanle.is_stop is True
+    assert c_suanle.voice_route == "stop"
+
+
+def test_download_error_sanitizer_never_echoes_raw_exception_payload() -> None:
+    """Astra P2: never trust exception prefix to echo arbitrary str(exc), tokens, or <think> tags."""
+    from mysky.ui_server import _sanitize_local_asr_error, _sanitize_voice_model_download_error
+
+    marker = "SyntheticMarkerD204"
+    for exc in (
+        RuntimeError(f"下载失败。模拟字段 {marker} <think>secret</think>"),
+        ValueError(f"模型下载异常 {marker} <think>"),
+        RuntimeError(f"不支持 {marker}"),
+    ):
+        msg = _sanitize_voice_model_download_error(exc)
+        assert marker not in msg
+        assert "<think>" not in msg
+        assert "模型下载失败" in msg
+
+    asr_msg = _sanitize_local_asr_error(RuntimeError(f"未找到 {marker} <think>leak</think>"))
+    assert marker not in asr_msg
+    assert "<think>" not in asr_msg
+
+
+@pytest.mark.asyncio
+async def test_local_asr_loop_authoritative_freeze_and_stop_without_hud_ws_roundtrip(
+    tmp_path: pathlib.Path,
+) -> None:
+    """History P1: backend _run_local_asr_loop freezes/stops immediately even when /ws/hud lags."""
+    import asyncio
+    import json
+    from unittest.mock import patch
+
+    from mysky.audio.asr import ASRBackend
+    from mysky.audio.pipeline import AudioEvent, AudioGatePipeline
+    from mysky.ui_server import _run_local_asr_loop, _UiAppContext, _WsTicketStore
+
+    class _FakeCtrl:
+        has_active_session = False
+
+        def __init__(self) -> None:
+            self.barge_in_calls = 0
+            self.hold_calls: list[bool] = []
+            self.cancelled = False
+
+        def barge_in(self) -> bool:
+            self.barge_in_calls += 1
+            return True
+
+        def hold_barge_in(self, *, invalidate_partials: bool = False) -> bool:
+            self.hold_calls.append(invalidate_partials)
+            return True
+
+        def cancel(self) -> None:
+            self.cancelled = True
+
+    class _EchoASR(ASRBackend):
+        async def transcribe(self, pcm16: bytes, sample_rate: int = 16000) -> str:
+            _ = sample_rate
+            return pcm16.decode("utf-8").strip("\0")
+
+        async def close(self) -> None:
+            return None
+
+    def _fake_push(_gate: AudioGatePipeline, frame: bytes) -> list[AudioEvent]:
+        kind, uid, text = json.loads(frame.decode("utf-8"))
+        return [
+            AudioEvent(
+                kind=kind,
+                utterance_id=uid,
+                pcm16=text.encode("utf-8").ljust(32000, b"\0") if text else b"",
+                voiced_ms=400,
+            )
+        ]
+
+    cfg = AppSettings()
+    store = UiSettingsStore(tmp_path / "state", UiSettings.from_app_settings(cfg))
+    hub = UiControlHub(
+        cfg, store, virtual_runtime=True, local_asr=_EchoASR(), auto_update_background=False
+    )
+    ctx = _UiAppContext(store, hub, _WsTicketStore(), "tok", "inst", True, tmp_path / "dist")
+
+    async def _run_events(
+        events_to_send: list[tuple[str, int, str]],
+    ) -> tuple[_FakeCtrl, list[dict]]:
+        ctrl = _FakeCtrl()
+        hub._run_id += 1
+        hub._state = "running"
+        hub._goal = "第一项处理"
+        hub._barge_in = False
+        hub._controller = ctrl  # type: ignore[assignment]
+        in_q: asyncio.Queue[dict] = asyncio.Queue()
+        sent: list[dict] = []
+        done_ev = asyncio.Event()
+        expected = len(events_to_send)
+
+        class _Ws:
+            async def receive(self) -> dict:
+                return await in_q.get()
+
+            async def send_json(self, payload: dict) -> None:
+                sent.append(payload)
+                if sum(1 for m in sent if m.get("type") != "audio.ready") >= expected:
+                    done_ev.set()
+
+        with patch.object(AudioGatePipeline, "push_pcm16", _fake_push):
+            task = asyncio.create_task(_run_local_asr_loop(_Ws(), asyncio.Lock(), ctx))  # type: ignore[arg-type]
+            for kind, uid, text in events_to_send:
+                await in_q.put(
+                    {"type": "websocket.receive", "bytes": json.dumps([kind, uid, text]).encode()}
+                )
+            await asyncio.wait_for(done_ev.wait(), timeout=2.0)
+            await in_q.put({"type": "websocket.disconnect"})
+            await asyncio.wait_for(task, timeout=2.0)
+        return ctrl, sent
+
+    # 1. Ambiguous stop preview partial ("停") freezes + holds immediately on backend without HUD WS.
+    ctrl1, _ = await _run_events([("speech_start", 1, ""), ("utterance_partial", 1, "停")])
+    assert ctrl1.barge_in_calls >= 1
+    assert ctrl1.hold_calls == [False]
+    assert hub._barge_in is True
+
+    # 2. Immediate hard stop partial ("别动") stops the active goal immediately on backend.
+    ctrl2, _ = await _run_events([("speech_start", 2, ""), ("utterance_partial", 2, "别动")])
+    assert ctrl2.cancelled is True
+    assert hub.is_active() is False
+
+    # 3. Active short draft final ("打开") freezes + holds draft on backend even without HUD WS.
+    ctrl3, sent3 = await _run_events([("speech_start", 3, ""), ("utterance_end", 3, "打开")])
+    assert ctrl3.barge_in_calls >= 1
+    assert ctrl3.hold_calls == [True]
+    fin3 = next(m for m in sent3 if m.get("type") == "transcript.final")
+    assert fin3["voice_route"] == "draft"
+    assert fin3["is_short_active_draft"] is True
+
+    await hub.close()

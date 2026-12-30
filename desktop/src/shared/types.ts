@@ -1,9 +1,9 @@
 export type WorkMode = "continuous" | "step";
 export type VoiceChannel = "local" | "off";
-export type LocalAsrModel = "qwen3_asr_06b" | "qwen3_asr_17b" | "firered_asr2";
+export type LocalAsrModel = "qwen3_asr_06b" | "qwen3_asr_17b";
 export const DEFAULT_LOCAL_ASR_MODEL: LocalAsrModel = "qwen3_asr_06b";
 export const normalizeLocalAsrModel = (raw: unknown): LocalAsrModel =>
-  raw === "qwen3_asr_17b" || raw === "firered_asr2" ? raw : DEFAULT_LOCAL_ASR_MODEL;
+  raw === "qwen3_asr_17b" ? raw : DEFAULT_LOCAL_ASR_MODEL;
 
 export type VoiceDenoiseMode = "off" | "balanced" | "neural";
 export type VoiceSensitivity = "high" | "balanced" | "strict";

@@ -4120,7 +4120,7 @@ test("two-tier sensitive-window protection settings draft, sparse patch, conflic
   assert.ok(settingsTsx.includes("fetchGenRef.current += 1"));
 });
 
-test("issue #32: selectable denoise modes, sensitivity controls, FireRedASR2 single local model, and mic noiseSuppression wiring", () => {
+test("issue #32: selectable denoise modes, sensitivity controls, Qwen3 local models, and mic noiseSuppression wiring", () => {
   // 1. Browser getUserMedia constraints respect denoiseMode ("off" disables WebRTC noiseSuppression).
   assert.deepEqual(buildMicAudioConstraints("off"), {
     channelCount: 1,
@@ -4170,14 +4170,14 @@ test("issue #32: selectable denoise modes, sensitivity controls, FireRedASR2 sin
 
   const draftEdited = {
     ...draft0,
-    local_asr_model: "firered_asr2",
+    local_asr_model: "qwen3_asr_17b",
     voice_denoise_mode: "neural",
     voice_sensitivity: "high",
   };
   const dirty = new Set(["local_asr_model", "voice_denoise_mode", "voice_sensitivity"]);
   assert.deepEqual(buildSparsePatch(draftEdited, baseSettings, dirty), {
     expected_revision: 3,
-    local_asr_model: "firered_asr2",
+    local_asr_model: "qwen3_asr_17b",
     voice_denoise_mode: "neural",
     voice_sensitivity: "high",
   });
@@ -4185,7 +4185,7 @@ test("issue #32: selectable denoise modes, sensitivity controls, FireRedASR2 sin
   // Remote update to unrelated field preserves local ASR model & denoise/sensitivity edits on rebase.
   const remoteUpdated = { ...baseSettings, voice_tts: true, revision: 4 };
   const rebased = rebaseDraftOnRemote(draftEdited, draft0, dirty, remoteUpdated);
-  assert.equal(rebased.nextDraft.local_asr_model, "firered_asr2");
+  assert.equal(rebased.nextDraft.local_asr_model, "qwen3_asr_17b");
   assert.equal(rebased.nextDraft.voice_denoise_mode, "neural");
   assert.equal(rebased.nextDraft.voice_sensitivity, "high");
   assert.equal(rebased.nextDraft.voice_tts, true);
@@ -6430,7 +6430,7 @@ test("local ASR model normalization single source of truth and HUD model-only sw
   assert.equal(SETTINGS_DEFAULT_LOCAL_ASR_MODEL, SHARED_DEFAULT_LOCAL_ASR_MODEL);
   assert.equal(settingsNormalizeLocalAsrModel, sharedNormalizeLocalAsrModel);
   assert.equal(sharedNormalizeLocalAsrModel("qwen3_asr_17b"), "qwen3_asr_17b");
-  assert.equal(sharedNormalizeLocalAsrModel("firered_asr2"), "firered_asr2");
+  assert.equal(sharedNormalizeLocalAsrModel("firered_asr2"), "qwen3_asr_06b");
   assert.equal(sharedNormalizeLocalAsrModel("unknown"), "qwen3_asr_06b");
   assert.equal(sharedNormalizeLocalAsrModel(undefined), "qwen3_asr_06b");
 
@@ -6655,7 +6655,6 @@ test("voice model manager helpers format sizes, progress states, card states, an
   assert.equal(normalizeVoiceModelSource("other"), "huggingface");
   assert.equal(getVoiceModelDisplayName("qwen3_asr_06b"), "Qwen3-ASR-0.6B");
   assert.equal(getVoiceModelDisplayName("qwen3_asr_17b"), "Qwen3-ASR-1.7B");
-  assert.equal(getVoiceModelDisplayName("firered_asr2"), "FireRedASR2-CTC");
 
   // 2. Card state covers installed, missing, installed-without-shared-components, and unsupported platform.
   const baseOverview = {
@@ -6715,7 +6714,7 @@ test("voice model manager helpers format sizes, progress states, card states, an
 
   const notDownloadedCard = describeVoiceModelCardState(
     {
-      id: "firered_asr2",
+      id: "qwen3_asr_06b",
       engine: "sherpa_onnx",
       installed: false,
       installable: true,
@@ -6776,7 +6775,7 @@ test("voice model manager helpers format sizes, progress states, card states, an
   const singleDl = {
     ...baseOverview.download,
     state: "downloading",
-    asr_model: "firered_asr2",
+    asr_model: "qwen3_asr_06b",
     phase: "downloading",
     percent: 78,
     indeterminate: false,
@@ -6784,16 +6783,16 @@ test("voice model manager helpers format sizes, progress states, card states, an
     total_bytes: 500 * 1024 * 1024,
     file_index: 1,
     file_count: 1,
-    current_file: "firered.tar.bz2",
+    current_file: "qwen3-0.6b.tar.bz2",
     speed_bps: 10 * 1024 * 1024,
   };
-  const singleView = describeVoiceModelProgress(singleDl, "firered_asr2");
+  const singleView = describeVoiceModelProgress(singleDl, "qwen3_asr_06b");
   assert.match(singleView.summaryLine, /^下载中 · 78% · 390\.0 MB \/ 500\.0 MB · 10\.0 MB\/s$/);
 
   const indetDl = {
     ...baseOverview.download,
     state: "downloading",
-    asr_model: "firered_asr2",
+    asr_model: "qwen3_asr_06b",
     phase: "downloading",
     percent: null,
     indeterminate: true,
@@ -6801,10 +6800,10 @@ test("voice model manager helpers format sizes, progress states, card states, an
     total_bytes: null,
     file_index: 1,
     file_count: 1,
-    current_file: "firered.tar.bz2",
+    current_file: "qwen3-0.6b.tar.bz2",
     speed_bps: 5 * 1024 * 1024,
   };
-  const indetView = describeVoiceModelProgress(indetDl, "firered_asr2");
+  const indetView = describeVoiceModelProgress(indetDl, "qwen3_asr_06b");
   assert.equal(indetView.indeterminate, true);
   assert.equal(indetView.percentText, "");
   assert.match(indetView.summaryLine, /已下载 80\.0 MB/);
@@ -6822,7 +6821,7 @@ test("voice model manager helpers format sizes, progress states, card states, an
       file_count: 3,
       speed_bps: 0,
     },
-    "firered_asr2",
+    "qwen3_asr_06b",
   );
   assert.equal(extView.phaseLabel, "解压中");
   assert.equal(extView.speedText, "");
@@ -6861,22 +6860,22 @@ test("voice model manager helpers format sizes, progress states, card states, an
 
   const cancelView = describeVoiceModelProgress(
     { ...indetDl, state: "cancelling", phase: "downloading", speed_bps: 0 },
-    "firered_asr2",
+    "qwen3_asr_06b",
   );
   assert.equal(cancelView.active, true);
   assert.equal(cancelView.indeterminate, true);
   assert.equal(cancelView.phaseLabel, "正在取消");
 
   const cancelledView = describeVoiceModelProgress(
-    { ...baseOverview.download, state: "cancelled", asr_model: "firered_asr2", message: "已取消下载并清理临时文件" },
-    "firered_asr2",
+    { ...baseOverview.download, state: "cancelled", asr_model: "qwen3_asr_17b", message: "已取消下载并清理临时文件" },
+    "qwen3_asr_17b",
   );
   assert.equal(cancelledView.visible, true);
   assert.equal(cancelledView.active, false);
   assert.equal(cancelledView.phaseLabel, "已取消");
   assert.equal(
     describeVoiceModelProgress(
-      { ...baseOverview.download, state: "cancelled", asr_model: "firered_asr2" },
+      { ...baseOverview.download, state: "cancelled", asr_model: "qwen3_asr_17b" },
       "qwen3_asr_06b",
     ).visible,
     false,
@@ -6887,9 +6886,9 @@ test("voice model manager helpers format sizes, progress states, card states, an
   assert.equal(confirmState, "qwen3_asr_06b");
   confirmState = nextDeleteConfirmState(confirmState, { type: "model_changed", model: "qwen3_asr_17b" });
   assert.equal(confirmState, null);
-  confirmState = nextDeleteConfirmState("firered_asr2", { type: "cancel" });
+  confirmState = nextDeleteConfirmState("qwen3_asr_17b", { type: "cancel" });
   assert.equal(confirmState, null);
-  confirmState = nextDeleteConfirmState("firered_asr2", { type: "done" });
+  confirmState = nextDeleteConfirmState("qwen3_asr_17b", { type: "done" });
   assert.equal(confirmState, null);
 });
 
@@ -7544,7 +7543,9 @@ test("P0 real-audio boundary fixes: natural completion preserves in-flight follo
   assert.equal(voiceHookSrc.includes("clientRef.current?.bargeIn()"), false);
   assert.equal(voiceHookSrc.includes('holdBargeIn(effectiveRunId, "draft")'), false);
   assert.match(voiceHookSrc, /ensureBargeInActive\(voiceMeta\)/);
-  assert.match(voiceHookSrc, /holdBargeIn\(s\.bargeInRunId \?\? cur\?\.run_id \?\? null, "draft", voiceMeta\)/);
+  assert.match(voiceHookSrc, /holdBargeIn\(s\.bargeInRunId \?\? voiceMeta\.originRunId \?\? cur\?\.run_id \?\? null, "draft", voiceMeta\)/);
+  assert.match(voiceHookSrc, /holdAsDraft: p \? mergeDeferredDraft\(p\.holdAsDraft, holdAsDraft, nextText\) : holdAsDraft/);
+  assert.match(voiceHookSrc, /holdAsDraft: prevDef \? mergeDeferredDraft\(prevDef\.holdAsDraft, holdAsDraft, combinedText\) : holdAsDraft/);
   assert.match(voiceHookSrc, /preserveBargeInHoldOnError\(false, voiceMeta\)/);
   assert.match(voiceHookSrc, /holdBargeIn\(s\.bargeInRunId \?\? o\.statusRef\.current\?\.run_id \?\? null, "error", voiceMeta\)/);
   assert.match(

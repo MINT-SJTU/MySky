@@ -121,6 +121,8 @@ const createRuntimeState = (o: UseHudVoiceOptions) => ({
 type VoiceRuntimeState = ReturnType<typeof createRuntimeState>;
 
 const mergeEpoch = (a?: number, b?: number) => (typeof a === "number" && (b === undefined || a < b) ? a : b);
+const mergeDeferredDraft = (prevDraft: boolean, nextDraft: boolean, mergedText: string) =>
+  Boolean(prevDraft && nextDraft && mergedText.replace(/\s+/g, "").length < 4);
 
 export function useHudVoice(opts: UseHudVoiceOptions) {
   const optsRef = useRef(opts);
@@ -206,14 +208,18 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       holdReason: s.ui.bargeInHoldReason,
       stopPreviewFrozen: anyUtt((u) => Boolean(u.stopPreviewFrozen)),
     });
-  const isSameBargeInRun = () => {
-    const rid = optsRef.current.statusRef.current?.run_id;
+  const isSameBargeInRun = (expectedRunId?: number | null) => {
+    const curRid = optsRef.current.statusRef.current?.run_id;
+    const rid =
+      typeof expectedRunId === "number" && (typeof curRid !== "number" || expectedRunId > curRid)
+        ? expectedRunId
+        : curRid;
     return s.bargeInRunId === null || rid === undefined || s.bargeInRunId === rid;
   };
   const ensureBargeInActive = (voiceMeta?: VoiceCommandMeta): boolean => {
     if (s.ui.bargeInActive) return true;
     if (!optsRef.current.clientRef.current?.bargeIn(voiceMeta)) return false;
-    const rid = optsRef.current.statusRef.current?.run_id;
+    const rid = typeof voiceMeta?.originRunId === "number" ? voiceMeta.originRunId : optsRef.current.statusRef.current?.run_id;
     s.bargeInRunId = typeof rid === "number" ? rid : null;
     patchUi({ bargeInActive: true });
     return true;
@@ -414,9 +420,13 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     };
     if (route === "draft") {
       if (isUnpromotedStreamingInit()) discardUnpromotedStreamingInit();
-      else if (cur?.active && ensureBargeInActive(voiceMeta) && isSameBargeInRun()) {
+      else if (
+        (cur?.active || typeof voiceMeta.originRunId === "number") &&
+        ensureBargeInActive(voiceMeta) &&
+        isSameBargeInRun(voiceMeta.originRunId)
+      ) {
         patchUi({ bargeInHoldReason: "draft" });
-        o.clientRef.current?.holdBargeIn(s.bargeInRunId ?? cur?.run_id ?? null, "draft", voiceMeta);
+        o.clientRef.current?.holdBargeIn(s.bargeInRunId ?? voiceMeta.originRunId ?? cur?.run_id ?? null, "draft", voiceMeta);
       }
       o.setInput(clean);
       if (s.ui.bargeInActive && s.ui.micOn) patchUi({ voiceHint: BARGE_IN_DRAFT_HINT });
@@ -565,11 +575,20 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     const finalText = merged.joined;
     const isMulti = merged.parts.length > 1 || (payload.chunkIndex ?? 0) > 0;
     const active = Boolean(o.statusRef.current?.active);
+    const backendActive = active || typeof payload.originRunId === "number";
     const autoSend = o.settingsRef.current?.voice_auto_send !== false;
     const isFiller = Boolean(payload.isFiller ?? !finalText);
-    const isNoise = !active && autoSend ? Boolean(payload.isIdleNoise ?? isFiller) : isFiller;
+    const isNoise = !backendActive && autoSend ? Boolean(payload.isIdleNoise ?? isFiller) : isFiller;
     const conflict = Boolean(!isMulti && payload.stopPreviewConflict);
-    const holdAsDraft = Boolean(!isMulti && !isFiller && finalText && (conflict || payload.isAmbiguousStopDraft || (active && payload.isShortActiveDraft)));
+    const holdAsDraft = Boolean(
+      !isMulti &&
+        !isFiller &&
+        finalText &&
+        (conflict ||
+          payload.voiceRoute === "draft" ||
+          payload.isAmbiguousStopDraft ||
+          (backendActive && payload.isShortActiveDraft)),
+    );
     if (conflict && !holdAsDraft) return holdOnConflict();
 
     const route = routeFinal({
@@ -586,10 +605,11 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     if (uid) rememberBoundedId(s.settledIds, uid);
     if (route === "defer") {
       const p = s.deferred;
+      const nextText = p ? `${p.text} ${finalText}` : finalText;
       s.deferred = {
-        text: p ? `${p.text} ${finalText}` : finalText,
+        text: nextText,
         voiceMeta: p ? { ...p.voiceMeta, stopEpoch: mergeEpoch(p.voiceMeta.stopEpoch, voiceMeta.stopEpoch) } : voiceMeta,
-        holdAsDraft: Boolean(p?.holdAsDraft && holdAsDraft),
+        holdAsDraft: p ? mergeDeferredDraft(p.holdAsDraft, holdAsDraft, nextText) : holdAsDraft,
       };
       return;
     }
@@ -602,8 +622,9 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     if (conflict) (s.deferred = null, patchUi({ livePartial: "" }));
     const prevDef = s.deferred;
     s.deferred = null;
-    dispatchResolvedVoiceText(prevDef ? `${prevDef.text} ${finalText}` : finalText, payload, {
-      holdAsDraft: prevDef ? false : holdAsDraft,
+    const combinedText = prevDef ? `${prevDef.text} ${finalText}` : finalText;
+    dispatchResolvedVoiceText(combinedText, payload, {
+      holdAsDraft: prevDef ? mergeDeferredDraft(prevDef.holdAsDraft, holdAsDraft, combinedText) : holdAsDraft,
       voiceMeta: prevDef ? { ...voiceMeta, stopEpoch: mergeEpoch(prevDef.voiceMeta.stopEpoch, voiceMeta.stopEpoch) } : voiceMeta,
       awaitingStartedRunStatus: awaitingStarted,
     });
@@ -803,7 +824,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
           const isAmbigDraft = Boolean(meta?.isAmbiguousStopDraft);
           const isStopLike = isStopPreview || isAmbigDraft;
           const audioSessionId = handle?.getSessionId() ?? s.stream?.getSessionId();
-          if (isStopLike && (active || s.ui.bargeInActive)) {
+          if (isStopLike && (active || s.ui.bargeInActive || typeof meta?.originRunId === "number")) {
             if (track && !track.stopPreviewFrozen) {
               track.stopPreviewFrozen = true;
               delete track.lastPartialSteer;

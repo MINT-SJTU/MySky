@@ -560,6 +560,8 @@ def _is_safe_chinese_err(raw: str, extra: tuple[str, ...] = ()) -> bool:
         and raw.startswith(_LOCAL_ASR_SAFE_PREFIXES + extra)
         and "/" not in raw.replace("~/.cache/mysky/models/", "")
         and "\\" not in raw
+        and "<" not in raw
+        and ">" not in raw
     )
 
 
@@ -849,10 +851,12 @@ def _sanitize_voice_model_download_error(exc: Exception) -> str:
         return f"下载源返回 HTTP {exc.response.status_code}，请稍后重试或切换下载源。"
     if isinstance(exc, httpx.HTTPError):
         return f"模型下载网络异常（{type(exc).__name__}），请稍后重试。"
-    if isinstance(exc, ValueError | RuntimeError | FileNotFoundError):
-        raw = str(exc).strip()
-        if _is_safe_chinese_err(raw, ("不支持", "该模型", "下载", "模型", "请先", "安装")):
-            return raw
+    if isinstance(exc, BlockingIOError):
+        return "另一个安装或清理操作正在占用模型目录，请稍后再试。"
+    if isinstance(exc, PermissionError):
+        return "本地模型目录无写入权限，请检查目录权限后重试。"
+    if isinstance(exc, FileNotFoundError):
+        return "本地模型文件缺失或已被移除，请重试下载。"
     return f"模型下载失败（{type(exc).__name__}），请稍后重试。"
 
 
@@ -3597,23 +3601,66 @@ async def _run_local_asr_loop(
 
         async def _send_locked(payload: dict[str, Any]) -> None:
             mtype = payload.get("type")
+            uid = _clean_id(payload.get("utterance_id")) or None
             if mtype in {"speech_start", "barge_in", "transcript.partial"}:
                 if not hub.attach_audio_utterance_meta(
                     payload, session_id=sid, drop_if_stale=(mtype == "transcript.partial")
                 ):
                     return
+                if mtype == "transcript.partial" and hub.is_active():
+                    ep, ori = payload.get("stop_epoch"), payload.get("origin_run_id")
+                    if payload.get("is_stop"):
+                        await hub.stop_goal("voice_stop")
+                    elif (
+                        payload.get("is_ambiguous_stop_preview")
+                        and await hub.barge_in(
+                            expected_stop_epoch=ep,
+                            utterance_id=uid,
+                            audio_session_id=sid,
+                            origin_run_id=ori,
+                        )
+                        and hub._goal
+                    ):
+                        await hub.hold_barge_in(
+                            run_id=hub.active_run_id(),
+                            reason="speech",
+                            expected_stop_epoch=ep,
+                            utterance_id=uid,
+                            audio_session_id=sid,
+                            origin_run_id=ori,
+                        )
             elif mtype == "transcript.error":
-                uid = _clean_id(payload.get("utterance_id"))
-                found = hub.lookup_audio_utterance(uid, audio_session_id=sid)
+                found = hub.lookup_audio_utterance(uid or "", audio_session_id=sid)
                 stale = found is not None and hub._is_utterance_record_stale(found[1])
                 if uid:
                     hub.record_audio_utterance_event(sid, uid, is_open=False)
                 if not stale:
-                    await hub.hold_barge_in(
-                        reason="error", utterance_id=uid or None, audio_session_id=sid
-                    )
+                    await hub.hold_barge_in(reason="error", utterance_id=uid, audio_session_id=sid)
             elif mtype == "transcript.final":
                 hub.apply_audio_final_guard(payload, session_id=sid)
+                if hub.is_active() and not payload.get("stale_after_stop"):
+                    ep, ori = payload.get("stop_epoch"), payload.get("origin_run_id")
+                    if payload.get("is_stop"):
+                        await hub.stop_goal("voice_stop")
+                    elif payload.get("voice_route") == "draft" or payload.get(
+                        "stop_preview_conflict"
+                    ):
+                        if not hub._barge_in:
+                            await hub.barge_in(
+                                expected_stop_epoch=ep,
+                                utterance_id=uid,
+                                audio_session_id=sid,
+                                origin_run_id=ori,
+                            )
+                        if hub._goal:
+                            await hub.hold_barge_in(
+                                run_id=hub.active_run_id(),
+                                reason="draft",
+                                expected_stop_epoch=ep,
+                                utterance_id=uid,
+                                audio_session_id=sid,
+                                origin_run_id=ori,
+                            )
             await _send(payload)
 
         runner = AudioStreamSession(

@@ -417,6 +417,7 @@ _VOICE_INNER_PUNCT_RE = re.compile(r"[，,。.！!？?、；;：:\s\"'“”‘�
 _VOICE_EN_TOKEN_SPLIT_RE = re.compile(r"[，,。.！!？?、；;：:\s\"“”()（）\[\]【】/\\_-]+")
 _ZH_POLITE_LEAD_RE = re.compile(r"^(?:请|先|快|赶紧|马上|立刻|帮我|给我)+")
 _ZH_TRAIL_PARTICLE_RE = re.compile(r"[吧呀啊啦呢咯哦]+$")
+_ZH_DRAFT_TRAIL_PARTICLE_RE = re.compile(r"[了吧呀啊啦呢咯哦]+$")
 _ZH_MID_PARTICLE_RE = re.compile(r"^[了吧呀啊啦呢咯哦]+")
 _ZH_ANY_PARTICLE_RE = re.compile(r"[了吧呀啊啦呢咯哦]+")
 _ZH_SHORT_ASPECT_RE = re.compile(r"(?:一下|一点儿|一点|一会儿|一会)+")
@@ -635,7 +636,7 @@ def _strip_stop_units_for_length(cleaned: str) -> str:
 
 
 def _is_ambiguous_stop_draft(cleaned: str, *, saw_stop_preview: bool = False) -> bool:
-    trimmed = _ZH_TRAIL_PARTICLE_RE.sub(
+    trimmed = _ZH_DRAFT_TRAIL_PARTICLE_RE.sub(
         "", _ZH_POLITE_LEAD_RE.sub("", _VOICE_INNER_PUNCT_RE.sub("", cleaned))
     )
     has_en_stop = False
@@ -674,7 +675,7 @@ def _is_short_active_voice_draft(cleaned: str) -> bool:
         }
         return len(content) <= 1
     core = _VOICE_INNER_PUNCT_RE.sub("", cleaned)
-    stripped = _ZH_TRAIL_PARTICLE_RE.sub(
+    stripped = _ZH_DRAFT_TRAIL_PARTICLE_RE.sub(
         "", _ZH_SHORT_ASPECT_RE.sub("", _ZH_POLITE_LEAD_RE.sub("", core))
     )
     return len(_ZH_WHOLE_REPEAT_RE.sub(r"\1", stripped)) <= 4
