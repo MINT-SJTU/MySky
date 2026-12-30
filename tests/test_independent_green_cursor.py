@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import plistlib
 import socket
 import sys
 from collections.abc import Callable
@@ -4450,6 +4451,7 @@ def test_macos_move_cursor_warps_before_mouse_moved() -> None:
 
 def test_macos_open_app_waits_for_readable_focus_window(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
 ) -> None:
     """_macos_dispatch_open_app waits through unreadable handoff, fast-returns if active, cancels, and caps."""
     notes_win = WindowInfo(
@@ -4499,14 +4501,22 @@ def test_macos_open_app_waits_for_readable_focus_window(
         "run",
         lambda *_a, **_kw: SimpleNamespace(returncode=0, stdout=""),
     )
+    cal_app = tmp_path / "Calendar.app"
+    (cal_app / "Contents").mkdir(parents=True)
+    (cal_app / "Contents" / "Info.plist").write_bytes(
+        plistlib.dumps({"CFBundleName": "Calendar", "CFBundleIdentifier": "com.apple.iCal"})
+    )
+    open_cmd_map: dict[str, list[str]] = {
+        "Calculator": ["open", "/System/Applications/Calculator.app"],
+        "计算器": ["open", "/System/Applications/Calculator.app"],
+        "Chrome": ["open", "/Applications/Google Chrome.app"],
+        "Calendar": ["open", str(cal_app)],
+        "CalendarNoPlist": ["open", "/System/Applications/Calendar.app"],
+    }
     monkeypatch.setattr(
         rt,
         "_resolve_macos_open_cmd",
-        lambda text: (
-            ["open", "/System/Applications/Calculator.app"]
-            if text in {"Calculator", "计算器"}
-            else ["open", "-a", text]
-        ),
+        lambda text: open_cmd_map.get(text, ["open", "-a", text]),
     )
 
     def _fake_sleep(duration_s: float, *, poll_s: float = 0.01) -> bool:
@@ -4592,6 +4602,63 @@ def test_macos_open_app_waits_for_readable_focus_window(
     ):
         rec_bg = rt.dispatch(DesktopAction(kind=ActionKind.OPEN_APP, text="Chrome"), "oa-bg-chrome")
     assert rec_bg.ok is True and fg_calls[0] == 2 and len(sleeps) == 1
+
+    # 2c. Strict identity: Notion Calendar must NOT satisfy Calendar.app (with or without Info.plist),
+    #     Proton Mail must NOT satisfy Mail, and localized 日历 with com.apple.iCal matches immediately.
+    notion_cal = WindowInfo(
+        title="Notion Calendar",
+        app_name="Notion Calendar",
+        owner_name="Notion Calendar",
+        window_id="cgwin:301:5",
+        readable=True,
+        bundle_id="com.cron.electron",
+    )
+    apple_cal = WindowInfo(
+        title="Calendar",
+        app_name="Calendar",
+        owner_name="Calendar",
+        window_id="cgwin:401:77",
+        readable=True,
+        bundle_id="com.apple.iCal",
+    )
+    apple_cal_zh = WindowInfo(
+        title="日历",
+        app_name="日历",
+        owner_name="日历",
+        window_id="cgwin:401:78",
+        readable=True,
+        bundle_id="com.apple.iCal",
+    )
+    apple_cal_nobid = WindowInfo(
+        title="Calendar",
+        app_name="Calendar",
+        owner_name="Calendar",
+        window_id="cgwin:401:79",
+        readable=True,
+        bundle_id="",
+    )
+    proton_mail = WindowInfo(
+        title="Proton Mail",
+        app_name="Proton Mail",
+        owner_name="Proton Mail",
+        window_id="cgwin:600:9",
+        readable=True,
+        bundle_id="ch.protonmail.desktop",
+    )
+    for target_q, seq, exp_calls, exp_sleeps in (
+        ("Calendar", [notion_cal, apple_cal], 2, 1),
+        ("Calendar", [apple_cal_zh], 1, 0),
+        ("Calendar", [notion_cal, apple_cal_nobid], 2, 1),
+        ("CalendarNoPlist", [notion_cal, apple_cal], 2, 1),
+        ("Mail", [proton_mail, mail_win], 2, 1),
+    ):
+        fg_seq[:] = seq
+        fg_calls[0] = 0
+        sleeps.clear()
+        rec_strict = rt.dispatch(
+            DesktopAction(kind=ActionKind.OPEN_APP, text=target_q), f"oa-strict-{target_q}"
+        )
+        assert rec_strict.ok is True and fg_calls[0] == exp_calls and len(sleeps) == exp_sleeps
 
     # 3. Cancelled while waiting -> immediately raises DispatchAborted("cancelled", "cancelled").
     fg_seq[:] = [half_calc]

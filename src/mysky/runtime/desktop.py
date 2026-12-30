@@ -3645,32 +3645,61 @@ class LocalDesktopRuntime(DesktopRuntime):
         verb = "replace" if action.replace else "type"
         return f"macos {verb} {len(action.text)} chars"
 
+    @staticmethod
+    def _macos_open_target_identity(
+        raw_target: str, cmd: Sequence[str]
+    ) -> tuple[str, frozenset[str]]:
+        cleaned = (raw_target or "").strip()
+        if not cleaned or "://" in cleaned:
+            return ("", frozenset())
+        names: set[str] = {cleaned[:-4].strip() if cleaned.lower().endswith(".app") else cleaned}
+        bundle_id = ""
+        if len(cmd) >= 2 and (app_arg := cmd[1].rstrip("/")).lower().endswith(".app"):
+            names.add(os.path.basename(app_arg)[:-4].strip())
+            if os.path.isdir(app_arg):
+                info_plist = os.path.join(app_arg, "Contents", "Info.plist")
+                if os.path.isfile(info_plist):
+                    try:
+                        with open(info_plist, "rb") as fh:
+                            plist = plistlib.loads(fh.read(256 * 1024))
+                        if isinstance(plist, dict) and isinstance(
+                            bid := plist.get("CFBundleIdentifier"), str
+                        ):
+                            bundle_id = bid.strip().casefold()
+                    except Exception:
+                        pass
+                names.update(_read_macos_bundle_names(app_arg))
+        elif len(cmd) >= 3 and cmd[1] == "-a":
+            q = cmd[2].strip()
+            names.add(q[:-4].strip() if q.lower().endswith(".app") else q)
+        return (bundle_id, frozenset(n.casefold() for n in names if n))
+
     @classmethod
     def _macos_window_matches_open_target(
-        cls, fg: WindowInfo, raw_target: str, cmd: Sequence[str]
+        cls,
+        fg: WindowInfo,
+        raw_target: str,
+        cmd: Sequence[str],
+        *,
+        target_identity: tuple[str, frozenset[str]] | None = None,
     ) -> bool:
-        cleaned = (raw_target or "").strip()
+        target_bid, exact_cands = (
+            target_identity
+            if target_identity is not None
+            else cls._macos_open_target_identity(raw_target, cmd)
+        )
+        if not target_bid and not exact_cands:
+            return False
+        fg_bid = fg.bundle_id.strip().casefold()
+        if target_bid and fg_bid:
+            return fg_bid == target_bid
         names_src = (
             (fg.app_name, fg.bundle_id)
             if fg.window_id.startswith("cgdesktop:")
             else (fg.app_name, fg.owner_name, fg.bundle_id)
         )
-        win_names = {v.strip() for v in names_src if v.strip()}
-        if not cleaned or "://" in cleaned or not win_names:
-            return False
-        cands = [cleaned[:-4].strip() if cleaned.lower().endswith(".app") else cleaned]
-        if len(cmd) >= 2 and (app_arg := cmd[1].rstrip("/")).lower().endswith(".app"):
-            cands.append(os.path.basename(app_arg)[:-4].strip())
-        win_cf = {n.casefold() for n in win_names}
-        return any(
-            c.casefold() in win_cf
-            or (
-                bool(toks := [t.casefold() for t in _APP_TOKEN_RE.findall(c)])
-                and cls._bundle_names_match_tokens(win_names, toks)
-            )
-            for c in cands
-            if c
-        )
+        win_cf = {v.strip().casefold() for v in names_src if v.strip()}
+        return bool(win_cf and exact_cands.intersection(win_cf))
 
     def _macos_wait_open_app_focus(
         self, raw_target: str, cmd: Sequence[str], pre_fg: WindowInfo | None
@@ -3686,6 +3715,9 @@ class LocalDesktopRuntime(DesktopRuntime):
                 return
         is_url = "://" in (raw_target or "").strip()
         pre_wid = pre_fg.window_id if is_url and pre_fg is not None and pre_fg.readable else ""
+        target_identity = (
+            ("", frozenset()) if is_url else self._macos_open_target_identity(raw_target, cmd)
+        )
         deadline = time.monotonic() + _MACOS_OPEN_APP_FOCUS_TIMEOUT_S
         while True:
             if self._is_dispatch_cancelled():
@@ -3702,7 +3734,9 @@ class LocalDesktopRuntime(DesktopRuntime):
                 and (
                     (not pre_wid or fg.window_id != pre_wid)
                     if is_url
-                    else self._macos_window_matches_open_target(fg, raw_target, cmd)
+                    else self._macos_window_matches_open_target(
+                        fg, raw_target, cmd, target_identity=target_identity
+                    )
                 )
             ):
                 return
