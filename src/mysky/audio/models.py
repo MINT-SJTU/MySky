@@ -305,6 +305,9 @@ def _target_install_lock(
                         with contextlib.suppress(OSError):
                             os.close(fd)
                         fd = None
+                        if time.monotonic() >= deadline:
+                            raise BlockingIOError(busy)
+                        time.sleep(0.01)
                         continue
                 locked = True
             except OSError as exc:

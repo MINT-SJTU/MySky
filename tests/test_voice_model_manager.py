@@ -892,3 +892,37 @@ def test_target_install_lock_posix_reopen_oserror_fail_closed_and_transient_retr
     assert entered_retry is True
     assert retry_opens == 3
     assert len(flock_fds) == 2
+
+    # 3. Persistent lstat OSError (statfail) & repeated inode mismatch (repeatMismatch) must honor deadline.
+    for mode in ("statfail", "repeatMismatch"):
+        target_bound = tmp_path / f"model_{mode}"
+
+        def _bad_lstat(
+            path: os.PathLike[str] | str,
+            *,
+            _mode: str = mode,
+        ) -> os.stat_result:
+            res = real_lstat(path)
+            if ".mysky_model_" in str(path):
+                if _mode == "statfail":
+                    raise OSError(errno.EIO, "persistent lstat failure")
+                return os.stat_result((res.st_mode, res.st_ino + 1, res.st_dev, *res[3:]))
+            return res
+
+        monkeypatch.setattr(os, "open", real_open)
+        monkeypatch.setattr(os, "lstat", _bad_lstat)
+        monkeypatch.setattr(fcntl, "flock", real_flock)
+        t0 = time.monotonic()
+        entered_bad = False
+        with (
+            pytest.raises(BlockingIOError),
+            models_mod._target_install_lock(target_bound, timeout_s=0.12),
+        ):
+            entered_bad = True
+        elapsed = time.monotonic() - t0
+        assert entered_bad is False
+        assert elapsed < 0.45, f"{mode} exceeded deadline budget: {elapsed:.3f}s"
+        # Lock must be cleanly reacquirable once lstat recovers.
+        monkeypatch.setattr(os, "lstat", real_lstat)
+        with models_mod._target_install_lock(target_bound, timeout_s=0.2):
+            pass

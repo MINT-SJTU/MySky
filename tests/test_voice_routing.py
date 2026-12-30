@@ -707,6 +707,153 @@ async def test_rev3_same_uid_stop_idempotent_late_final_and_new_uid_stop(
     await hub.close()
 
 
+@pytest.mark.asyncio
+async def test_rev4_queued_utterance_end_final_pending_preserves_merged_route_and_skips_early_draft_hold(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Astra Rev 4 P1: utterances already past utterance_end (is_open=False) still pending ASR final keep final_pending=True."""
+    import asyncio
+    import json
+    from unittest.mock import patch
+
+    from mysky.audio.asr import ASRBackend
+    from mysky.audio.pipeline import AudioEvent, AudioGatePipeline
+    from mysky.ui_server import _run_local_asr_loop, _UiAppContext, _WsTicketStore
+
+    class _FakeCtrl:
+        has_active_session = False
+
+        def __init__(self) -> None:
+            self.barge_in_calls = 0
+            self.hold_calls: list[bool] = []
+
+        def barge_in(self) -> bool:
+            self.barge_in_calls += 1
+            return True
+
+        def hold_barge_in(self, *, invalidate_partials: bool = False) -> bool:
+            self.hold_calls.append(invalidate_partials)
+            return True
+
+        def cancel(self) -> None:
+            return None
+
+    gate_ev = asyncio.Event()
+    entered_ev = asyncio.Event()
+
+    class _SlowFirstASR(ASRBackend):
+        async def transcribe(self, pcm16: bytes, sample_rate: int = 16000) -> str:
+            _ = sample_rate
+            txt = pcm16.decode("utf-8").strip("\0")
+            if txt.startswith("wait "):
+                entered_ev.set()
+                await gate_ev.wait()
+                return txt[5:]
+            return txt
+
+        async def close(self) -> None:
+            return None
+
+    def _fake_push(_gate: AudioGatePipeline, frame: bytes) -> list[AudioEvent]:
+        kind, uid, text = json.loads(frame.decode("utf-8"))
+        return [
+            AudioEvent(
+                kind=kind,
+                utterance_id=uid,
+                pcm16=text.encode("utf-8").ljust(32000, b"\0") if text else b"",
+                voiced_ms=400,
+            )
+        ]
+
+    cfg = AppSettings()
+    store = UiSettingsStore(tmp_path / "state", UiSettings.from_app_settings(cfg))
+    hub = UiControlHub(
+        cfg, store, virtual_runtime=True, local_asr=_SlowFirstASR(), auto_update_background=False
+    )
+    ctx = _UiAppContext(store, hub, _WsTicketStore(), "tok", "inst", True, tmp_path / "dist")
+
+    async def _run_queued(parts: list[str]) -> tuple[_FakeCtrl, list[dict]]:
+        gate_ev.clear()
+        entered_ev.clear()
+        ctrl = _FakeCtrl()
+        hub._run_id += 1
+        hub._state = "running"
+        hub._goal = "第一项处理"
+        hub._barge_in = False
+        hub._controller = ctrl  # type: ignore[assignment]
+        in_q: asyncio.Queue[dict] = asyncio.Queue()
+        sent: list[dict] = []
+        ready_ev = asyncio.Event()
+        all_finals = asyncio.Event()
+
+        class _Ws:
+            async def receive(self) -> dict:
+                return await in_q.get()
+
+            async def send_json(self, payload: dict) -> None:
+                if payload.get("type") == "audio.ready":
+                    ready_ev.set()
+                    return
+                sent.append(payload)
+                if sum(1 for m in sent if m.get("type") == "transcript.final") >= len(parts):
+                    all_finals.set()
+
+        with patch.object(AudioGatePipeline, "push_pcm16", _fake_push):
+            ws_obj: object = _Ws()
+            task = asyncio.create_task(_run_local_asr_loop(ws_obj, asyncio.Lock(), ctx))  # type: ignore[arg-type]
+            await asyncio.wait_for(ready_ev.wait(), timeout=2.0)
+            # First utterance enters slow ASR while remaining utterances finish utterance_end (is_open=False) and queue!
+            await in_q.put(
+                {"type": "websocket.receive", "bytes": json.dumps(["barge_in", 2, ""]).encode()}
+            )
+            await in_q.put(
+                {
+                    "type": "websocket.receive",
+                    "bytes": json.dumps(["utterance_end", 2, f"wait {parts[0]}"]).encode(),
+                }
+            )
+            await asyncio.wait_for(entered_ev.wait(), timeout=2.0)
+            for idx, word in enumerate(parts[1:], start=3):
+                await in_q.put(
+                    {
+                        "type": "websocket.receive",
+                        "bytes": json.dumps(["barge_in", idx, ""]).encode(),
+                    }
+                )
+                await in_q.put(
+                    {
+                        "type": "websocket.receive",
+                        "bytes": json.dumps(["utterance_end", idx, word]).encode(),
+                    }
+                )
+            await asyncio.sleep(0.05)
+            # Verify all queued utterances have is_open=False while final_pending=True.
+            assert hub.has_open_audio_utterance() is False
+            gate_ev.set()
+            await asyncio.wait_for(all_finals.wait(), timeout=2.0)
+            await in_q.put({"type": "websocket.disconnect"})
+            await asyncio.wait_for(task, timeout=2.0)
+        return ctrl, [m for m in sent if m.get("type") == "transcript.final"]
+
+    # 1. Two-part valid command queued behind slow first ASR ("打开" + "计算器") -> merged command, 0 draft hold.
+    ctrl_cmd, finals_cmd = await _run_queued(["打开", "计算器"])
+    assert ctrl_cmd.hold_calls == []
+    assert finals_cmd[-1]["merged_voice_route"] == "command"
+
+    # 2. Three-part valid command queued behind slow first ASR ("帮我" + "打开" + "计算器") -> merged command, 0 draft hold.
+    ctrl_tri, finals_tri = await _run_queued(["帮我", "打开", "计算器"])
+    assert ctrl_tri.hold_calls == []
+    assert finals_tri[1]["merged_voice_route"] == "draft"
+    assert finals_tri[2]["merged_voice_route"] == "command"
+
+    # 3. Two-part short draft queued behind slow first ASR ("打开" + "设置") -> merged draft + locks draft hold on final.
+    ctrl_draft, finals_draft = await _run_queued(["打开", "设置"])
+    assert finals_draft[-1]["merged_voice_route"] == "draft"
+    assert ctrl_draft.hold_calls == [True]
+
+    await hub.close()
+
+
 def test_rev3_deferred_merged_draft_no_draft_guards_and_models_overview_order(
     tmp_path: pathlib.Path,
 ) -> None:

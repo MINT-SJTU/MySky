@@ -1311,6 +1311,7 @@ class _AudioUtteranceRecord:
     stop_preview: _ap.StopPreviewState | None = None
     chunk_parts: list[str] = field(default_factory=list)
     stop_triggered: bool = False
+    final_pending: bool = True
 
 
 class UiControlHub:
@@ -1903,21 +1904,34 @@ class UiControlHub:
             self._deferred_audio_parts.pop(sid, None)
 
     def record_audio_utterance_event(
-        self, session_id: str, utt_id: Any, *, is_open: bool
+        self,
+        session_id: str,
+        utt_id: Any,
+        *,
+        is_open: bool,
+        final_pending: bool | None = None,
     ) -> _AudioUtteranceRecord | None:
         sid, uid = _clean_id(session_id), _clean_id(utt_id)
         if not sid or not uid:
             return None
         key = (sid, uid)
         if (rec := self._audio_utterances.get(key)) is None:
-            rec = _AudioUtteranceRecord(self.active_run_id(), self._stop_epoch, is_open)
+            rec = _AudioUtteranceRecord(
+                self.active_run_id(),
+                self._stop_epoch,
+                is_open,
+                final_pending=True if final_pending is None else final_pending,
+            )
             self._audio_utterances[key] = rec
             while len(self._audio_utterances) > 256:
                 self._audio_utterances.pop(next(iter(self._audio_utterances)))
-        elif not is_open:
-            rec.is_open = False
-        elif not self._is_utterance_record_stale(rec):
-            rec.is_open = True
+        else:
+            if not is_open:
+                rec.is_open = False
+            elif not self._is_utterance_record_stale(rec):
+                rec.is_open = True
+            if final_pending is not None:
+                rec.final_pending = final_pending
         return rec
 
     def lookup_audio_utterance(
@@ -1989,7 +2003,7 @@ class UiControlHub:
         return any(
             k_sid == sid
             and (ex is None or k_uid != ex)
-            and rec.is_open
+            and rec.final_pending
             and not rec.stop_triggered
             and rec.stop_epoch == target_epoch
             and not self._is_utterance_record_stale(rec)
@@ -2069,6 +2083,7 @@ class UiControlHub:
         if rec is not None:
             if not truncated:
                 rec.is_open = False
+                rec.final_pending = False
             payload["stop_epoch"], payload["origin_run_id"] = rec.stop_epoch, rec.origin_run_id
             if rec.stop_triggered or (not is_stop and self._is_utterance_record_stale(rec)):
                 if sid and not rec.stop_triggered:
@@ -3679,6 +3694,7 @@ async def _run_local_asr_loop(
             if rec is not None:
                 rec.stop_triggered = True
                 rec.is_open = False
+                rec.final_pending = False
             hub._deferred_audio_parts.pop(sid, None)
             if hub.is_active():
                 await hub.stop_goal("voice_stop")
@@ -3721,7 +3737,7 @@ async def _run_local_asr_loop(
                 found = hub.lookup_audio_utterance(uid or "", audio_session_id=sid)
                 stale = found is not None and hub._is_utterance_record_stale(found[1])
                 if uid:
-                    hub.record_audio_utterance_event(sid, uid, is_open=False)
+                    hub.record_audio_utterance_event(sid, uid, is_open=False, final_pending=False)
                 hub._deferred_audio_parts.pop(sid, None)
                 if not stale:
                     await hub.hold_barge_in(reason="error", utterance_id=uid, audio_session_id=sid)
