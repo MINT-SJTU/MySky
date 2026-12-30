@@ -72,11 +72,6 @@ import {
   BARGE_IN_VOICE_HINT,
   humanizeNoticeText,
   humanizeProbeError,
-  isAmbiguousStopDraft,
-  isEmergencyStopUtterance,
-  isIdleVoiceNoise,
-  isPureVoiceFiller,
-  isShortActiveVoiceDraft,
   LIVE_ACT_VOICE_HINT,
   STEER_SENT_TOAST,
 } from "../src/shared/copy.ts";
@@ -112,9 +107,7 @@ import {
   formatNativeAvCapability,
   formatVoiceSettingsChangeToast,
   HUD_MOTION_TIMINGS,
-  isConflictingStopPreviewFinal,
   isLiveActWhileSpeakingBargeIn,
-  isPointInHudRegions,
   isStaleEndedRunUtterance,
   isStatusActWhileSpeaking,
   isUnpromotedStreamingInitStatus,
@@ -133,7 +126,6 @@ import {
   shouldDispatchPartialSteer,
   shouldResumeBargeInOnTeardown,
   smoothAudioLevel,
-  updateUtteranceStopPreview,
 } from "../src/hud/hudHelpers.ts";
 import {
   deriveOverlayCaption,
@@ -144,43 +136,17 @@ import {
   overlayCaptionsEqual,
 } from "../src/overlay/overlayHelpers.ts";
 
-test("isEmergencyStopUtterance distinguishes standalone stops from normal commands", () => {
-  assert.equal(isEmergencyStopUtterance("停下"), true);
-  assert.equal(isEmergencyStopUtterance("快停下来！"), true);
-  assert.equal(isEmergencyStopUtterance("别操作了，停一下"), true);
-  assert.equal(isEmergencyStopUtterance("stop"), true);
-  assert.equal(isEmergencyStopUtterance("STOP now!"), true);
-  assert.equal(isEmergencyStopUtterance("取消"), true);
-
-  // Mid-speech partial mode must not false-trigger on ambiguous words or Chinese steering openers
-  assert.equal(isEmergencyStopUtterance("取消", { partial: true }), false);
-  assert.equal(isEmergencyStopUtterance("暂停", { partial: true }), false);
-  assert.equal(isEmergencyStopUtterance("停一下", { partial: true }), false);
-  assert.equal(isEmergencyStopUtterance("停一下。", { partial: true }), false);
-  assert.equal(isEmergencyStopUtterance("停下", { partial: true }), false);
-  assert.equal(isEmergencyStopUtterance("停住", { partial: true }), false);
-  assert.equal(isEmergencyStopUtterance("先停一下", { partial: true }), false);
-  assert.equal(isEmergencyStopUtterance("停下来", { partial: true }), true);
-  assert.equal(isEmergencyStopUtterance("stop now", { partial: true }), true);
-
-  // Standalone final steering openers still stop cleanly, while full steering sentences steer
-  assert.equal(isEmergencyStopUtterance("停一下。"), true);
-  assert.equal(isEmergencyStopUtterance("停住！"), true);
-  assert.equal(isEmergencyStopUtterance("停一下，别往下滚了，点击打开第一个视频。"), false);
-  assert.equal(isEmergencyStopUtterance("停下，帮我换成另一个关键词"), false);
-
-  // Normal desktop commands containing stop words must not be hijacked
-  assert.equal(isEmergencyStopUtterance("帮我取消这个订单"), false);
-  assert.equal(isEmergencyStopUtterance("暂停一下视频"), false);
-  assert.equal(isEmergencyStopUtterance("打开设置"), false);
-});
-
-test("isIdleVoiceNoise filters single filler syllables while preserving directions", () => {
-  assert.equal(isIdleVoiceNoise(""), true);
-  assert.equal(isIdleVoiceNoise("嗯"), true);
-  assert.equal(isIdleVoiceNoise("哈哈哈"), true);
-  assert.equal(isIdleVoiceNoise("下"), false);
-  assert.equal(isIdleVoiceNoise("打开微信"), false);
+test("copy.ts stays slim without duplicate frontend stop-word/draft tokenizers", () => {
+  const copySrc = fs.readFileSync(new URL("../src/shared/copy.ts", import.meta.url), "utf8");
+  for (const removedFn of [
+    "isEmergencyStopUtterance",
+    "isAmbiguousStopDraft",
+    "isShortActiveVoiceDraft",
+    "isPureVoiceFiller",
+    "isIdleVoiceNoise",
+  ]) {
+    assert.equal(copySrc.includes(removedFn), false, `copy.ts must not duplicate ${removedFn}`);
+  }
 });
 
 test("humanizeNoticeText converts technical protocol phrases and preserves coordinates", () => {
@@ -599,8 +565,8 @@ test("duplex HUD voice & text routing: idle start, active barge-in/steer/stop/re
       statusActive: false,
       bargeInActive: false,
       voiceAutoSend: true,
-      isStop: isEmergencyStopUtterance("打开设置"),
-      isNoise: isIdleVoiceNoise("打开设置"),
+      isStop: false,
+      isNoise: false,
     }),
     "start",
   );
@@ -611,7 +577,7 @@ test("duplex HUD voice & text routing: idle start, active barge-in/steer/stop/re
       bargeInActive: false,
       voiceAutoSend: true,
       isStop: false,
-      isNoise: isIdleVoiceNoise("嗯"),
+      isNoise: true,
     }),
     "ignore",
   );
@@ -637,8 +603,8 @@ test("duplex HUD voice & text routing: idle start, active barge-in/steer/stop/re
         statusActive: true,
         bargeInActive: true,
         voiceAutoSend: true,
-        isStop: isEmergencyStopUtterance(utterance),
-        isNoise: isIdleVoiceNoise(utterance),
+        isStop: false,
+        isNoise: false,
       }),
       "steer",
     );
@@ -652,8 +618,8 @@ test("duplex HUD voice & text routing: idle start, active barge-in/steer/stop/re
         statusActive: true,
         bargeInActive: true,
         voiceAutoSend: true,
-        isStop: isEmergencyStopUtterance(stopPhrase),
-        isNoise: isIdleVoiceNoise(stopPhrase),
+        isStop: true,
+        isNoise: false,
       }),
       "stop",
     );
@@ -678,7 +644,7 @@ test("duplex HUD voice & text routing: idle start, active barge-in/steer/stop/re
       bargeInActive: true,
       voiceAutoSend: true,
       isStop: false,
-      isNoise: isIdleVoiceNoise(""),
+      isNoise: true,
     }),
     "resume",
   );
@@ -689,7 +655,7 @@ test("duplex HUD voice & text routing: idle start, active barge-in/steer/stop/re
       bargeInActive: true,
       voiceAutoSend: true,
       isStop: false,
-      isNoise: isIdleVoiceNoise("嗯"),
+      isNoise: true,
     }),
     "resume",
   );
@@ -1786,18 +1752,18 @@ test("desktop motion tokens, timing invariants, reduced-motion guards, and wave-
 });
 
 test("macOS fixed HUD canvas avoids setBounds jitter on expand/collapse and toggles click-through safely", async () => {
-  // 1) Pure pointer hit-test helper for interactive HUD regions.
-  const regions = [
+  // 1) Pure pointer hit-test helper in hudPassthrough.cjs for interactive HUD regions.
+  const regions = sanitizeInteractiveRects([
     { left: 310, top: 256, right: 386, bottom: 294 }, // compact pill
     { left: 10, top: 180, right: 386, bottom: 248 }, // sheet
     { left: 0, top: 0, right: 0, bottom: 0 }, // hidden empty rect
-  ];
-  assert.equal(isPointInHudRegions(350, 275, regions), true);
-  assert.equal(isPointInHudRegions(306, 275, regions), true); // inside 4px entry halo
-  assert.equal(isPointInHudRegions(305, 275, regions), false); // transparent canvas
-  assert.equal(isPointInHudRegions(120, 40, regions), false);
-  assert.equal(isPointInHudRegions(200, 210, regions), true); // inside sheet
-  assert.equal(isPointInHudRegions(Number.NaN, 275, regions), false);
+  ]);
+  assert.equal(isPointInInteractiveRects(350, 275, regions, HUD_POINTER_HIT_PAD_PX), true);
+  assert.equal(isPointInInteractiveRects(306, 275, regions, HUD_POINTER_HIT_PAD_PX), true); // inside 4px entry halo
+  assert.equal(isPointInInteractiveRects(305, 275, regions, HUD_POINTER_HIT_PAD_PX), false); // transparent canvas
+  assert.equal(isPointInInteractiveRects(120, 40, regions, HUD_POINTER_HIT_PAD_PX), false);
+  assert.equal(isPointInInteractiveRects(200, 210, regions, HUD_POINTER_HIT_PAD_PX), true); // inside sheet
+  assert.equal(isPointInInteractiveRects(Number.NaN, 275, regions, HUD_POINTER_HIT_PAD_PX), false);
 
   // 2) Electron main.cjs on darwin with setIgnoreMouseEvents keeps fixed 392x300 canvas.
   const {
@@ -2653,7 +2619,7 @@ test("deriveBriefText suppresses duplicate voice transcripts when center overlay
   const captionEffectSlice = hudTsx.slice(captionEffectIdx - 220, captionEffectIdx + 900);
   assert.ok(
     captionEffectSlice.includes("if (!overlayEnabled)") &&
-      captionEffectSlice.includes("lastOverlayCaptionRef.current = null"),
+      captionEffectSlice.includes("r.lastOverlayCaption = null"),
     "disabling overlay must invalidate cached caption so re-enabling replays unchanged text",
   );
   assert.ok(
@@ -3210,13 +3176,14 @@ test("Rev 3 P1 A/C: decoupled voice switch cuts old capture immediately and stal
   assert.ok(!voiceSrc.includes("pendingVoiceSwitchRef"), "useHudVoice.ts should not defer voice switch across barge-in");
   assert.ok(!voiceSrc.includes("defer_barge_in"), "useHudVoice.ts should not keep defer_barge_in");
   for (const symbol of [
-    "activeAudioBindingRef",
-    "utteranceOriginRunIdRef",
-    "staleFromEndedRun",
-    "bargeInActiveRef.current && !bargeInHoldReasonRef.current",
+    "s.binding",
+    "originRunId",
+    "isStaleEndedRunUtterance",
+    "s.ui.bargeInActive && !s.ui.bargeInHoldReason",
   ]) {
     assert.ok(voiceSrc.includes(symbol), `useHudVoice.ts missing ${symbol}`);
   }
+  assert.equal(voiceSrc.includes("__unnamed__"), false, "useHudVoice.ts must not retain dead __unnamed__ fallbacks");
 
   // P1 C: AudioStreamHandle parses origin_run_id / stale_after_stop and drains cleanly on audio.flushed.
   const origWs = globalThis.WebSocket;
@@ -3448,8 +3415,8 @@ test("Rev 5: trace viewer renders atomic action DSL, useHudVoice preserves multi
     path.resolve(import.meta.dirname, "../src/hud/useHudVoice.ts"),
     "utf8",
   );
-  assert.match(hookSrc, /isTruncatedSuppressed\s*=\s*Boolean\(\s*payload\.suppressed\s*&&\s*payload\.chunkTruncated/);
-  assert.match(hookSrc, /pendingUtteranceRef\.current\.parts\.length\s*>\s*0/);
+  assert.match(hookSrc, /payload\.suppressed\s*&&\s*!\(payload\.chunkTruncated\s*&&\s*!payload\.staleAfterStop\)/);
+  assert.match(hookSrc, /s\.pendingUtterance\?\.key\s*===\s*uttKey\s*&&\s*s\.pendingUtterance\.parts\.length\s*>\s*0/);
   assert.match(hookSrc, /suppressed:\s*Boolean\(payload\.suppressed\s*&&\s*!finalText\)/);
 
   // 4. Opt-in screen capture toggle defaults to contentProtection=true and allows demo capture when set.
@@ -3493,17 +3460,18 @@ test("Rev 5: trace viewer renders atomic action DSL, useHudVoice preserves multi
     "utf8",
   );
   assert.match(hudAppSrc, /hasCollapsedAlert\s*=\s*Boolean\(/);
-  assert.match(hudAppSrc, /if\s*\(isOpen\s*\|\|\s*hasCollapsedAlert\)\s*\{\s*syncLayout\(\);/);
+  assert.match(hudAppSrc, /if\s*\(isOpen\s*\|\|\s*hasCollapsedAlert\)\s*syncLayout\(\);/);
 
   assert.match(
     hookSrc,
-    /if\s*\(!payload\.utteranceId\s*\|\|\s*pendingUtteranceRef\.current\?\.key\s*===\s*uttKey\)\s*\{\s*clearPendingUtterance\(\);/,
+    /s\.pendingUtterance\?\.key\s*===\s*\(uid\s*\?\?\s*"__default__"\)\)\s*clearPendingUtterance\(\)/,
   );
 
   const pillSrc = fs.readFileSync(
     path.resolve(import.meta.dirname, "../src/hud/HudPill.tsx"),
     "utf8",
   );
+  assert.match(pillSrc, /const micAriaLabel\s*=\s*drainingReopen\s*\?\s*"取消重开"/);
   assert.match(pillSrc, /aria-label=\{drainingReopen\s*\?\s*"取消重开"/);
 });
 
@@ -3620,11 +3588,8 @@ test("macOS MYSKY_ALLOW_SCREEN_CAPTURE=1 syncs exact overlay window_ids and clea
 });
 
 test("stop-preview guard blocks drifted standalone stop finals while preserving real steering", () => {
-  // 1. Standalone "停一下。" drifting on trailing silence to "留一下。" -> conflict!
-  let preview = updateUtteranceStopPreview(undefined, "停一下。", isEmergencyStopUtterance);
-  assert.deepEqual(preview, { stopTextLen: 3, sawNonStopContinuation: false });
-  assert.equal(isConflictingStopPreviewFinal(preview, "留一下。", isEmergencyStopUtterance), true);
-  // Idle must NOT start a task; active must NOT steer or auto-resume.
+  // 1. Backend-flagged stopPreviewConflict blocks idle start & active blind-steer/auto-resume,
+  //    while non-empty draft-flagged conflict routes to editable draft.
   assert.equal(
     decideVoiceFinalRoute({
       text: "留一下。",
@@ -3647,120 +3612,29 @@ test("stop-preview guard blocks drifted standalone stop finals while preserving 
     }),
     "ignore",
   );
-
-  // 2. Active standalone "停下。" x2 -> "请下。" and "请停一下。" -> "请调一下。" -> conflict!
-  let p2 = updateUtteranceStopPreview(undefined, "停下。", isEmergencyStopUtterance);
-  p2 = updateUtteranceStopPreview(p2, "停下。", isEmergencyStopUtterance);
-  assert.equal(isConflictingStopPreviewFinal(p2, "请下。", isEmergencyStopUtterance), true);
-
-  let p3 = updateUtteranceStopPreview(undefined, "请停一下。", isEmergencyStopUtterance);
-  p3 = updateUtteranceStopPreview(p3, "请调一下。", isEmergencyStopUtterance); // same-len jitter
-  assert.equal(p3?.sawNonStopContinuation, false);
-  assert.equal(isConflictingStopPreviewFinal(p3, "请调一下。", isEmergencyStopUtterance), true);
-  assert.equal(isConflictingStopPreviewFinal(p3, "", isEmergencyStopUtterance), true);
-
-  // 3. Accurate standalone final ("停一下。") is NOT a conflict (routed straight to stop).
-  assert.equal(isConflictingStopPreviewFinal(preview, "停一下。", isEmergencyStopUtterance), false);
-
-  // 4. Real mid-task steering ("停一下。" -> "停一下，别往。" -> full sentence) marks continuation.
-  let pSteer = updateUtteranceStopPreview(undefined, "停一下。", isEmergencyStopUtterance);
-  pSteer = updateUtteranceStopPreview(pSteer, "停一下，别往。", isEmergencyStopUtterance);
-  assert.equal(pSteer?.sawNonStopContinuation, true);
   assert.equal(
-    isConflictingStopPreviewFinal(
-      pSteer,
-      "停一下，别往下滚了，点击打开第一个视频。",
-      isEmergencyStopUtterance,
-    ),
-    false,
-  );
-  // Even if the opener word in a long final had typos, continuation evidence preserves steering.
-  assert.equal(
-    isConflictingStopPreviewFinal(
-      pSteer,
-      "留一下，别往下滚了，点击打开第一个视频。",
-      isEmergencyStopUtterance,
-    ),
-    false,
-  );
-
-  // 5. Fast steering with zero intermediate partials still passes via stop+clause or length growth.
-  const pFast = updateUtteranceStopPreview(undefined, "停下。", isEmergencyStopUtterance);
-  assert.equal(isConflictingStopPreviewFinal(pFast, "停下，点左边", isEmergencyStopUtterance), false);
-  assert.equal(
-    isConflictingStopPreviewFinal(preview, "停一下，打开设置", isEmergencyStopUtterance),
-    false,
-  );
-
-  // 6. Voiced-activity gate blocks trailing-silence pinyin drift even when char length expands:
-  //    - just12: "停下。" (512ms voiced) + 256ms silence -> final "平ing夏。" (512ms voiced, 5 chars)
-  //    - stay1:  "停住。" (480ms voiced) + 448ms silence -> partial "平ingzhu。" (480ms) -> final "Tingzhu." (480ms)
-  let pJust12 = updateUtteranceStopPreview(undefined, "停下。", isEmergencyStopUtterance, {
-    voicedMs: 512,
-  });
-  pJust12 = updateUtteranceStopPreview(pJust12, "停下。", isEmergencyStopUtterance, {
-    voicedMs: 512,
-  });
-  assert.equal(
-    isConflictingStopPreviewFinal(pJust12, "平ing夏。", isEmergencyStopUtterance, {
-      voicedMs: 512,
+    decideVoiceFinalRoute({
+      text: "留一下。",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: false,
+      stopPreviewConflict: true,
+      holdAsDraft: true,
     }),
-    true,
+    "draft",
   );
 
-  let pStay1 = updateUtteranceStopPreview(undefined, "停住。", isEmergencyStopUtterance, {
-    voicedMs: 480,
-  });
-  pStay1 = updateUtteranceStopPreview(pStay1, "平ingzhu。", isEmergencyStopUtterance, {
-    voicedMs: 480,
-  });
-  assert.equal(pStay1?.sawNonStopContinuation, false);
-  assert.equal(
-    isConflictingStopPreviewFinal(pStay1, "Tingzhu.", isEmergencyStopUtterance, {
-      voicedMs: 480,
-    }),
-    true,
-  );
-
-  // Real continued speech adds voiced_ms >= 160ms and passes both partial and final gates.
-  let pRealSteer = updateUtteranceStopPreview(undefined, "停一下。", isEmergencyStopUtterance, {
-    voicedMs: 320,
-  });
-  pRealSteer = updateUtteranceStopPreview(pRealSteer, "停一下，别往。", isEmergencyStopUtterance, {
-    voicedMs: 768,
-  });
-  assert.equal(pRealSteer?.sawNonStopContinuation, true);
-  assert.equal(
-    isConflictingStopPreviewFinal(
-      pRealSteer,
-      "停一下，别往下滚了，点击打开第一个视频。",
-      isEmergencyStopUtterance,
-      { voicedMs: 2240 },
-    ),
-    false,
-  );
-  const pFastVoiced = updateUtteranceStopPreview(undefined, "停下。", isEmergencyStopUtterance, {
-    voicedMs: 320,
-  });
-  assert.equal(
-    isConflictingStopPreviewFinal(pFastVoiced, "停下，点左边", isEmergencyStopUtterance, {
-      voicedMs: 704,
-    }),
-    false,
-  );
-
-  // 7. Verify `useHudVoice.ts` tracks per-utterance stop preview with voicedMs and guards both idle and active.
+  // 2. Verify `useHudVoice.ts` consumes authoritative backend stop_preview_conflict / ambiguous preview flags.
   const hookSrc = fs.readFileSync(
     path.resolve(import.meta.dirname, "../src/hud/useHudVoice.ts"),
     "utf8",
   );
-  assert.match(hookSrc, /utteranceStopPreviewRef/);
-  assert.match(hookSrc, /updateUtteranceStopPreview\(/);
-  assert.match(hookSrc, /isConflictingStopPreviewFinal\(/);
-  assert.match(hookSrc, /holdOnStopPreviewConflict\(/);
-  assert.match(hookSrc, /voicedMs:\s*payload\.voicedMs/);
+  assert.match(hookSrc, /meta\?\.isAmbiguousStopPreview/);
+  assert.match(hookSrc, /payload\.stopPreviewConflict/);
+  assert.match(hookSrc, /holdOnConflict\(/);
 
-  // 8. Verify `main.cjs` strips stale `MYSKY_CAPTURE_EXCLUDE_PID` when screen capture is disabled.
+  // 3. Verify `main.cjs` strips stale `MYSKY_CAPTURE_EXCLUDE_PID` when screen capture is disabled.
   const mainSrc = fs.readFileSync(
     path.resolve(import.meta.dirname, "../electron/main.cjs"),
     "utf8",
@@ -4071,14 +3945,14 @@ test("Speculative act-while-speaking badges render in overlay, trace atomic log,
   );
   assert.match(hookSrc, /shouldDispatchPartialSteer\(/);
   assert.match(hookSrc, /clientRef\.current\?\.partialSteer\(/);
-  assert.match(hookSrc, /partialSteerStartedIdleRunRef/);
-  assert.match(hookSrc, /utteranceStopEpochRef/);
+  assert.match(hookSrc, /idleStreaming/);
+  assert.match(hookSrc, /stopEpoch/);
   assert.match(hookSrc, /isUnpromotedStreamingInit\(/);
   assert.match(hookSrc, /discardUnpromotedStreamingInit\(/);
-  assert.match(hookSrc, /activeAnonPartialUidRef/);
-  assert.match(hookSrc, /stopEpochIncreased/);
+  assert.match(hookSrc, /opts\.statusStopEpoch > prevEpoch/);
   assert.match(hookSrc, /getSessionId\(\)/);
-  assert.match(hookSrc, /poisonedUnidentifiedRef\.current = false;/);
+  assert.equal(hookSrc.includes("activeAnonPartialUidRef"), false);
+  assert.equal(hookSrc.includes("poisonedUnidentifiedRef"), false);
 
   const hudAppSrc = fs.readFileSync(
     path.resolve(import.meta.dirname, "../src/hud/HudApp.tsx"),
@@ -4423,84 +4297,50 @@ test("issue #32: selectable denoise modes, sensitivity controls, FireRedASR2 sin
   assert.ok(voiceHookSrc.includes("buildMicAudioConstraints("), "useHudVoice must wire denoise constraints");
   assert.ok(voiceHookSrc.includes("audioConfigChanged"), "useHudVoice must reconnect on audio config change");
   assert.ok(
-    voiceHookSrc.includes("pendingReopenTokenRef") &&
+    voiceHookSrc.includes("pendingReopenToken") &&
       voiceHookSrc.includes("expectedVoiceChannel") &&
       voiceHookSrc.includes("expectedLocalAsrModel"),
     "useHudVoice must revoke queued reopen and bind expected voice channel + ASR model on open",
   );
   assert.ok(
-    voiceHookSrc.includes("isAmbiguousStopDraft(") &&
-      voiceHookSrc.includes("isShortActiveVoiceDraft("),
-    "useHudVoice must wire Rule A stop-evidence draft guard and Rule B active short-utterance guard",
+    voiceHookSrc.includes("payload.isAmbiguousStopDraft") &&
+      voiceHookSrc.includes("payload.isShortActiveDraft") &&
+      voiceHookSrc.includes("meta?.isAmbiguousStopDraft") &&
+      voiceHookSrc.includes("meta?.isShortActiveDraft"),
+    "useHudVoice must consume backend Rule A stop-evidence draft and Rule B active short-utterance flags",
   );
 
-  // 6. [Rev 8 · Opus Option 1] Zero-verb-whitelist Rule A (stop-evidence -> pause + draft)
-  //    & Rule B (scene-based short-utterance guard: active -> pause + draft, idle -> dispatch).
-  for (const filler of ["", "。", "嗯", "啊", "哈哈哈", "uh", "hmm"]) {
-    assert.equal(isPureVoiceFiller(filler), true, `expected pure filler: ${filler}`);
-    assert.equal(isAmbiguousStopDraft(filler), false);
-    assert.equal(isShortActiveVoiceDraft(filler), false);
-    // True fillers / empty with NO stop preview still auto-resume paused tasks (auto & manual).
-    for (const autoSend of [true, false]) {
+  // 6. [Single-source voice routing] decideVoiceFinalRoute routes backend-classified fillers,
+  //    Rule A drafts, Rule B short active drafts, idle everyday commands, and manual drafts cleanly.
+  for (const autoSend of [true, false]) {
+    assert.equal(
+      decideVoiceFinalRoute({
+        text: "嗯",
+        statusActive: true,
+        bargeInActive: true,
+        voiceAutoSend: autoSend,
+        isStop: false,
+        isNoise: true,
+      }),
+      "resume",
+    );
+  }
+  for (const statusActive of [false, true]) {
+    for (const voiceAutoSend of [true, false]) {
       assert.equal(
         decideVoiceFinalRoute({
-          text: filler,
-          statusActive: true,
-          bargeInActive: true,
-          voiceAutoSend: autoSend,
+          text: "停向下",
+          statusActive,
+          bargeInActive: statusActive,
+          voiceAutoSend,
           isStop: false,
-          isNoise: isPureVoiceFiller(filler),
+          stopPreviewConflict: true,
+          holdAsDraft: true,
         }),
-        "resume",
+        "draft",
       );
     }
   }
-
-  // 6a. Rule A: stop-evidence utterances without long natural continuation go to draft (and pause
-  //     if active) across BOTH auto-send and manual-draft modes, with zero action-verb whitelists.
-  for (const driftedStop of [
-    "停向下",
-    "停象",
-    "停宁下",
-    "停一下停零下",
-    "停下停留一下",
-    "停下象停下",
-    "停一下屏重",
-    "屏重停一下",
-    "提下停下",
-    "下停下",
-    "停下点左边",
-    "停止屏幕共享",
-    "暂停一下视频",
-  ]) {
-    assert.equal(isAmbiguousStopDraft(driftedStop), true, `expected Rule A draft: ${driftedStop}`);
-    for (const statusActive of [false, true]) {
-      for (const voiceAutoSend of [true, false]) {
-        assert.equal(
-          decideVoiceFinalRoute({
-            text: driftedStop,
-            statusActive,
-            bargeInActive: statusActive,
-            voiceAutoSend,
-            isStop: false,
-            stopPreviewConflict: true,
-            holdAsDraft: true,
-          }),
-          "draft",
-        );
-      }
-    }
-  }
-  // With an earlier stop partial (`sawStopPreview: true`), even non-stop-bearing drift like
-  // "留一下" / "零一下停灵一下" / "请下得意一下。" is caught by Rule A -> draft (never auto-dispatched).
-  for (const previewDrift of ["留一下", "零一下停灵一下", "请下得意一下。", "Tingzhu."]) {
-    assert.equal(
-      isAmbiguousStopDraft(previewDrift, { sawStopPreview: true }),
-      true,
-      `expected preview-backed Rule A draft: ${previewDrift}`,
-    );
-  }
-  // Empty / pure-filler final after a stop preview keeps active task paused ("ignore", never resumes).
   assert.equal(
     decideVoiceFinalRoute({
       text: "",
@@ -4514,140 +4354,44 @@ test("issue #32: selectable denoise modes, sensitivity controls, FireRedASR2 sin
     }),
     "ignore",
   );
-  // Long natural post-stop steering (>=6 non-stop CJK chars or >=3 ASCII words) still auto-steers!
-  for (const longSteer of [
-    "停一下别往下滚了点击打开第一个视频",
-    "先停一下，别往下滚了，帮我点击上面的 issues 标签",
-    "停止运行这个程序",
-    "stop and open the settings page",
-  ]) {
-    assert.equal(
-      isAmbiguousStopDraft(longSteer, { sawStopPreview: true }),
-      false,
-      `long natural post-stop steering must pass: ${longSteer}`,
-    );
-    assert.equal(isShortActiveVoiceDraft(longSteer), false);
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "停一下别往下滚了点击打开第一个视频",
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: false,
+      isNoise: false,
+      stopPreviewConflict: false,
+      holdAsDraft: false,
+    }),
+    "steer",
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "鼠标点一下",
+      statusActive: false,
+      bargeInActive: false,
+      voiceAutoSend: true,
+      isStop: false,
+      isNoise: false,
+    }),
+    "start",
+  );
+  for (const voiceAutoSend of [true, false]) {
     assert.equal(
       decideVoiceFinalRoute({
-        text: longSteer,
+        text: "提一下",
         statusActive: true,
         bargeInActive: true,
-        voiceAutoSend: true,
-        isStop: isEmergencyStopUtterance(longSteer),
-        isNoise: false,
-        stopPreviewConflict: false,
-        holdAsDraft: false,
-      }),
-      "steer",
-    );
-  }
-
-  // 6b. Rule B: scene-based short utterances — everyday short commands dispatch cleanly while IDLE,
-  //     and pause into editable draft (never auto-resume or blind-steer) while a task is ACTIVE.
-  for (const everydayShort of [
-    "鼠标点一下",
-    "左键点一下",
-    "右键点一下",
-    "快进一下",
-    "点一下",
-    "滚一下",
-    "下一首",
-    "音量调大",
-    "截个图",
-    "大声点",
-    "全屏",
-    "按空格",
-    "点蓝色",
-    "点登录",
-    "下一页",
-    "打开设置",
-    "帮我取消点赞",
-    "向下",
-    "下",
-  ]) {
-    assert.equal(isAmbiguousStopDraft(everydayShort), false);
-    assert.equal(isIdleVoiceNoise(everydayShort), false);
-    assert.equal(
-      decideVoiceFinalRoute({
-        text: everydayShort,
-        statusActive: false,
-        bargeInActive: false,
-        voiceAutoSend: true,
+        voiceAutoSend,
         isStop: false,
-        isNoise: isIdleVoiceNoise(everydayShort),
+        isNoise: false,
+        holdAsDraft: true,
       }),
-      "start",
-      `idle everyday short command must start: ${everydayShort}`,
+      "draft",
     );
   }
-  for (const activeShort of [
-    "屏",
-    "屏屏屏",
-    "好",
-    "发",
-    "提一下",
-    "屏重提一下",
-    "提一下提一下",
-    "零一下零一下",
-    "快给我提一点吧",
-    "屏重提一点儿",
-    "屏重提一下屏重提一下",
-    "鼠标点一下",
-    "快进一下",
-    "点一下",
-    "滚一下",
-    "下一首",
-    "音量调大",
-    "截个图",
-    "大声点",
-    "Tingzhu.",
-    "ST PLEASE",
-    "please ST",
-    "ST now",
-    "uh ST please",
-    "ST ST",
-    "please",
-    "please, now",
-    "don't",
-    "don't please",
-    "don't don’t",
-    "don’t don't please",
-  ]) {
-    assert.equal(
-      isShortActiveVoiceDraft(activeShort),
-      true,
-      `active-run short interruption must hold as draft: ${activeShort}`,
-    );
-    for (const voiceAutoSend of [true, false]) {
-      assert.equal(
-        decideVoiceFinalRoute({
-          text: activeShort,
-          statusActive: true,
-          bargeInActive: true,
-          voiceAutoSend,
-          isStop: false,
-          isNoise: false,
-          holdAsDraft: true,
-        }),
-        "draft",
-      );
-    }
-  }
-  for (const activeLongEn of [
-    "scroll down",
-    "open settings",
-    "please open settings",
-    "don't click that",
-  ]) {
-    assert.equal(
-      isShortActiveVoiceDraft(activeLongEn),
-      false,
-      `active-run multi-word English command must not be held by Rule B: ${activeLongEn}`,
-    );
-  }
-  // Idle single non-direction char ("屏") is still filtered as idle noise in auto-send,
-  // while preserved as editable draft in manual mode (`voice_auto_send = false`).
-  assert.equal(isIdleVoiceNoise("屏"), true);
   assert.equal(
     decideVoiceFinalRoute({
       text: "屏",
@@ -4655,65 +4399,26 @@ test("issue #32: selectable denoise modes, sensitivity controls, FireRedASR2 sin
       bargeInActive: false,
       voiceAutoSend: true,
       isStop: false,
-      isNoise: isIdleVoiceNoise("屏"),
+      isNoise: true,
     }),
     "ignore",
   );
-  for (const manualSingle of ["屏", "屏屏屏", "好", "发", "下"]) {
-    assert.equal(isPureVoiceFiller(manualSingle), false);
-    assert.equal(
-      decideVoiceFinalRoute({
-        text: manualSingle,
-        statusActive: false,
-        bargeInActive: false,
-        voiceAutoSend: false,
-        isStop: false,
-        isNoise: isPureVoiceFiller(manualSingle),
-      }),
-      "draft",
-    );
-  }
-
-  // 6c. [Must-Fix #2 & Rev 9 P1/P2] "停止运行" & "暂停运行" stop on final only (never cut off partial
-  //     "停止运行这个程序"), polite English/Chinese stop phrases ("stop please", "给我停") stop cleanly,
-  //     and English/Chinese boundary stops without long continuation ("stop that", "红蓝停") go to draft.
-  assert.equal(isEmergencyStopUtterance("stop stop"), true);
-  assert.equal(isEmergencyStopUtterance("stop stop", { partial: true }), true);
-  assert.equal(isEmergencyStopUtterance("stop pause"), true);
-  assert.equal(isEmergencyStopUtterance("STOP PLEASE"), true);
-  assert.equal(isEmergencyStopUtterance("STOP PLEASE", { partial: true }), true);
-  assert.equal(isEmergencyStopUtterance("stop，please"), true);
-  assert.equal(isEmergencyStopUtterance("stop，please", { partial: true }), true);
-  assert.equal(isEmergencyStopUtterance("please, stop"), true);
-  assert.equal(isEmergencyStopUtterance("please, now"), false);
-  assert.equal(isEmergencyStopUtterance("please stop now"), true);
-  assert.equal(isEmergencyStopUtterance("cancel please"), true);
-  assert.equal(isEmergencyStopUtterance("cancel please", { partial: true }), false);
-  assert.equal(isEmergencyStopUtterance("pause please"), true);
-  assert.equal(isEmergencyStopUtterance("pause please", { partial: true }), false);
-  assert.equal(isEmergencyStopUtterance("给我停"), true);
-  assert.equal(isEmergencyStopUtterance("帮我停一下"), true);
-  assert.equal(isAmbiguousStopDraft("stop clicking"), true);
-  assert.equal(isAmbiguousStopDraft("PLEASE STOP CLICKING"), true);
-  assert.equal(isAmbiguousStopDraft("stop clicking please"), true);
-  assert.equal(isAmbiguousStopDraft("cancel that clicking"), true);
-  assert.equal(isAmbiguousStopDraft("stop，clicking"), true);
-  assert.equal(isAmbiguousStopDraft("wait stop"), true);
-  assert.equal(isAmbiguousStopDraft("红蓝停"), true);
-  assert.equal(isAmbiguousStopDraft("stop and open the settings page"), false);
-  assert.equal(isAmbiguousStopDraft("please stop and open the settings page"), false);
-  assert.equal(isEmergencyStopUtterance("停止运行"), true);
-  assert.equal(isEmergencyStopUtterance("停止运行", { partial: true }), false);
-  assert.equal(isEmergencyStopUtterance("停止运行这个程序"), false);
-  assert.equal(isEmergencyStopUtterance("停止运行这个程序", { partial: true }), false);
-  assert.equal(isEmergencyStopUtterance("暂停运行"), true);
-  assert.equal(isEmergencyStopUtterance("暂停运行", { partial: true }), false);
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "屏",
+      statusActive: false,
+      bargeInActive: false,
+      voiceAutoSend: false,
+      isStop: false,
+      isNoise: false,
+    }),
+    "draft",
+  );
   assert.ok(
     voiceHookSrc.includes("isNoise: holdAsDraft ? false : isNoise,") &&
-      voiceHookSrc.includes("stoppedUtteranceIdsRef.current.has(") &&
-      voiceHookSrc.includes("const holdPartialAsDraft = Boolean(") &&
-      voiceHookSrc.includes("!holdPartialAsDraft &&"),
-    "useHudVoice must preserve confirmed non-filler drafts, dedup stops per utterance ID, and guard partial_steer with Rule A/B",
+      voiceHookSrc.includes("s.stoppedIds.has(") &&
+      voiceHookSrc.includes("meta?.isShortActiveDraft"),
+    "useHudVoice must preserve confirmed non-filler drafts, dedup stops per utterance ID, and guard partial_steer with backend Rule A/B",
   );
 
   // 7. HudClient.openAudioStream encodes expected_voice_channel without remote-voice query params.
@@ -5282,84 +4987,7 @@ test("issue #6: Electron main.cjs enforces app:relaunch, shell:open-external sec
     assert.equal(trace.filter((entry) => entry[0] === "app.relaunch").length, 1);
   }
 
-  // 2b. Auto-relaunch (`{ mode: "auto" }`) is strictly fail-closed on timeout, disconnect,
-  //     non-200 HTTP, malformed/non-object JSON, or missing voice_model_downloading flag,
-  //     and only proceeds when daemon explicitly reports active=false & voice_model_downloading=false.
-  {
-    const { trace, handlers, windows, hudEv, getLastMenuItems, setDaemonStatus, setDaemonStatusBehavior } =
-      await bootMainHarness();
-    handlers["hud:show-menu"](hudEv, { recording: false, active: false });
-    getLastMenuItems().find((it) => it.label === "偏好设置…").click();
-    const settingsWin = windows[1];
-    const settingsEv = {
-      sender: settingsWin.webContents,
-      senderFrame: settingsWin.webContents.mainFrame,
-    };
-
-    // Timeout
-    setDaemonStatusBehavior((_cb, reqHandlers) => reqHandlers.timeout?.());
-    trace.length = 0;
-    assert.equal(await handlers["app:relaunch"](settingsEv, { mode: "auto" }), false);
-    assert.deepEqual(trace.filter((e) => e[0] !== "http.get.destroy"), []);
-
-    // Disconnect / socket error
-    setDaemonStatusBehavior((_cb, reqHandlers) => reqHandlers.error?.(new Error("ECONNREFUSED")));
-    trace.length = 0;
-    assert.equal(await handlers["app:relaunch"](settingsEv, { mode: "auto" }), false);
-    assert.deepEqual(trace, []);
-
-    // HTTP 503
-    setDaemonStatusBehavior((cb) =>
-      cb({
-        statusCode: 503,
-        on(k, fn) {
-          if (k === "data") fn(Buffer.from("unavailable"));
-          if (k === "end") fn();
-        },
-      }),
-    );
-    trace.length = 0;
-    assert.equal(await handlers["app:relaunch"](settingsEv, { mode: "auto" }), false);
-    assert.deepEqual(trace, []);
-
-    // Malformed JSON
-    setDaemonStatusBehavior((cb) =>
-      cb({
-        statusCode: 200,
-        on(k, fn) {
-          if (k === "data") fn(Buffer.from("{truncated"));
-          if (k === "end") fn();
-        },
-      }),
-    );
-    trace.length = 0;
-    assert.equal(await handlers["app:relaunch"](settingsEv, { mode: "auto" }), false);
-    assert.deepEqual(trace, []);
-
-    // Missing voice_model_downloading boolean (ambiguous payload)
-    setDaemonStatus({ active: false });
-    trace.length = 0;
-    assert.equal(await handlers["app:relaunch"](settingsEv, { mode: "auto" }), false);
-    assert.deepEqual(trace, []);
-
-    // Explicit busy (task or voice download)
-    setDaemonStatus({ active: false, voice_model_downloading: true });
-    trace.length = 0;
-    assert.equal(await handlers["app:relaunch"](settingsEv, { mode: "auto" }), false);
-    assert.deepEqual(trace, []);
-
-    // Explicit idle + no voice download -> auto-relaunch proceeds once
-    setDaemonStatus({ active: false, voice_model_downloading: false });
-    trace.length = 0;
-    assert.equal(await handlers["app:relaunch"](settingsEv, { mode: "auto" }), true);
-    assert.deepEqual(trace, [
-      ["http.request", "POST", "/api/stop", "tok-update"],
-      ["app.relaunch"],
-      ["app.quit"],
-    ]);
-  }
-
-  // 2c. Dedicated manual relaunch (`{ mode: "manual" }`) still blocks explicit active/downloading,
+  // 2c. Dedicated manual relaunch blocks explicit active/downloading,
   //     but allows user-initiated force-recovery when daemon status is unavailable (timeout/503/bad JSON).
   for (const [label, setupBehavior] of [
     ["timeout", (setBehavior) => setBehavior((_cb, reqHandlers) => reqHandlers.timeout?.())],
@@ -6079,9 +5707,10 @@ test("issue #1: non-macOS shell starts zero HUD hover timers and preload/HudApp 
     path.resolve(import.meta.dirname, "../src/hud/HudApp.tsx"),
     "utf8",
   );
-  assert.ok(hudTsx.includes("if (!desktop?.setHudIgnoreMouse || desktop.setHudInteractiveRects) return;"));
+  assert.equal(hudTsx.includes("setHudIgnoreMouse"), false, "HudApp must not retain dead setHudIgnoreMouse boilerplate");
+  assert.equal(hudTsx.includes("setInterval"), false, "HudApp must not run redundant 60s update polling");
   assert.ok(hudTsx.includes("desktop.setHudInteractiveRects(normalized)"));
-  assert.ok(hudTsx.includes("desktop.setHudPointerActive(next)"));
+  assert.ok(hudTsx.includes("desktop.setHudPointerActive(r.hudPointerActive)"));
   assert.ok(hudTsx.includes("desktop.setHudPointerActive?.(false)"));
   assert.ok(hudTsx.includes("e?.stopPropagation()"));
 });
@@ -7475,13 +7104,11 @@ test("act_while_speaking HUD keeps live-act copy and non-paused visual states wh
         statusActive: true,
         bargeInActive: true,
         voiceAutoSend: true,
-        isStop: isEmergencyStopUtterance(stopWord),
+        isStop: true,
       }),
       "stop",
     );
   }
-  assert.equal(isEmergencyStopUtterance("别动", { partial: true }), true);
-  assert.equal(isEmergencyStopUtterance("停下来", { partial: true }), true);
 
   // 5. Source wiring checks in useHudVoice.ts and HudApp.tsx.
   const voiceHookSrc = fs.readFileSync(
@@ -7492,6 +7119,8 @@ test("act_while_speaking HUD keeps live-act copy and non-paused visual states wh
   assert.match(voiceHookSrc, /resolveBargeInVoiceHint\(/);
   assert.match(voiceHookSrc, /isLiveActWhileSpeakingBargeIn\(/);
   assert.match(voiceHookSrc, /bargeInHoldReason/);
+  assert.match(voiceHookSrc, /stopPreviewFrozen/);
+  assert.match(voiceHookSrc, /isStopLike/);
 
   const hudAppSrc = fs.readFileSync(
     path.resolve(import.meta.dirname, "../src/hud/HudApp.tsx"),
@@ -7500,12 +7129,9 @@ test("act_while_speaking HUD keeps live-act copy and non-paused visual states wh
   assert.match(hudAppSrc, /resolveBargeInVoiceHint\(/);
   assert.match(hudAppSrc, /pausedBargeIn/);
   assert.match(hudAppSrc, /liveActWhileSpeaking/);
-  assert.match(hudAppSrc, /statusActWhileSpeaking/);
-  assert.match(voiceHookSrc, /stopPreviewFrozenKeysRef/);
-  assert.match(voiceHookSrc, /isStopLikePartial/);
 
   // 6. P0 Rev 2: Non-duplex gateway (`status.act_while_speaking === false` on active non-streaming_init)
-  //    and ambiguous stop-preview freeze (`"停"`/`"取消"`/`"stop"`/`"停一下"`) fall back to paused HUD/Overlay.
+  //    and ambiguous stop-preview freeze fall back to paused HUD/Overlay.
   assert.equal(
     isLiveActWhileSpeakingBargeIn({
       statusActive: true,
@@ -7554,22 +7180,16 @@ test("act_while_speaking HUD keeps live-act copy and non-paused visual states wh
     }),
     BARGE_IN_VOICE_HINT,
   );
-
-  // Ambiguous stop opener `"停一下"` freezes first, then `"停一下，我想改成搜索 GitHub"` continues to steer without false stop!
-  const pStop = updateUtteranceStopPreview(undefined, "停一下", isEmergencyStopUtterance, {
-    voicedMs: 420,
-  });
-  assert.ok(pStop && !pStop.sawNonStopContinuation);
-  assert.equal(isEmergencyStopUtterance("停一下", { partial: true }), false);
-  const pCont = updateUtteranceStopPreview(
-    pStop,
-    "停一下，我想改成搜索 GitHub",
-    isEmergencyStopUtterance,
-    { voicedMs: 920 },
-  );
-  assert.ok(pCont && pCont.sawNonStopContinuation);
   assert.equal(
-    isAmbiguousStopDraft("停一下，我想改成搜索 GitHub", { sawStopPreview: true }),
+    shouldDispatchPartialSteer({
+      text: "停一下",
+      actWhileSpeaking: true,
+      voiceAutoSend: true,
+      isStopPreview: true,
+      isNoise: false,
+      statusActive: true,
+      bargeInActive: true,
+    }),
     false,
   );
   assert.equal(
@@ -7578,53 +7198,10 @@ test("act_while_speaking HUD keeps live-act copy and non-paused visual states wh
       statusActive: true,
       bargeInActive: true,
       voiceAutoSend: true,
-      isStop: isEmergencyStopUtterance("停一下，我想改成搜索 GitHub"),
+      isStop: false,
     }),
     "steer",
   );
-
-  // Same-UID stop-preview re-arming (Astra Rev 2 P2): reverting from non-stop continuation back
-  // to a standalone exact stop word (`停` / `取消` / `stop`) resets sawNonStopContinuation=false,
-  // re-freezes partial dispatch, and requires fresh voiced evidence (>=160ms) to unfreeze again.
-  for (const stopWord of ["停", "取消", "stop"]) {
-    const pRearmed = updateUtteranceStopPreview(pCont, stopWord, isEmergencyStopUtterance, {
-      voicedMs: 1650,
-    });
-    assert.ok(pRearmed);
-    assert.equal(pRearmed.sawNonStopContinuation, false);
-    assert.equal(pRearmed.stopVoicedMs, 1650);
-    assert.equal(
-      shouldDispatchPartialSteer({
-        text: stopWord,
-        actWhileSpeaking: true,
-        voiceAutoSend: true,
-        isStopPreview: !pRearmed.sawNonStopContinuation,
-        isNoise: false,
-        statusActive: true,
-        bargeInActive: true,
-      }),
-      false,
-    );
-    // Trailing-silence drift (<160ms additional voiced audio) stays frozen and conflicting.
-    const pDrift = updateUtteranceStopPreview(pRearmed, "平一下继续试试看", isEmergencyStopUtterance, {
-      voicedMs: 1700,
-    });
-    assert.equal(pDrift?.sawNonStopContinuation, false);
-    assert.equal(
-      isConflictingStopPreviewFinal(pDrift, "平一下继续试试看", isEmergencyStopUtterance, {
-        voicedMs: 1720,
-      }),
-      true,
-    );
-    // Genuine subsequent speech (>=160ms fresh voiced audio) unfreezes cleanly again.
-    const pResumed = updateUtteranceStopPreview(
-      pRearmed,
-      "停一下，我想改成搜索 OpenAI",
-      isEmergencyStopUtterance,
-      { voicedMs: 1900 },
-    );
-    assert.equal(pResumed?.sawNonStopContinuation, true);
-  }
 });
 
 test("P0 real-audio boundary fixes: natural completion preserves in-flight follow-up, stop/fail/new-run stays blocked, and overlapping steer keeps barge-in", () => {
@@ -7950,22 +7527,16 @@ test("P0 real-audio boundary fixes: natural completion preserves in-flight follo
   assert.match(voiceHookSrc, /isStaleEndedRunUtterance\(/);
   assert.match(voiceHookSrc, /syncAuthoritativeUtteranceMeta\(/);
   assert.match(voiceHookSrc, /last_completed_run_id/);
-  assert.match(voiceHookSrc, /submitGoal\(clean, voiceMeta\)/);
-  assert.match(voiceHookSrc, /steerGoal\(clean, \{ voiceMeta \}\)/);
+  assert.match(voiceHookSrc, /o\.submitGoal\(clean, voiceMeta\)/);
+  assert.match(voiceHookSrc, /o\.steerGoal\(clean, \{ voiceMeta \}\)/);
   assert.equal(voiceHookSrc.includes("trackedPartialOriginRunId === lastCompletedNow"), false);
-  assert.match(voiceHookSrc, /clientRef\.current\?\.bargeIn\(speechVoiceMeta\)/);
-  assert.match(voiceHookSrc, /clientRef\.current\?\.holdBargeIn\(runId, "speech", speechVoiceMeta\)/);
+  assert.match(voiceHookSrc, /clientRef\.current\?\.bargeIn\(voiceMeta\)/);
+  assert.match(voiceHookSrc, /clientRef\.current\?\.holdBargeIn\(runId, "speech", voiceMeta\)/);
+  assert.match(voiceHookSrc, /onSpeechStart:[\s\S]{0,200}isStaleEvent\(/);
+  assert.match(voiceHookSrc, /awaitingStartedRunStatus/);
   assert.match(
     voiceHookSrc,
-    /onSpeechStart:[\s\S]{0,650}isStaleEndedRunUtterance\(\{[\s\S]{0,300}awaitingStartedRunStatus:\s*awaitingStartedSpeechStatus/,
-  );
-  assert.match(
-    voiceHookSrc,
-    /const awaitingStartedRunStatus = Boolean\(\s*typeof payload\.originRunId === "number" &&\s*\(typeof currentRunId !== "number" \|\| payload\.originRunId > currentRunId\),/,
-  );
-  assert.match(
-    voiceHookSrc,
-    /hasMatchingOpenUtterance\(payload\.utteranceId\) && statusRef\.current\?\.active[\s\S]{0,700}if \(!voiceMeta\.audioSessionId\)\s*\{\s*clientRef\.current\?\.bargeIn\(voiceMeta\);/,
+    /hasMatchingOpenUtterance\(payload\.utteranceId\) && o\.statusRef\.current\?\.active[\s\S]{0,300}if \(!voiceMeta\.audioSessionId\) o\.clientRef\.current\?\.bargeIn\(voiceMeta\);/,
   );
   // Pre-PR polish: zero bare `bargeIn()` / `holdBargeIn(..., "draft")` calls, full voiceMeta
   // propagation across draft, stopPreviewConflict, partial stop-preview freeze & error holds,
@@ -7973,90 +7544,150 @@ test("P0 real-audio boundary fixes: natural completion preserves in-flight follo
   assert.equal(voiceHookSrc.includes("clientRef.current?.bargeIn()"), false);
   assert.equal(voiceHookSrc.includes('holdBargeIn(effectiveRunId, "draft")'), false);
   assert.match(voiceHookSrc, /ensureBargeInActive\(voiceMeta\)/);
-  assert.match(voiceHookSrc, /clientRef\.current\?\.holdBargeIn\(effectiveRunId, "draft", voiceMeta\)/);
-  assert.match(voiceHookSrc, /ensureBargeInActive\(currentVoiceMeta\)/);
-  assert.match(voiceHookSrc, /preserveBargeInHoldOnError\(false, currentVoiceMeta\)/);
+  assert.match(voiceHookSrc, /holdBargeIn\(s\.bargeInRunId \?\? cur\?\.run_id \?\? null, "draft", voiceMeta\)/);
+  assert.match(voiceHookSrc, /preserveBargeInHoldOnError\(false, voiceMeta\)/);
+  assert.match(voiceHookSrc, /holdBargeIn\(s\.bargeInRunId \?\? o\.statusRef\.current\?\.run_id \?\? null, "error", voiceMeta\)/);
   assert.match(
     voiceHookSrc,
-    /clientRef\.current\?\.holdBargeIn\(effectiveRunId, "error", voiceMeta\)/,
-  );
-  assert.match(
-    voiceHookSrc,
-    /clientRef\.current\?\.bargeIn\(\{\s*stopEpoch:\s*uttStopEpoch,\s*utteranceId,\s*audioSessionId,\s*originRunId:\s*trackedPartialOriginRunId,\s*\}\)/,
+    /clientRef\.current\?\.bargeIn\(\{ stopEpoch: uttStopEpoch, utteranceId, audioSessionId, originRunId: track\.originRunId \}\)/,
   );
   assert.equal(isStatusActWhileSpeaking(null), true);
   assert.equal(isStatusActWhileSpeaking(undefined), true);
   assert.equal(isStatusActWhileSpeaking({ streaming_init: false, act_while_speaking: false }), false);
   assert.equal(isStatusActWhileSpeaking({ streaming_init: true, act_while_speaking: false }), true);
   assert.equal(isStatusActWhileSpeaking({ streaming_init: false, act_while_speaking: true }), true);
-  assert.match(voiceHookSrc, /isStatusActWhileSpeaking\(statusRef\.current\)/);
-  const hudAppSrcForCheck = fs.readFileSync(
-    path.resolve(import.meta.dirname, "../src/hud/HudApp.tsx"),
-    "utf8",
+  assert.equal(
+    isLiveActWhileSpeakingBargeIn({
+      statusActive: true,
+      statusBargeIn: true,
+      actWhileSpeaking: true,
+      status: { streaming_init: false, act_while_speaking: false },
+      voiceAutoSend: true,
+    }),
+    false,
   );
-  assert.match(hudAppSrcForCheck, /isStatusActWhileSpeaking\(status\)/);
+  assert.equal(
+    resolveBargeInVoiceHint({
+      actWhileSpeaking: true,
+      status: { streaming_init: true, act_while_speaking: false },
+      voiceAutoSend: true,
+    }),
+    LIVE_ACT_VOICE_HINT,
+  );
   const sharedTypesSrc = fs.readFileSync(
     path.resolve(import.meta.dirname, "../src/shared/types.ts"),
     "utf8",
   );
   assert.match(sharedTypesSrc, /last_completed_run_id\?:\s*number\s*\|\s*null/);
   assert.match(sharedTypesSrc, /stop_epoch\?:\s*number/);
+  assert.match(sharedTypesSrc, /is_ambiguous_stop_preview\?:\s*boolean/);
+  assert.match(sharedTypesSrc, /stop_preview_conflict\?:\s*boolean/);
 });
 
-test("P1/P0 alignment: correction openers never immediate-stop mid-speech and protected target copy humanizes cleanly", () => {
-  // 1. Steering/correction openers ("不对"/"哦不对"/"等等"/"wait") and the 6 ambiguous openers
-  //    never trigger immediate partial stop, while standalone finalized utterances still stop.
-  for (const opener of [
-    "不对",
-    "不对。",
-    "哦不对。",
-    "哦，不对。",
-    "等等",
-    "等等！",
-    "wait",
-    "Wait.",
-    "停",
-    "停下",
-    "停止",
-    "取消",
-    "stop",
-    "cancel",
-  ]) {
-    assert.equal(isEmergencyStopUtterance(opener, { partial: true }), false, opener);
-    assert.equal(isEmergencyStopUtterance(opener), true, opener);
+test("P1/P0 alignment: AudioStreamHandle parses backend voice classification wire fields and protected target copy humanizes cleanly", () => {
+  // 1. AudioStreamHandle parses authoritative backend voice-routing flags on partial & final frames.
+  const origWs = globalThis.WebSocket;
+  const origWin = globalThis.window;
+  let lastSocket = null;
+  class WireWs {
+    static OPEN = 1;
+    static CLOSED = 3;
+    constructor() {
+      this.readyState = WireWs.OPEN;
+      lastSocket = this;
+    }
+    send() {}
+    close() {
+      this.readyState = WireWs.CLOSED;
+    }
   }
-  assert.equal(isEmergencyStopUtterance("wait, open calculator"), false);
-  assert.equal(isAmbiguousStopDraft("wait open calculator"), false);
+  globalThis.WebSocket = WireWs;
+  globalThis.window = {
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
+  };
+  try {
+    const partials = [];
+    const finals = [];
+    const handle = new AudioStreamHandle("http://127.0.0.1:8000", "ws://127.0.0.1:8000/ws/hud-audio", {
+      onReady() {},
+      onSpeechStart() {},
+      onPartial(text, uid, _inc, _ms, meta) {
+        partials.push({ text, uid, meta });
+      },
+      onFinal(payload) {
+        finals.push(payload);
+      },
+      onUnavailable() {},
+      onClose() {},
+    });
+    lastSocket.onmessage?.({ data: JSON.stringify({ type: "audio.ready", audio_session_id: "as-wire-1", flush_ack: true }) });
+    lastSocket.onmessage?.({
+      data: JSON.stringify({
+        type: "transcript.partial",
+        utterance_id: 9,
+        text: "不对。",
+        origin_run_id: 3,
+        stop_epoch: 1,
+        is_stop: false,
+        is_ambiguous_stop_preview: true,
+        is_ambiguous_stop_draft: false,
+        is_short_active_draft: false,
+        is_filler: false,
+        is_idle_noise: false,
+        voice_route: "ambiguous_stop_preview",
+      }),
+    });
+    lastSocket.onmessage?.({
+      data: JSON.stringify({
+        type: "transcript.final",
+        utterance_id: 9,
+        text: "不对，先别搜那个，改成打开计算器",
+        origin_run_id: 3,
+        stop_epoch: 1,
+        is_stop: false,
+        is_ambiguous_stop_draft: false,
+        is_short_active_draft: false,
+        is_filler: false,
+        is_idle_noise: false,
+        stop_preview_conflict: false,
+        voice_route: "command",
+      }),
+    });
+    assert.deepEqual(partials, [
+      {
+        text: "不对。",
+        uid: "9",
+        meta: {
+          originRunId: 3,
+          stopEpoch: 1,
+          isStop: false,
+          isAmbiguousStopPreview: true,
+          isAmbiguousStopDraft: false,
+          isShortActiveDraft: false,
+          isFiller: false,
+          isIdleNoise: false,
+          voiceRoute: "ambiguous_stop_preview",
+        },
+      },
+    ]);
+    assert.equal(finals[0].isStop, false);
+    assert.equal(finals[0].isAmbiguousStopDraft, false);
+    assert.equal(finals[0].isShortActiveDraft, false);
+    assert.equal(finals[0].isFiller, false);
+    assert.equal(finals[0].isIdleNoise, false);
+    assert.equal(finals[0].stopPreviewConflict, false);
+    assert.equal(finals[0].voiceRoute, "command");
+    handle.closeImmediate();
+  } finally {
+    globalThis.WebSocket = origWs;
+    globalThis.window = origWin;
+  }
 
-  // 2. Real-world correction stream: 74ms partial "不对。" -> full correction steers cleanly,
-  //    never stopping or swallowing the second clause.
-  const fullCorrection = "不对，先别搜那个，改成打开计算器";
-  assert.equal(isEmergencyStopUtterance(fullCorrection, { partial: true }), false);
-  assert.equal(isEmergencyStopUtterance(fullCorrection), false);
-  assert.equal(isEmergencyStopUtterance("哦不对，改成打开计算器"), false);
-  assert.equal(isEmergencyStopUtterance("等等，先别搜那个，改成打开计算器"), false);
-
-  const preview74 = updateUtteranceStopPreview(undefined, "不对。", isEmergencyStopUtterance, {
-    voicedMs: 74,
-  });
-  assert.ok(preview74 && preview74.sawNonStopContinuation === false);
-  const previewCont = updateUtteranceStopPreview(
-    preview74,
-    fullCorrection,
-    isEmergencyStopUtterance,
-    { voicedMs: 1100 },
-  );
-  assert.ok(previewCont && previewCont.sawNonStopContinuation === true);
-  assert.equal(isAmbiguousStopDraft(fullCorrection, { sawStopPreview: true }), false);
-  assert.equal(
-    isConflictingStopPreviewFinal(previewCont, fullCorrection, isEmergencyStopUtterance, {
-      voicedMs: 1200,
-    }),
-    false,
-  );
+  // 2. Real-world correction final routes cleanly to steer.
   assert.equal(
     decideVoiceFinalRoute({
-      text: fullCorrection,
+      text: "不对，先别搜那个，改成打开计算器",
       statusActive: true,
       bargeInActive: true,
       voiceAutoSend: true,
@@ -8066,21 +7697,7 @@ test("P1/P0 alignment: correction openers never immediate-stop mid-speech and pr
     "steer",
   );
 
-  // 3. Standalone short hard stops ("停" / "别动") remain responsive, and useHudVoice respects
-  //    chunkTruncated when checking emergency stops so truncated openers never falsely abort.
-  assert.equal(isEmergencyStopUtterance("别动", { partial: true }), true);
-  assert.equal(isEmergencyStopUtterance("别动"), true);
-  assert.equal(isEmergencyStopUtterance("停"), true);
-  const useHudVoiceSrc = fs.readFileSync(
-    path.resolve(import.meta.dirname, "../src/hud/useHudVoice.ts"),
-    "utf8",
-  );
-  assert.match(
-    useHudVoiceSrc,
-    /isEmergencyStopUtterance\(\s*text\s*,\s*\{\s*partial:\s*Boolean\(payload\.chunkTruncated\)\s*\}\s*\)/,
-  );
-
-  // 4. Cross-window protected target & drag safety copy humanization.
+  // 3. Cross-window protected target & drag safety copy humanization.
   assert.equal(
     humanizeNoticeText("blocked: protected target window"),
     "目标窗口受保护，已暂停操作。",

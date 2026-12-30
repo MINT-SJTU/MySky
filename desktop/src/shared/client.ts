@@ -7,6 +7,7 @@ import type {
   TraceEvent,
   UiSettings,
   VoiceChannel,
+  VoiceRouteKind,
 } from "./types";
 
 export const UI_TOKEN_HEADER = "X-MySky-UI-Token";
@@ -15,34 +16,25 @@ export const WS_TICKET_PREFIX = "mysky-ticket.";
 export const DEFAULT_AUDIO_PARTIAL_INTERVAL_MS = 450;
 export const LOCAL_AUDIO_PARTIAL_INTERVAL_MS = 250;
 
-/**
- * Resolve same-origin daemon endpoints and UI token cleanly for both Electron and browser tabs.
- * In standalone browser mode, extracts `#token=<value>` once and clears the URL fragment.
- */
-export function resolveBrowserDaemonConfig(): {
-  daemonHttp: string;
-  daemonWs: string;
-  uiToken: string;
-} {
+const toWsUrl = (httpBase: string, wsPath: string): string => {
+  const wsBase = httpBase.replace(/^http/, "ws").replace(/\/+$/, "");
+  return wsBase ? `${wsBase}${wsPath}` : wsPath;
+};
+
+export function resolveBrowserDaemonConfig(): { daemonHttp: string; daemonWs: string; uiToken: string } {
   let daemonHttp = "";
   let uiToken = "";
-
   if (typeof window !== "undefined" && window.location) {
     const { protocol, origin, hash, pathname, search } = window.location;
-    if ((protocol === "http:" || protocol === "https:") && origin && origin !== "null") {
-      daemonHttp = origin;
-    }
+    if ((protocol === "http:" || protocol === "https:") && origin && origin !== "null") daemonHttp = origin;
     if (typeof hash === "string" && hash.includes("token=")) {
-      const params = new URLSearchParams(hash.replace(/^#/, ""));
-      const fromHash = (params.get("token") || "").trim();
+      const fromHash = (new URLSearchParams(hash.replace(/^#/, "")).get("token") || "").trim();
       if (fromHash) {
         uiToken = fromHash;
         try {
           window.sessionStorage?.setItem("mysky_ui_token", fromHash);
           window.history?.replaceState?.(null, "", `${pathname || ""}${search || ""}`);
-        } catch {
-          // Ignore storage/history restrictions in test sandboxes
-        }
+        } catch {}
       }
     }
     if (!uiToken) {
@@ -53,53 +45,55 @@ export function resolveBrowserDaemonConfig(): {
       }
     }
   }
-
-  const wsBase = daemonHttp.replace(/^http/, "ws").replace(/\/+$/, "");
-  const daemonWs = wsBase ? `${wsBase}/ws/hud` : "/ws/hud";
-  return { daemonHttp, daemonWs, uiToken };
+  return { daemonHttp, daemonWs: toWsUrl(daemonHttp, "/ws/hud"), uiToken };
 }
 
-export function buildUiAuthHeaders(
-  uiToken: string,
-  extra?: Record<string, string>,
-): Record<string, string> {
-  const headers: Record<string, string> = { ...(extra || {}) };
-  if (uiToken) {
-    headers[UI_TOKEN_HEADER] = uiToken;
-  }
-  return headers;
-}
+export const buildUiAuthHeaders = (uiToken: string, extra?: Record<string, string>): Record<string, string> =>
+  uiToken ? { ...(extra || {}), [UI_TOKEN_HEADER]: uiToken } : { ...(extra || {}) };
 
-/**
- * Build WebSocket `Sec-WebSocket-Protocol` values carrying a single-use, scope-bound ticket.
- * Never places UI tokens or tickets into URL query strings.
- */
-export function buildWsProtocols(ticket?: string): string[] {
+export const buildWsProtocols = (ticket?: string): string[] => {
   const clean = (ticket || "").trim();
   return clean ? [WS_SUBPROTOCOL, `${WS_TICKET_PREFIX}${clean}`] : [WS_SUBPROTOCOL];
-}
+};
 
-export async function requestWsTicket(
-  httpBase: string,
-  uiToken: string,
-  scope: "hud" | "audio",
-): Promise<string> {
-  const base = httpBase.replace(/\/+$/, "");
-  const res = await fetch(`${base}/api/ws-ticket`, {
+export async function requestWsTicket(httpBase: string, uiToken: string, scope: "hud" | "audio"): Promise<string> {
+  const res = await fetch(`${httpBase.replace(/\/+$/, "")}/api/ws-ticket`, {
     method: "POST",
     headers: buildUiAuthHeaders(uiToken, { "Content-Type": "application/json" }),
     body: JSON.stringify({ scope }),
   });
-  if (!res.ok) {
-    throw new Error(`ws_ticket_${res.status}`);
-  }
+  if (!res.ok) throw new Error(`ws_ticket_${res.status}`);
   const data = (await res.json()) as { ticket?: unknown };
   const ticket = typeof data.ticket === "string" ? data.ticket.trim() : "";
-  if (!ticket) {
-    throw new Error("ws_ticket_empty");
-  }
+  if (!ticket) throw new Error("ws_ticket_empty");
   return ticket;
 }
+
+function openAuthedWs(
+  httpBase: string,
+  wsUrl: string,
+  uiToken: string,
+  scope: "hud" | "audio",
+  isActive: () => boolean,
+  onSocket: (ws: WebSocket) => void,
+  onFail: () => void,
+): void {
+  if (!uiToken || !httpBase || typeof fetch !== "function") return onSocket(new WebSocket(wsUrl, buildWsProtocols()));
+  void requestWsTicket(httpBase, uiToken, scope)
+    .then((ticket) => {
+      if (isActive()) onSocket(new WebSocket(wsUrl, buildWsProtocols(ticket)));
+    })
+    .catch(() => {
+      if (isActive()) onFail();
+    });
+}
+
+const safeCloseWs = (ws: WebSocket | null) => {
+  if (!ws) return;
+  try {
+    ws.close();
+  } catch {}
+};
 
 export interface HudClientCallbacks {
   onConnectionChange: (connected: boolean) => void;
@@ -117,6 +111,13 @@ export interface HudClientCallbacks {
 export interface AudioUtteranceMeta {
   originRunId?: number | null;
   stopEpoch?: number;
+  isStop?: boolean;
+  isAmbiguousStopPreview?: boolean;
+  isAmbiguousStopDraft?: boolean;
+  isShortActiveDraft?: boolean;
+  isFiller?: boolean;
+  isIdleNoise?: boolean;
+  voiceRoute?: VoiceRouteKind;
 }
 
 export interface VoiceCommandMeta {
@@ -129,6 +130,12 @@ export interface VoiceCommandMeta {
 export interface AudioFinalPayload {
   text: string;
   isStop: boolean;
+  isAmbiguousStopDraft?: boolean;
+  isShortActiveDraft?: boolean;
+  isFiller?: boolean;
+  isIdleNoise?: boolean;
+  stopPreviewConflict?: boolean;
+  voiceRoute?: VoiceRouteKind;
   suppressed?: boolean;
   bytes?: number;
   voicedMs?: number;
@@ -150,7 +157,6 @@ export interface AudioCloseInfo {
 }
 
 export type AudioErrorSource = "audio.error" | "transcript.error";
-
 export interface AudioStreamOpenOptions {
   expectedVoiceChannel?: VoiceChannel;
   expectedLocalAsrModel?: LocalAsrModel;
@@ -159,13 +165,7 @@ export interface AudioStreamOpenOptions {
 export interface AudioStreamCallbacks {
   onReady: () => void;
   onSpeechStart: (isBargeIn: boolean, utteranceId?: string, meta?: AudioUtteranceMeta) => void;
-  onPartial: (
-    text: string,
-    utteranceId?: string,
-    audioIncomplete?: boolean,
-    voicedMs?: number,
-    meta?: AudioUtteranceMeta,
-  ) => void;
+  onPartial: (text: string, utteranceId?: string, audioIncomplete?: boolean, voicedMs?: number, meta?: AudioUtteranceMeta) => void;
   onFinal: (payload: AudioFinalPayload) => void;
   onFlushed?: (info: { hadUnfinalizedSpeech: boolean }) => void;
   onBackpressureDrop?: () => void;
@@ -174,16 +174,66 @@ export interface AudioStreamCallbacks {
   onClose: (info?: AudioCloseInfo) => void;
 }
 
-function pcm16HasSpeechEnergy(buf: ArrayBuffer): boolean {
+const VALID_VOICE_ROUTES = new Set<VoiceRouteKind>(["stop", "ambiguous_stop_preview", "draft", "filler", "idle_noise", "command"]);
+const WIRE_META_BOOLS: readonly [string, keyof AudioUtteranceMeta][] = [
+  ["is_stop", "isStop"],
+  ["is_ambiguous_stop_preview", "isAmbiguousStopPreview"],
+  ["is_ambiguous_stop_draft", "isAmbiguousStopDraft"],
+  ["is_short_active_draft", "isShortActiveDraft"],
+  ["is_filler", "isFiller"],
+  ["is_idle_noise", "isIdleNoise"],
+];
+const parseVoiceRoute = (raw: unknown): VoiceRouteKind | undefined =>
+  typeof raw === "string" && VALID_VOICE_ROUTES.has(raw as VoiceRouteKind) ? (raw as VoiceRouteKind) : undefined;
+const parseNonNegNumber = (raw: unknown): number | undefined => (typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? raw : undefined);
+const parseNonNegInt = (raw: unknown): number | undefined => (typeof raw === "number" && Number.isInteger(raw) && raw >= 0 ? raw : undefined);
+const parseJsonObject = (raw: unknown): Record<string, unknown> | null => {
+  if (typeof raw !== "string") return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+};
+const pcm16HasSpeechEnergy = (buf: ArrayBuffer): boolean => {
   if (buf.byteLength < 2) return false;
   const view = new Int16Array(buf, 0, Math.floor(buf.byteLength / 2));
-  if (view.length === 0) return false;
+  if (!view.length) return false;
   let sumSq = 0;
   for (let i = 0; i < view.length; i += 1) {
-    const sample = view[i] / 32768;
-    sumSq += sample * sample;
+    const s = view[i] / 32768;
+    sumSq += s * s;
   }
   return Math.sqrt(sumSq / view.length) >= 0.008;
+};
+
+function parseUtteranceMeta(msg: Record<string, unknown>, includeCls: boolean): AudioUtteranceMeta | undefined {
+  const meta: AudioUtteranceMeta = {};
+  let populated = false;
+  if (Object.prototype.hasOwnProperty.call(msg, "origin_run_id")) {
+    meta.originRunId = typeof msg.origin_run_id === "number" && Number.isInteger(msg.origin_run_id) ? msg.origin_run_id : null;
+    populated = true;
+  }
+  const stopEpoch = parseNonNegInt(msg.stop_epoch);
+  if (stopEpoch !== undefined) {
+    meta.stopEpoch = stopEpoch;
+    populated = true;
+  }
+  if (includeCls) {
+    for (const [wk, pk] of WIRE_META_BOOLS) {
+      if (typeof msg[wk] === "boolean") {
+        (meta as Record<string, unknown>)[pk] = msg[wk];
+        populated = true;
+      }
+    }
+    const route = parseVoiceRoute(msg.voice_route);
+    if (route) {
+      meta.voiceRoute = route;
+      populated = true;
+    }
+  }
+  return populated ? meta : undefined;
 }
 
 let audioStreamInstanceSeq = 0;
@@ -209,71 +259,31 @@ export class AudioStreamHandle {
     this.wsUrl = wsUrl;
     this.cb = cb;
     this.uiToken = uiToken;
-    audioStreamInstanceSeq += 1;
-    this.audioSessionId = `hud-as-${Date.now().toString(36)}-${audioStreamInstanceSeq}`;
-    this.open();
+    this.audioSessionId = `hud-as-${Date.now().toString(36)}-${++audioStreamInstanceSeq}`;
+    openAuthedWs(this.httpBase, this.wsUrl, this.uiToken, "audio", () => !this.disposed, (ws) => this.attachSocket(ws), () => {
+      this.cb.onUnavailable("语音通道鉴权失败");
+      this.cb.onClose();
+    });
   }
 
   getSessionId(): string {
     return this.audioSessionId;
   }
 
-  private open(): void {
-    this.disposed = false;
-    if (this.uiToken && this.httpBase && typeof fetch === "function") {
-      void requestWsTicket(this.httpBase, this.uiToken, "audio")
-        .then((ticket) => {
-          if (this.disposed) return;
-          this.attachSocket(new WebSocket(this.wsUrl, buildWsProtocols(ticket)));
-        })
-        .catch(() => {
-          if (this.disposed) return;
-          this.cb.onUnavailable("语音通道鉴权失败");
-          this.cb.onClose();
-        });
-      return;
-    }
-    this.attachSocket(new WebSocket(this.wsUrl, buildWsProtocols()));
-  }
-
   private attachSocket(ws: WebSocket): void {
     ws.binaryType = "arraybuffer";
-    this.backpressureActive = false;
-    this.droppedSpeechUnderBackpressure = false;
-    this.supportsFlushAck = false;
+    this.backpressureActive = this.droppedSpeechUnderBackpressure = this.supportsFlushAck = false;
     this.openUtteranceIds.clear();
     this.ws = ws;
 
     ws.onmessage = (ev) => {
-      if (this.disposed || typeof ev.data !== "string") return;
-      let msg: Record<string, unknown>;
-      try {
-        msg = JSON.parse(ev.data) as Record<string, unknown>;
-      } catch {
-        return;
-      }
+      if (this.disposed) return;
+      const msg = parseJsonObject(ev.data);
+      if (!msg) return;
       const mtype = String(msg.type || "");
-      const rawUttId = msg.utterance_id;
-      const utteranceId =
-        typeof rawUttId === "number" || typeof rawUttId === "string"
-          ? String(rawUttId).trim() || undefined
-          : undefined;
-      const hasOriginRunId = Object.prototype.hasOwnProperty.call(msg, "origin_run_id");
-      const parsedOriginRunId: number | null | undefined = hasOriginRunId
-        ? typeof msg.origin_run_id === "number" && Number.isInteger(msg.origin_run_id)
-          ? msg.origin_run_id
-          : null
-        : undefined;
-      const parsedStopEpoch =
-        typeof msg.stop_epoch === "number" &&
-        Number.isInteger(msg.stop_epoch) &&
-        msg.stop_epoch >= 0
-          ? msg.stop_epoch
-          : undefined;
-      const uttMeta: AudioUtteranceMeta | undefined =
-        hasOriginRunId || parsedStopEpoch !== undefined
-          ? { originRunId: parsedOriginRunId, stopEpoch: parsedStopEpoch }
-          : undefined;
+      const rawUid = msg.utterance_id;
+      const utteranceId = typeof rawUid === "number" || typeof rawUid === "string" ? String(rawUid).trim() || undefined : undefined;
+
       if (mtype === "audio.ready") {
         this.supportsFlushAck = msg.flush_ack === true || msg.asr_mode === "local";
         if (typeof msg.audio_session_id === "string" && msg.audio_session_id.trim()) {
@@ -290,79 +300,52 @@ export class AudioStreamHandle {
             this.resolveDrainWaiters();
           }
         }
-      } else if (mtype === "speech_start") {
+      } else if (mtype === "speech_start" || mtype === "barge_in") {
         if (utteranceId) this.openUtteranceIds.add(utteranceId);
-        this.cb.onSpeechStart(false, utteranceId, uttMeta);
-      } else if (mtype === "barge_in") {
-        if (utteranceId) this.openUtteranceIds.add(utteranceId);
-        this.cb.onSpeechStart(true, utteranceId, uttMeta);
+        this.cb.onSpeechStart(mtype === "barge_in", utteranceId, parseUtteranceMeta(msg, false));
       } else if (mtype === "transcript.partial") {
         if (utteranceId) this.openUtteranceIds.add(utteranceId);
         const text = String(msg.text || "").trim();
-        const voicedMs =
-          typeof msg.voiced_ms === "number" && Number.isFinite(msg.voiced_ms) && msg.voiced_ms >= 0
-            ? msg.voiced_ms
-            : undefined;
-        if (text) {
-          this.cb.onPartial(text, utteranceId, Boolean(msg.audio_incomplete), voicedMs, uttMeta);
-        }
+        if (text) this.cb.onPartial(text, utteranceId, Boolean(msg.audio_incomplete), parseNonNegNumber(msg.voiced_ms), parseUtteranceMeta(msg, true));
       } else if (mtype === "transcript.final") {
-        const finalMsg = msg as Partial<AudioTranscriptEvent>;
-        const chunkTruncated = Boolean(finalMsg.chunk_truncated);
-        if (!chunkTruncated && utteranceId) {
-          this.openUtteranceIds.delete(utteranceId);
-        }
-        const shouldCloseAfterFinal =
-          this.drainTimer !== null &&
-          !chunkTruncated &&
-          !this.supportsFlushAck &&
-          this.openUtteranceIds.size === 0;
+        const f = msg as Partial<AudioTranscriptEvent>;
+        const chunkTruncated = Boolean(f.chunk_truncated);
+        if (!chunkTruncated && utteranceId) this.openUtteranceIds.delete(utteranceId);
+        const shouldClose = this.drainTimer !== null && !chunkTruncated && !this.supportsFlushAck && this.openUtteranceIds.size === 0;
+        const p = parseUtteranceMeta(msg, true);
         try {
           this.cb.onFinal({
-            text: String(finalMsg.text || "").trim(),
-            isStop: Boolean(finalMsg.is_stop),
-            suppressed:
-              typeof finalMsg.suppressed === "boolean" ? finalMsg.suppressed : undefined,
-            bytes: typeof finalMsg.bytes === "number" ? finalMsg.bytes : undefined,
-            voicedMs:
-              typeof finalMsg.voiced_ms === "number" &&
-              Number.isFinite(finalMsg.voiced_ms) &&
-              finalMsg.voiced_ms >= 0
-                ? finalMsg.voiced_ms
-                : undefined,
+            text: String(f.text || "").trim(),
+            isStop: Boolean(f.is_stop),
+            ...(p?.isAmbiguousStopDraft !== undefined ? { isAmbiguousStopDraft: p.isAmbiguousStopDraft } : {}),
+            ...(p?.isShortActiveDraft !== undefined ? { isShortActiveDraft: p.isShortActiveDraft } : {}),
+            ...(p?.isFiller !== undefined ? { isFiller: p.isFiller } : {}),
+            ...(p?.isIdleNoise !== undefined ? { isIdleNoise: p.isIdleNoise } : {}),
+            ...(typeof f.stop_preview_conflict === "boolean" ? { stopPreviewConflict: f.stop_preview_conflict } : {}),
+            ...(p?.voiceRoute ? { voiceRoute: p.voiceRoute } : {}),
+            suppressed: typeof f.suppressed === "boolean" ? f.suppressed : undefined,
+            bytes: typeof f.bytes === "number" ? f.bytes : undefined,
+            voicedMs: parseNonNegNumber(f.voiced_ms),
             chunkTruncated,
-            chunkReason: typeof finalMsg.reason === "string" ? finalMsg.reason : undefined,
-            chunkIndex:
-              typeof finalMsg.chunk_index === "number" ? finalMsg.chunk_index : undefined,
+            chunkReason: typeof f.reason === "string" ? f.reason : undefined,
+            chunkIndex: typeof f.chunk_index === "number" ? f.chunk_index : undefined,
             utteranceId,
-            audioIncomplete: Boolean(finalMsg.audio_incomplete),
-            originRunId: parsedOriginRunId,
-            stopEpoch: parsedStopEpoch,
+            audioIncomplete: Boolean(f.audio_incomplete),
+            originRunId: p?.originRunId,
+            stopEpoch: p?.stopEpoch,
             audioSessionId: this.audioSessionId,
-            staleAfterStop: Boolean(finalMsg.stale_after_stop),
-            error:
-              typeof finalMsg.error === "string" && finalMsg.error.trim()
-                ? finalMsg.error.trim()
-                : undefined,
+            staleAfterStop: Boolean(f.stale_after_stop),
+            error: typeof f.error === "string" && f.error.trim() ? f.error.trim() : undefined,
           });
         } finally {
-          if (shouldCloseAfterFinal && this.drainTimer !== null) {
-            this.closeImmediate();
-          }
+          if (shouldClose && this.drainTimer !== null) this.closeImmediate();
         }
       } else if (mtype === "audio.error" || mtype === "transcript.error") {
-        if (mtype === "transcript.error" && utteranceId) {
-          this.openUtteranceIds.delete(utteranceId);
-        }
+        if (mtype === "transcript.error" && utteranceId) this.openUtteranceIds.delete(utteranceId);
         try {
-          this.cb.onUnavailable(
-            String(msg.detail || "语音识别通道异常"),
-            mtype === "transcript.error" ? "transcript.error" : "audio.error",
-          );
+          this.cb.onUnavailable(String(msg.detail || "语音识别通道异常"), mtype === "transcript.error" ? "transcript.error" : "audio.error");
         } finally {
-          if (this.drainTimer !== null) {
-            this.closeImmediate();
-          }
+          if (this.drainTimer !== null) this.closeImmediate();
         }
       }
     };
@@ -370,8 +353,7 @@ export class AudioStreamHandle {
     ws.onclose = () => {
       const hadUnfinalizedSpeech = this.openUtteranceIds.size > 0;
       this.clearDrainTimer();
-      this.backpressureActive = false;
-      this.droppedSpeechUnderBackpressure = false;
+      this.backpressureActive = this.droppedSpeechUnderBackpressure = false;
       this.openUtteranceIds.clear();
       this.ws = null;
       try {
@@ -384,9 +366,8 @@ export class AudioStreamHandle {
 
   private resolveDrainWaiters(): void {
     const resolve = this.drainResolve;
-    this.drainResolve = null;
-    this.drainPromise = null;
-    if (resolve) resolve();
+    this.drainResolve = this.drainPromise = null;
+    resolve?.();
   }
 
   private clearDrainTimer(): void {
@@ -396,28 +377,18 @@ export class AudioStreamHandle {
     }
   }
 
-  setActive(
-    active: boolean,
-    ttsActive?: boolean,
-    partialIntervalMs: number = DEFAULT_AUDIO_PARTIAL_INTERVAL_MS,
-  ): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+  setActive(active: boolean, ttsActive?: boolean, partialIntervalMs: number = DEFAULT_AUDIO_PARTIAL_INTERVAL_MS): void {
+    if (this.ws?.readyState !== WebSocket.OPEN) return;
     const payload: Record<string, unknown> = { type: "state", active: Boolean(active) };
-    if (ttsActive !== undefined) {
-      payload.tts_active = Boolean(ttsActive);
-    }
-    if (Number.isFinite(partialIntervalMs) && partialIntervalMs >= 0) {
-      payload.partial_interval_ms = Math.round(partialIntervalMs);
-    }
+    if (ttsActive !== undefined) payload.tts_active = Boolean(ttsActive);
+    if (Number.isFinite(partialIntervalMs) && partialIntervalMs >= 0) payload.partial_interval_ms = Math.round(partialIntervalMs);
     this.ws.send(JSON.stringify(payload));
   }
 
   sendPcm(buf: ArrayBuffer): boolean {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    if (this.ws?.readyState !== WebSocket.OPEN) return false;
     if (this.ws.bufferedAmount > 256 * 1024) {
-      if (pcm16HasSpeechEnergy(buf)) {
-        this.droppedSpeechUnderBackpressure = true;
-      }
+      if (pcm16HasSpeechEnergy(buf)) this.droppedSpeechUnderBackpressure = true;
       if (!this.backpressureActive) {
         this.backpressureActive = true;
         this.cb.onBackpressureDrop?.();
@@ -427,13 +398,9 @@ export class AudioStreamHandle {
     try {
       if (this.backpressureActive) {
         const speechDropped = this.droppedSpeechUnderBackpressure;
-        this.backpressureActive = false;
-        this.droppedSpeechUnderBackpressure = false;
-        const resetMsg: Record<string, unknown> = speechDropped
-          ? { type: "reset", speech_dropped: true }
-          : { type: "reset" };
+        this.backpressureActive = this.droppedSpeechUnderBackpressure = false;
         this.openUtteranceIds.clear();
-        this.ws.send(JSON.stringify(resetMsg));
+        this.ws.send(JSON.stringify(speechDropped ? { type: "reset", speech_dropped: true } : { type: "reset" }));
         this.cb.onBackpressureRecovered?.();
       }
       this.ws.send(buf);
@@ -444,75 +411,48 @@ export class AudioStreamHandle {
   }
 
   hasPendingDrain(): boolean {
-    return (
-      this.drainTimer !== null &&
-      !this.disposed &&
-      (this.supportsFlushAck || this.openUtteranceIds.size > 0)
-    );
+    return this.drainTimer !== null && !this.disposed && (this.supportsFlushAck || this.openUtteranceIds.size > 0);
   }
-
   hasUnfinalizedSpeech(): boolean {
     return this.openUtteranceIds.size > 0;
   }
-
   whenDrained(): Promise<void> {
     return this.drainPromise ?? Promise.resolve();
   }
-
   flush(opts?: { ack?: boolean }): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-    const payload = opts?.ack ? { type: "flush", ack: true } : { type: "flush" };
-    this.ws.send(JSON.stringify(payload));
+    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(opts?.ack ? { type: "flush", ack: true } : { type: "flush" }));
   }
 
-  /**
-   * Close cleanly: when `graceful` is true, flush buffered audio and allow a brief
-   * drain window for all trailing `transcript.final` events (and `audio.flushed` when supported)
-   * before closing; otherwise abort immediately.
-   * Returns `true` when the socket entered the graceful drain window, `false` if closed immediately.
-   */
   close(opts?: { graceful?: boolean; drainTimeoutMs?: number }): boolean {
-    const graceful = Boolean(opts?.graceful);
-    if (graceful && this.ws && this.ws.readyState === WebSocket.OPEN && !this.disposed) {
-      this.flush({ ack: true });
-      this.clearDrainTimer();
-      if (!this.drainPromise) {
-        this.drainPromise = new Promise<void>((resolve) => {
-          this.drainResolve = resolve;
-        });
-      }
-      const timeoutMs = opts?.drainTimeoutMs ?? 1200;
-      this.drainTimer = window.setTimeout(() => {
-        if (this.disposed) return;
-        const hadUnfinalizedSpeech = this.openUtteranceIds.size > 0;
-        this.closeImmediate({ deferResolveDrain: true });
-        try {
-          this.cb.onClose({ timedOut: true, hadUnfinalizedSpeech });
-        } finally {
-          this.resolveDrainWaiters();
-        }
-      }, timeoutMs);
-      return true;
+    if (!opts?.graceful || this.ws?.readyState !== WebSocket.OPEN || this.disposed) {
+      this.closeImmediate();
+      return false;
     }
-    this.closeImmediate();
-    return false;
+    this.flush({ ack: true });
+    this.clearDrainTimer();
+    this.drainPromise ??= new Promise<void>((resolve) => {
+      this.drainResolve = resolve;
+    });
+    this.drainTimer = window.setTimeout(() => {
+      if (this.disposed) return;
+      const hadUnfinalizedSpeech = this.openUtteranceIds.size > 0;
+      this.closeImmediate({ deferResolveDrain: true });
+      try {
+        this.cb.onClose({ timedOut: true, hadUnfinalizedSpeech });
+      } finally {
+        this.resolveDrainWaiters();
+      }
+    }, opts.drainTimeoutMs ?? 1200);
+    return true;
   }
 
   closeImmediate(opts?: { deferResolveDrain?: boolean }): void {
     this.disposed = true;
     this.clearDrainTimer();
     this.openUtteranceIds.clear();
-    if (this.ws) {
-      try {
-        this.ws.close();
-      } catch {
-        // ignore
-      }
-      this.ws = null;
-    }
-    if (!opts?.deferResolveDrain) {
-      this.resolveDrainWaiters();
-    }
+    safeCloseWs(this.ws);
+    this.ws = null;
+    if (!opts?.deferResolveDrain) this.resolveDrainWaiters();
   }
 }
 
@@ -528,42 +468,27 @@ export class MySkyHudClient {
   private connectSeq = 0;
   private noticeSeq = 0;
   private readonly httpBase: string;
-  private readonly wsUrl: string;
   private readonly cb: HudClientCallbacks;
   private readonly uiToken: string;
+  private readonly wsUrl: string;
 
-  constructor(
-    httpBase: string,
-    wsUrl: string,
-    cb: HudClientCallbacks,
-    uiToken = "",
-    options: HudClientOptions = {},
-  ) {
+  constructor(httpBase: string, wsUrl: string, cb: HudClientCallbacks, uiToken = "", options: HudClientOptions = {}) {
     this.httpBase = httpBase;
-    this.wsUrl = options.observer
-      ? `${wsUrl}${wsUrl.includes("?") ? "&" : "?"}role=observer`
-      : wsUrl;
     this.cb = cb;
     this.uiToken = uiToken;
+    this.wsUrl = options.observer ? `${wsUrl}${wsUrl.includes("?") ? "&" : "?"}role=observer` : wsUrl;
   }
 
   connect(): void {
     this.closed = false;
     this.openSocket();
   }
-
   disconnect(): void {
     this.closed = true;
     this.connectSeq += 1;
     this.clearTimers();
-    if (this.ws) {
-      try {
-        this.ws.close();
-      } catch {
-        // ignore
-      }
-      this.ws = null;
-    }
+    safeCloseWs(this.ws);
+    this.ws = null;
   }
 
   private clearTimers(): void {
@@ -576,100 +501,56 @@ export class MySkyHudClient {
       this.heartbeatTimer = null;
     }
   }
-
   private scheduleReconnect(): void {
     if (this.closed) return;
-    if (this.reconnectTimer !== null) {
-      window.clearTimeout(this.reconnectTimer);
-    }
+    if (this.reconnectTimer !== null) window.clearTimeout(this.reconnectTimer);
     this.reconnectTimer = window.setTimeout(() => this.openSocket(), 1500);
   }
-
   private openSocket(): void {
     if (this.closed) return;
     const seq = ++this.connectSeq;
-    if (this.uiToken && this.httpBase && typeof fetch === "function") {
-      void requestWsTicket(this.httpBase, this.uiToken, "hud")
-        .then((ticket) => {
-          if (this.closed || seq !== this.connectSeq) return;
-          this.attachSocket(new WebSocket(this.wsUrl, buildWsProtocols(ticket)), seq);
-        })
-        .catch(() => {
-          if (this.closed || seq !== this.connectSeq) return;
-          this.cb.onConnectionChange(false);
-          this.scheduleReconnect();
-        });
-      return;
-    }
-    this.attachSocket(new WebSocket(this.wsUrl, buildWsProtocols()), seq);
+    openAuthedWs(this.httpBase, this.wsUrl, this.uiToken, "hud", () => !this.closed && seq === this.connectSeq, (ws) => this.attachSocket(ws, seq), () => {
+      this.cb.onConnectionChange(false);
+      this.scheduleReconnect();
+    });
   }
 
   private attachSocket(ws: WebSocket, seq: number): void {
     this.ws = ws;
-
     ws.onopen = () => {
       if (this.closed || seq !== this.connectSeq) return;
       this.cb.onConnectionChange(true);
       this.clearTimers();
       if (typeof window.setInterval === "function") {
         this.heartbeatTimer = window.setInterval(() => {
-          if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-            this.ws.send(JSON.stringify({ type: "ping" }));
-          }
+          if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({ type: "ping" }));
         }, 15000);
       }
     };
-
     ws.onmessage = (ev) => {
-      if (typeof ev.data !== "string") return;
-      let msg: Record<string, unknown>;
-      try {
-        msg = JSON.parse(ev.data) as Record<string, unknown>;
-      } catch {
-        return;
-      }
+      const msg = parseJsonObject(ev.data);
+      if (!msg) return;
       const mtype = String(msg.type || "");
+      const st = msg.status && typeof msg.status === "object" ? (msg.status as HudStatus) : undefined;
       if (mtype === "snapshot") {
-        const st = msg.status as HudStatus | undefined;
         const cfg = msg.settings as UiSettings | undefined;
         if (st && cfg) {
           this.cb.onSnapshot(st, cfg);
-          if (st.confirmation) {
-            this.cb.onConfirmRequest(st.confirmation);
-          }
+          if (st.confirmation) this.cb.onConfirmRequest(st.confirmation);
         }
       } else if (mtype === "status") {
-        if (msg.status && typeof msg.status === "object") {
-          this.cb.onStatus(msg.status as HudStatus);
-        }
+        if (st) this.cb.onStatus(st);
       } else if (mtype === "settings.updated") {
-        if (msg.settings && typeof msg.settings === "object") {
-          this.cb.onSettings(msg.settings as UiSettings);
-        }
+        if (msg.settings && typeof msg.settings === "object") this.cb.onSettings(msg.settings as UiSettings);
       } else if (mtype === "confirm.request") {
-        const st =
-          msg.status && typeof msg.status === "object" ? (msg.status as HudStatus) : undefined;
         const requestId = String(msg.request_id || "").trim();
-        if (requestId) {
-          this.cb.onConfirmRequest(
-            {
-              request_id: requestId,
-              describe: String(msg.describe || ""),
-              reason: String(msg.reason || ""),
-            },
-            st,
-          );
-        } else if (st) {
-          this.cb.onStatus(st);
-        }
+        if (requestId) this.cb.onConfirmRequest({ request_id: requestId, describe: String(msg.describe || ""), reason: String(msg.reason || "") }, st);
+        else if (st) this.cb.onStatus(st);
       } else if (mtype === "confirm.resolved") {
-        const st =
-          msg.status && typeof msg.status === "object" ? (msg.status as HudStatus) : undefined;
         this.cb.onConfirmResolved(String(msg.request_id || ""), Boolean(msg.approved), st);
       } else if (mtype === "notice") {
-        const rawKind = String(msg.kind || "action");
-        const kind: NoticeItem["kind"] =
-          rawKind === "ask" || rawKind === "done" || rawKind === "error" ? rawKind : "action";
+        const rk = String(msg.kind || "action");
+        const kind: NoticeItem["kind"] = rk === "ask" || rk === "done" || rk === "error" ? rk : "action";
         this.cb.onNotice({
           id: `n-${++this.noticeSeq}`,
           kind,
@@ -681,14 +562,11 @@ export class MySkyHudClient {
       } else if (mtype === "hotkey.toggle_voice") {
         this.cb.onToggleVoice?.();
       } else if (mtype === "trace.event") {
-        if (msg.event && typeof msg.event === "object") {
-          this.cb.onTraceEvent?.(msg.event as TraceEvent);
-        }
+        if (msg.event && typeof msg.event === "object") this.cb.onTraceEvent?.(msg.event as TraceEvent);
       } else if (mtype === "trace.cleared") {
         this.cb.onTraceCleared?.();
       }
     };
-
     ws.onclose = () => {
       if (seq !== this.connectSeq) return;
       this.cb.onConnectionChange(false);
@@ -696,14 +574,20 @@ export class MySkyHudClient {
       this.ws = null;
       this.scheduleReconnect();
     };
-
-    ws.onerror = () => {
-      // handled in onclose
-    };
+    ws.onerror = () => {};
   }
 
-  private sendJson(payload: Record<string, unknown>): boolean {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+  private sendJson(payload: Record<string, unknown>, voiceMeta?: VoiceCommandMeta): boolean {
+    if (this.ws?.readyState !== WebSocket.OPEN) return false;
+    if (voiceMeta) {
+      const ep = parseNonNegInt(voiceMeta.stopEpoch);
+      if (ep !== undefined) payload.stop_epoch = ep;
+      const uid = (voiceMeta.utteranceId || "").trim().slice(0, 64);
+      if (uid) payload.utterance_id = uid;
+      const sid = (voiceMeta.audioSessionId || "").trim().slice(0, 64);
+      if (sid) payload.audio_session_id = sid;
+      if (typeof voiceMeta.originRunId === "number" && Number.isInteger(voiceMeta.originRunId)) payload.origin_run_id = voiceMeta.originRunId;
+    }
     try {
       this.ws.send(JSON.stringify(payload));
       return true;
@@ -713,129 +597,51 @@ export class MySkyHudClient {
   }
 
   isConnected(): boolean {
-    return Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
+    return this.ws?.readyState === WebSocket.OPEN;
   }
-
-  private attachVoiceMeta(
-    payload: Record<string, unknown>,
-    voiceMeta?: VoiceCommandMeta,
-  ): void {
-    if (!voiceMeta) return;
-    if (
-      typeof voiceMeta.stopEpoch === "number" &&
-      Number.isInteger(voiceMeta.stopEpoch) &&
-      voiceMeta.stopEpoch >= 0
-    ) {
-      payload.stop_epoch = voiceMeta.stopEpoch;
-    }
-    const uid = (voiceMeta.utteranceId || "").trim().slice(0, 64);
-    if (uid) payload.utterance_id = uid;
-    const sid = (voiceMeta.audioSessionId || "").trim().slice(0, 64);
-    if (sid) payload.audio_session_id = sid;
-    if (typeof voiceMeta.originRunId === "number" && Number.isInteger(voiceMeta.originRunId)) {
-      payload.origin_run_id = voiceMeta.originRunId;
-    }
-  }
-
   startGoal(goal: string, clientReqId?: string, voiceMeta?: VoiceCommandMeta): boolean {
     const clean = goal.trim();
     if (!clean) return false;
-    const payload: Record<string, unknown> = { type: "task.start", goal: clean };
-    if (clientReqId) payload.client_req_id = clientReqId;
-    this.attachVoiceMeta(payload, voiceMeta);
-    return this.sendJson(payload);
+    return this.sendJson(clientReqId ? { type: "task.start", goal: clean, client_req_id: clientReqId } : { type: "task.start", goal: clean }, voiceMeta);
   }
-
   steerGoal(text: string, voiceMeta?: VoiceCommandMeta): boolean {
     const clean = text.trim();
-    if (!clean) return false;
-    const payload: Record<string, unknown> = { type: "task.steer", text: clean };
-    this.attachVoiceMeta(payload, voiceMeta);
-    return this.sendJson(payload);
+    return clean ? this.sendJson({ type: "task.steer", text: clean }, voiceMeta) : false;
   }
-
-  partialSteer(
-    text: string,
-    utteranceId?: string,
-    stopEpoch?: number,
-    audioSessionId?: string,
-  ): boolean {
+  partialSteer(text: string, utteranceId?: string, stopEpoch?: number, audioSessionId?: string): boolean {
     const clean = text.trim();
-    if (!clean) return false;
-    const uid = (utteranceId || "").trim();
-    const payload: Record<string, unknown> = { type: "task.partial_steer", text: clean };
-    if (uid) payload.utterance_id = uid;
-    if (typeof stopEpoch === "number" && Number.isInteger(stopEpoch) && stopEpoch >= 0) {
-      payload.stop_epoch = stopEpoch;
-    }
-    const sid = (audioSessionId || "").trim().slice(0, 64);
-    if (sid) payload.audio_session_id = sid;
-    return this.sendJson(payload);
+    return clean ? this.sendJson({ type: "task.partial_steer", text: clean }, { utteranceId, stopEpoch, audioSessionId }) : false;
   }
-
   bargeIn(voiceMeta?: VoiceCommandMeta): boolean {
-    const payload: Record<string, unknown> = { type: "task.barge_in" };
-    this.attachVoiceMeta(payload, voiceMeta);
-    return this.sendJson(payload);
+    return this.sendJson({ type: "task.barge_in" }, voiceMeta);
   }
-
-  holdBargeIn(
-    runId: number | null | undefined,
-    reason: "speech" | "error" | "draft" = "error",
-    voiceMeta?: VoiceCommandMeta,
-  ): boolean {
-    if (typeof runId !== "number" || !Number.isInteger(runId)) {
-      return false;
-    }
-    const payload: Record<string, unknown> = { type: "task.barge_in_hold", reason, run_id: runId };
-    this.attachVoiceMeta(payload, voiceMeta);
-    return this.sendJson(payload);
+  holdBargeIn(runId: number | null | undefined, reason: "speech" | "error" | "draft" = "error", voiceMeta?: VoiceCommandMeta): boolean {
+    return typeof runId === "number" && Number.isInteger(runId)
+      ? this.sendJson({ type: "task.barge_in_hold", reason, run_id: runId }, voiceMeta)
+      : false;
   }
-
   resumeAfterBargeIn(): boolean {
     return this.sendJson({ type: "task.resume" });
   }
-
   stopGoal(reason = "stopped_by_user", opts?: { cancelReqId?: string }): boolean {
-    const payload: Record<string, unknown> = { type: "task.stop", reason };
-    if (opts?.cancelReqId) payload.cancel_req_id = opts.cancelReqId;
-    const sent = this.sendJson(payload);
+    const sent = this.sendJson(opts?.cancelReqId ? { type: "task.stop", reason, cancel_req_id: opts.cancelReqId } : { type: "task.stop", reason });
     if (!sent && !opts?.cancelReqId && this.httpBase && typeof fetch === "function") {
-      void fetch(`${this.httpBase.replace(/\/+$/, "")}/api/stop`, {
-        method: "POST",
-        headers: buildUiAuthHeaders(this.uiToken),
-      }).catch(() => undefined);
+      void fetch(`${this.httpBase.replace(/\/+$/, "")}/api/stop`, { method: "POST", headers: buildUiAuthHeaders(this.uiToken) }).catch(() => undefined);
     }
     return sent;
   }
-
   replyConfirm(requestId: string, approved: boolean): boolean {
     const cleanId = (requestId || "").trim();
-    if (!cleanId || typeof approved !== "boolean") return false;
-    return this.sendJson({ type: "confirm.reply", request_id: cleanId, approved });
+    return cleanId && typeof approved === "boolean" ? this.sendJson({ type: "confirm.reply", request_id: cleanId, approved }) : false;
   }
-
   setRecording(enabled: boolean): boolean {
     return this.sendJson({ type: "recording.set", enabled: Boolean(enabled) });
   }
-
-  openAudioStream(
-    callbacks: AudioStreamCallbacks,
-    opts?: AudioStreamOpenOptions,
-  ): AudioStreamHandle {
-    const wsBase = this.httpBase.replace(/^http/, "ws").replace(/\/+$/, "");
-    let audioWs = wsBase ? `${wsBase}/ws/hud-audio` : "/ws/hud-audio";
+  openAudioStream(callbacks: AudioStreamCallbacks, opts?: AudioStreamOpenOptions): AudioStreamHandle {
     const params = new URLSearchParams();
-    if (opts?.expectedVoiceChannel) {
-      params.set("expected_voice_channel", opts.expectedVoiceChannel);
-    }
-    if (opts?.expectedLocalAsrModel) {
-      params.set("expected_local_asr_model", opts.expectedLocalAsrModel);
-    }
+    if (opts?.expectedVoiceChannel) params.set("expected_voice_channel", opts.expectedVoiceChannel);
+    if (opts?.expectedLocalAsrModel) params.set("expected_local_asr_model", opts.expectedLocalAsrModel);
     const qs = params.toString();
-    if (qs) {
-      audioWs = `${audioWs}?${qs}`;
-    }
-    return new AudioStreamHandle(this.httpBase, audioWs, callbacks, this.uiToken);
+    return new AudioStreamHandle(this.httpBase, `${toWsUrl(this.httpBase, "/ws/hud-audio")}${qs ? `?${qs}` : ""}`, callbacks, this.uiToken);
   }
 }

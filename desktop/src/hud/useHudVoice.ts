@@ -1,5 +1,5 @@
 import type React from "react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { buildMicAudioConstraints, MicStreamCapture } from "../shared/audio";
 import {
   LOCAL_AUDIO_PARTIAL_INTERVAL_MS,
@@ -9,16 +9,7 @@ import {
   type MySkyHudClient,
   type VoiceCommandMeta,
 } from "../shared/client";
-import {
-  BARGE_IN_DRAFT_HINT,
-  BARGE_IN_VOICE_HINT,
-  isAmbiguousStopDraft,
-  isEmergencyStopUtterance,
-  isIdleVoiceNoise,
-  isPureVoiceFiller,
-  isShortActiveVoiceDraft,
-  LIVE_ACT_VOICE_HINT,
-} from "../shared/copy";
+import { BARGE_IN_DRAFT_HINT, BARGE_IN_VOICE_HINT, LIVE_ACT_VOICE_HINT } from "../shared/copy";
 import {
   normalizeLocalAsrModel,
   type HudStatus,
@@ -36,10 +27,8 @@ import {
   deriveVoiceActivityPhase,
   formatAudioFinalErrorToast,
   formatVoiceSettingsChangeToast,
-  isConflictingStopPreviewFinal,
   isLiveActWhileSpeakingBargeIn,
   isStaleEndedRunUtterance,
-  isStatusActWhileSpeaking,
   isUnpromotedStreamingInitStatus,
   mergeUtteranceChunk,
   quantizeAudioLevel,
@@ -49,13 +38,11 @@ import {
   shouldClearLocalBargeInOnStatus,
   shouldDispatchPartialSteer,
   shouldResumeBargeInOnTeardown,
-  updateUtteranceStopPreview,
   UTTERANCE_CHUNK_TTL_MS,
   VOICE_SPEECH_HOLD_MS,
   VOICE_SPEECH_RMS_THRESHOLD,
   type BargeInHoldReason,
   type PendingUtterance,
-  type UtteranceStopPreview,
 } from "./hudHelpers";
 
 export interface UseHudVoiceOptions {
@@ -68,7 +55,6 @@ export interface UseHudVoiceOptions {
   statusBargeIn: boolean;
   statusRunId?: number;
   statusStopEpoch?: number;
-  statusActWhileSpeaking?: boolean;
   actWhileSpeaking?: boolean;
   voiceAutoSend?: boolean;
   isRunning: boolean;
@@ -76,10 +62,7 @@ export interface UseHudVoiceOptions {
   stopSpeech: () => void;
   stopTaskCore: (reason: string) => boolean;
   submitGoal: (rawText?: string, voiceMeta?: VoiceCommandMeta) => void;
-  steerGoal: (
-    text: string,
-    steerOpts?: { isManualText?: boolean; voiceMeta?: VoiceCommandMeta },
-  ) => boolean;
+  steerGoal: (text: string, steerOpts?: { isManualText?: boolean; voiceMeta?: VoiceCommandMeta }) => boolean;
   expandHud: (opts?: { focus?: boolean }) => void;
   scheduleDomFocus: (fn: () => void, delayMs?: number) => void;
   clearToast: () => void;
@@ -90,2215 +73,919 @@ export interface UseHudVoiceOptions {
   onVoiceError?: (text: string) => void;
 }
 
+interface UtteranceTrack {
+  open?: boolean;
+  originRunId?: number;
+  stopEpoch?: number;
+  stopPreviewFrozen?: boolean;
+  lastPartialSteer?: string;
+  idleStreaming?: boolean;
+}
+
+const INITIAL_UI = {
+  micOn: false,
+  micStarting: false,
+  drainingReopen: false,
+  audioLevel: 0,
+  voiceHint: "",
+  livePartial: "",
+  lastRecognized: "",
+  bargeInActive: false,
+  bargeInHoldReason: null as BargeInHoldReason | null,
+  stopPreviewFrozen: false,
+  userSpeaking: false,
+};
+type VoiceUiState = typeof INITIAL_UI;
+
+const createRuntimeState = (o: UseHudVoiceOptions) => ({
+  ui: { ...INITIAL_UI } as VoiceUiState,
+  pendingReopenToken: 0,
+  bargeInRunId: null as number | null,
+  prevBackendBargeIn: o.statusBargeIn,
+  prevStatusActive: o.statusActive,
+  lastStopEpoch: o.statusStopEpoch,
+  audio: null as MicStreamCapture | null,
+  stream: null as AudioStreamHandle | null,
+  drainingStream: null as AudioStreamHandle | null,
+  binding: null as { channel: VoiceChannel; localAsrModel: LocalAsrModel; denoiseMode: VoiceDenoiseMode; sensitivity: VoiceSensitivity } | null,
+  abort: new AbortController(),
+  pendingUtterance: null as PendingUtterance | null,
+  utts: new Map<string, UtteranceTrack>(),
+  settledIds: new Set<string>(),
+  stoppedIds: new Set<string>(),
+  deferred: null as { text: string; voiceMeta: VoiceCommandMeta; holdAsDraft: boolean } | null,
+  activeSpeechUid: null as string | null,
+  droppedAudioInFlight: false,
+  timers: {} as { recognized?: number; speechHold?: number },
+});
+type VoiceRuntimeState = ReturnType<typeof createRuntimeState>;
+
+const mergeEpoch = (a?: number, b?: number) => (typeof a === "number" && (b === undefined || a < b) ? a : b);
+
 export function useHudVoice(opts: UseHudVoiceOptions) {
-  const {
-    clientRef,
-    statusRef,
-    settingsRef,
-    ttsSpeakingRef,
-    inputRef,
-    statusActive,
-    statusBargeIn,
-    statusRunId,
-    statusStopEpoch,
-    statusActWhileSpeaking,
-    actWhileSpeaking,
-    voiceAutoSend,
-    isRunning,
-    ttsSpeaking,
-    stopSpeech,
-    stopTaskCore,
-    submitGoal,
-    steerGoal,
-    expandHud,
-    scheduleDomFocus,
-    clearToast,
-    showToast,
-    setInput,
-    setDispatchError,
-    setNotice,
-    onVoiceError,
-  } = opts;
+  const optsRef = useRef(opts);
+  optsRef.current = opts;
+  const [ui, setUi] = useState<VoiceUiState>(INITIAL_UI);
+  const stateRef = useRef<VoiceRuntimeState | null>(null);
+  stateRef.current ??= createRuntimeState(opts);
+  const s = stateRef.current;
 
-  const [micOn, setMicOn] = useState(false);
-  const [micStarting, setMicStarting] = useState(false);
-  const [drainingReopen, setDrainingReopen] = useState(false);
-  const [audioLevel, setAudioLevel] = useState(0);
-  const [voiceHint, setVoiceHint] = useState("");
-  const [livePartial, setLivePartial] = useState("");
-  const [lastRecognized, setLastRecognized] = useState("");
-  const [bargeInActive, setBargeInActive] = useState(false);
-  const [bargeInHoldReason, setBargeInHoldReason] = useState<BargeInHoldReason | null>(null);
-  const [stopPreviewFrozen, setStopPreviewFrozen] = useState(false);
-  const [userSpeaking, setUserSpeaking] = useState(false);
-
-  const micOnRef = useRef(micOn);
-  const micStartingRef = useRef(micStarting);
-  const drainingReopenRef = useRef(drainingReopen);
-  const pendingReopenTokenRef = useRef(0);
-  const bargeInActiveRef = useRef(bargeInActive);
-  const bargeInRunIdRef = useRef<number | null>(null);
-  const bargeInHoldReasonRef = useRef<BargeInHoldReason | null>(null);
-  const prevBackendBargeInRef = useRef(statusBargeIn);
-  const prevStatusActiveRef = useRef(statusActive);
-  const lastStopEpochRef = useRef<number | undefined>(statusStopEpoch);
-  micOnRef.current = micOn;
-  micStartingRef.current = micStarting;
-  drainingReopenRef.current = drainingReopen;
-  bargeInActiveRef.current = bargeInActive;
-
-  const audioRef = useRef<MicStreamCapture | null>(null);
-  const audioStreamRef = useRef<AudioStreamHandle | null>(null);
-  const drainingStreamRef = useRef<AudioStreamHandle | null>(null);
-  const activeAudioBindingRef = useRef<{
-    channel: VoiceChannel;
-    localAsrModel: LocalAsrModel;
-    denoiseMode: VoiceDenoiseMode;
-    sensitivity: VoiceSensitivity;
-  } | null>(null);
-  const captureAbortRef = useRef<AbortController>(new AbortController());
-  const pendingUtteranceRef = useRef<PendingUtterance | null>(null);
-  const settledUtteranceIdsRef = useRef<Set<string>>(new Set());
-  const stoppedUtteranceIdsRef = useRef<Set<string>>(new Set());
-  const openUtteranceIdsRef = useRef<Set<string>>(new Set());
-  const utteranceOriginRunIdRef = useRef<Map<string, number>>(new Map());
-  const utteranceStopEpochRef = useRef<Map<string, number>>(new Map());
-  const utteranceStopPreviewRef = useRef<Map<string, UtteranceStopPreview>>(new Map());
-  const stopPreviewFrozenKeysRef = useRef<Set<string>>(new Set());
-  const lastPartialSteerTextRef = useRef<Map<string, string>>(new Map());
-  const partialSteerStartedIdleRunRef = useRef<Set<string>>(new Set());
-  const partialAnonSeqRef = useRef<number>(0);
-  const activeAnonPartialUidRef = useRef<string | null>(null);
-  const unnamedSpeechOriginRunIdRef = useRef<number | null>(null);
-  const deferredVoiceTextRef = useRef<string>("");
-  const deferredVoiceMetaRef = useRef<VoiceCommandMeta | null>(null);
-  const activeSpeechUtteranceIdRef = useRef<string | null>(null);
-  const poisonedUnidentifiedRef = useRef(false);
-  const droppedAudioInFlightRef = useRef(false);
-  const recognizedTimerRef = useRef<number | null>(null);
-  const speechHoldTimerRef = useRef<number | null>(null);
-
-  const clearUserSpeaking = useCallback(() => {
-    if (speechHoldTimerRef.current !== null) {
-      window.clearTimeout(speechHoldTimerRef.current);
-      speechHoldTimerRef.current = null;
+  const patchUi = (patch: Partial<VoiceUiState>) => {
+    if (!(Object.keys(patch) as (keyof VoiceUiState)[]).some((k) => s.ui[k] !== patch[k])) return;
+    s.ui = { ...s.ui, ...patch };
+    setUi(s.ui);
+  };
+  const notifyError = (msg: string, ms = 3400, tone: "warn" | "error" = "error") => (optsRef.current.showToast(msg, ms, { tone }), optsRef.current.onVoiceError?.(msg));
+  const setTimedUi = (key: "recognized" | "speechHold", onP: Partial<VoiceUiState>, offP: Partial<VoiceUiState>, ms?: number) => {
+    if (s.timers[key] !== undefined) {
+      window.clearTimeout(s.timers[key]);
+      delete s.timers[key];
     }
-    setUserSpeaking(false);
-  }, []);
+    if (ms === undefined) return patchUi(offP);
+    patchUi(onP);
+    s.timers[key] = window.setTimeout(() => (delete s.timers[key], patchUi(offP)), ms);
+  };
+  const clearUserSpeaking = () => setTimedUi("speechHold", {}, { userSpeaking: false });
+  const pulseUserSpeaking = (ms = VOICE_SPEECH_HOLD_MS) => setTimedUi("speechHold", { userSpeaking: true }, { userSpeaking: false }, ms);
+  const clearRecognized = () => setTimedUi("recognized", {}, { lastRecognized: "" });
+  const showRecognized = (text: string, ms = 3000) => setTimedUi("recognized", { lastRecognized: text }, { lastRecognized: "" }, ms);
 
-  const pulseUserSpeaking = useCallback((holdMs: number = VOICE_SPEECH_HOLD_MS) => {
-    setUserSpeaking(true);
-    if (speechHoldTimerRef.current !== null) {
-      window.clearTimeout(speechHoldTimerRef.current);
+  const touchUtt = (uid: string): UtteranceTrack => {
+    const u = s.utts.get(uid) ?? {};
+    rememberBoundedEntry(s.utts, uid, u);
+    return u;
+  };
+  const anyUtt = (pred: (u: UtteranceTrack) => boolean) => {
+    for (const u of s.utts.values()) if (pred(u)) return true;
+    return false;
+  };
+  const clearIdleStreaming = (uid?: string) => {
+    for (const u of uid ? [s.utts.get(uid)].filter((x): x is UtteranceTrack => Boolean(x)) : s.utts.values()) {
+      delete u.idleStreaming;
+      delete u.lastPartialSteer;
     }
-    speechHoldTimerRef.current = window.setTimeout(() => {
-      speechHoldTimerRef.current = null;
-      setUserSpeaking(false);
-    }, holdMs);
-  }, []);
-
-  const clearRecognized = useCallback(() => {
-    if (recognizedTimerRef.current !== null) {
-      window.clearTimeout(recognizedTimerRef.current);
-      recognizedTimerRef.current = null;
-    }
-    setLastRecognized("");
-  }, []);
-
-  const showRecognized = useCallback((text: string, ms = 3000) => {
-    if (recognizedTimerRef.current !== null) {
-      window.clearTimeout(recognizedTimerRef.current);
-      recognizedTimerRef.current = null;
-    }
-    setLastRecognized(text);
-    recognizedTimerRef.current = window.setTimeout(() => {
-      setLastRecognized("");
-      recognizedTimerRef.current = null;
-    }, ms);
-  }, []);
-
-  const clearPendingUtterance = useCallback(() => {
-    const pending = pendingUtteranceRef.current;
-    if (pending && pending.timer !== null) {
-      window.clearTimeout(pending.timer);
-    }
-    pendingUtteranceRef.current = null;
-  }, []);
-
-  const clearDeferredVoiceAction = useCallback(() => {
-    deferredVoiceTextRef.current = "";
-    deferredVoiceMetaRef.current = null;
-  }, []);
-
-  const clearUtteranceRefs = useCallback((clearOpts?: { includeStopPreview?: boolean }) => {
-    openUtteranceIdsRef.current.clear();
-    utteranceOriginRunIdRef.current.clear();
-    utteranceStopEpochRef.current.clear();
-    if (clearOpts?.includeStopPreview) {
-      utteranceStopPreviewRef.current.clear();
-      stopPreviewFrozenKeysRef.current.clear();
-      setStopPreviewFrozen(false);
-    }
-    lastPartialSteerTextRef.current.clear();
-    partialSteerStartedIdleRunRef.current.clear();
-    activeAnonPartialUidRef.current = null;
-    unnamedSpeechOriginRunIdRef.current = null;
-    activeSpeechUtteranceIdRef.current = null;
-  }, []);
-
-  const resetCaptureSessionState = useCallback(() => {
-    captureAbortRef.current.abort();
-    captureAbortRef.current = new AbortController();
+  };
+  const clearPendingUtterance = () => {
+    if (s.pendingUtterance?.timer != null) window.clearTimeout(s.pendingUtterance.timer);
+    s.pendingUtterance = null;
+  };
+  const clearUtteranceState = (includeStopPreview = false) => {
+    if (includeStopPreview) (s.utts.clear(), patchUi({ stopPreviewFrozen: false }));
+    else for (const [k, u] of s.utts) u.stopPreviewFrozen ? s.utts.set(k, { stopPreviewFrozen: true }) : s.utts.delete(k);
+    s.activeSpeechUid = null;
+  };
+  const dropUidTracking = (uid?: string) => {
+    if (!uid) return;
+    const hadFrozen = Boolean(s.utts.get(uid)?.stopPreviewFrozen);
+    s.utts.delete(uid);
+    if (hadFrozen) patchUi({ stopPreviewFrozen: anyUtt((u) => Boolean(u.stopPreviewFrozen)) });
+    if (s.activeSpeechUid === uid) s.activeSpeechUid = null;
+  };
+  const abortUtterance = (uid?: string, optsAbort?: { clearDeferred?: boolean; forcePending?: boolean }) => {
+    if (optsAbort?.forcePending || !uid || s.pendingUtterance?.key === (uid ?? "__default__")) clearPendingUtterance();
+    if (optsAbort?.clearDeferred) s.deferred = null;
+    patchUi({ livePartial: "" });
+    if (uid) rememberBoundedId(s.settledIds, uid);
+  };
+  const resetCaptureSessionState = () => {
+    s.abort.abort();
+    s.abort = new AbortController();
     clearPendingUtterance();
-    clearDeferredVoiceAction();
-    settledUtteranceIdsRef.current.clear();
-    stoppedUtteranceIdsRef.current.clear();
-    clearUtteranceRefs({ includeStopPreview: true });
-    poisonedUnidentifiedRef.current = false;
-    droppedAudioInFlightRef.current = false;
-  }, [clearDeferredVoiceAction, clearPendingUtterance, clearUtteranceRefs]);
+    s.deferred = null;
+    s.settledIds.clear();
+    s.stoppedIds.clear();
+    clearUtteranceState(true);
+    s.droppedAudioInFlight = false;
+  };
 
-  const setHoldReason = useCallback((reason: BargeInHoldReason | null) => {
-    bargeInHoldReasonRef.current = reason;
-    setBargeInHoldReason(reason);
-  }, []);
-
-  const getActiveBargeInHint = useCallback(
-    () =>
-      resolveBargeInVoiceHint({
-        actWhileSpeaking: settingsRef.current?.act_while_speaking !== false,
-        statusActWhileSpeaking: isStatusActWhileSpeaking(statusRef.current),
-        voiceAutoSend: settingsRef.current?.voice_auto_send !== false,
-        holdReason: bargeInHoldReasonRef.current,
-        stopPreviewFrozen: stopPreviewFrozenKeysRef.current.size > 0,
-      }),
-    [settingsRef, statusRef],
-  );
-
-  const ensureBargeInActive = useCallback(
-    (voiceMeta?: VoiceCommandMeta): boolean => {
-      if (bargeInActiveRef.current) return true;
-      if (!clientRef.current?.bargeIn(voiceMeta)) return false;
-      const runId =
-        typeof statusRef.current?.run_id === "number" ? statusRef.current.run_id : null;
-      bargeInActiveRef.current = true;
-      bargeInRunIdRef.current = runId;
-      setBargeInActive(true);
+  const getActiveBargeInHint = () =>
+    resolveBargeInVoiceHint({
+      actWhileSpeaking: optsRef.current.settingsRef.current?.act_while_speaking !== false,
+      status: optsRef.current.statusRef.current,
+      voiceAutoSend: optsRef.current.settingsRef.current?.voice_auto_send !== false,
+      holdReason: s.ui.bargeInHoldReason,
+      stopPreviewFrozen: anyUtt((u) => Boolean(u.stopPreviewFrozen)),
+    });
+  const isSameBargeInRun = () => {
+    const rid = optsRef.current.statusRef.current?.run_id;
+    return s.bargeInRunId === null || rid === undefined || s.bargeInRunId === rid;
+  };
+  const ensureBargeInActive = (voiceMeta?: VoiceCommandMeta): boolean => {
+    if (s.ui.bargeInActive) return true;
+    if (!optsRef.current.clientRef.current?.bargeIn(voiceMeta)) return false;
+    const rid = optsRef.current.statusRef.current?.run_id;
+    s.bargeInRunId = typeof rid === "number" ? rid : null;
+    patchUi({ bargeInActive: true });
+    return true;
+  };
+  const clearBargeInState = () => {
+    s.bargeInRunId = null;
+    for (const u of s.utts.values()) delete u.stopPreviewFrozen;
+    const h = s.ui.voiceHint;
+    patchUi({
+      bargeInActive: false,
+      bargeInHoldReason: null,
+      stopPreviewFrozen: false,
+      ...(h === BARGE_IN_VOICE_HINT || h === LIVE_ACT_VOICE_HINT || h === BARGE_IN_DRAFT_HINT ? { voiceHint: s.ui.micOn ? "聆听中" : "" } : {}),
+    });
+  };
+  const resumeBargeInIfNeeded = (ro?: { stoppingTask?: boolean; gracefulDrainActive?: boolean }): boolean => {
+    const st = optsRef.current.statusRef.current;
+    if (ro?.gracefulDrainActive || (s.ui.bargeInHoldReason && !ro?.stoppingTask && st?.active && isSameBargeInRun())) return false;
+    const shouldResume = shouldResumeBargeInOnTeardown({
+      statusActive: Boolean(st?.active),
+      bargeInActive: s.ui.bargeInActive,
+      stoppingTask: ro?.stoppingTask,
+      gracefulDrainActive: ro?.gracefulDrainActive,
+      holdReason: s.ui.bargeInHoldReason,
+      bargeInRunId: s.bargeInRunId,
+      currentRunId: st?.run_id,
+    });
+    if (s.ui.bargeInActive) clearBargeInState();
+    return shouldResume ? Boolean(optsRef.current.clientRef.current?.resumeAfterBargeIn()) : false;
+  };
+  const isUnpromotedStreamingInit = (uid?: string) =>
+    isUnpromotedStreamingInitStatus(optsRef.current.statusRef.current, uid ? Boolean(s.utts.get(uid)?.idleStreaming) : anyUtt((u) => Boolean(u.idleStreaming)));
+  const discardUnpromotedStreamingInit = (uid?: string) => (clearIdleStreaming(uid), clearBargeInState(), optsRef.current.clientRef.current?.resumeAfterBargeIn());
+  const preserveBargeInHoldOnError = (forceIdle = false, voiceMeta?: VoiceCommandMeta): boolean => {
+    if (forceIdle || isUnpromotedStreamingInit()) return (discardUnpromotedStreamingInit(), false);
+    const o = optsRef.current;
+    const hold = Boolean(o.statusRef.current?.active && s.ui.bargeInActive && isSameBargeInRun());
+    if (hold) {
+      patchUi({ bargeInHoldReason: "error", ...(s.ui.micOn ? { voiceHint: BARGE_IN_VOICE_HINT } : {}) });
+      o.clientRef.current?.holdBargeIn(s.bargeInRunId ?? o.statusRef.current?.run_id ?? null, "error", voiceMeta);
+    }
+    return hold;
+  };
+  const hasUnsettledSpeech = () =>
+    Boolean(s.activeSpeechUid || anyUtt((u) => Boolean(u.open)) || s.deferred || s.pendingUtterance || s.drainingStream?.hasPendingDrain() || s.drainingStream?.hasUnfinalizedSpeech());
+  const hasMatchingOpenUtterance = (excludeUid?: string): boolean => {
+    const cur = optsRef.current.statusRef.current;
+    const curRunId = typeof cur?.run_id === "number" ? cur.run_id : null;
+    const curEpoch = typeof cur?.stop_epoch === "number" ? cur.stop_epoch : null;
+    for (const [uid, u] of s.utts) {
+      if (!u.open || (excludeUid && uid === excludeUid)) continue;
+      if (curEpoch !== null && u.stopEpoch !== undefined && u.stopEpoch !== curEpoch) continue;
+      if (cur?.active && curRunId !== null && u.originRunId !== undefined && u.originRunId !== curRunId) continue;
       return true;
-    },
-    [clientRef, statusRef],
-  );
-
-  const clearBargeInState = useCallback(() => {
-    bargeInActiveRef.current = false;
-    bargeInRunIdRef.current = null;
-    stopPreviewFrozenKeysRef.current.clear();
-    setStopPreviewFrozen(false);
-    setHoldReason(null);
-    setBargeInActive(false);
-    setVoiceHint((prev) =>
-      prev === BARGE_IN_VOICE_HINT ||
-      prev === LIVE_ACT_VOICE_HINT ||
-      prev === BARGE_IN_DRAFT_HINT
-        ? micOnRef.current
-          ? "聆听中"
-          : ""
-        : prev,
-    );
-  }, [setHoldReason]);
-
-  const resumeBargeInIfNeeded = useCallback(
-    (resumeOpts?: { stoppingTask?: boolean; gracefulDrainActive?: boolean }): boolean => {
-      const shouldResume = shouldResumeBargeInOnTeardown({
-        statusActive: Boolean(statusRef.current?.active),
-        bargeInActive: bargeInActiveRef.current,
-        stoppingTask: resumeOpts?.stoppingTask,
-        gracefulDrainActive: resumeOpts?.gracefulDrainActive,
-        holdReason: bargeInHoldReasonRef.current,
-        bargeInRunId: bargeInRunIdRef.current,
-        currentRunId: statusRef.current?.run_id,
-      });
-      if (resumeOpts?.gracefulDrainActive) {
-        return false;
-      }
-      if (
-        bargeInHoldReasonRef.current &&
-        !resumeOpts?.stoppingTask &&
-        statusRef.current?.active &&
-        (bargeInRunIdRef.current === null ||
-          bargeInRunIdRef.current === statusRef.current?.run_id)
-      ) {
-        // Keep active barge-in pause intact while waiting on an editable draft or after an audio error.
-        return false;
-      }
-      if (bargeInActiveRef.current) {
-        clearBargeInState();
-      }
-      if (!shouldResume) return false;
-      return Boolean(clientRef.current?.resumeAfterBargeIn());
-    },
-    [clearBargeInState, clientRef, statusRef],
-  );
-
-  const isUnpromotedStreamingInit = useCallback(
-    (previewKey?: string): boolean =>
-      isUnpromotedStreamingInitStatus(
-        statusRef.current,
-        previewKey
-          ? partialSteerStartedIdleRunRef.current.has(previewKey)
-          : partialSteerStartedIdleRunRef.current.size > 0,
+    }
+    return false;
+  };
+  const isStaleEvent = (
+    originRunId: number | null | undefined,
+    uttStopEpoch: number | undefined,
+    extra?: { staleAfterStop?: boolean; isIdleStreamingRun?: boolean; wireOriginRunId?: number | null },
+  ): boolean => {
+    const cur = optsRef.current.statusRef.current;
+    return isStaleEndedRunUtterance({
+      statusActive: Boolean(cur?.active),
+      currentRunId: cur?.run_id,
+      originRunId,
+      lastCompletedRunId: cur?.last_completed_run_id,
+      staleAfterStop: extra?.staleAfterStop,
+      staleFromStopEpoch: typeof uttStopEpoch === "number" && typeof cur?.stop_epoch === "number" && uttStopEpoch !== cur.stop_epoch,
+      awaitingStartedRunStatus: Boolean(
+        (extra?.isIdleStreamingRun && cur?.active && cur?.streaming_init === true) ||
+          (typeof extra?.wireOriginRunId === "number" && (typeof cur?.run_id !== "number" || extra.wireOriginRunId > cur.run_id)),
       ),
-    [statusRef],
-  );
-
-  const discardUnpromotedStreamingInit = useCallback(
-    (previewKey?: string) => {
-      if (previewKey) {
-        partialSteerStartedIdleRunRef.current.delete(previewKey);
-        lastPartialSteerTextRef.current.delete(previewKey);
-      } else {
-        partialSteerStartedIdleRunRef.current.clear();
-        lastPartialSteerTextRef.current.clear();
-      }
-      clearBargeInState();
-      clientRef.current?.resumeAfterBargeIn();
-    },
-    [clearBargeInState, clientRef],
-  );
-
-  const rememberUtteranceStopEpoch = useCallback(
-    (previewKey: string): number | undefined => {
-      const existing = utteranceStopEpochRef.current.get(previewKey);
-      if (existing !== undefined) return existing;
-      const curEpoch = statusRef.current?.stop_epoch;
-      if (typeof curEpoch !== "number") return undefined;
-      rememberBoundedEntry(utteranceStopEpochRef.current, previewKey, curEpoch);
-      return curEpoch;
-    },
-    [statusRef],
-  );
-
-  const preserveBargeInHoldOnError = useCallback(
-    (forceUnpromotedIdle = false, voiceMeta?: VoiceCommandMeta): boolean => {
-      if (forceUnpromotedIdle || isUnpromotedStreamingInit()) {
-        discardUnpromotedStreamingInit();
-        return false;
-      }
-      const statusNowActive = Boolean(statusRef.current?.active);
-      const sameBargeInRun =
-        bargeInRunIdRef.current === null ||
-        statusRef.current?.run_id === undefined ||
-        bargeInRunIdRef.current === statusRef.current?.run_id;
-      const shouldHold = Boolean(statusNowActive && bargeInActiveRef.current && sameBargeInRun);
-      if (shouldHold) {
-        setHoldReason("error");
-        if (micOnRef.current) {
-          setVoiceHint(BARGE_IN_VOICE_HINT);
-        }
-        const effectiveRunId = bargeInRunIdRef.current ?? statusRef.current?.run_id ?? null;
-        clientRef.current?.holdBargeIn(effectiveRunId, "error", voiceMeta);
-      }
-      return shouldHold;
-    },
-    [clientRef, discardUnpromotedStreamingInit, isUnpromotedStreamingInit, setHoldReason, statusRef],
-  );
-
-  const resumeBargeInIfIdleSpeech = useCallback((): boolean => {
-    if (
-      activeSpeechUtteranceIdRef.current ||
-      openUtteranceIdsRef.current.size > 0 ||
-      deferredVoiceTextRef.current ||
-      pendingUtteranceRef.current ||
-      drainingStreamRef.current?.hasPendingDrain() ||
-      drainingStreamRef.current?.hasUnfinalizedSpeech()
-    ) {
-      return false;
+    });
+  };
+  const syncAuthoritativeUtteranceMeta = (uid: string | undefined, meta?: AudioUtteranceMeta): number | undefined => {
+    const cur = optsRef.current.statusRef.current;
+    const u = uid ? touchUtt(uid) : undefined;
+    const ep = typeof meta?.stopEpoch === "number" ? meta.stopEpoch : u?.stopEpoch ?? (typeof cur?.stop_epoch === "number" ? cur.stop_epoch : undefined);
+    if (u && ep !== undefined) u.stopEpoch = ep;
+    if (!uid || !u) return ep;
+    if (meta && Object.prototype.hasOwnProperty.call(meta, "originRunId")) {
+      if (typeof meta.originRunId === "number") {
+        if (u.originRunId === undefined || !u.idleStreaming || meta.originRunId >= u.originRunId) u.originRunId = meta.originRunId;
+      } else if (meta.originRunId === null) delete u.originRunId;
+    } else if (!isUnpromotedStreamingInit(uid) && cur?.active && typeof cur.run_id === "number" && u.originRunId === undefined) {
+      u.originRunId = cur.run_id;
     }
-    return resumeBargeInIfNeeded();
-  }, [resumeBargeInIfNeeded]);
+    return ep;
+  };
 
-  /**
-   * Release microphone tracks and AudioContext immediately.
-   * When `graceful` is true (user clicked mic-off), flushes any buffered tail PCM samples
-   * before sending `flush` and keeps the socket briefly in `drainingStreamRef` so any trailing
-   * final transcript still completes cleanly without colliding with a newly reopened mic.
-   */
-  const teardownAudio = useCallback(
-    (teardownOpts?: { graceful?: boolean; stoppingTask?: boolean }) => {
-      const graceful = Boolean(teardownOpts?.graceful);
-      const draining = drainingStreamRef.current;
-      const hadUnresolvedBeforeTeardown = Boolean(
-        !graceful &&
-          !teardownOpts?.stoppingTask &&
-          (pendingUtteranceRef.current ||
-            deferredVoiceTextRef.current ||
-            openUtteranceIdsRef.current.size > 0 ||
-            activeSpeechUtteranceIdRef.current ||
-            draining?.hasPendingDrain() ||
-            draining?.hasUnfinalizedSpeech() ||
-            audioStreamRef.current?.hasUnfinalizedSpeech()),
-      );
-      if (draining) {
-        drainingStreamRef.current = null;
-        draining.closeImmediate();
-      }
-      audioRef.current?.stop({ flushTail: graceful });
-      audioRef.current = null;
-      const stream = audioStreamRef.current;
-      audioStreamRef.current = null;
-      activeAudioBindingRef.current = null;
-      let gracefulDrainActive = false;
-      if (stream) {
-        if (graceful) {
-          gracefulDrainActive = stream.close({ graceful: true, drainTimeoutMs: 3000 });
-          if (gracefulDrainActive) {
-            drainingStreamRef.current = stream;
-          }
-        } else {
-          stream.closeImmediate();
-        }
-      }
-      const hadIdleStreamingBeforeTeardown = partialSteerStartedIdleRunRef.current.size > 0;
-      if (!graceful) {
-        resetCaptureSessionState();
-      }
-      let discardedIdleInTeardown = false;
-      if (hadUnresolvedBeforeTeardown && !teardownOpts?.stoppingTask) {
-        const wasAlreadyHeld = Boolean(bargeInHoldReasonRef.current);
-        const preservedPause = preserveBargeInHoldOnError(hadIdleStreamingBeforeTeardown);
-        if (!preservedPause && hadIdleStreamingBeforeTeardown) {
-          discardedIdleInTeardown = true;
-        }
-        if (preservedPause && !wasAlreadyHeld) {
-          const msg = "语音尚未收尾已中断，任务已保持暂停，请重试、改用文字或手动继续";
-          showToast(msg, 3400, { tone: "error" });
-          onVoiceError?.(msg);
-        }
-      }
-      const resumed = resumeBargeInIfNeeded({
-        stoppingTask: teardownOpts?.stoppingTask,
-        gracefulDrainActive,
-      });
-      if (
-        !resumed &&
-        !discardedIdleInTeardown &&
-        hadIdleStreamingBeforeTeardown &&
-        !teardownOpts?.stoppingTask &&
-        !gracefulDrainActive
-      ) {
-        discardUnpromotedStreamingInit();
-      }
-      micOnRef.current = false;
-      micStartingRef.current = false;
-      drainingReopenRef.current = false;
-      setMicOn(false);
-      setMicStarting(false);
-      setDrainingReopen(false);
-      setAudioLevel(0);
-      clearUserSpeaking();
-      setVoiceHint("");
-      if (!graceful) {
-        setLivePartial("");
-        clearRecognized();
-      }
-    },
-    [
-      clearRecognized,
-      clearUserSpeaking,
-      discardUnpromotedStreamingInit,
-      onVoiceError,
-      preserveBargeInHoldOnError,
-      resetCaptureSessionState,
-      resumeBargeInIfNeeded,
-      showToast,
-    ],
-  );
-
-  const resetForStop = useCallback(
-    (stopOpts?: { keepMic?: boolean }) => {
-      clearPendingUtterance();
-      clearDeferredVoiceAction();
-      clearBargeInState();
-      clearUserSpeaking();
-      if (stopOpts?.keepMic) {
-        setLivePartial("");
-        clearRecognized();
-        audioStreamRef.current?.setActive(false, false, LOCAL_AUDIO_PARTIAL_INTERVAL_MS);
-        if (micOnRef.current) setVoiceHint("聆听中");
-      } else {
-        teardownAudio({ graceful: false, stoppingTask: true });
-      }
-    },
-    [
-      clearBargeInState,
-      clearDeferredVoiceAction,
-      clearPendingUtterance,
-      clearRecognized,
-      clearUserSpeaking,
-      teardownAudio,
-    ],
-  );
-
-  const hasLiveCapture = useCallback(
-    () => Boolean(audioRef.current || micStartingRef.current),
-    [],
-  );
-
-  const cleanupVoice = useCallback(() => {
-    clearRecognized();
+  const teardownAudio = (to?: { graceful?: boolean; stoppingTask?: boolean }) => {
+    const graceful = Boolean(to?.graceful);
+    const hadUnresolved = Boolean(!graceful && !to?.stoppingTask && (hasUnsettledSpeech() || s.stream?.hasUnfinalizedSpeech()));
+    s.drainingStream?.closeImmediate();
+    s.drainingStream = null;
+    s.audio?.stop({ flushTail: graceful });
+    s.audio = null;
+    const stream = s.stream;
+    s.stream = s.binding = null;
+    let gracefulDrainActive = false;
+    if (stream) {
+      if (graceful) {
+        gracefulDrainActive = stream.close({ graceful: true, drainTimeoutMs: 3000 });
+        if (gracefulDrainActive) s.drainingStream = stream;
+      } else stream.closeImmediate();
+    }
+    const hadIdle = anyUtt((u) => Boolean(u.idleStreaming));
+    if (!graceful) resetCaptureSessionState();
+    let discardedIdle = false;
+    if (hadUnresolved && !to?.stoppingTask) {
+      const wasHeld = Boolean(s.ui.bargeInHoldReason);
+      const preserved = preserveBargeInHoldOnError(hadIdle);
+      if (!preserved && hadIdle) discardedIdle = true;
+      if (preserved && !wasHeld) notifyError("语音尚未收尾已中断，任务已保持暂停，请重试、改用文字或手动继续");
+    }
+    const resumed = resumeBargeInIfNeeded({ stoppingTask: to?.stoppingTask, gracefulDrainActive });
+    if (!resumed && !discardedIdle && hadIdle && !to?.stoppingTask && !gracefulDrainActive) discardUnpromotedStreamingInit();
     clearUserSpeaking();
+    if (!graceful) clearRecognized();
+    patchUi({ micOn: false, micStarting: false, drainingReopen: false, audioLevel: 0, voiceHint: "", ...(!graceful ? { livePartial: "" } : {}) });
+  };
+
+  const resetForStop = (so?: { keepMic?: boolean }) => {
     clearPendingUtterance();
-    teardownAudio({ graceful: false });
-  }, [clearPendingUtterance, clearRecognized, clearUserSpeaking, teardownAudio]);
+    s.deferred = null;
+    clearBargeInState();
+    clearUserSpeaking();
+    if (!so?.keepMic) return teardownAudio({ graceful: false, stoppingTask: true });
+    patchUi({ livePartial: "", ...(s.ui.micOn ? { voiceHint: "聆听中" } : {}) });
+    clearRecognized();
+    s.stream?.setActive(false, false, LOCAL_AUDIO_PARTIAL_INTERVAL_MS);
+  };
 
-  const markUtteranceSettled = useCallback((utteranceId?: string) => {
-    if (utteranceId) {
-      rememberBoundedId(settledUtteranceIdsRef.current, utteranceId);
+  const triggerVoiceEmergencyStop = (so: { utteranceId?: string; fromPartial?: boolean }) => {
+    const o = optsRef.current;
+    abortUtterance(so.utteranceId, { clearDeferred: true, forcePending: true });
+    clearBargeInState();
+    if (so.utteranceId) (dropUidTracking(so.utteranceId), rememberBoundedId(s.stoppedIds, so.utteranceId));
+    if (!so.fromPartial) s.activeSpeechUid = null;
+    s.droppedAudioInFlight = false;
+    const keepMic = (!so.fromPartial || Boolean(so.utteranceId)) && o.settingsRef.current?.work_mode === "continuous" && s.ui.micOn;
+    if (o.statusRef.current?.active) {
+      resetForStop({ keepMic });
+      const sent = o.stopTaskCore("voice_stop");
+      o.showToast(sent ? (so.fromPartial ? "已停止" : "已发送停止指令") : "连接断开，已尝试停止", 2000, { tone: sent ? "warn" : "error" });
+    } else {
+      if (!keepMic) teardownAudio({ graceful: false, stoppingTask: true });
+      o.clientRef.current?.stopGoal("voice_stop");
+      o.showToast("当前已停止", 1800, { tone: "info" });
     }
-  }, []);
+  };
 
-  // Synchronize local barge-in state when the backend task stops, switches run_id,
-  // transitions `barge_in` from true -> false, or bumps `stop_epoch` (e.g. external POST /api/stop).
-  useEffect(() => {
-    const prevBackendBargeIn = prevBackendBargeInRef.current;
-    prevBackendBargeInRef.current = statusBargeIn;
-    const prevActive = prevStatusActiveRef.current;
-    prevStatusActiveRef.current = statusActive;
-    const prevStopEpoch = lastStopEpochRef.current;
-    lastStopEpochRef.current = statusStopEpoch;
+  const routeFinal = (ov: Partial<Parameters<typeof decideVoiceFinalRoute>[0]> & { text: string }) => {
+    const cur = optsRef.current.statusRef.current;
+    return decideVoiceFinalRoute({
+      statusActive: Boolean(cur?.active),
+      bargeInActive: s.ui.bargeInActive,
+      voiceAutoSend: optsRef.current.settingsRef.current?.voice_auto_send !== false,
+      isStop: false,
+      holdReason: s.ui.bargeInHoldReason,
+      bargeInRunId: s.bargeInRunId,
+      currentRunId: cur?.run_id,
+      lastCompletedRunId: cur?.last_completed_run_id,
+      ...ov,
+    });
+  };
 
-    const stopEpochIncreased =
-      typeof statusStopEpoch === "number" &&
-      typeof prevStopEpoch === "number" &&
-      statusStopEpoch > prevStopEpoch;
+  const dispatchResolvedVoiceText = (
+    combinedText: string,
+    payload: AudioFinalPayload,
+    d?: { holdAsDraft?: boolean; voiceMeta?: VoiceCommandMeta; awaitingStartedRunStatus?: boolean },
+  ) => {
+    const clean = combinedText.trim();
+    if (!clean) return;
+    const o = optsRef.current;
+    const cur = o.statusRef.current;
+    const effOrigin = d?.voiceMeta && Object.prototype.hasOwnProperty.call(d.voiceMeta, "originRunId") ? d.voiceMeta.originRunId : payload.originRunId;
+    const route = routeFinal({
+      text: clean,
+      isStop: Boolean(payload.isStop),
+      holdAsDraft: Boolean(d?.holdAsDraft),
+      hasNewerActiveSpeech: false,
+      originRunId: effOrigin,
+      staleAfterStop: payload.staleAfterStop,
+      awaitingStartedRunStatus: d?.awaitingStartedRunStatus,
+    });
+    if (route === "stop") return triggerVoiceEmergencyStop({ utteranceId: payload.utteranceId });
+    if (route === "resume") return void resumeBargeInIfNeeded();
+    if (route === "ignore") return;
 
-    if (stopEpochIncreased) {
-      const hadUnnamedSpeech = Boolean(
-        unnamedSpeechOriginRunIdRef.current !== null ||
-          lastPartialSteerTextRef.current.has("__unnamed__") ||
-          partialSteerStartedIdleRunRef.current.has("__unnamed__") ||
-          utteranceStopEpochRef.current.has("__unnamed__") ||
-          activeAnonPartialUidRef.current !== null,
-      );
-      for (const uid of openUtteranceIdsRef.current) {
-        markUtteranceSettled(uid);
+    const voiceMeta: VoiceCommandMeta = d?.voiceMeta ?? {
+      stopEpoch: payload.stopEpoch,
+      utteranceId: payload.utteranceId,
+      audioSessionId: payload.audioSessionId ?? s.stream?.getSessionId(),
+      originRunId: effOrigin,
+    };
+    if (route === "draft") {
+      if (isUnpromotedStreamingInit()) discardUnpromotedStreamingInit();
+      else if (cur?.active && ensureBargeInActive(voiceMeta) && isSameBargeInRun()) {
+        patchUi({ bargeInHoldReason: "draft" });
+        o.clientRef.current?.holdBargeIn(s.bargeInRunId ?? cur?.run_id ?? null, "draft", voiceMeta);
       }
-      if (activeSpeechUtteranceIdRef.current) {
-        markUtteranceSettled(activeSpeechUtteranceIdRef.current);
-      }
-      for (const key of lastPartialSteerTextRef.current.keys()) {
-        if (key !== "__unnamed__") markUtteranceSettled(key);
-      }
-      if (hadUnnamedSpeech) {
-        poisonedUnidentifiedRef.current = true;
-      }
-      clearUtteranceRefs({ includeStopPreview: true });
-      clearPendingUtterance();
-      clearDeferredVoiceAction();
-      clearBargeInState();
-      setLivePartial("");
-      return;
+      o.setInput(clean);
+      if (s.ui.bargeInActive && s.ui.micOn) patchUi({ voiceHint: BARGE_IN_DRAFT_HINT });
+      o.expandHud({ focus: true });
+      return o.scheduleDomFocus(() => o.inputRef.current?.focus(), 60);
     }
-
-    if (prevActive && !statusActive && partialSteerStartedIdleRunRef.current.size > 0) {
-      partialSteerStartedIdleRunRef.current.clear();
-      lastPartialSteerTextRef.current.clear();
-    }
-
-    // Bind active idle-started streaming_init utterances to the new run_id once status arrives.
-    if (
-      statusActive &&
-      statusRef.current?.streaming_init === true &&
-      typeof statusRunId === "number" &&
-      partialSteerStartedIdleRunRef.current.size > 0
-    ) {
-      for (const key of partialSteerStartedIdleRunRef.current) {
-        if (key === "__unnamed__") {
-          unnamedSpeechOriginRunIdRef.current = statusRunId;
-        } else {
-          rememberBoundedEntry(utteranceOriginRunIdRef.current, key, statusRunId);
-        }
-      }
-    }
-
-    // Sweep stale closed origin-run entries once their run completes naturally and hub is idle.
-    if (!statusActive && typeof statusRef.current?.last_completed_run_id === "number") {
-      const completedRid = statusRef.current.last_completed_run_id;
-      for (const [uid, rid] of utteranceOriginRunIdRef.current) {
-        if (rid === completedRid && !openUtteranceIdsRef.current.has(uid)) {
-          utteranceOriginRunIdRef.current.delete(uid);
-        }
-      }
-    }
-
-    if (
-      shouldClearLocalBargeInOnStatus({
-        bargeInActive: bargeInActiveRef.current,
-        prevStatusActive: prevActive,
-        statusActive,
-        prevBackendBargeIn,
-        backendBargeIn: statusBargeIn,
-        bargeInRunId: bargeInRunIdRef.current,
-        currentRunId: statusRunId,
-      })
-    ) {
-      if (!prevActive && statusActive && !statusBargeIn && bargeInRunIdRef.current === null) {
-        partialSteerStartedIdleRunRef.current.clear();
-        lastPartialSteerTextRef.current.clear();
-      }
-      clearBargeInState();
-    }
-  }, [
-    clearBargeInState,
-    clearDeferredVoiceAction,
-    clearPendingUtterance,
-    clearUtteranceRefs,
-    markUtteranceSettled,
-    statusActive,
-    statusBargeIn,
-    statusRunId,
-    statusStopEpoch,
-  ]);
-
-  // Report both active-run state and actual TTS playback state to the audio gate.
-  useEffect(() => {
-    audioStreamRef.current?.setActive(isRunning, ttsSpeaking, LOCAL_AUDIO_PARTIAL_INTERVAL_MS);
-  }, [isRunning, ttsSpeaking]);
-
-  const rememberUtteranceOriginRun = useCallback(
-    (utteranceId?: string) => {
-      if (!statusRef.current?.active || typeof statusRef.current?.run_id !== "number") {
-        return;
-      }
-      const runId = statusRef.current.run_id;
-      if (utteranceId) {
-        if (utteranceOriginRunIdRef.current.has(utteranceId)) return;
-        rememberBoundedEntry(utteranceOriginRunIdRef.current, utteranceId, runId);
-      } else if (unnamedSpeechOriginRunIdRef.current === null) {
-        unnamedSpeechOriginRunIdRef.current = runId;
-      }
-    },
-    [statusRef],
-  );
-
-  const syncAuthoritativeUtteranceMeta = useCallback(
-    (utteranceId: string | undefined, meta?: AudioUtteranceMeta): number | undefined => {
-      const key = utteranceId ?? "__unnamed__";
-      let resolvedStopEpoch: number | undefined;
-      if (typeof meta?.stopEpoch === "number") {
-        rememberBoundedEntry(utteranceStopEpochRef.current, key, meta.stopEpoch);
-        resolvedStopEpoch = meta.stopEpoch;
-      } else {
-        resolvedStopEpoch = rememberUtteranceStopEpoch(key);
-      }
-      if (meta && Object.prototype.hasOwnProperty.call(meta, "originRunId")) {
-        if (typeof meta.originRunId === "number") {
-          if (utteranceId) {
-            const existing = utteranceOriginRunIdRef.current.get(utteranceId);
-            if (
-              existing === undefined ||
-              !partialSteerStartedIdleRunRef.current.has(key) ||
-              meta.originRunId >= existing
-            ) {
-              rememberBoundedEntry(utteranceOriginRunIdRef.current, utteranceId, meta.originRunId);
-            }
-          } else if (
-            unnamedSpeechOriginRunIdRef.current === null ||
-            !partialSteerStartedIdleRunRef.current.has(key) ||
-            meta.originRunId >= unnamedSpeechOriginRunIdRef.current
-          ) {
-            unnamedSpeechOriginRunIdRef.current = meta.originRunId;
-          }
-        } else if (meta.originRunId === null) {
-          if (utteranceId) {
-            utteranceOriginRunIdRef.current.delete(utteranceId);
-          } else {
-            unnamedSpeechOriginRunIdRef.current = null;
-          }
-        }
-      } else if (!isUnpromotedStreamingInit(key)) {
-        rememberUtteranceOriginRun(utteranceId);
-      }
-      return resolvedStopEpoch;
-    },
-    [isUnpromotedStreamingInit, rememberUtteranceOriginRun, rememberUtteranceStopEpoch],
-  );
-
-  const triggerVoiceEmergencyStop = useCallback(
-    (stopOpts: { utteranceId?: string; chunkTruncated?: boolean; fromPartial?: boolean }) => {
-      clearPendingUtterance();
-      clearDeferredVoiceAction();
-      clearBargeInState();
-      setLivePartial("");
-      if (stopOpts.utteranceId) {
-        openUtteranceIdsRef.current.delete(stopOpts.utteranceId);
-        utteranceStopEpochRef.current.delete(stopOpts.utteranceId);
-        utteranceStopPreviewRef.current.delete(stopOpts.utteranceId);
-        lastPartialSteerTextRef.current.delete(stopOpts.utteranceId);
-        partialSteerStartedIdleRunRef.current.delete(stopOpts.utteranceId);
-        markUtteranceSettled(stopOpts.utteranceId);
-        rememberBoundedId(stoppedUtteranceIdsRef.current, stopOpts.utteranceId);
-      } else if (stopOpts.fromPartial || stopOpts.chunkTruncated) {
-        utteranceStopEpochRef.current.delete("__unnamed__");
-        utteranceStopPreviewRef.current.delete("__unnamed__");
-        lastPartialSteerTextRef.current.delete("__unnamed__");
-        partialSteerStartedIdleRunRef.current.delete("__unnamed__");
-        activeAnonPartialUidRef.current = null;
-        poisonedUnidentifiedRef.current = true;
-      }
-      if (!stopOpts.fromPartial) {
-        activeSpeechUtteranceIdRef.current = null;
-      }
-      droppedAudioInFlightRef.current = false;
-      const keepMic =
-        (!stopOpts.fromPartial || Boolean(stopOpts.utteranceId)) &&
-        settingsRef.current?.work_mode === "continuous" &&
-        micOnRef.current;
-      if (statusRef.current?.active) {
-        resetForStop({ keepMic });
-        const sent = stopTaskCore("voice_stop");
-        showToast(
-          sent ? (stopOpts.fromPartial ? "已停止" : "已发送停止指令") : "连接断开，已尝试停止",
-          2000,
-          { tone: sent ? "warn" : "error" },
-        );
-      } else {
-        // Even when idle (or if status lags slightly), send stop safely and NEVER start a task.
-        if (!keepMic) teardownAudio({ graceful: false, stoppingTask: true });
-        clientRef.current?.stopGoal("voice_stop");
-        showToast("当前已停止", 1800, { tone: "info" });
-      }
-    },
-    [
-      clearBargeInState,
-      clearDeferredVoiceAction,
-      clearPendingUtterance,
-      clientRef,
-      markUtteranceSettled,
-      resetForStop,
-      settingsRef,
-      showToast,
-      statusRef,
-      stopTaskCore,
-      teardownAudio,
-    ],
-  );
-
-  const hasMatchingOpenUtterance = useCallback(
-    (excludeUid?: string): boolean => {
-      const curRunId =
-        typeof statusRef.current?.run_id === "number" ? statusRef.current.run_id : null;
-      const curStopEpoch =
-        typeof statusRef.current?.stop_epoch === "number" ? statusRef.current.stop_epoch : null;
-      const statusActive = Boolean(statusRef.current?.active);
-      for (const openUid of openUtteranceIdsRef.current) {
-        if (excludeUid && openUid === excludeUid) continue;
-        const openEpoch = utteranceStopEpochRef.current.get(openUid);
-        if (curStopEpoch !== null && openEpoch !== undefined && openEpoch !== curStopEpoch) {
-          continue;
-        }
-        const openOrigin = utteranceOriginRunIdRef.current.get(openUid);
-        if (statusActive && curRunId !== null && openOrigin !== undefined && openOrigin !== curRunId) {
-          continue;
-        }
-        return true;
-      }
-      return false;
-    },
-    [statusRef],
-  );
-
-  const dispatchResolvedVoiceText = useCallback(
-    (
-      combinedText: string,
-      payload: AudioFinalPayload,
-      opts?: {
-        holdAsDraft?: boolean;
-        voiceMeta?: VoiceCommandMeta;
-        awaitingStartedRunStatus?: boolean;
-      },
-    ) => {
-      const clean = combinedText.trim();
-      if (!clean) return;
-      const statusActive = Boolean(statusRef.current?.active);
-      const voiceAutoSend = settingsRef.current?.voice_auto_send !== false;
-      const isStop = isEmergencyStopUtterance(clean);
-      const isNoise =
-        !statusActive && voiceAutoSend ? isIdleVoiceNoise(clean) : isPureVoiceFiller(clean);
-      const holdAsDraft = Boolean(
-        opts?.holdAsDraft ||
-          (!isStop &&
-            !isNoise &&
-            (isAmbiguousStopDraft(clean) || (statusActive && isShortActiveVoiceDraft(clean)))),
-      );
-      const effectiveOriginRunId =
-        opts?.voiceMeta && Object.prototype.hasOwnProperty.call(opts.voiceMeta, "originRunId")
-          ? opts.voiceMeta.originRunId
-          : payload.originRunId;
-      const resolvedRoute = decideVoiceFinalRoute({
-        text: clean,
-        statusActive,
-        bargeInActive: bargeInActiveRef.current,
-        voiceAutoSend,
-        isStop,
-        suppressed: false,
-        isNoise: holdAsDraft ? false : isNoise,
-        holdAsDraft,
-        holdReason: bargeInHoldReasonRef.current,
-        hasNewerActiveSpeech: false,
-        bargeInRunId: bargeInRunIdRef.current,
-        currentRunId: statusRef.current?.run_id,
-        originRunId: effectiveOriginRunId,
-        lastCompletedRunId: statusRef.current?.last_completed_run_id,
-        staleAfterStop: payload.staleAfterStop,
-        awaitingStartedRunStatus: opts?.awaitingStartedRunStatus,
-      });
-      if (resolvedRoute === "stop") {
-        triggerVoiceEmergencyStop({ utteranceId: payload.utteranceId });
-        return;
-      }
-      if (resolvedRoute === "resume") {
-        resumeBargeInIfNeeded();
-        return;
-      }
-      if (resolvedRoute === "ignore") {
-        return;
-      }
-      const voiceMeta: VoiceCommandMeta = opts?.voiceMeta ?? {
-        stopEpoch: payload.stopEpoch,
-        utteranceId: payload.utteranceId,
-        audioSessionId: payload.audioSessionId ?? audioStreamRef.current?.getSessionId(),
-        originRunId: effectiveOriginRunId,
-      };
-      if (resolvedRoute === "draft") {
-        if (isUnpromotedStreamingInit()) {
-          discardUnpromotedStreamingInit();
-        } else if (statusRef.current?.active && ensureBargeInActive(voiceMeta)) {
-          const sameBargeInRun =
-            bargeInRunIdRef.current === null ||
-            statusRef.current?.run_id === undefined ||
-            bargeInRunIdRef.current === statusRef.current?.run_id;
-          if (sameBargeInRun) {
-            setHoldReason("draft");
-            const effectiveRunId = bargeInRunIdRef.current ?? statusRef.current?.run_id ?? null;
-            clientRef.current?.holdBargeIn(effectiveRunId, "draft", voiceMeta);
-          }
-        }
-        setInput(clean);
-        if (bargeInActiveRef.current && micOnRef.current) {
-          setVoiceHint(BARGE_IN_DRAFT_HINT);
-        }
-        expandHud({ focus: true });
-        scheduleDomFocus(() => inputRef.current?.focus(), 60);
-        return;
-      }
-      if (resolvedRoute === "steer") {
-        if (steerGoal(clean, { voiceMeta })) {
-          showRecognized(clean, 3000);
-          if (hasMatchingOpenUtterance(payload.utteranceId) && statusRef.current?.active) {
-            const runId =
-              typeof statusRef.current?.run_id === "number" ? statusRef.current.run_id : null;
-            bargeInActiveRef.current = true;
-            setHoldReason(null);
-            bargeInRunIdRef.current = runId;
-            setBargeInActive(true);
-            setVoiceHint(getActiveBargeInHint());
-            // Local `/ws/hud-audio` sessions atomically preserve backend barge-in inside
-            // `UiControlHub.steer_goal()`; only send fallback `bargeIn` when no session is bound.
-            if (!voiceMeta.audioSessionId) {
-              clientRef.current?.bargeIn(voiceMeta);
-            }
-          }
-        }
-        return;
-      }
+    if (route === "steer") {
+      if (!o.steerGoal(clean, { voiceMeta })) return;
       showRecognized(clean, 3000);
-      submitGoal(clean, voiceMeta);
-    },
-    [
-      clientRef,
-      discardUnpromotedStreamingInit,
-      ensureBargeInActive,
-      expandHud,
-      getActiveBargeInHint,
-      hasMatchingOpenUtterance,
-      inputRef,
-      isUnpromotedStreamingInit,
-      resumeBargeInIfNeeded,
-      scheduleDomFocus,
-      setHoldReason,
-      setInput,
-      settingsRef,
-      showRecognized,
-      statusRef,
-      steerGoal,
-      submitGoal,
-      triggerVoiceEmergencyStop,
-    ],
-  );
-
-  const handleFinalVoiceText = useCallback(
-    (payload: AudioFinalPayload) => {
-      const text = payload.text.trim();
-      const trackedOriginRunId = payload.utteranceId
-        ? utteranceOriginRunIdRef.current.get(payload.utteranceId)
-        : (unnamedSpeechOriginRunIdRef.current ?? undefined);
-      // Authoritative backend `origin_run_id` (`number` or explicit `null`) overrides local mirror;
-      // fall back to local mirror only when omitted by legacy payloads (`undefined`).
-      const originRunId =
-        payload.originRunId !== undefined ? payload.originRunId : trackedOriginRunId;
-      const stopPreviewKey = payload.utteranceId ?? "__unnamed__";
-      const stopPreview = utteranceStopPreviewRef.current.get(stopPreviewKey);
-      const startedIdleStreamingRun = partialSteerStartedIdleRunRef.current.has(stopPreviewKey);
-      const uttStopEpoch = payload.stopEpoch ?? utteranceStopEpochRef.current.get(stopPreviewKey);
-      const unpromotedIdle = startedIdleStreamingRun || isUnpromotedStreamingInit(stopPreviewKey);
-      const currentVoiceMeta: VoiceCommandMeta = {
-        stopEpoch: uttStopEpoch,
-        utteranceId: payload.utteranceId,
-        audioSessionId: payload.audioSessionId ?? audioStreamRef.current?.getSessionId(),
-        originRunId,
-      };
-      if (!payload.chunkTruncated) {
-        utteranceStopPreviewRef.current.delete(stopPreviewKey);
-        if (stopPreviewFrozenKeysRef.current.delete(stopPreviewKey)) {
-          setStopPreviewFrozen(stopPreviewFrozenKeysRef.current.size > 0);
-        }
-        utteranceStopEpochRef.current.delete(stopPreviewKey);
-        lastPartialSteerTextRef.current.delete(stopPreviewKey);
-        partialSteerStartedIdleRunRef.current.delete(stopPreviewKey);
-        if (payload.utteranceId) {
-          openUtteranceIdsRef.current.delete(payload.utteranceId);
-          utteranceOriginRunIdRef.current.delete(payload.utteranceId);
-          if (activeSpeechUtteranceIdRef.current === payload.utteranceId) {
-            activeSpeechUtteranceIdRef.current = null;
-          }
-        } else {
-          unnamedSpeechOriginRunIdRef.current = null;
-          activeAnonPartialUidRef.current = null;
-        }
+      if (hasMatchingOpenUtterance(payload.utteranceId) && o.statusRef.current?.active) {
+        s.bargeInRunId = typeof o.statusRef.current?.run_id === "number" ? o.statusRef.current.run_id : null;
+        patchUi({ bargeInActive: true, bargeInHoldReason: null, voiceHint: getActiveBargeInHint() });
+        if (!voiceMeta.audioSessionId) o.clientRef.current?.bargeIn(voiceMeta);
       }
-      const hasOtherOpenUtterance = hasMatchingOpenUtterance(payload.utteranceId);
-      const hasNewerActiveSpeech = Boolean(
-        hasOtherOpenUtterance ||
-          (activeSpeechUtteranceIdRef.current &&
-            activeSpeechUtteranceIdRef.current !== payload.utteranceId),
-      );
-      const flushDeferredIfSettled = (): boolean => {
-        if (hasNewerActiveSpeech || !deferredVoiceTextRef.current) return false;
-        const pendingText = deferredVoiceTextRef.current;
-        const pendingMeta = deferredVoiceMetaRef.current;
-        deferredVoiceTextRef.current = "";
-        deferredVoiceMetaRef.current = null;
-        dispatchResolvedVoiceText(pendingText, payload, {
-          voiceMeta: pendingMeta ?? currentVoiceMeta,
-        });
-        return true;
-      };
-      const resumeIfDiscarded = (discardOpts?: { audioIncomplete?: boolean }) => {
-        if (payload.utteranceId && activeSpeechUtteranceIdRef.current === payload.utteranceId) {
-          activeSpeechUtteranceIdRef.current = null;
-        }
-        const route = decideVoiceFinalRoute({
-          text: "",
-          statusActive: Boolean(statusRef.current?.active),
-          bargeInActive: bargeInActiveRef.current,
-          voiceAutoSend: settingsRef.current?.voice_auto_send !== false,
-          isStop: false,
-          audioIncomplete: discardOpts?.audioIncomplete,
-          discarded: !discardOpts?.audioIncomplete,
-          holdReason: bargeInHoldReasonRef.current,
-          hasNewerActiveSpeech,
-          bargeInRunId: bargeInRunIdRef.current,
-          currentRunId: statusRef.current?.run_id,
-        });
-        if (route === "resume") {
-          resumeBargeInIfNeeded();
-        } else if (startedIdleStreamingRun && !hasNewerActiveSpeech) {
-          clearBargeInState();
-          clientRef.current?.resumeAfterBargeIn();
-        }
-      };
-
-      // Deduplicate emergency stop finals for an utterance ID that ALREADY triggered
-      // `triggerVoiceEmergencyStop` on an earlier partial, so a late duplicate final
-      // can never cancel a brand-new task started manually right after the stop.
-      if (payload.utteranceId && stoppedUtteranceIdsRef.current.has(payload.utteranceId)) {
-        if (pendingUtteranceRef.current?.key === payload.utteranceId) {
-          clearPendingUtterance();
-        }
-        setLivePartial("");
-        return;
-      }
-
-      // Always consume emergency stop utterances FIRST in EVERY mode (both continuous & step,
-      // both active & idle, including truncated mid-utterance chunks) so stop signals can NEVER
-      // be mis-dispatched as `task.start` or `task.steer`.
-      if (
-        payload.isStop ||
-        (!payload.suppressed &&
-          !payload.error &&
-          text &&
-          isEmergencyStopUtterance(text, { partial: Boolean(payload.chunkTruncated) }))
-      ) {
-        triggerVoiceEmergencyStop({
-          utteranceId: payload.utteranceId,
-          chunkTruncated: payload.chunkTruncated,
-        });
-        return;
-      }
-
-      // Drop stale mid-task or pre-stop utterances whose origin run or stop_epoch has ended
-      // so a late ASR final after `POST /api/stop` can never launch an unintended `task.start`,
-      // while allowing an already-started follow-up utterance to proceed after natural completion.
-      const staleFromStopEpoch =
-        typeof uttStopEpoch === "number" &&
-        typeof statusRef.current?.stop_epoch === "number" &&
-        uttStopEpoch !== statusRef.current.stop_epoch;
-      const lastCompletedRunId = statusRef.current?.last_completed_run_id;
-      const currentRunId = statusRef.current?.run_id;
-      const awaitingStartedRunStatus = Boolean(
-        typeof payload.originRunId === "number" &&
-          (typeof currentRunId !== "number" || payload.originRunId > currentRunId),
-      );
-      const staleFromEndedRun = isStaleEndedRunUtterance({
-        statusActive: Boolean(statusRef.current?.active),
-        currentRunId,
-        originRunId,
-        lastCompletedRunId,
-        staleAfterStop: payload.staleAfterStop,
-        staleFromStopEpoch,
-        awaitingStartedRunStatus,
-      });
-      if (staleFromEndedRun) {
-        if (!payload.utteranceId || pendingUtteranceRef.current?.key === payload.utteranceId) {
-          clearPendingUtterance();
-        }
-        clearDeferredVoiceAction();
-        setLivePartial("");
-        if (payload.utteranceId) {
-          markUtteranceSettled(payload.utteranceId);
-        } else if (payload.chunkTruncated) {
-          poisonedUnidentifiedRef.current = true;
-        } else {
-          poisonedUnidentifiedRef.current = false;
-        }
-        return;
-      }
-
-      // Audio transport/chunk/model errors must NEVER be treated as benign silence that
-      // auto-resumes a paused barge-in task. Keep any active barge-in pause intact and alert user.
-      if (payload.error) {
-        clearPendingUtterance();
-        clearDeferredVoiceAction();
-        setLivePartial("");
-        if (payload.utteranceId) {
-          markUtteranceSettled(payload.utteranceId);
-        } else if (payload.chunkTruncated) {
-          poisonedUnidentifiedRef.current = true;
-        }
-        const statusNowActive = Boolean(statusRef.current?.active);
-        if (unpromotedIdle) {
-          discardUnpromotedStreamingInit(stopPreviewKey);
-        } else {
-          preserveBargeInHoldOnError(false, currentVoiceMeta);
-        }
-        const effectiveStatusActive = unpromotedIdle ? false : statusNowActive;
-        const effectiveBargeIn = unpromotedIdle ? false : bargeInActiveRef.current;
-        const errorRoute = decideVoiceFinalRoute({
-          text,
-          statusActive: effectiveStatusActive,
-          bargeInActive: effectiveBargeIn,
-          voiceAutoSend: settingsRef.current?.voice_auto_send !== false,
-          isStop: false,
-          audioError: true,
-          suppressed: payload.suppressed,
-          holdReason: bargeInHoldReasonRef.current,
-          hasNewerActiveSpeech,
-          bargeInRunId: bargeInRunIdRef.current,
-          currentRunId: statusRef.current?.run_id,
-        });
-        if (errorRoute === "ignore") {
-          const errMsg = formatAudioFinalErrorToast(payload.error, {
-            statusActive: effectiveStatusActive,
-            bargeInActive: effectiveBargeIn,
-          });
-          showToast(errMsg, 3200, { tone: "warn" });
-          onVoiceError?.(errMsg);
-        }
-        return;
-      }
-
-      const holdOnStopPreviewConflict = (): void => {
-        if (
-          !payload.utteranceId ||
-          pendingUtteranceRef.current?.key === (payload.utteranceId ?? "__default__")
-        ) {
-          clearPendingUtterance();
-        }
-        clearDeferredVoiceAction();
-        setLivePartial("");
-        markUtteranceSettled(payload.utteranceId);
-        if (unpromotedIdle) {
-          discardUnpromotedStreamingInit(stopPreviewKey);
-          showToast("识别到疑似停止词，已忽略本次启动，请重说", 2800, { tone: "warn" });
-          return;
-        }
-        const statusNowActive = Boolean(statusRef.current?.active);
-        if (statusNowActive) {
-          ensureBargeInActive(currentVoiceMeta);
-          preserveBargeInHoldOnError(false, currentVoiceMeta);
-          showToast(
-            "识别到疑似停止词，任务已保持暂停，请确认停止或重说指令",
-            3400,
-            { tone: "warn" },
-          );
-        } else {
-          showToast(
-            "识别到疑似停止词，已忽略本次启动，请重说",
-            2800,
-            { tone: "warn" },
-          );
-        }
-      };
-
-      // Suppressed noise/echo finals must never trigger steer/start;
-      // route directly through `decideVoiceFinalRoute` so active barge-in resumes cleanly.
-      // Never settle or resume on a mid-utterance `chunkTruncated` chunk: flow through
-      // `mergeUtteranceChunk` with empty text so `lastIndex` and TTL stay intact until the end.
-      const isTruncatedSuppressed = Boolean(
-        payload.suppressed && payload.chunkTruncated && !payload.staleAfterStop,
-      );
-      if (payload.suppressed && !isTruncatedSuppressed) {
-        const uttKey = payload.utteranceId ?? "__default__";
-        const hasBufferedSameUtterance =
-          !payload.staleAfterStop &&
-          Boolean(
-            pendingUtteranceRef.current &&
-              pendingUtteranceRef.current.key === uttKey &&
-              pendingUtteranceRef.current.parts.length > 0,
-          );
-        if (!hasBufferedSameUtterance) {
-          if (stopPreview) {
-            holdOnStopPreviewConflict();
-            return;
-          }
-          if (!payload.utteranceId || pendingUtteranceRef.current?.key === uttKey) {
-            clearPendingUtterance();
-          }
-          setLivePartial("");
-          markUtteranceSettled(payload.utteranceId);
-          if (flushDeferredIfSettled()) {
-            return;
-          }
-          const suppressedRoute = decideVoiceFinalRoute({
-            text,
-            statusActive: Boolean(statusRef.current?.active),
-            bargeInActive: bargeInActiveRef.current,
-            voiceAutoSend: settingsRef.current?.voice_auto_send !== false,
-            isStop: false,
-            suppressed: true,
-            holdReason: bargeInHoldReasonRef.current,
-            hasNewerActiveSpeech,
-            bargeInRunId: bargeInRunIdRef.current,
-            currentRunId: statusRef.current?.run_id,
-          });
-          if (suppressedRoute === "resume") {
-            resumeBargeInIfNeeded();
-          } else if (startedIdleStreamingRun && !hasNewerActiveSpeech) {
-            clearBargeInState();
-            clientRef.current?.resumeAfterBargeIn();
-          }
-          return;
-        }
-      }
-
-      // Discard incomplete post-reset tail utterances produced while recovering from
-      // mid-utterance WS backpressure (emergency stops were already honored above).
-      if (payload.audioIncomplete) {
-        clearPendingUtterance();
-        clearDeferredVoiceAction();
-        setLivePartial("");
-        if (payload.utteranceId) {
-          markUtteranceSettled(payload.utteranceId);
-        } else if (payload.chunkTruncated) {
-          poisonedUnidentifiedRef.current = true;
-        }
-        resumeIfDiscarded({ audioIncomplete: true });
-        return;
-      }
-
-      // Discard any remaining chunks or replayed finals for an already-settled (stopped,
-      // backpressure-poisoned, rejected, or submitted) utterance ID.
-      if (payload.utteranceId && settledUtteranceIdsRef.current.has(payload.utteranceId)) {
-        if (pendingUtteranceRef.current?.key === payload.utteranceId) {
-          clearPendingUtterance();
-        }
-        setLivePartial("");
-        if (flushDeferredIfSettled()) {
-          return;
-        }
-        resumeIfDiscarded();
-        return;
-      }
-      if (!payload.utteranceId && poisonedUnidentifiedRef.current) {
-        clearPendingUtterance();
-        clearDeferredVoiceAction();
-        setLivePartial("");
-        if (!payload.chunkTruncated) {
-          poisonedUnidentifiedRef.current = false;
-        }
-        resumeIfDiscarded();
-        return;
-      }
-
-      // If frames were dropped locally under WS backpressure before an utterance ID was known,
-      // bind the poison strictly to THIS utterance so subsequent healthy utterances are unaffected.
-      if (droppedAudioInFlightRef.current) {
-        droppedAudioInFlightRef.current = false;
-        clearPendingUtterance();
-        clearDeferredVoiceAction();
-        setLivePartial("");
-        if (payload.utteranceId) {
-          markUtteranceSettled(payload.utteranceId);
-        } else if (payload.chunkTruncated) {
-          poisonedUnidentifiedRef.current = true;
-        }
-        resumeIfDiscarded();
-        return;
-      }
-
-      // Bounded utterance chunk reassembly: never dispatch an incomplete `chunkTruncated` prefix.
-      const prev = pendingUtteranceRef.current;
-      clearPendingUtterance();
-      const merged = mergeUtteranceChunk(prev, {
-        utteranceId: payload.utteranceId,
-        chunkIndex: payload.chunkIndex,
-        text: payload.suppressed ? "" : text,
-      });
-      if (merged.abandonedPrevKey && merged.abandonedPrevKey !== "__default__") {
-        markUtteranceSettled(merged.abandonedPrevKey);
-      }
-      if (!merged.ok) {
-        clearDeferredVoiceAction();
-        markUtteranceSettled(payload.utteranceId);
-        setLivePartial("");
-        const preservedPause = preserveBargeInHoldOnError(unpromotedIdle, currentVoiceMeta);
-        const msg =
-          merged.reason === "missing_chunk"
-            ? preservedPause
-              ? "语音分段丢失，任务已保持暂停，请重新口述、改用文字或手动继续"
-              : "语音分段丢失，请重新口述"
-            : preservedPause
-              ? "语音指令过长，任务已保持暂停，请分段重说、改用文字或手动继续"
-              : "语音指令过长，请分段下达";
-        showToast(msg, preservedPause ? 3400 : 3000, { tone: preservedPause ? "error" : "warn" });
-        onVoiceError?.(msg);
-        if (!preservedPause) {
-          resumeIfDiscarded();
-        }
-        return;
-      }
-      if (merged.abandonedPrevKey) {
-        showToast("上一条长语音未完整结束，已忽略", 2400, { tone: "warn" });
-      }
-
-      if (payload.chunkTruncated) {
-        const timer = window.setTimeout(() => {
-          const wasIdleStreaming =
-            unpromotedIdle || partialSteerStartedIdleRunRef.current.has(stopPreviewKey);
-          pendingUtteranceRef.current = null;
-          utteranceStopPreviewRef.current.delete(stopPreviewKey);
-          utteranceStopEpochRef.current.delete(stopPreviewKey);
-          lastPartialSteerTextRef.current.delete(stopPreviewKey);
-          partialSteerStartedIdleRunRef.current.delete(stopPreviewKey);
-          if (!payload.utteranceId) {
-            activeAnonPartialUidRef.current = null;
-          }
-          clearDeferredVoiceAction();
-          markUtteranceSettled(payload.utteranceId);
-          if (payload.utteranceId) {
-            openUtteranceIdsRef.current.delete(payload.utteranceId);
-            if (activeSpeechUtteranceIdRef.current === payload.utteranceId) {
-              activeSpeechUtteranceIdRef.current = null;
-            }
-          }
-          setLivePartial("");
-          const preservedPause = preserveBargeInHoldOnError(wasIdleStreaming, currentVoiceMeta);
-          const msg = preservedPause
-            ? "长语音接收超时，任务已保持暂停，请重试、改用文字或手动继续"
-            : "长语音接收超时，未执行，请重试";
-          showToast(msg, 3400, { tone: preservedPause ? "error" : "warn" });
-          onVoiceError?.(msg);
-          if (!preservedPause) {
-            const timeoutRoute = decideVoiceFinalRoute({
-              text: "",
-              statusActive: Boolean(statusRef.current?.active),
-              bargeInActive: bargeInActiveRef.current,
-              voiceAutoSend: settingsRef.current?.voice_auto_send !== false,
-              isStop: false,
-              discarded: true,
-              holdReason: bargeInHoldReasonRef.current,
-              hasNewerActiveSpeech: Boolean(
-                activeSpeechUtteranceIdRef.current || openUtteranceIdsRef.current.size > 0,
-              ),
-              bargeInRunId: bargeInRunIdRef.current,
-              currentRunId: statusRef.current?.run_id,
-            });
-            if (timeoutRoute === "resume") {
-              resumeBargeInIfNeeded();
-            }
-          }
-        }, UTTERANCE_CHUNK_TTL_MS);
-        pendingUtteranceRef.current = {
-          key: merged.uttKey,
-          parts: merged.parts,
-          lastIndex: merged.chunkIdx,
-          timer,
-        };
-        setLivePartial(merged.joined ? `${merged.joined}…` : "");
-        return;
-      }
-
-      const finalText = merged.joined;
-      const isMultiChunk = merged.parts.length > 1 || (payload.chunkIndex ?? 0) > 0;
-      const statusActive = Boolean(statusRef.current?.active);
-      const voiceAutoSend = settingsRef.current?.voice_auto_send !== false;
-      const finalIsStop = Boolean(finalText && isEmergencyStopUtterance(finalText));
-      const finalIsFiller = isPureVoiceFiller(finalText);
-      const finalIsNoise =
-        !statusActive && voiceAutoSend ? isIdleVoiceNoise(finalText) : finalIsFiller;
-      // Rule A: stop-evidence conflict (stop partial or boundary stop without long continuation).
-      const stopPreviewConflict = Boolean(
-        !finalIsStop &&
-          !isMultiChunk &&
-          (isAmbiguousStopDraft(finalText, { sawStopPreview: Boolean(stopPreview) }) ||
-            (stopPreview &&
-              (finalIsFiller ||
-                isConflictingStopPreviewFinal(stopPreview, finalText, isEmergencyStopUtterance, {
-                  multiChunk: isMultiChunk,
-                  voicedMs: payload.voicedMs,
-                })))),
-      );
-      // Rule A & B unified draft hold: non-filler stop conflicts (any mode/state) and short
-      // active-run interruptions always keep the task paused and place text in the draft box.
-      const holdAsDraft = Boolean(
-        !finalIsStop &&
-          !isMultiChunk &&
-          !finalIsFiller &&
-          finalText &&
-          (stopPreviewConflict || (statusActive && isShortActiveVoiceDraft(finalText))),
-      );
-      if (stopPreviewConflict && !holdAsDraft) {
-        holdOnStopPreviewConflict();
-        return;
-      }
-      const route = decideVoiceFinalRoute({
-        text: finalText,
-        statusActive,
-        bargeInActive: bargeInActiveRef.current,
-        voiceAutoSend,
-        isStop: finalIsStop,
-        suppressed: Boolean(payload.suppressed && !finalText),
-        isNoise: holdAsDraft ? false : finalIsNoise,
-        holdAsDraft,
-        holdReason: bargeInHoldReasonRef.current,
-        hasNewerActiveSpeech,
-        bargeInRunId: bargeInRunIdRef.current,
-        currentRunId,
-        originRunId,
-        lastCompletedRunId,
-        staleAfterStop: payload.staleAfterStop,
-        awaitingStartedRunStatus,
-        stopPreviewConflict,
-      });
-
-      if (route === "stop") {
-        triggerVoiceEmergencyStop({ utteranceId: payload.utteranceId });
-        return;
-      }
-
-      markUtteranceSettled(payload.utteranceId);
-
-      if (route === "defer") {
-        deferredVoiceTextRef.current = deferredVoiceTextRef.current
-          ? `${deferredVoiceTextRef.current} ${finalText}`
-          : finalText;
-        if (deferredVoiceMetaRef.current === null) {
-          deferredVoiceMetaRef.current = currentVoiceMeta;
-        } else if (
-          typeof currentVoiceMeta.stopEpoch === "number" &&
-          (deferredVoiceMetaRef.current.stopEpoch === undefined ||
-            currentVoiceMeta.stopEpoch < deferredVoiceMetaRef.current.stopEpoch)
-        ) {
-          deferredVoiceMetaRef.current = {
-            ...deferredVoiceMetaRef.current,
-            stopEpoch: currentVoiceMeta.stopEpoch,
-          };
-        }
-        return;
-      }
-      if (route === "resume" || route === "ignore") {
-        if (flushDeferredIfSettled()) {
-          return;
-        }
-        if (route === "resume") {
-          resumeBargeInIfNeeded();
-        } else if (startedIdleStreamingRun && !hasNewerActiveSpeech) {
-          clearBargeInState();
-          clientRef.current?.resumeAfterBargeIn();
-        }
-        return;
-      }
-      if (stopPreviewConflict) {
-        clearDeferredVoiceAction();
-        setLivePartial("");
-      }
-      const pendingText = deferredVoiceTextRef.current;
-      const pendingMeta = deferredVoiceMetaRef.current;
-      deferredVoiceTextRef.current = "";
-      deferredVoiceMetaRef.current = null;
-      const combinedText = pendingText ? `${pendingText} ${finalText}` : finalText;
-      const dispatchMeta: VoiceCommandMeta =
-        pendingMeta &&
-        typeof pendingMeta.stopEpoch === "number" &&
-        (currentVoiceMeta.stopEpoch === undefined ||
-          pendingMeta.stopEpoch < currentVoiceMeta.stopEpoch)
-          ? { ...currentVoiceMeta, stopEpoch: pendingMeta.stopEpoch }
-          : currentVoiceMeta;
-      dispatchResolvedVoiceText(combinedText, payload, {
-        holdAsDraft,
-        voiceMeta: dispatchMeta,
-        awaitingStartedRunStatus,
-      });
-    },
-    [
-      clearBargeInState,
-      clearDeferredVoiceAction,
-      clearPendingUtterance,
-      clientRef,
-      discardUnpromotedStreamingInit,
-      dispatchResolvedVoiceText,
-      ensureBargeInActive,
-      hasMatchingOpenUtterance,
-      isUnpromotedStreamingInit,
-      markUtteranceSettled,
-      onVoiceError,
-      preserveBargeInHoldOnError,
-      resumeBargeInIfNeeded,
-      settingsRef,
-      showToast,
-      statusRef,
-      triggerVoiceEmergencyStop,
-    ],
-  );
-
-  const toggleVoiceImpl = useCallback(async (opts?: { autoReopen?: boolean }) => {
-    const isAutoReopen = Boolean(opts?.autoReopen);
-    if (micStartingRef.current && !micOnRef.current) {
-      teardownAudio({ graceful: false });
       return;
     }
-    if (micOnRef.current) {
-      // User manually clicked mic-off: release mic tracks immediately, flush tail PCM, and
-      // allow a brief drain window so trailing spoken words still finalize cleanly.
-      teardownAudio({ graceful: true });
-      return;
+    showRecognized(clean, 3000);
+    o.submitGoal(clean, voiceMeta);
+  };
+
+  const handleFinalVoiceText = (payload: AudioFinalPayload) => {
+    const o = optsRef.current;
+    const text = payload.text.trim();
+    const uid = payload.utteranceId;
+    const track = uid ? s.utts.get(uid) : undefined;
+    const originRunId = payload.originRunId !== undefined ? payload.originRunId : track?.originRunId;
+    const startedIdle = Boolean(track?.idleStreaming);
+    const uttStopEpoch = payload.stopEpoch ?? track?.stopEpoch;
+    const unpromotedIdle = startedIdle || isUnpromotedStreamingInit(uid);
+    const voiceMeta: VoiceCommandMeta = {
+      stopEpoch: uttStopEpoch,
+      utteranceId: uid,
+      audioSessionId: payload.audioSessionId ?? s.stream?.getSessionId(),
+      originRunId,
+    };
+    if (!payload.chunkTruncated) dropUidTracking(uid);
+
+    const hasNewer = Boolean(hasMatchingOpenUtterance(uid) || (s.activeSpeechUid && s.activeSpeechUid !== uid));
+    const flushDeferred = () => {
+      if (hasNewer || !s.deferred) return false;
+      const p = s.deferred;
+      s.deferred = null;
+      dispatchResolvedVoiceText(p.text, payload, { voiceMeta: p.voiceMeta, holdAsDraft: p.holdAsDraft });
+      return true;
+    };
+    const settleDiscarded = (d?: { audioIncomplete?: boolean; suppressed?: boolean; rawText?: string }) => {
+      if (uid && s.activeSpeechUid === uid) s.activeSpeechUid = null;
+      const r = routeFinal({
+        text: d?.rawText ?? "",
+        audioIncomplete: d?.audioIncomplete,
+        suppressed: d?.suppressed,
+        discarded: !d?.audioIncomplete && !d?.suppressed,
+        hasNewerActiveSpeech: hasNewer,
+      });
+      if (r === "resume") resumeBargeInIfNeeded();
+      else if (startedIdle && !hasNewer) discardUnpromotedStreamingInit(uid);
+    };
+
+    if (uid && s.stoppedIds.has(uid)) {
+      if (s.pendingUtterance?.key === uid) clearPendingUtterance();
+      return patchUi({ livePartial: "" });
     }
-    if (audioStreamRef.current || audioRef.current) return;
-    const client = clientRef.current;
-    if (!client) return;
-    if (settingsRef.current?.voice_channel === "off") {
-      setDispatchError("当前仅键盘输入，可在设置中开启语音。");
-      expandHud();
-      return;
+    if (payload.isStop) return triggerVoiceEmergencyStop({ utteranceId: uid });
+
+    const cur = o.statusRef.current;
+    const awaitingStarted = Boolean(typeof payload.originRunId === "number" && (typeof cur?.run_id !== "number" || payload.originRunId > cur.run_id));
+    if (isStaleEvent(originRunId, uttStopEpoch, { staleAfterStop: payload.staleAfterStop, wireOriginRunId: payload.originRunId })) {
+      return abortUtterance(uid, { clearDeferred: true });
+    }
+    if (payload.error) {
+      abortUtterance(uid, { clearDeferred: true, forcePending: true });
+      const activeNow = Boolean(o.statusRef.current?.active);
+      if (unpromotedIdle) discardUnpromotedStreamingInit(uid);
+      else preserveBargeInHoldOnError(false, voiceMeta);
+      return notifyError(
+        formatAudioFinalErrorToast(payload.error, { statusActive: unpromotedIdle ? false : activeNow, bargeInActive: unpromotedIdle ? false : s.ui.bargeInActive }),
+        3200,
+        "warn",
+      );
     }
 
-    // Let any in-flight graceful drain finish settling (stop / steer / draft / noise resume /
-    // error hold) before opening a fresh microphone capture, so rapidly turning the mic off and
-    // back on never drops a trailing stop/correction or fires a premature `task.resume`.
-    const draining = drainingStreamRef.current;
-    let waitedForDrain = false;
-    if (draining) {
-      const mustWaitForDrain = Boolean(
-        draining.hasPendingDrain() ||
-          draining.hasUnfinalizedSpeech() ||
-          (bargeInActiveRef.current && !bargeInHoldReasonRef.current) ||
-          pendingUtteranceRef.current ||
-          deferredVoiceTextRef.current ||
-          openUtteranceIdsRef.current.size > 0 ||
-          activeSpeechUtteranceIdRef.current,
+    const holdOnConflict = () => {
+      abortUtterance(uid, { clearDeferred: true });
+      if (unpromotedIdle) discardUnpromotedStreamingInit(uid);
+      if (unpromotedIdle || !o.statusRef.current?.active) return o.showToast("识别到疑似停止词，已忽略本次启动，请重说", 2800, { tone: "warn" });
+      ensureBargeInActive(voiceMeta);
+      preserveBargeInHoldOnError(false, voiceMeta);
+      o.showToast("识别到疑似停止词，任务已保持暂停，请确认停止或重说指令", 3400, { tone: "warn" });
+    };
+
+    if (payload.suppressed && !(payload.chunkTruncated && !payload.staleAfterStop)) {
+      const uttKey = uid ?? "__default__";
+      const hasBuf = !payload.staleAfterStop && Boolean(s.pendingUtterance?.key === uttKey && s.pendingUtterance.parts.length > 0);
+      if (!hasBuf) {
+        if (payload.stopPreviewConflict) return holdOnConflict();
+        abortUtterance(uid);
+        if (!flushDeferred()) settleDiscarded({ suppressed: true, rawText: text });
+        return;
+      }
+    }
+    if (payload.audioIncomplete || (uid && s.settledIds.has(uid)) || s.droppedAudioInFlight) {
+      const wasInc = Boolean(payload.audioIncomplete);
+      s.droppedAudioInFlight = false;
+      abortUtterance(uid, { clearDeferred: wasInc || !uid, forcePending: wasInc });
+      return !wasInc && flushDeferred() ? undefined : settleDiscarded({ audioIncomplete: wasInc });
+    }
+
+    const prev = s.pendingUtterance;
+    clearPendingUtterance();
+    const merged = mergeUtteranceChunk(prev, { utteranceId: uid, chunkIndex: payload.chunkIndex, text: payload.suppressed ? "" : text });
+    if (merged.abandonedPrevKey && merged.abandonedPrevKey !== "__default__") rememberBoundedId(s.settledIds, merged.abandonedPrevKey);
+    if (!merged.ok) {
+      abortUtterance(uid, { clearDeferred: true });
+      const preserved = preserveBargeInHoldOnError(unpromotedIdle, voiceMeta);
+      const isGap = merged.reason === "missing_chunk";
+      notifyError(
+        preserved
+          ? isGap
+            ? "语音分段丢失，任务已保持暂停，请重新口述、改用文字或手动继续"
+            : "语音指令过长，任务已保持暂停，请分段重说、改用文字或手动继续"
+          : isGap
+            ? "语音分段丢失，请重新口述"
+            : "语音指令过长，请分段下达",
+        preserved ? 3400 : 3000,
+        preserved ? "error" : "warn",
       );
-      if (mustWaitForDrain) {
-        waitedForDrain = true;
-        const reopenToken = ++pendingReopenTokenRef.current;
-        const drainSignal = captureAbortRef.current.signal;
-        drainingReopenRef.current = true;
-        setDrainingReopen(true);
-        micStartingRef.current = true;
-        setMicStarting(true);
-        setDispatchError("");
-        setVoiceHint("等待语音收尾…");
+      if (!preserved) settleDiscarded();
+      return;
+    }
+    if (merged.abandonedPrevKey) o.showToast("上一条长语音未完整结束，已忽略", 2400, { tone: "warn" });
+
+    if (payload.chunkTruncated) {
+      const timer = window.setTimeout(() => {
+        const wasIdle = unpromotedIdle || Boolean(uid && s.utts.get(uid)?.idleStreaming);
+        s.pendingUtterance = null;
+        dropUidTracking(uid);
+        abortUtterance(uid, { clearDeferred: true });
+        const preserved = preserveBargeInHoldOnError(wasIdle, voiceMeta);
+        notifyError(preserved ? "长语音接收超时，任务已保持暂停，请重试、改用文字或手动继续" : "长语音接收超时，未执行，请重试", 3400, preserved ? "error" : "warn");
+        if (!preserved && routeFinal({ text: "", discarded: true, hasNewerActiveSpeech: Boolean(s.activeSpeechUid || anyUtt((u) => Boolean(u.open))) }) === "resume") resumeBargeInIfNeeded();
+      }, UTTERANCE_CHUNK_TTL_MS);
+      s.pendingUtterance = { key: merged.uttKey, parts: merged.parts, lastIndex: merged.chunkIdx, timer };
+      return patchUi({ livePartial: merged.joined ? `${merged.joined}…` : "" });
+    }
+
+    const finalText = merged.joined;
+    const isMulti = merged.parts.length > 1 || (payload.chunkIndex ?? 0) > 0;
+    const active = Boolean(o.statusRef.current?.active);
+    const autoSend = o.settingsRef.current?.voice_auto_send !== false;
+    const isFiller = Boolean(payload.isFiller ?? !finalText);
+    const isNoise = !active && autoSend ? Boolean(payload.isIdleNoise ?? isFiller) : isFiller;
+    const conflict = Boolean(!isMulti && payload.stopPreviewConflict);
+    const holdAsDraft = Boolean(!isMulti && !isFiller && finalText && (conflict || payload.isAmbiguousStopDraft || (active && payload.isShortActiveDraft)));
+    if (conflict && !holdAsDraft) return holdOnConflict();
+
+    const route = routeFinal({
+      text: finalText,
+      suppressed: Boolean(payload.suppressed && !finalText),
+      isNoise: holdAsDraft ? false : isNoise,
+      holdAsDraft,
+      hasNewerActiveSpeech: hasNewer,
+      originRunId,
+      staleAfterStop: payload.staleAfterStop,
+      awaitingStartedRunStatus: awaitingStarted,
+      stopPreviewConflict: conflict,
+    });
+    if (uid) rememberBoundedId(s.settledIds, uid);
+    if (route === "defer") {
+      const p = s.deferred;
+      s.deferred = {
+        text: p ? `${p.text} ${finalText}` : finalText,
+        voiceMeta: p ? { ...p.voiceMeta, stopEpoch: mergeEpoch(p.voiceMeta.stopEpoch, voiceMeta.stopEpoch) } : voiceMeta,
+        holdAsDraft: Boolean(p?.holdAsDraft && holdAsDraft),
+      };
+      return;
+    }
+    if (route === "resume" || route === "ignore") {
+      if (flushDeferred()) return;
+      if (route === "resume") resumeBargeInIfNeeded();
+      else if (startedIdle && !hasNewer) discardUnpromotedStreamingInit(uid);
+      return;
+    }
+    if (conflict) (s.deferred = null, patchUi({ livePartial: "" }));
+    const prevDef = s.deferred;
+    s.deferred = null;
+    dispatchResolvedVoiceText(prevDef ? `${prevDef.text} ${finalText}` : finalText, payload, {
+      holdAsDraft: prevDef ? false : holdAsDraft,
+      voiceMeta: prevDef ? { ...voiceMeta, stopEpoch: mergeEpoch(prevDef.voiceMeta.stopEpoch, voiceMeta.stopEpoch) } : voiceMeta,
+      awaitingStartedRunStatus: awaitingStarted,
+    });
+  };
+
+  const toggleVoiceImpl = async (toggleOpts?: { autoReopen?: boolean }) => {
+    const o = optsRef.current;
+    if (s.ui.micStarting && !s.ui.micOn) return teardownAudio({ graceful: false });
+    if (s.ui.micOn) return teardownAudio({ graceful: true });
+    if (s.stream || s.audio || !o.clientRef.current) return;
+    if (o.settingsRef.current?.voice_channel === "off") return (o.setDispatchError("当前仅键盘输入，可在设置中开启语音。"), o.expandHud());
+
+    let waited = false;
+    if (s.drainingStream) {
+      if (hasUnsettledSpeech() || (s.ui.bargeInActive && !s.ui.bargeInHoldReason)) {
+        waited = true;
+        const token = ++s.pendingReopenToken;
+        const sig = s.abort.signal;
+        patchUi({ drainingReopen: true, micStarting: true, voiceHint: "等待语音收尾…" });
+        o.setDispatchError("");
         try {
-          await draining.whenDrained();
+          await s.drainingStream.whenDrained();
         } finally {
-          if (
-            pendingReopenTokenRef.current === reopenToken &&
-            !drainSignal.aborted &&
-            !audioStreamRef.current &&
-            !audioRef.current
-          ) {
-            drainingReopenRef.current = false;
-            setDrainingReopen(false);
-          }
+          if (s.pendingReopenToken === token && !sig.aborted && !s.stream && !s.audio) patchUi({ drainingReopen: false });
         }
-        const latestVoiceChannel: string | undefined = settingsRef.current?.voice_channel;
-        if (
-          drainSignal.aborted ||
-          pendingReopenTokenRef.current !== reopenToken ||
-          !micStartingRef.current ||
-          audioStreamRef.current ||
-          audioRef.current ||
-          latestVoiceChannel === "off"
-        ) {
-          if (
-            pendingReopenTokenRef.current === reopenToken &&
-            !drainSignal.aborted &&
-            !audioStreamRef.current &&
-            !audioRef.current
-          ) {
-            micStartingRef.current = false;
-            setMicStarting(false);
-            drainingReopenRef.current = false;
-            setDrainingReopen(false);
-            setVoiceHint("");
-          }
+        if (sig.aborted || s.pendingReopenToken !== token || !s.ui.micStarting || s.stream || s.audio || optsRef.current.settingsRef.current?.voice_channel === "off") {
+          if (s.pendingReopenToken === token && !sig.aborted && !s.stream && !s.audio) patchUi({ micStarting: false, drainingReopen: false, voiceHint: "" });
           return;
         }
       }
-      if (drainingStreamRef.current) {
-        const leftover = drainingStreamRef.current;
-        drainingStreamRef.current = null;
-        const hadUnresolved = Boolean(
-          leftover.hasPendingDrain() ||
-            leftover.hasUnfinalizedSpeech() ||
-            pendingUtteranceRef.current ||
-            deferredVoiceTextRef.current ||
-            openUtteranceIdsRef.current.size > 0 ||
-            activeSpeechUtteranceIdRef.current,
-        );
-        leftover.closeImmediate();
-        if (hadUnresolved) {
-          const preservedPause = preserveBargeInHoldOnError();
-          if (preservedPause) {
-            const msg = "上一条语音尚未收尾，任务已保持暂停，请重新口述、改用文字或手动继续";
-            showToast(msg, 3400, { tone: "error" });
-            onVoiceError?.(msg);
-          }
-        } else if (!waitedForDrain) {
-          resumeBargeInIfNeeded();
-        }
+      if (s.drainingStream) {
+        const unresolved = hasUnsettledSpeech();
+        s.drainingStream.closeImmediate();
+        s.drainingStream = null;
+        if (unresolved) {
+          if (preserveBargeInHoldOnError()) notifyError("上一条语音尚未收尾，任务已保持暂停，请重新口述、改用文字或手动继续");
+        } else if (!waited) resumeBargeInIfNeeded();
       }
     }
+
     resetCaptureSessionState();
+    o.stopSpeech();
+    if (!waited) o.clearToast();
+    o.setDispatchError("");
+    o.setNotice((prev) => (prev?.kind === "error" ? null : prev));
+    patchUi({ micStarting: true, voiceHint: s.ui.bargeInActive ? getActiveBargeInHint() : "聆听中" });
 
-    stopSpeech();
-    micStartingRef.current = true;
-    setMicStarting(true);
-    if (!waitedForDrain) {
-      clearToast();
-    }
-    setDispatchError("");
-    setNotice((prev) => (prev?.kind === "error" ? null : prev));
-    setVoiceHint(bargeInActiveRef.current ? getActiveBargeInHint() : "聆听中");
-
-    const signal = captureAbortRef.current.signal;
-    const voiceDenoiseMode: VoiceDenoiseMode =
-      settingsRef.current?.voice_denoise_mode ?? "balanced";
-    const voiceSensitivity: VoiceSensitivity = settingsRef.current?.voice_sensitivity ?? "balanced";
-    const noiseSuppression = voiceDenoiseMode !== "off";
-    let preStreamPromise: Promise<{ stream?: MediaStream; error?: string }> | null = null;
-    // Defer getUserMedia until daemon `audio.ready` on automatic reopens (after settings change
-    // or graceful drain) so a rejected channel handshake never even opens the mic.
-    if (!waitedForDrain && !isAutoReopen && navigator.mediaDevices?.getUserMedia) {
+    const signal = s.abort.signal;
+    const bound = o.settingsRef.current;
+    const denoiseMode: VoiceDenoiseMode = bound?.voice_denoise_mode ?? "balanced";
+    const sensitivity: VoiceSensitivity = bound?.voice_sensitivity ?? "balanced";
+    let prePromise: Promise<{ stream?: MediaStream; error?: string }> | null = null;
+    if (!waited && !toggleOpts?.autoReopen && navigator.mediaDevices?.getUserMedia) {
       const p = navigator.mediaDevices
-        .getUserMedia({
-          audio: buildMicAudioConstraints(voiceDenoiseMode),
-          video: false,
-        })
-        .then((stream): { stream?: MediaStream; error?: string } => {
-          if (signal.aborted) {
-            stream.getTracks().forEach((t) => t.stop());
-            return {};
-          }
-          return { stream };
-        })
-        .catch((err): { stream?: MediaStream; error?: string } => ({
-          error: err instanceof Error ? err.message : String(err),
-        }));
-      preStreamPromise = p;
-      signal.addEventListener(
-        "abort",
-        () => {
-          void p.then((res) => res.stream?.getTracks().forEach((t) => t.stop()));
-        },
-        { once: true },
-      );
+        .getUserMedia({ audio: buildMicAudioConstraints(denoiseMode), video: false })
+        .then((stream): { stream?: MediaStream; error?: string } => (signal.aborted ? (stream.getTracks().forEach((t) => t.stop()), {}) : { stream }))
+        .catch((err): { stream?: MediaStream; error?: string } => ({ error: err instanceof Error ? err.message : String(err) }));
+      prePromise = p;
+      signal.addEventListener("abort", () => void p.then((r) => r.stream?.getTracks().forEach((t) => t.stop())), { once: true });
     }
 
-    const boundSettings = settingsRef.current;
-    const boundChannel: VoiceChannel =
-      boundSettings?.voice_channel === "off" ? "off" : "local";
-    const boundAsrModel: LocalAsrModel = normalizeLocalAsrModel(boundSettings?.local_asr_model);
-    activeAudioBindingRef.current = boundSettings
-      ? {
-          channel: boundChannel,
-          localAsrModel: boundAsrModel,
-          denoiseMode: voiceDenoiseMode,
-          sensitivity: voiceSensitivity,
-        }
-      : null;
+    const boundChannel: VoiceChannel = bound?.voice_channel === "off" ? "off" : "local";
+    const boundAsrModel: LocalAsrModel = normalizeLocalAsrModel(bound?.local_asr_model);
+    s.binding = bound ? { channel: boundChannel, localAsrModel: boundAsrModel, denoiseMode, sensitivity } : null;
 
-    const openOpts = boundSettings
-      ? { expectedVoiceChannel: boundChannel, expectedLocalAsrModel: boundAsrModel }
-      : undefined;
+    const settleStream = (
+      handle: AudioStreamHandle | null,
+      p: { mode: "flushed" | "unavailable" | "close"; detail?: string; source?: "audio.error" | "transcript.error"; timedOut?: boolean; hadUnfinalizedSpeech?: boolean },
+    ) => {
+      if (s.stream !== handle && s.drainingStream !== handle) return;
+      const hadIdle = anyUtt((u) => Boolean(u.idleStreaming));
+      const unresolved = Boolean(p.hadUnfinalizedSpeech || s.deferred || s.pendingUtterance || s.activeSpeechUid || anyUtt((u) => Boolean(u.open)));
+      if (s.drainingStream === handle) s.drainingStream = null;
+      s.deferred = null;
+      if (s.pendingUtterance) (clearPendingUtterance(), patchUi({ livePartial: "" }));
+      clearUtteranceState();
+      const closeHandle = () => (s.stream !== handle ? resumeBargeInIfNeeded() : ((s.stream = s.binding = null), teardownAudio({ graceful: false })));
+      if (p.mode === "unavailable") {
+        const preserved = preserveBargeInHoldOnError(hadIdle);
+        closeHandle();
+        return notifyError(
+          preserved ? "语音识别失败，任务已保持暂停，请重试或改用文字" : p.detail || (p.source === "transcript.error" ? "语音识别失败，请重试" : "语音服务暂不可用"),
+          preserved ? 3600 : 3200,
+        );
+      }
+      if (unresolved) {
+        const preserved = preserveBargeInHoldOnError(hadIdle);
+        const prefix = p.mode === "flushed" ? "语音收尾异常" : p.timedOut ? "语音收尾超时" : preserved ? "语音连接中断" : "语音连接断开";
+        notifyError(
+          preserved ? `${prefix}，任务已保持暂停，请重试、改用文字或手动继续` : `${prefix}，未执行未确认指令，请重试`,
+          p.mode === "flushed" ? 3400 : 3600,
+          preserved ? "error" : "warn",
+        );
+        if (p.mode !== "flushed") closeHandle();
+        return;
+      }
+      if (p.mode === "flushed") {
+        if (!resumeBargeInIfNeeded() && hadIdle) discardUnpromotedStreamingInit();
+      } else if (s.stream === handle && (s.audio || s.ui.micStarting)) {
+        closeHandle();
+        notifyError("语音已断开，请重试", 3200);
+      } else {
+        if (s.stream === handle) s.stream = s.binding = null;
+        resumeBargeInIfNeeded();
+      }
+    };
 
     let handle: AudioStreamHandle | null = null;
-    handle = client.openAudioStream(
+    handle = o.clientRef.current.openAudioStream(
       {
-      onReady: async () => {
-        if (signal.aborted || audioRef.current) {
-          handle?.closeImmediate();
-          return;
-        }
-        const pre = preStreamPromise ? await preStreamPromise : {};
-        preStreamPromise = null;
-        if (signal.aborted || audioRef.current) {
-          pre.stream?.getTracks().forEach((t) => t.stop());
-          handle?.closeImmediate();
-          return;
-        }
-        if (pre.error) {
-          handle?.closeImmediate();
-          if (audioStreamRef.current === handle) {
-            audioStreamRef.current = null;
-            activeAudioBindingRef.current = null;
+        onReady: async () => {
+          if (signal.aborted || s.audio) return handle?.closeImmediate();
+          const pre = prePromise ? await prePromise : {};
+          prePromise = null;
+          if (signal.aborted || s.audio) return (pre.stream?.getTracks().forEach((t) => t.stop()), handle?.closeImmediate());
+          if (pre.error) {
+            handle?.closeImmediate();
+            if (s.stream === handle) s.stream = s.binding = null;
+            patchUi({ micStarting: false, voiceHint: "" });
+            return (optsRef.current.setDispatchError(`无法启动麦克风：${pre.error}`), optsRef.current.expandHud());
           }
-          micStartingRef.current = false;
-          setMicStarting(false);
-          setVoiceHint("");
-          setDispatchError(`无法启动麦克风：${pre.error}`);
-          expandHud();
-          return;
-        }
-        const capture = new MicStreamCapture({
-          noiseSuppression,
-          onPcmChunk: (chunk) => {
-            if (!signal.aborted && !handle?.sendPcm(chunk)) {
-              teardownAudio({ graceful: false });
-              showToast("语音连接中断，请重试", 3200, { tone: "error" });
-            }
-          },
-          onLevel: (lvl) => {
-            const q = quantizeAudioLevel(lvl);
-            setAudioLevel((prev) => (prev === q ? prev : q));
-            if (q >= VOICE_SPEECH_RMS_THRESHOLD) {
-              pulseUserSpeaking();
-            }
-          },
-          onError: (msg) => {
-            if (signal.aborted) return;
-            teardownAudio({ graceful: false });
-            setDispatchError(`无法启动麦克风：${msg}`);
-            expandHud();
-          },
-        });
-        audioRef.current = capture;
-        await capture.start(pre.stream);
-        if (signal.aborted || audioRef.current !== capture) {
-          capture.stop();
-          handle?.closeImmediate();
-          return;
-        }
-        micStartingRef.current = false;
-        setMicStarting(false);
-        if (capture.active) {
-          micOnRef.current = true;
-          setMicOn(true);
-          const running = Boolean(
-            statusRef.current?.active && statusRef.current?.state === "running",
-          );
-          handle?.setActive(running, ttsSpeakingRef.current, LOCAL_AUDIO_PARTIAL_INTERVAL_MS);
-          setVoiceHint(bargeInActiveRef.current ? getActiveBargeInHint() : "聆听中");
-        } else {
-          teardownAudio({ graceful: false });
-        }
-      },
-      onSpeechStart: (_isBargeIn, utteranceId, meta) => {
-        if (signal.aborted) return;
-        const curStatus = statusRef.current;
-        const staleStopEpoch =
-          typeof meta?.stopEpoch === "number" &&
-          typeof curStatus?.stop_epoch === "number" &&
-          meta.stopEpoch !== curStatus.stop_epoch;
-        const awaitingStartedSpeechStatus = Boolean(
-          typeof meta?.originRunId === "number" &&
-            (typeof curStatus?.run_id !== "number" || meta.originRunId > curStatus.run_id),
-        );
-        if (
-          isStaleEndedRunUtterance({
-            statusActive: Boolean(curStatus?.active),
-            currentRunId: curStatus?.run_id,
-            originRunId: meta?.originRunId,
-            lastCompletedRunId: curStatus?.last_completed_run_id,
-            staleFromStopEpoch: staleStopEpoch,
-            awaitingStartedRunStatus: awaitingStartedSpeechStatus,
-          })
-        ) {
-          return;
-        }
-        if (utteranceId) {
-          openUtteranceIdsRef.current.add(utteranceId);
-        } else {
-          activeAnonPartialUidRef.current = null;
-        }
-        const resolvedStopEpoch = syncAuthoritativeUtteranceMeta(utteranceId, meta);
-        activeSpeechUtteranceIdRef.current = utteranceId ?? null;
-        pulseUserSpeaking(900);
-        stopSpeech();
-        const speechAction = decideSpeechStartAction({
-          statusActive: Boolean(curStatus?.active),
-          bargeInActive: bargeInActiveRef.current,
-        });
-        const speechVoiceMeta: VoiceCommandMeta = {
-          stopEpoch: resolvedStopEpoch,
-          utteranceId,
-          audioSessionId: audioStreamRef.current?.getSessionId(),
-          originRunId: typeof meta?.originRunId === "number" ? meta.originRunId : undefined,
-        };
-        if (speechAction === "barge_in" && clientRef.current?.bargeIn(speechVoiceMeta)) {
-          const runId =
-            typeof meta?.originRunId === "number"
-              ? meta.originRunId
-              : typeof curStatus?.run_id === "number"
-                ? curStatus.run_id
-                : null;
-          bargeInActiveRef.current = true;
-          setHoldReason(null);
-          bargeInRunIdRef.current = runId;
-          setBargeInActive(true);
-          if (runId !== null) {
-            clientRef.current?.holdBargeIn(runId, "speech", speechVoiceMeta);
+          const capture = new MicStreamCapture({
+            noiseSuppression: denoiseMode !== "off",
+            onPcmChunk: (chunk) => {
+              if (!signal.aborted && !handle?.sendPcm(chunk)) (teardownAudio({ graceful: false }), optsRef.current.showToast("语音连接中断，请重试", 3200, { tone: "error" }));
+            },
+            onLevel: (lvl) => {
+              const q = quantizeAudioLevel(lvl);
+              patchUi({ audioLevel: q });
+              if (q >= VOICE_SPEECH_RMS_THRESHOLD) pulseUserSpeaking();
+            },
+            onError: (msg) => {
+              if (!signal.aborted) (teardownAudio({ graceful: false }), optsRef.current.setDispatchError(`无法启动麦克风：${msg}`), optsRef.current.expandHud());
+            },
+          });
+          s.audio = capture;
+          await capture.start(pre.stream);
+          if (signal.aborted || s.audio !== capture) return (capture.stop(), handle?.closeImmediate());
+          if (!capture.active) return (patchUi({ micStarting: false }), teardownAudio({ graceful: false }));
+          const cur = optsRef.current.statusRef.current;
+          patchUi({ micStarting: false, micOn: true, voiceHint: s.ui.bargeInActive ? getActiveBargeInHint() : "聆听中" });
+          handle?.setActive(Boolean(cur?.active && cur?.state === "running"), optsRef.current.ttsSpeakingRef.current, LOCAL_AUDIO_PARTIAL_INTERVAL_MS);
+        },
+        onSpeechStart: (_isBargeIn, utteranceId, meta) => {
+          if (signal.aborted || isStaleEvent(meta?.originRunId, meta?.stopEpoch, { wireOriginRunId: meta?.originRunId })) return;
+          if (utteranceId) touchUtt(utteranceId).open = true;
+          const stopEpoch = syncAuthoritativeUtteranceMeta(utteranceId, meta);
+          s.activeSpeechUid = utteranceId ?? null;
+          pulseUserSpeaking(900);
+          optsRef.current.stopSpeech();
+          const cur = optsRef.current.statusRef.current;
+          const voiceMeta: VoiceCommandMeta = { stopEpoch, utteranceId, audioSessionId: s.stream?.getSessionId(), originRunId: typeof meta?.originRunId === "number" ? meta.originRunId : undefined };
+          if (decideSpeechStartAction({ statusActive: Boolean(cur?.active), bargeInActive: s.ui.bargeInActive }) === "barge_in" && optsRef.current.clientRef.current?.bargeIn(voiceMeta)) {
+            const runId = typeof meta?.originRunId === "number" ? meta.originRunId : typeof cur?.run_id === "number" ? cur.run_id : null;
+            s.bargeInRunId = runId;
+            patchUi({ bargeInActive: true, bargeInHoldReason: null });
+            if (runId !== null) optsRef.current.clientRef.current?.holdBargeIn(runId, "speech", voiceMeta);
           }
-        }
-        setVoiceHint(bargeInActiveRef.current ? getActiveBargeInHint() : "聆听中…");
-      },
-      onBackpressureDrop: () => {
-        if (signal.aborted) return;
-        clearDeferredVoiceAction();
-        const activeUid = activeSpeechUtteranceIdRef.current;
-        let hadIdleStreaming = false;
-        if (activeUid) {
-          openUtteranceIdsRef.current.delete(activeUid);
-          utteranceOriginRunIdRef.current.delete(activeUid);
-          utteranceStopEpochRef.current.delete(activeUid);
-          utteranceStopPreviewRef.current.delete(activeUid);
-          stopPreviewFrozenKeysRef.current.delete(activeUid);
-          lastPartialSteerTextRef.current.delete(activeUid);
-          hadIdleStreaming = partialSteerStartedIdleRunRef.current.delete(activeUid);
-          markUtteranceSettled(activeUid);
-          activeSpeechUtteranceIdRef.current = null;
-          droppedAudioInFlightRef.current = false;
-        } else {
-          utteranceStopEpochRef.current.delete("__unnamed__");
-          utteranceStopPreviewRef.current.delete("__unnamed__");
-          stopPreviewFrozenKeysRef.current.delete("__unnamed__");
-          lastPartialSteerTextRef.current.delete("__unnamed__");
-          hadIdleStreaming = partialSteerStartedIdleRunRef.current.delete("__unnamed__");
-          activeAnonPartialUidRef.current = null;
-          droppedAudioInFlightRef.current = true;
-        }
-        setStopPreviewFrozen(stopPreviewFrozenKeysRef.current.size > 0);
-        clearPendingUtterance();
-        setLivePartial("");
-        if (!resumeBargeInIfNeeded() && hadIdleStreaming) {
-          clearBargeInState();
-          clientRef.current?.resumeAfterBargeIn();
-        }
-        showToast("音频发送拥塞丢帧，本次语音已作废，请重说", 3000, { tone: "warn" });
-      },
-      onBackpressureRecovered: () => {
-        if (signal.aborted) return;
-        droppedAudioInFlightRef.current = false;
-        clearUtteranceRefs();
-      },
-      onPartial: (text, utteranceId, audioIncomplete, voicedMs, meta) => {
-        if (signal.aborted) return;
-        stopSpeech();
-        // Always detect explicit emergency-stop previews FIRST (even while idle or if status lags)
-        // so the same utterance's final transcript can never dispatch `task.start` or `task.steer`.
-        // Skip if this exact utterance ID already fired emergency stop.
-        if (utteranceId && stoppedUtteranceIdsRef.current.has(utteranceId)) {
-          return;
-        }
-        if (isEmergencyStopUtterance(text, { partial: true })) {
-          triggerVoiceEmergencyStop({ utteranceId, fromPartial: true });
-          return;
-        }
-        if (audioIncomplete) {
-          if (utteranceId) {
-            openUtteranceIdsRef.current.delete(utteranceId);
-            utteranceStopPreviewRef.current.delete(utteranceId);
-            stopPreviewFrozenKeysRef.current.delete(utteranceId);
-            lastPartialSteerTextRef.current.delete(utteranceId);
-          } else {
-            utteranceStopPreviewRef.current.delete("__unnamed__");
-            stopPreviewFrozenKeysRef.current.delete("__unnamed__");
-            lastPartialSteerTextRef.current.delete("__unnamed__");
-          }
-          setStopPreviewFrozen(stopPreviewFrozenKeysRef.current.size > 0);
-          markUtteranceSettled(utteranceId);
-          if (utteranceId && activeSpeechUtteranceIdRef.current === utteranceId) {
-            activeSpeechUtteranceIdRef.current = null;
-          }
-          return;
-        }
-        if (
-          (utteranceId && settledUtteranceIdsRef.current.has(utteranceId)) ||
-          droppedAudioInFlightRef.current
-        ) {
-          return;
-        }
-        const previewKey = utteranceId ?? "__unnamed__";
-        const uttStopEpoch = syncAuthoritativeUtteranceMeta(utteranceId, meta);
-        const currentStopEpoch = statusRef.current?.stop_epoch;
-        const stalePartialStopEpoch =
-          typeof uttStopEpoch === "number" &&
-          typeof currentStopEpoch === "number" &&
-          uttStopEpoch !== currentStopEpoch;
-        const trackedPartialOriginRunId = utteranceId
-          ? utteranceOriginRunIdRef.current.get(utteranceId)
-          : (unnamedSpeechOriginRunIdRef.current ?? undefined);
-        const statusActiveNow = Boolean(statusRef.current?.active);
-        const currentRunIdNow = statusRef.current?.run_id;
-        const lastCompletedNow = statusRef.current?.last_completed_run_id;
-        const isIdleStreamingRun =
-          partialSteerStartedIdleRunRef.current.has(previewKey) ||
-          isUnpromotedStreamingInit(previewKey);
-        const awaitingStartedPartialStatus = Boolean(
-          (isIdleStreamingRun && statusActiveNow && statusRef.current?.streaming_init === true) ||
-            (typeof meta?.originRunId === "number" &&
-              (typeof currentRunIdNow !== "number" || meta.originRunId > currentRunIdNow)),
-        );
-        if (
-          isStaleEndedRunUtterance({
-            statusActive: statusActiveNow,
-            currentRunId: currentRunIdNow,
-            originRunId: trackedPartialOriginRunId,
-            lastCompletedRunId: lastCompletedNow,
-            staleFromStopEpoch: stalePartialStopEpoch,
-            awaitingStartedRunStatus: awaitingStartedPartialStatus,
-          })
-        ) {
-          return;
-        }
-        const nextPreview = updateUtteranceStopPreview(
-          utteranceStopPreviewRef.current.get(previewKey),
-          text,
-          isEmergencyStopUtterance,
-          { voicedMs },
-        );
-        if (nextPreview) {
-          rememberBoundedEntry(utteranceStopPreviewRef.current, previewKey, nextPreview);
-        }
-        if (utteranceId) {
-          openUtteranceIdsRef.current.add(utteranceId);
-          activeSpeechUtteranceIdRef.current = utteranceId;
-        }
-        pulseUserSpeaking(1100);
-        clearToast();
-        clearRecognized();
-        setLivePartial(`${text}…`);
+          patchUi({ voiceHint: s.ui.bargeInActive ? getActiveBargeInHint() : "聆听中…" });
+        },
+        onBackpressureDrop: () => {
+          if (signal.aborted) return;
+          s.deferred = null;
+          const activeUid = s.activeSpeechUid;
+          const hadIdle = Boolean(activeUid && s.utts.get(activeUid)?.idleStreaming);
+          if (activeUid) (dropUidTracking(activeUid), rememberBoundedId(s.settledIds, activeUid), (s.droppedAudioInFlight = false));
+          else s.droppedAudioInFlight = true;
+          clearPendingUtterance();
+          patchUi({ livePartial: "" });
+          if (!resumeBargeInIfNeeded() && hadIdle) discardUnpromotedStreamingInit();
+          optsRef.current.showToast("音频发送拥塞丢帧，本次语音已作废，请重说", 3000, { tone: "warn" });
+        },
+        onBackpressureRecovered: () => {
+          if (!signal.aborted) ((s.droppedAudioInFlight = false), clearUtteranceState());
+        },
+        onPartial: (text, utteranceId, audioIncomplete, _voicedMs, meta) => {
+          if (signal.aborted) return;
+          optsRef.current.stopSpeech();
+          if (utteranceId && s.stoppedIds.has(utteranceId)) return;
+          if (meta?.isStop) return triggerVoiceEmergencyStop({ utteranceId, fromPartial: true });
+          if (audioIncomplete) return (dropUidTracking(utteranceId), utteranceId ? rememberBoundedId(s.settledIds, utteranceId) : undefined);
+          if ((utteranceId && s.settledIds.has(utteranceId)) || s.droppedAudioInFlight) return;
+          const uttStopEpoch = syncAuthoritativeUtteranceMeta(utteranceId, meta);
+          const track = utteranceId ? touchUtt(utteranceId) : undefined;
+          const cur = optsRef.current.statusRef.current;
+          const active = Boolean(cur?.active);
+          const isIdleStreamingRun = Boolean(track?.idleStreaming || isUnpromotedStreamingInit(utteranceId));
+          if (isStaleEvent(track?.originRunId, uttStopEpoch, { isIdleStreamingRun, wireOriginRunId: meta?.originRunId })) return;
 
-        const isStopPreview = Boolean(nextPreview && !nextPreview.sawNonStopContinuation);
-        const isAmbiguousStop = isAmbiguousStopDraft(text, {
-          sawStopPreview: Boolean(nextPreview),
-        });
-        const isStopLikePartial = Boolean(isStopPreview || isAmbiguousStop);
-        const actWhileSpeaking = settingsRef.current?.act_while_speaking !== false;
-        const voiceAutoSend = settingsRef.current?.voice_auto_send !== false;
-        const statusNowActive = Boolean(statusRef.current?.active);
-        const holdPartialAsDraft = Boolean(
-          isAmbiguousStop ||
-            (statusNowActive && !isIdleStreamingRun && isShortActiveVoiceDraft(text)),
-        );
-        const audioSessionId = handle?.getSessionId() ?? audioStreamRef.current?.getSessionId();
-        if (isStopLikePartial && (statusNowActive || bargeInActiveRef.current)) {
-          if (!stopPreviewFrozenKeysRef.current.has(previewKey)) {
-            rememberBoundedId(stopPreviewFrozenKeysRef.current, previewKey);
-            lastPartialSteerTextRef.current.delete(previewKey);
-            clientRef.current?.bargeIn({
-              stopEpoch: uttStopEpoch,
-              utteranceId,
-              audioSessionId,
-              originRunId: trackedPartialOriginRunId,
-            });
-          }
-          setStopPreviewFrozen(true);
-          setVoiceHint(BARGE_IN_VOICE_HINT);
-        } else if (!isStopLikePartial && stopPreviewFrozenKeysRef.current.delete(previewKey)) {
-          const stillFrozen = stopPreviewFrozenKeysRef.current.size > 0;
-          setStopPreviewFrozen(stillFrozen);
-          if (!stillFrozen && bargeInActiveRef.current) {
-            setVoiceHint(getActiveBargeInHint());
-          }
-        }
-        if (
-          !holdPartialAsDraft &&
-          shouldDispatchPartialSteer({
-            text,
-            prevDispatchedText: lastPartialSteerTextRef.current.get(previewKey),
-            actWhileSpeaking,
-            voiceAutoSend,
-            isStopPreview,
-            isNoise: isIdleVoiceNoise(text),
-            audioIncomplete,
-            statusActive: statusNowActive,
-            bargeInActive: bargeInActiveRef.current,
-            isIdleStreamingRun,
-            utteranceStopEpoch: uttStopEpoch,
-            currentStopEpoch,
-          })
-        ) {
-          const wasIdle = !statusNowActive;
-          let effectiveUid = utteranceId;
-          if (!effectiveUid) {
-            if (!activeAnonPartialUidRef.current) {
-              activeAnonPartialUidRef.current = `partial-anon-${++partialAnonSeqRef.current}`;
+          if (utteranceId && track) ((track.open = true), (s.activeSpeechUid = utteranceId));
+          pulseUserSpeaking(1100);
+          optsRef.current.clearToast();
+          clearRecognized();
+          patchUi({ livePartial: `${text}…` });
+
+          const isStopPreview = Boolean(meta?.isAmbiguousStopPreview);
+          const isAmbigDraft = Boolean(meta?.isAmbiguousStopDraft);
+          const isStopLike = isStopPreview || isAmbigDraft;
+          const audioSessionId = handle?.getSessionId() ?? s.stream?.getSessionId();
+          if (isStopLike && (active || s.ui.bargeInActive)) {
+            if (track && !track.stopPreviewFrozen) {
+              track.stopPreviewFrozen = true;
+              delete track.lastPartialSteer;
+              optsRef.current.clientRef.current?.bargeIn({ stopEpoch: uttStopEpoch, utteranceId, audioSessionId, originRunId: track.originRunId });
             }
-            effectiveUid = activeAnonPartialUidRef.current;
+            patchUi({ stopPreviewFrozen: true, voiceHint: BARGE_IN_VOICE_HINT });
+          } else if (!isStopLike && track?.stopPreviewFrozen) {
+            delete track.stopPreviewFrozen;
+            const stillFrozen = anyUtt((u) => Boolean(u.stopPreviewFrozen));
+            patchUi({ stopPreviewFrozen: stillFrozen, ...(!stillFrozen && s.ui.bargeInActive ? { voiceHint: getActiveBargeInHint() } : {}) });
           }
-          if (clientRef.current?.partialSteer(text, effectiveUid, uttStopEpoch, audioSessionId)) {
-            rememberBoundedEntry(lastPartialSteerTextRef.current, previewKey, text);
-            if (wasIdle) {
-              rememberBoundedId(partialSteerStartedIdleRunRef.current, previewKey);
-              bargeInActiveRef.current = true;
-              setHoldReason(null);
-              bargeInRunIdRef.current = null;
-              setBargeInActive(true);
-              setVoiceHint(LIVE_ACT_VOICE_HINT);
-            }
+
+          if (
+            utteranceId &&
+            track &&
+            !(isAmbigDraft || (active && !isIdleStreamingRun && meta?.isShortActiveDraft)) &&
+            shouldDispatchPartialSteer({
+              text,
+              prevDispatchedText: track.lastPartialSteer,
+              actWhileSpeaking: optsRef.current.settingsRef.current?.act_while_speaking !== false,
+              voiceAutoSend: optsRef.current.settingsRef.current?.voice_auto_send !== false,
+              isStopPreview,
+              isNoise: Boolean(meta?.isIdleNoise),
+              audioIncomplete,
+              statusActive: active,
+              bargeInActive: s.ui.bargeInActive,
+              isIdleStreamingRun,
+              utteranceStopEpoch: uttStopEpoch,
+              currentStopEpoch: cur?.stop_epoch,
+            }) &&
+            optsRef.current.clientRef.current?.partialSteer(text, utteranceId, uttStopEpoch, audioSessionId)
+          ) {
+            track.lastPartialSteer = text;
+            if (!active) ((track.idleStreaming = true), (s.bargeInRunId = null), patchUi({ bargeInActive: true, bargeInHoldReason: null, voiceHint: LIVE_ACT_VOICE_HINT }));
           }
-        }
+        },
+        onFinal: (payload) => {
+          if (signal.aborted) return;
+          if (!payload.chunkTruncated && s.drainingStream === handle && !handle?.hasPendingDrain()) s.drainingStream = null;
+          handleFinalVoiceText(payload);
+          if (!payload.chunkTruncated && !anyUtt((u) => Boolean(u.open))) (patchUi({ livePartial: "" }), clearUserSpeaking());
+          if (!payload.chunkTruncated && s.ui.micOn && !s.ui.bargeInActive) patchUi({ voiceHint: "聆听中" });
+        },
+        onFlushed: (info) => settleStream(handle, { mode: "flushed", hadUnfinalizedSpeech: info.hadUnfinalizedSpeech }),
+        onUnavailable: (detail, source) => settleStream(handle, { mode: "unavailable", detail, source }),
+        onClose: (info) => settleStream(handle, { mode: "close", timedOut: info?.timedOut, hadUnfinalizedSpeech: info?.hadUnfinalizedSpeech }),
       },
-      onFinal: (payload) => {
-        if (signal.aborted) return;
-        if (
-          !payload.chunkTruncated &&
-          drainingStreamRef.current === handle &&
-          !handle?.hasPendingDrain()
-        ) {
-          drainingStreamRef.current = null;
-        }
-        handleFinalVoiceText(payload);
-        if (!payload.chunkTruncated && openUtteranceIdsRef.current.size === 0) {
-          setLivePartial("");
-          clearUserSpeaking();
-        }
-        if (!payload.chunkTruncated && micOnRef.current && !bargeInActiveRef.current) {
-          setVoiceHint("聆听中");
-        }
-      },
-      onFlushed: (info) => {
-        const isCurrentOrDraining =
-          audioStreamRef.current === handle || drainingStreamRef.current === handle;
-        if (!isCurrentOrDraining) return;
-        if (drainingStreamRef.current === handle) {
-          drainingStreamRef.current = null;
-        }
-        const hadDeferred = Boolean(deferredVoiceTextRef.current);
-        const hadPendingChunk = Boolean(pendingUtteranceRef.current);
-        const hadIdleStreaming = partialSteerStartedIdleRunRef.current.size > 0;
-        clearDeferredVoiceAction();
-        if (hadPendingChunk) {
-          clearPendingUtterance();
-          setLivePartial("");
-        }
-        clearUtteranceRefs();
-        if (hadDeferred || hadPendingChunk || info.hadUnfinalizedSpeech) {
-          const preservedPause = preserveBargeInHoldOnError(hadIdleStreaming);
-          const msg = preservedPause
-            ? "语音收尾异常，任务已保持暂停，请重试、改用文字或手动继续"
-            : "语音收尾异常，未执行未确认指令，请重试";
-          showToast(msg, 3400, { tone: preservedPause ? "error" : "warn" });
-          onVoiceError?.(msg);
-          return;
-        }
-        if (!resumeBargeInIfNeeded() && hadIdleStreaming) {
-          discardUnpromotedStreamingInit();
-        }
-      },
-      onUnavailable: (detail, source) => {
-        const isCurrentOrDraining =
-          audioStreamRef.current === handle || drainingStreamRef.current === handle;
-        if (!isCurrentOrDraining) return;
-        const hadIdleStreaming = partialSteerStartedIdleRunRef.current.size > 0;
-        clearDeferredVoiceAction();
-        clearUtteranceRefs();
-        if (drainingStreamRef.current === handle) {
-          drainingStreamRef.current = null;
-        }
-        if (pendingUtteranceRef.current) {
-          clearPendingUtterance();
-          setLivePartial("");
-        }
-        const preservedPause = preserveBargeInHoldOnError(hadIdleStreaming);
-        const fallbackDetail =
-          source === "transcript.error" ? "语音识别失败，请重试" : "语音服务暂不可用";
-        const toastMsg = preservedPause
-          ? "语音识别失败，任务已保持暂停，请重试或改用文字"
-          : detail || fallbackDetail;
-        const toastMs = preservedPause ? 3600 : 3200;
-        if (audioStreamRef.current === handle) {
-          teardownAudio({ graceful: false });
-        } else {
-          resumeBargeInIfNeeded();
-        }
-        showToast(toastMsg, toastMs, { tone: "error" });
-        onVoiceError?.(toastMsg);
-      },
-      onClose: (info) => {
-        const isCurrentOrDraining =
-          audioStreamRef.current === handle || drainingStreamRef.current === handle;
-        if (!isCurrentOrDraining) return;
-        const hadDeferred = Boolean(deferredVoiceTextRef.current);
-        const hadPendingChunk = Boolean(pendingUtteranceRef.current);
-        const hadIdleStreaming = partialSteerStartedIdleRunRef.current.size > 0;
-        const hadLocalOpenSpeech =
-          openUtteranceIdsRef.current.size > 0 || Boolean(activeSpeechUtteranceIdRef.current);
-        const unresolvedSpeech = Boolean(
-          info?.hadUnfinalizedSpeech || hadDeferred || hadPendingChunk || hadLocalOpenSpeech,
-        );
-        clearDeferredVoiceAction();
-        clearUtteranceRefs();
-        if (drainingStreamRef.current === handle) {
-          drainingStreamRef.current = null;
-        }
-        if (pendingUtteranceRef.current) {
-          clearPendingUtterance();
-          setLivePartial("");
-          if (!info?.timedOut && !unresolvedSpeech) {
-            showToast("语音连接断开，长语音未完整接收，已取消", 3000, { tone: "warn" });
-          }
-        }
-        if (unresolvedSpeech) {
-          const preservedPause = preserveBargeInHoldOnError(hadIdleStreaming);
-          const msg = info?.timedOut
-            ? preservedPause
-              ? "语音收尾超时，任务已保持暂停，请重试、改用文字或手动继续"
-              : "语音收尾超时，未执行未确认指令，请重试"
-            : preservedPause
-              ? "语音连接中断，任务已保持暂停，请重试、改用文字或手动继续"
-              : "语音连接断开，未执行未确认指令，请重试";
-          showToast(msg, 3600, { tone: preservedPause ? "error" : "warn" });
-          onVoiceError?.(msg);
-          if (audioStreamRef.current === handle) {
-            audioStreamRef.current = null;
-            activeAudioBindingRef.current = null;
-            teardownAudio({ graceful: false });
-          } else {
-            resumeBargeInIfNeeded();
-          }
-          return;
-        }
-        if (audioStreamRef.current === handle) {
-          audioStreamRef.current = null;
-          activeAudioBindingRef.current = null;
-          if (audioRef.current || micStartingRef.current) {
-            teardownAudio({ graceful: false });
-            const msg = "语音已断开，请重试";
-            showToast(msg, 3200, { tone: "error" });
-            onVoiceError?.(msg);
-          } else {
-            resumeBargeInIfNeeded();
-          }
-        } else {
-          resumeBargeInIfNeeded();
-        }
-      },
-      },
-      openOpts,
+      bound ? { expectedVoiceChannel: boundChannel, expectedLocalAsrModel: boundAsrModel } : undefined,
     );
-    audioStreamRef.current = handle;
-  }, [
-    clearDeferredVoiceAction,
-    clearPendingUtterance,
-    clearRecognized,
-    clearToast,
-    clearUserSpeaking,
-    clearUtteranceRefs,
-    clientRef,
-    discardUnpromotedStreamingInit,
-    expandHud,
-    getActiveBargeInHint,
-    handleFinalVoiceText,
-    isUnpromotedStreamingInit,
-    markUtteranceSettled,
-    onVoiceError,
-    preserveBargeInHoldOnError,
-    pulseUserSpeaking,
-    rememberUtteranceOriginRun,
-    rememberUtteranceStopEpoch,
-    resetCaptureSessionState,
-    resumeBargeInIfNeeded,
-    setDispatchError,
-    setHoldReason,
-    setNotice,
-    settingsRef,
-    showToast,
-    statusRef,
-    stopSpeech,
-    syncAuthoritativeUtteranceMeta,
+    s.stream = handle;
+  };
+
+  const handleVoiceSettingsChange = (prev: UiSettings, next: UiSettings) => {
+    const o = optsRef.current;
+    const b = s.binding;
+    const prevChannel: VoiceChannel = b ? b.channel : prev.voice_channel === "off" ? "off" : "local";
+    const nextChannel: VoiceChannel = next.voice_channel === "off" ? "off" : "local";
+    const asrModelChanged = (b ? b.localAsrModel : normalizeLocalAsrModel(prev.local_asr_model)) !== normalizeLocalAsrModel(next.local_asr_model);
+    const audioTuningChanged =
+      (b ? b.denoiseMode : (prev.voice_denoise_mode ?? "balanced")) !== (next.voice_denoise_mode ?? "balanced") ||
+      (b ? b.sensitivity : (prev.voice_sensitivity ?? "balanced")) !== (next.voice_sensitivity ?? "balanced");
+    const action = decideVoiceSettingsChangeAction({
+      prevChannel,
+      nextChannel,
+      audioConfigChanged: asrModelChanged || audioTuningChanged,
+      micOn: s.ui.micOn,
+      micStarting: s.ui.micStarting,
+      drainingReopen: s.ui.drainingReopen,
+    });
+    if (action === "none") return;
+    if (action === "defer_reopen_off") {
+      s.pendingReopenToken += 1;
+      patchUi({ drainingReopen: false, micStarting: false, voiceHint: "" });
+      return o.showToast("语音输入已关闭，当前语音收尾后将不再开麦", 2600, { tone: "info" });
+    }
+    if (action === "teardown_graceful" || action === "teardown_immediate") {
+      teardownAudio({ graceful: action === "teardown_graceful" });
+      return o.showToast("语音输入已关闭，已安全关闭麦克风", 2600, { tone: "info" });
+    }
+    if (action === "reconnect_graceful" || action === "reconnect_immediate") {
+      teardownAudio({ graceful: action === "reconnect_graceful" });
+      void toggleVoiceImpl({ autoReopen: true });
+    }
+    o.showToast(
+      formatVoiceSettingsChangeToast({ action, channelChanged: prevChannel !== nextChannel, asrModelChanged, audioTuningChanged }),
+      action === "defer_reopen_switch" ? 2600 : 2400,
+      { tone: "info" },
+    );
+  };
+
+  const api = {
     teardownAudio,
-    triggerVoiceEmergencyStop,
-    ttsSpeakingRef,
-  ]);
-
-  const toggleVoice = useCallback(() => toggleVoiceImpl(), [toggleVoiceImpl]);
-
-  const handleVoiceSettingsChange = useCallback(
-    (prev: UiSettings, next: UiSettings) => {
-      const bound = activeAudioBindingRef.current;
-      const effectivePrevChannel: VoiceChannel = bound
-        ? bound.channel
-        : prev.voice_channel === "off"
-          ? "off"
-          : "local";
-      const nextChannel: VoiceChannel = next.voice_channel === "off" ? "off" : "local";
-      const effectivePrevAsrModel: LocalAsrModel = bound
-        ? bound.localAsrModel
-        : normalizeLocalAsrModel(prev.local_asr_model);
-      const nextAsrModel: LocalAsrModel = normalizeLocalAsrModel(next.local_asr_model);
-      const effectivePrevDenoise: VoiceDenoiseMode = bound
-        ? bound.denoiseMode
-        : (prev.voice_denoise_mode ?? "balanced");
-      const effectivePrevSensitivity: VoiceSensitivity = bound
-        ? bound.sensitivity
-        : (prev.voice_sensitivity ?? "balanced");
-      const nextDenoise: VoiceDenoiseMode = next.voice_denoise_mode ?? "balanced";
-      const nextSensitivity: VoiceSensitivity = next.voice_sensitivity ?? "balanced";
-      const channelChanged = effectivePrevChannel !== nextChannel;
-      const asrModelChanged = effectivePrevAsrModel !== nextAsrModel;
-      const audioTuningChanged =
-        effectivePrevDenoise !== nextDenoise || effectivePrevSensitivity !== nextSensitivity;
-      const audioConfigChanged = asrModelChanged || audioTuningChanged;
-      const action = decideVoiceSettingsChangeAction({
-        prevChannel: effectivePrevChannel,
-        nextChannel,
-        audioConfigChanged,
-        micOn: micOnRef.current,
-        micStarting: micStartingRef.current,
-        drainingReopen: drainingReopenRef.current,
-      });
-      if (action === "none") {
-        return;
-      }
-
-      if (action === "defer_reopen_off") {
-        pendingReopenTokenRef.current += 1;
-        drainingReopenRef.current = false;
-        setDrainingReopen(false);
-        micStartingRef.current = false;
-        setMicStarting(false);
-        setVoiceHint("");
-        showToast("语音输入已关闭，当前语音收尾后将不再开麦", 2600, { tone: "info" });
-        return;
-      }
-      if (action === "defer_reopen_switch") {
-        showToast(
-          formatVoiceSettingsChangeToast({
-            action,
-            channelChanged,
-            asrModelChanged,
-            audioTuningChanged,
-          }),
-          2600,
-          { tone: "info" },
-        );
-        return;
-      }
-      if (action === "teardown_graceful" || action === "teardown_immediate") {
-        teardownAudio({ graceful: action === "teardown_graceful" });
-        showToast("语音输入已关闭，已安全关闭麦克风", 2600, { tone: "info" });
-        return;
-      }
-      if (action === "reconnect_graceful" || action === "reconnect_immediate") {
-        teardownAudio({ graceful: action === "reconnect_graceful" });
-        void toggleVoiceImpl({ autoReopen: true });
-        showToast(
-          formatVoiceSettingsChangeToast({
-            action,
-            channelChanged,
-            asrModelChanged,
-            audioTuningChanged,
-          }),
-          2400,
-          { tone: "info" },
-        );
-      }
-    },
-    [showToast, teardownAudio, toggleVoiceImpl],
-  );
-
-  const voiceActive = micOn || micStarting;
-  const effectiveActWhileSpeaking =
-    actWhileSpeaking ?? settingsRef.current?.act_while_speaking !== false;
-  const effectiveStatusActWhileSpeaking =
-    statusActWhileSpeaking ?? isStatusActWhileSpeaking(statusRef.current);
-  const effectiveVoiceAutoSend =
-    voiceAutoSend ?? settingsRef.current?.voice_auto_send !== false;
-  const liveActWhileSpeaking = isLiveActWhileSpeakingBargeIn({
-    statusActive,
-    statusBargeIn,
-    bargeInActive,
-    actWhileSpeaking: effectiveActWhileSpeaking,
-    statusActWhileSpeaking: effectiveStatusActWhileSpeaking,
-    voiceAutoSend: effectiveVoiceAutoSend,
-    holdReason: bargeInHoldReason,
-    stopPreviewFrozen,
-    voiceActive,
-  });
-  const voicePhase = deriveVoiceActivityPhase({
-    micOn,
-    micStarting,
-    isBargeIn: Boolean(statusActive && (statusBargeIn || bargeInActive) && !liveActWhileSpeaking),
-    userSpeaking,
-    hasLivePartial: Boolean(livePartial),
-  });
-
-  return {
-    micOn,
-    micStarting,
-    drainingReopen,
-    micOnRef,
-    micStartingRef,
-    bargeInActive,
-    bargeInHoldReason,
-    stopPreviewFrozen,
-    liveActWhileSpeaking,
-    userSpeaking,
-    voicePhase,
-    audioLevel,
-    voiceHint,
-    livePartial,
-    lastRecognized,
-    voiceActive,
-    teardownAudio,
-    toggleVoice,
+    toggleVoice: () => toggleVoiceImpl(),
     handleVoiceSettingsChange,
     resetForStop,
     clearBargeInState,
-    resumeBargeInIfIdleSpeech,
-    hasLiveCapture,
-    cleanupVoice,
+    resumeBargeInIfIdleSpeech: () => (hasUnsettledSpeech() ? false : resumeBargeInIfNeeded()),
+    hasLiveCapture: () => Boolean(s.audio || s.ui.micStarting),
+    cleanupVoice: () => (clearRecognized(), clearUserSpeaking(), clearPendingUtterance(), teardownAudio({ graceful: false })),
   };
+  const apiRef = useRef(api);
+  apiRef.current = api;
+  const actions = useMemo(
+    () => ({
+      teardownAudio: (o?: { graceful?: boolean; stoppingTask?: boolean }) => apiRef.current.teardownAudio(o),
+      toggleVoice: () => apiRef.current.toggleVoice(),
+      handleVoiceSettingsChange: (p: UiSettings, n: UiSettings) => apiRef.current.handleVoiceSettingsChange(p, n),
+      resetForStop: (o?: { keepMic?: boolean }) => apiRef.current.resetForStop(o),
+      clearBargeInState: () => apiRef.current.clearBargeInState(),
+      resumeBargeInIfIdleSpeech: () => apiRef.current.resumeBargeInIfIdleSpeech(),
+      hasLiveCapture: () => apiRef.current.hasLiveCapture(),
+      cleanupVoice: () => apiRef.current.cleanupVoice(),
+    }),
+    [],
+  );
+
+  useEffect(() => {
+    const [prevBackend, prevActive, prevEpoch] = [s.prevBackendBargeIn, s.prevStatusActive, s.lastStopEpoch];
+    s.prevBackendBargeIn = opts.statusBargeIn;
+    s.prevStatusActive = opts.statusActive;
+    s.lastStopEpoch = opts.statusStopEpoch;
+    if (typeof opts.statusStopEpoch === "number" && typeof prevEpoch === "number" && opts.statusStopEpoch > prevEpoch) {
+      for (const [uid, u] of s.utts) if (u.open || u.lastPartialSteer) rememberBoundedId(s.settledIds, uid);
+      if (s.activeSpeechUid) rememberBoundedId(s.settledIds, s.activeSpeechUid);
+      clearUtteranceState(true);
+      clearPendingUtterance();
+      s.deferred = null;
+      clearBargeInState();
+      return patchUi({ livePartial: "" });
+    }
+    const cur = optsRef.current.statusRef.current;
+    if (prevActive && !opts.statusActive) clearIdleStreaming();
+    if (opts.statusActive && cur?.streaming_init === true && typeof opts.statusRunId === "number") {
+      for (const u of s.utts.values()) if (u.idleStreaming) u.originRunId = opts.statusRunId;
+    }
+    if (!opts.statusActive && typeof cur?.last_completed_run_id === "number") {
+      for (const u of s.utts.values()) if (u.originRunId === cur.last_completed_run_id && !u.open) delete u.originRunId;
+    }
+    if (
+      shouldClearLocalBargeInOnStatus({
+        bargeInActive: s.ui.bargeInActive,
+        prevStatusActive: prevActive,
+        statusActive: opts.statusActive,
+        prevBackendBargeIn: prevBackend,
+        backendBargeIn: opts.statusBargeIn,
+        bargeInRunId: s.bargeInRunId,
+        currentRunId: opts.statusRunId,
+      })
+    ) {
+      if (!prevActive && opts.statusActive && !opts.statusBargeIn && s.bargeInRunId === null) clearIdleStreaming();
+      clearBargeInState();
+    }
+  }, [opts.statusActive, opts.statusBargeIn, opts.statusRunId, opts.statusStopEpoch]);
+
+  useEffect(() => {
+    s.stream?.setActive(opts.isRunning, opts.ttsSpeaking, LOCAL_AUDIO_PARTIAL_INTERVAL_MS);
+  }, [opts.isRunning, opts.ttsSpeaking]);
+
+  const voiceStateRef = useRef<{ readonly micOn: boolean; readonly micStarting: boolean }>({
+    get micOn() { return stateRef.current!.ui.micOn; },
+    get micStarting() { return stateRef.current!.ui.micStarting; },
+  });
+
+  const voiceActive = ui.micOn || ui.micStarting;
+  const liveActWhileSpeaking = isLiveActWhileSpeakingBargeIn({
+    statusActive: opts.statusActive,
+    statusBargeIn: opts.statusBargeIn,
+    bargeInActive: ui.bargeInActive,
+    actWhileSpeaking: opts.actWhileSpeaking ?? opts.settingsRef.current?.act_while_speaking !== false,
+    status: opts.statusRef.current,
+    voiceAutoSend: opts.voiceAutoSend ?? opts.settingsRef.current?.voice_auto_send !== false,
+    holdReason: ui.bargeInHoldReason,
+    stopPreviewFrozen: ui.stopPreviewFrozen,
+    voiceActive,
+  });
+  const voicePhase = deriveVoiceActivityPhase({
+    micOn: ui.micOn,
+    micStarting: ui.micStarting,
+    isBargeIn: Boolean(opts.statusActive && (opts.statusBargeIn || ui.bargeInActive) && !liveActWhileSpeaking),
+    userSpeaking: ui.userSpeaking,
+    hasLivePartial: Boolean(ui.livePartial),
+  });
+
+  return { ...ui, voiceStateRef, liveActWhileSpeaking, voicePhase, voiceActive, ...actions };
 }

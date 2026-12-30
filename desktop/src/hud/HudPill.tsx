@@ -1,15 +1,7 @@
 import { useRef } from "react";
 import type React from "react";
 import type { ConfirmRequest, EngineState } from "../shared/types";
-import {
-  DismissGlyph,
-  HaltGlyph,
-  LevelBars,
-  MenuGlyph,
-  SubmitGlyph,
-  TraceGlyph,
-  VoiceGlyph,
-} from "./Glyphs";
+import { DismissGlyph, HaltGlyph, LevelBars, MenuGlyph, SubmitGlyph, TraceGlyph, VoiceGlyph } from "./Glyphs";
 import type { HudMood, HudVisualTone, VoiceActivityPhase } from "./hudHelpers";
 
 export interface HudPillProps {
@@ -46,180 +38,110 @@ export interface HudPillProps {
   onDragEnd: (e: React.PointerEvent<HTMLElement>, onClick?: () => void) => void;
 }
 
-export function HudPill(props: HudPillProps) {
-  const {
-    isOpen,
-    isCollapsedActive,
-    mood,
-    visualTone,
-    voicePhase = "off",
-    engineState,
-    statusActive,
-    hasPendingStart,
-    connected,
-    confirmReq,
-    canStopTask,
-    voiceActive,
-    micStarting,
-    drainingReopen = false,
-    micOn,
-    micDisabled,
-    voiceHotkeyLabel = "",
-    audioLevel,
-    briefText,
-    input,
-    inputRef,
-    onInputChange,
-    onSubmit,
-    onStop,
-    onToggleVoice,
-    onOpenMenu,
-    onCollapse,
-    onExpandCollapsed,
-    onDragStart,
-    onDragMove,
-    onDragEnd,
-  } = props;
-
+export function HudPill(p: HudPillProps) {
+  const voicePhase = p.voicePhase ?? "off";
+  const drainingReopen = p.drainingReopen ?? false;
   const toggleDotDownRef = useRef(false);
-  const hotkeySuffix = voiceHotkeyLabel ? ` (${voiceHotkeyLabel})` : "";
-  const showCollapsedWave = !isOpen && voiceActive;
+  const hotkeySuffix = p.voiceHotkeyLabel ? ` (${p.voiceHotkeyLabel})` : "";
+  const micAriaLabel = drainingReopen ? "取消重开" : p.voiceActive ? "关闭麦克风" : "语音输入";
+  const micTitle = drainingReopen ? "取消重开" : p.voiceActive ? `关闭麦克风${hotkeySuffix}` : `语音输入${hotkeySuffix}`;
+  const showCollapsedWave = !p.isOpen && p.voiceActive;
   const showCollapsedSpinner =
-    !isOpen &&
-    !voiceActive &&
-    visualTone !== "barge_in" &&
-    ((statusActive && engineState === "running") || hasPendingStart);
+    !p.isOpen && !p.voiceActive && p.visualTone !== "barge_in" && ((p.statusActive && p.engineState === "running") || p.hasPendingStart);
   const leadingKind = showCollapsedWave ? "wave" : showCollapsedSpinner ? "spinner" : "dot";
-  const pillModeClass = isOpen
-    ? "expanded"
-    : isCollapsedActive
-      ? "collapsed active-bar"
-      : "collapsed compact";
+  const pillModeClass = p.isOpen ? "expanded" : p.isCollapsedActive ? "collapsed active-bar" : "collapsed compact";
 
   return (
     <div
-      className={`ms-pill ${pillModeClass} ${mood}`}
-      data-tone={visualTone}
+      className={`ms-pill ${pillModeClass} ${p.mood}`}
+      data-tone={p.visualTone}
       data-voice-phase={voicePhase}
       onPointerDown={(e) => {
-        toggleDotDownRef.current = Boolean(
-          isOpen && !confirmReq && (e.target as HTMLElement).closest(".ms-leading.toggleable"),
-        );
-        onDragStart(e);
+        toggleDotDownRef.current = Boolean(p.isOpen && !p.confirmReq && (e.target as HTMLElement).closest(".ms-leading.toggleable"));
+        p.onDragStart(e);
       }}
-      onPointerMove={onDragMove}
+      onPointerMove={p.onDragMove}
       onPointerUp={(e) => {
-        const clickedToggleDot =
-          toggleDotDownRef.current ||
-          Boolean(
-            isOpen && !confirmReq && (e.target as HTMLElement).closest(".ms-leading.toggleable"),
-          );
+        const clickedToggle =
+          toggleDotDownRef.current || Boolean(p.isOpen && !p.confirmReq && (e.target as HTMLElement).closest(".ms-leading.toggleable"));
         toggleDotDownRef.current = false;
-        onDragEnd(e, isOpen ? (clickedToggleDot ? onCollapse : undefined) : onExpandCollapsed);
+        p.onDragEnd(e, p.isOpen ? (clickedToggle ? p.onCollapse : undefined) : p.onExpandCollapsed);
       }}
       onPointerCancel={() => {
         toggleDotDownRef.current = false;
       }}
-      title={isOpen ? "拖动移动 · 点击圆点收起 · 右键菜单" : "点击输入 · 拖动移动 · 右键菜单"}
+      title={p.isOpen ? "拖动移动 · 点击圆点收起 · 右键菜单" : "点击输入 · 拖动移动 · 右键菜单"}
     >
       <span
-        className={`ms-leading${isOpen && !confirmReq ? " toggleable" : ""}`}
+        className={`ms-leading${p.isOpen && !p.confirmReq ? " toggleable" : ""}`}
         data-kind={leadingKind}
-        title={isOpen && !confirmReq ? "收起胶囊 (Esc)" : undefined}
+        title={p.isOpen && !p.confirmReq ? "收起胶囊 (Esc)" : undefined}
       >
         <span key={leadingKind} className="ms-leading-glyph">
           {showCollapsedWave ? (
-            <LevelBars level={audioLevel} connecting={micStarting && !micOn} />
+            <LevelBars level={p.audioLevel} connecting={p.micStarting && !p.micOn} />
           ) : showCollapsedSpinner ? (
             <span className="ms-spinner" aria-hidden="true" />
           ) : (
-            <span className={`ms-dot ${mood}`} data-tone={visualTone} />
+            <span className={`ms-dot ${p.mood}`} data-tone={p.visualTone} />
           )}
         </span>
       </span>
 
-      {isOpen ? (
+      {p.isOpen ? (
         <div className="ms-expanded-body">
           <form
             className="ms-form"
             onSubmit={(e) => {
               e.preventDefault();
-              onSubmit();
+              p.onSubmit();
             }}
           >
             <input
-              ref={inputRef}
+              ref={p.inputRef}
               className="ms-input"
-              value={input}
-              onChange={(e) => onInputChange(e.target.value)}
-              placeholder={
-                engineState === "waiting_user"
-                  ? "补充说明，回车继续…"
-                  : statusActive
-                    ? "中途改指令…"
-                    : "输入指令，回车执行…"
-              }
-              disabled={!connected}
+              value={p.input}
+              onChange={(e) => p.onInputChange(e.target.value)}
+              placeholder={p.engineState === "waiting_user" ? "补充说明，回车继续…" : p.statusActive ? "中途改指令…" : "输入指令，回车执行…"}
+              disabled={!p.connected}
             />
-            {canStopTask && (
-              <button type="button" className="ms-icon-btn danger" title="停止" onClick={onStop}>
+            {p.canStopTask && (
+              <button type="button" className="ms-icon-btn danger" title="停止" onClick={p.onStop}>
                 <HaltGlyph />
               </button>
             )}
             <button
               type="button"
-              className={`ms-icon-btn ${voiceActive ? "recording" : ""}`}
-              onClick={onToggleVoice}
-              disabled={micDisabled}
-              aria-label={drainingReopen ? "取消重开" : voiceActive ? "关闭麦克风" : "语音输入"}
-              title={
-                drainingReopen
-                  ? "取消重开"
-                  : voiceActive
-                    ? `关闭麦克风${hotkeySuffix}`
-                    : `语音输入${hotkeySuffix}`
-              }
+              className={`ms-icon-btn ${p.voiceActive ? "recording" : ""}`}
+              onClick={p.onToggleVoice}
+              disabled={p.micDisabled}
+              aria-label={micAriaLabel}
+              title={micTitle}
             >
               <VoiceGlyph size={14} />
             </button>
-            {input.trim() ? (
-              <button
-                key="send"
-                type="submit"
-                className="ms-send-btn"
-                disabled={!connected}
-                title="发送"
-              >
+            {p.input.trim() ? (
+              <button key="send" type="submit" className="ms-send-btn" disabled={!p.connected} title="发送">
                 <SubmitGlyph size={13} />
               </button>
             ) : (
               <span key="tools" className="ms-trailing-tools">
                 {window.myskyDesktop && (
-                  <button
-                    type="button"
-                    className="ms-icon-btn subtle"
-                    onClick={() => window.myskyDesktop?.openTrace()}
-                    title="模型返回日志"
-                  >
+                  <button type="button" className="ms-icon-btn subtle" onClick={() => window.myskyDesktop?.openTrace()} title="模型返回日志">
                     <TraceGlyph size={14} />
                   </button>
                 )}
                 <button
                   type="button"
                   className="ms-icon-btn subtle"
-                  onClick={onOpenMenu}
-                  onContextMenu={onOpenMenu}
+                  onClick={p.onOpenMenu}
+                  onContextMenu={p.onOpenMenu}
                   title="更多选项（日志 / 设置 / 置顶 / 录制 / 退出）"
                 >
                   <MenuGlyph size={14} />
                 </button>
-                {!confirmReq && (
-                  <button
-                    type="button"
-                    className="ms-icon-btn subtle"
-                    onClick={onCollapse}
-                    title="收起 (Esc)"
-                  >
+                {!p.confirmReq && (
+                  <button type="button" className="ms-icon-btn subtle" onClick={p.onCollapse} title="收起 (Esc)">
                     <DismissGlyph size={11} />
                   </button>
                 )}
@@ -228,37 +150,26 @@ export function HudPill(props: HudPillProps) {
           </form>
         </div>
       ) : (
-        <div className={`ms-collapsed-body ${isCollapsedActive ? "active" : "compact"}`}>
-          {isCollapsedActive ? (
+        <div className={`ms-collapsed-body ${p.isCollapsedActive ? "active" : "compact"}`}>
+          {p.isCollapsedActive ? (
             <>
-              <span className="ms-live-text">{briefText}</span>
-              {canStopTask ? (
-                <button
-                  type="button"
-                  className="ms-mini-act danger"
-                  onClick={onStop}
-                  title="停止"
-                >
+              <span className="ms-live-text">{p.briefText}</span>
+              {p.canStopTask ? (
+                <button type="button" className="ms-mini-act danger" onClick={p.onStop} title="停止">
                   <HaltGlyph />
                 </button>
-              ) : voiceActive ? (
+              ) : p.voiceActive ? (
                 <button
                   type="button"
                   className="ms-mini-act"
-                  onClick={onToggleVoice}
+                  onClick={p.onToggleVoice}
                   aria-label={drainingReopen ? "取消重开" : "关闭麦克风"}
                   title={drainingReopen ? "取消重开" : "闭麦"}
                 >
                   <DismissGlyph size={11} />
                 </button>
               ) : (
-                <button
-                  type="button"
-                  className="ms-mic-trigger"
-                  onClick={onToggleVoice}
-                  disabled={micDisabled}
-                  title={`语音输入${hotkeySuffix}`}
-                >
+                <button type="button" className="ms-mic-trigger" onClick={p.onToggleVoice} disabled={p.micDisabled} title={`语音输入${hotkeySuffix}`}>
                   <VoiceGlyph size={14} />
                 </button>
               )}
@@ -268,17 +179,11 @@ export function HudPill(props: HudPillProps) {
               <span className="ms-divider" />
               <button
                 type="button"
-                className={`ms-mic-trigger${voiceActive ? " recording" : ""}`}
-                onClick={onToggleVoice}
-                disabled={micDisabled}
-                aria-label={drainingReopen ? "取消重开" : voiceActive ? "关闭麦克风" : "语音输入"}
-                title={
-                  drainingReopen
-                    ? "取消重开"
-                    : voiceActive
-                      ? `关闭麦克风${hotkeySuffix}`
-                      : `语音输入${hotkeySuffix}`
-                }
+                className={`ms-mic-trigger${p.voiceActive ? " recording" : ""}`}
+                onClick={p.onToggleVoice}
+                disabled={p.micDisabled}
+                aria-label={micAriaLabel}
+                title={micTitle}
               >
                 <VoiceGlyph size={14} />
               </button>

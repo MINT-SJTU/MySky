@@ -36,34 +36,9 @@ const VOICE_PHASE_TAGS: Record<VoiceActivityPhase, string> = {
   barge_in: "打断",
 };
 
-export function HudSheets(props: HudSheetsProps) {
-  const {
-    isOpen,
-    confirmReq,
-    rejectRef,
-    onReplyConfirm,
-    dispatchError,
-    onDismissDispatchError,
-    showNoticeSheet,
-    notice,
-    noticeText,
-    onDismissNotice,
-    showExpandedToast,
-    toastText,
-    toastTone,
-    onClearToast,
-    voiceActive,
-    voicePhase = "listening",
-    micStarting,
-    drainingReopen = false,
-    micOn,
-    audioLevel,
-    expandedVoiceText,
-  } = props;
-
-  const showErrorAlertToast = Boolean(
-    toastTone === "error" && toastText && !confirmReq && !dispatchError,
-  );
+export function HudSheets(p: HudSheetsProps) {
+  const { isOpen, confirmReq, dispatchError, voiceActive, voicePhase = "listening", drainingReopen = false } = p;
+  const showErrorAlertToast = Boolean(p.toastTone === "error" && p.toastText && !confirmReq && !dispatchError);
   if (!isOpen && !showErrorAlertToast) return null;
 
   return (
@@ -72,27 +47,14 @@ export function HudSheets(props: HudSheetsProps) {
         <div className="ms-sheet confirm">
           <div className="ms-sheet-title">
             <span className="ms-confirm-dot" aria-hidden="true" />
-            <span>
-              需要确认 · {humanizeNoticeText(confirmReq.describe) || confirmReq.describe}
-            </span>
+            <span>需要确认 · {humanizeNoticeText(confirmReq.describe) || confirmReq.describe}</span>
           </div>
-          {confirmReq.reason && (
-            <div className="ms-sheet-sub">{humanizeNoticeText(confirmReq.reason)}</div>
-          )}
+          {confirmReq.reason && <div className="ms-sheet-sub">{humanizeNoticeText(confirmReq.reason)}</div>}
           <div className="ms-confirm-actions">
-            <button
-              ref={rejectRef}
-              type="button"
-              className="ms-btn ghost"
-              onClick={() => onReplyConfirm(confirmReq.request_id, false)}
-            >
+            <button ref={p.rejectRef} type="button" className="ms-btn ghost" onClick={() => p.onReplyConfirm(confirmReq.request_id, false)}>
               拒绝 (N)
             </button>
-            <button
-              type="button"
-              className="ms-btn primary"
-              onClick={() => onReplyConfirm(confirmReq.request_id, true)}
-            >
+            <button type="button" className="ms-btn primary" onClick={() => p.onReplyConfirm(confirmReq.request_id, true)}>
               允许 (Y)
             </button>
           </div>
@@ -101,45 +63,28 @@ export function HudSheets(props: HudSheetsProps) {
 
       {isOpen && !confirmReq && dispatchError && (
         <div className="ms-sheet error dismissible" role="alert">
-          <span className="ms-whisper-text">
-            {humanizeNoticeText(dispatchError, { ok: false, kind: "error" })}
-          </span>
-          <button
-            type="button"
-            className="ms-sheet-close"
-            title="关闭提示"
-            onClick={onDismissDispatchError}
-          >
+          <span className="ms-whisper-text">{humanizeNoticeText(dispatchError, { ok: false, kind: "error" })}</span>
+          <button type="button" className="ms-sheet-close" title="关闭提示" onClick={p.onDismissDispatchError}>
             <DismissGlyph size={10} />
           </button>
         </div>
       )}
 
-      {isOpen && showNoticeSheet && notice && (
-        <div
-          className={`ms-sheet whisper ${notice.kind} ${notice.kind === "error" ? "dismissible" : ""}`}
-        >
-          <span className="ms-whisper-text">{noticeText}</span>
-          {notice.kind === "error" && (
-            <button
-              type="button"
-              className="ms-sheet-close"
-              title="关闭提示"
-              onClick={onDismissNotice}
-            >
+      {isOpen && p.showNoticeSheet && p.notice && (
+        <div className={`ms-sheet whisper ${p.notice.kind} ${p.notice.kind === "error" ? "dismissible" : ""}`}>
+          <span className="ms-whisper-text">{p.noticeText}</span>
+          {p.notice.kind === "error" && (
+            <button type="button" className="ms-sheet-close" title="关闭提示" onClick={p.onDismissNotice}>
               <DismissGlyph size={10} />
             </button>
           )}
         </div>
       )}
 
-      {(showErrorAlertToast || showExpandedToast) && (
-        <div
-          className={`ms-sheet whisper ${toastTone} dismissible`}
-          role={toastTone === "error" ? "alert" : "status"}
-        >
-          <span className="ms-whisper-text">{toastText}</span>
-          <button type="button" className="ms-sheet-close" title="关闭提示" onClick={onClearToast}>
+      {(showErrorAlertToast || p.showExpandedToast) && (
+        <div className={`ms-sheet whisper ${p.toastTone} dismissible`} role={p.toastTone === "error" ? "alert" : "status"}>
+          <span className="ms-whisper-text">{p.toastText}</span>
+          <button type="button" className="ms-sheet-close" title="关闭提示" onClick={p.onClearToast}>
             <DismissGlyph size={10} />
           </button>
         </div>
@@ -147,13 +92,9 @@ export function HudSheets(props: HudSheetsProps) {
 
       {isOpen && !confirmReq && !dispatchError && voiceActive && (
         <div className="ms-sheet whisper voice" data-voice-phase={voicePhase}>
-          <LevelBars level={audioLevel} connecting={micStarting && !micOn} />
-          {VOICE_PHASE_TAGS[voicePhase] && (
-            <span className="ms-voice-tag">{VOICE_PHASE_TAGS[voicePhase]}</span>
-          )}
-          <span className="ms-whisper-text">
-            {drainingReopen ? "上一句识别中，暂未收音…" : expandedVoiceText}
-          </span>
+          <LevelBars level={p.audioLevel} connecting={p.micStarting && !p.micOn} />
+          {VOICE_PHASE_TAGS[voicePhase] && <span className="ms-voice-tag">{VOICE_PHASE_TAGS[voicePhase]}</span>}
+          <span className="ms-whisper-text">{drainingReopen ? "上一句识别中，暂未收音…" : p.expandedVoiceText}</span>
         </div>
       )}
     </>

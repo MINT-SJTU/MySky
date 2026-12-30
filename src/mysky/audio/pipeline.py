@@ -7,7 +7,7 @@ import re
 import unicodedata
 from collections import deque
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Literal, Protocol
 
 import numpy as np
 
@@ -402,6 +402,372 @@ def should_suppress_transcript(
         norm in FILLER_NOISE_PHRASES
         or _REPEAT_CHAR_RE.sub(r"\1", norm) in FILLER_NOISE_PHRASES
         or _TRIPLE_REPEAT_CHAR_RE.sub(r"\1\1", norm) in FILLER_NOISE_PHRASES
+    )
+
+
+MIN_STOP_PREVIEW_CONTINUATION_VOICED_MS = 160
+VoiceRouteKind = Literal[
+    "stop", "ambiguous_stop_preview", "draft", "filler", "idle_noise", "command"
+]
+_HAS_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
+_VOICE_OUTER_PUNCT_RE = re.compile(r"^[，,。.！!？?、；;\s]+|[，,。.！!？?、；;\s]+$")
+_VOICE_CLAUSE_SPLIT_RE = re.compile(r"[，,。.！!？?、；;\s]+")
+_VOICE_EN_CLAUSE_SPLIT_RE = re.compile(r"[，,。.！!？?、；;]+")
+_VOICE_INNER_PUNCT_RE = re.compile(r"[，,。.！!？?、；;：:\s\"'“”‘’()（）\[\]【】]+")
+_VOICE_EN_TOKEN_SPLIT_RE = re.compile(r"[，,。.！!？?、；;：:\s\"“”()（）\[\]【】/\\_-]+")
+_ZH_POLITE_LEAD_RE = re.compile(r"^(?:请|先|快|赶紧|马上|立刻|帮我|给我)+")
+_ZH_TRAIL_PARTICLE_RE = re.compile(r"[吧呀啊啦呢咯哦]+$")
+_ZH_MID_PARTICLE_RE = re.compile(r"^[了吧呀啊啦呢咯哦]+")
+_ZH_ANY_PARTICLE_RE = re.compile(r"[了吧呀啊啦呢咯哦]+")
+_ZH_SHORT_ASPECT_RE = re.compile(r"(?:一下|一点儿|一点|一会儿|一会)+")
+_ZH_WHOLE_REPEAT_RE = re.compile(r"^(.{2,6})\1+$")
+_TRIPLE_FULL_REPEAT_RE = re.compile(r"^(.)\1{2,}$")
+_SINGLE_CHAR_DIRECTIONS = frozenset({"上", "下", "左", "右"})
+_ZH_FINAL_STOP_UNITS = tuple(
+    sorted((p for p in STOP_PHRASES if _HAS_CJK_RE.search(p)), key=len, reverse=True)
+)
+_ZH_EMBEDDED_STOP_UNITS = tuple(
+    u
+    for u in _ZH_FINAL_STOP_UNITS
+    if len(u) >= 2 and u not in {"取消", "不对", "哦不对", "等等", "别点", "不要点"}
+)
+_ZH_REMAINDER_STRIP_UNITS = tuple(
+    u
+    for u in _ZH_FINAL_STOP_UNITS
+    if len(u) >= 2 and u not in {"别点", "不要点", "停止运行", "暂停运行"}
+)
+_EN_IMMEDIATE_STOP_PHRASES = frozenset({"stop now", "stop it", "abort", "halt", "please stop"})
+_EN_FINAL_STOP_PHRASES = _EN_IMMEDIATE_STOP_PHRASES | frozenset(
+    {"stop", "cancel", "cancel it", "cancel that", "pause"}
+)
+_EN_FINAL_STOP_TOKEN_UNITS = tuple(
+    sorted((tuple(p.split()) for p in _EN_FINAL_STOP_PHRASES), key=len, reverse=True)
+)
+_EN_STOP_POLITE_WORDS = frozenset({"please", "now"})
+
+
+@dataclass(frozen=True)
+class StopPreviewState:
+    stop_text_len: int
+    stop_voiced_ms: int | None = None
+    saw_non_stop_continuation: bool = False
+
+
+@dataclass(frozen=True)
+class VoiceUtteranceClassification:
+    is_stop: bool = False
+    is_ambiguous_stop_preview: bool = False
+    is_ambiguous_stop_draft: bool = False
+    is_short_active_draft: bool = False
+    is_filler: bool = False
+    is_idle_noise: bool = False
+    voice_route: VoiceRouteKind = "command"
+
+    def to_wire(
+        self,
+        *,
+        is_stop: bool | None = None,
+        is_ambiguous_stop_preview: bool | None = None,
+        no_draft: bool = False,
+        empty_suppressed: bool = False,
+        stop_preview_conflict: bool | None = None,
+        voice_route: VoiceRouteKind | None = None,
+    ) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "is_stop": self.is_stop if is_stop is None else is_stop,
+            "is_ambiguous_stop_preview": self.is_ambiguous_stop_preview
+            if is_ambiguous_stop_preview is None
+            else is_ambiguous_stop_preview,
+            "is_ambiguous_stop_draft": False if no_draft else self.is_ambiguous_stop_draft,
+            "is_short_active_draft": False if no_draft else self.is_short_active_draft,
+            "is_filler": empty_suppressed or self.is_filler,
+            "is_idle_noise": empty_suppressed or self.is_idle_noise,
+            "voice_route": self.voice_route if voice_route is None else voice_route,
+        }
+        if stop_preview_conflict is not None:
+            out["stop_preview_conflict"] = stop_preview_conflict
+        return out
+
+
+def clean_voiced_ms(raw: Any) -> int | None:
+    return raw if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0 else None
+
+
+def join_utterance_parts(parts: list[str]) -> str:
+    out = ""
+    for raw in parts:
+        if not (piece := raw.strip()):
+            continue
+        sep = (
+            " "
+            if out
+            and out[-1].isascii()
+            and out[-1].isalnum()
+            and piece[0].isascii()
+            and piece[0].isalnum()
+            else ""
+        )
+        out = f"{out}{sep}{piece}" if out else piece
+    return out
+
+
+def _strip_outer_voice_punct(raw: str) -> str:
+    return _VOICE_OUTER_PUNCT_RE.sub("", (raw or "").strip().lower())
+
+
+def _split_en_tokens(cleaned: str) -> list[str]:
+    return [tok for part in _VOICE_EN_TOKEN_SPLIT_RE.split(cleaned) if (tok := part.strip("'‘’"))]
+
+
+def is_pure_voice_filler(raw: str) -> bool:
+    cleaned = _strip_outer_voice_punct(raw)
+    return (
+        not cleaned
+        or cleaned in FILLER_NOISE_PHRASES
+        or _REPEAT_CHAR_RE.sub(r"\1", cleaned) in FILLER_NOISE_PHRASES
+        or _TRIPLE_REPEAT_CHAR_RE.sub(r"\1\1", cleaned) in FILLER_NOISE_PHRASES
+        or not _VOICE_INNER_PUNCT_RE.sub("", cleaned)
+    )
+
+
+def is_idle_voice_noise(raw: str) -> bool:
+    cleaned = _strip_outer_voice_punct(raw)
+    if cleaned in _SINGLE_CHAR_DIRECTIONS:
+        return False
+    return (
+        not cleaned
+        or is_pure_voice_filler(cleaned)
+        or len(_VOICE_INNER_PUNCT_RE.sub("", cleaned)) <= 1
+        or bool(_TRIPLE_FULL_REPEAT_RE.fullmatch(cleaned))
+    )
+
+
+def _decompose_zh_stop_clause(clause: str) -> list[str] | None:
+    rest, units = _ZH_TRAIL_PARTICLE_RE.sub("", _ZH_POLITE_LEAD_RE.sub("", clause)), []
+    while rest:
+        rest = _ZH_POLITE_LEAD_RE.sub("", rest)
+        if (hit := next((u for u in _ZH_FINAL_STOP_UNITS if rest.startswith(u)), None)) is None:
+            return None
+        units.append(hit)
+        rest = _ZH_MID_PARTICLE_RE.sub("", rest[len(hit) :])
+    return units or None
+
+
+def _match_en_unit(tokens: list[str], idx: int) -> tuple[str, ...] | None:
+    return next(
+        (u for u in _EN_FINAL_STOP_TOKEN_UNITS if tuple(tokens[idx : idx + len(u)]) == u), None
+    )
+
+
+def _decompose_en_stop_clause(clause: str) -> list[str] | None:
+    tokens, units, idx, saw_stop = clause.split(), [], 0, False
+    while idx < len(tokens):
+        if (matched := _match_en_unit(tokens, idx)) is not None:
+            units.append(" ".join(matched))
+            saw_stop, idx = True, idx + len(matched)
+        elif tokens[idx] in _EN_STOP_POLITE_WORDS:
+            units.append(tokens[idx])
+            idx += 1
+        else:
+            return None
+    return units if saw_stop else None
+
+
+def _match_stop_utterance(raw: str) -> tuple[bool, bool]:
+    cleaned = _strip_outer_voice_punct(raw)
+    if not cleaned:
+        return False, False
+    zh_units: list[str] = []
+    for clause in (c for c in _VOICE_CLAUSE_SPLIT_RE.split(cleaned) if c):
+        if clause in FILLER_NOISE_PHRASES:
+            continue
+        if not (units := _decompose_zh_stop_clause(clause)):
+            zh_units = []
+            break
+        zh_units.extend(units)
+    if zh_units:
+        return True, any(u in IMMEDIATE_STOP_PHRASES for u in zh_units)
+    en_clauses = [
+        " ".join(c.split()) for c in _VOICE_EN_CLAUSE_SPLIT_RE.split(cleaned) if c.strip()
+    ]
+    if en_clauses == ["wait"]:
+        return True, False
+    en_units: list[str] = []
+    saw_stop = False
+    for clause in en_clauses:
+        if units := _decompose_en_stop_clause(clause):
+            en_units.extend(units)
+            saw_stop = True
+        elif (words := clause.split()) and all(w in _EN_STOP_POLITE_WORDS for w in words):
+            en_units.extend(words)
+        else:
+            return False, False
+    if saw_stop and en_units:
+        has_imm = (
+            any(u in _EN_IMMEDIATE_STOP_PHRASES for u in en_units)
+            or en_units.count("stop") >= 2
+            or ("stop" in en_units and any(u in _EN_STOP_POLITE_WORDS for u in en_units))
+        )
+        return True, has_imm
+    return False, False
+
+
+def _strip_stop_units_for_length(cleaned: str) -> str:
+    if not _HAS_CJK_RE.search(cleaned):
+        tokens, kept, idx = _split_en_tokens(cleaned), [], 0
+        while idx < len(tokens):
+            if (matched := _match_en_unit(tokens, idx)) is not None:
+                idx += len(matched)
+            else:
+                if (
+                    tokens[idx] not in FILLER_NOISE_PHRASES
+                    and tokens[idx] not in _EN_STOP_POLITE_WORDS
+                ):
+                    kept.append(tokens[idx])
+                idx += 1
+        return " ".join(kept)
+    rest = _VOICE_INNER_PUNCT_RE.sub("", cleaned)
+    for unit in _ZH_REMAINDER_STRIP_UNITS:
+        rest = rest.replace(unit, "")
+    return _ZH_ANY_PARTICLE_RE.sub(
+        "", _ZH_POLITE_LEAD_RE.sub("", rest.replace("停", "").replace("一下", ""))
+    ).strip()
+
+
+def _is_ambiguous_stop_draft(cleaned: str, *, saw_stop_preview: bool = False) -> bool:
+    trimmed = _ZH_TRAIL_PARTICLE_RE.sub(
+        "", _ZH_POLITE_LEAD_RE.sub("", _VOICE_INNER_PUNCT_RE.sub("", cleaned))
+    )
+    has_en_stop = False
+    if not _HAS_CJK_RE.search(cleaned):
+        toks = _split_en_tokens(cleaned)
+        lo, hi = 0, len(toks)
+        while lo < hi and toks[lo] in _EN_STOP_POLITE_WORDS:
+            lo += 1
+        while hi > lo and toks[hi - 1] in _EN_STOP_POLITE_WORDS:
+            hi -= 1
+        sl = tuple(toks[lo:hi])
+        has_en_stop = bool(sl) and any(
+            len(u) <= len(sl) and (sl[: len(u)] == u or sl[-len(u) :] == u)
+            for u in _EN_FINAL_STOP_TOKEN_UNITS
+        )
+    if not (
+        saw_stop_preview
+        or has_en_stop
+        or any(trimmed.startswith(u) or trimmed.endswith(u) for u in _ZH_EMBEDDED_STOP_UNITS)
+        or trimmed.endswith("停")
+        or (trimmed.startswith("停") and len(trimmed) <= 3)
+    ):
+        return False
+    rem = _strip_stop_units_for_length(cleaned)
+    if not rem or is_pure_voice_filler(rem):
+        return True
+    return len(rem.split()) < 3 if not _HAS_CJK_RE.search(rem) else len(rem) < 6
+
+
+def _is_short_active_voice_draft(cleaned: str) -> bool:
+    if not _HAS_CJK_RE.search(cleaned):
+        content = {
+            w.replace("‘", "'").replace("’", "'")
+            for w in _split_en_tokens(cleaned)
+            if w not in _EN_STOP_POLITE_WORDS and w not in FILLER_NOISE_PHRASES
+        }
+        return len(content) <= 1
+    core = _VOICE_INNER_PUNCT_RE.sub("", cleaned)
+    stripped = _ZH_TRAIL_PARTICLE_RE.sub(
+        "", _ZH_SHORT_ASPECT_RE.sub("", _ZH_POLITE_LEAD_RE.sub("", core))
+    )
+    return len(_ZH_WHOLE_REPEAT_RE.sub(r"\1", stripped)) <= 4
+
+
+def update_stop_preview(
+    prev: StopPreviewState | None, partial_text: str, *, voiced_ms: int | None = None
+) -> StopPreviewState | None:
+    if not (cleaned := _VOICE_INNER_PUNCT_RE.sub("", (partial_text or "").strip())):
+        return prev
+    cv = clean_voiced_ms(voiced_ms)
+    if _match_stop_utterance(partial_text)[0]:
+        prev_v = prev.stop_voiced_ms if prev is not None else None
+        nv = max(prev_v or 0, cv) if cv is not None else prev_v
+        return StopPreviewState(max(prev.stop_text_len if prev else 0, len(cleaned)), nv)
+    if prev is None:
+        return None
+    has_v = (
+        prev.stop_voiced_ms is None
+        or cv is None
+        or cv - prev.stop_voiced_ms >= MIN_STOP_PREVIEW_CONTINUATION_VOICED_MS
+    )
+    return (
+        StopPreviewState(prev.stop_text_len, prev.stop_voiced_ms, True)
+        if has_v and len(cleaned) >= prev.stop_text_len + 2
+        else prev
+    )
+
+
+def is_conflicting_stop_preview_final(
+    preview: StopPreviewState | None,
+    final_text: str,
+    *,
+    multi_chunk: bool = False,
+    voiced_ms: int | None = None,
+) -> bool:
+    if preview is None or multi_chunk or preview.saw_non_stop_continuation:
+        return False
+    trimmed = (final_text or "").strip()
+    if not trimmed:
+        return True
+    if _match_stop_utterance(trimmed)[0]:
+        return False
+    cv = clean_voiced_ms(voiced_ms)
+    if (
+        preview.stop_voiced_ms is not None
+        and cv is not None
+        and cv - preview.stop_voiced_ms < MIN_STOP_PREVIEW_CONTINUATION_VOICED_MS
+    ):
+        return True
+    clauses = [c.strip() for c in _VOICE_CLAUSE_SPLIT_RE.split(trimmed) if c.strip()]
+    if len(clauses) >= 2 and _match_stop_utterance(clauses[0])[0]:
+        rem = "".join(clauses[1:])
+        if len(_VOICE_INNER_PUNCT_RE.sub("", rem)) >= 2 and not _match_stop_utterance(rem)[0]:
+            return False
+    return len(_VOICE_INNER_PUNCT_RE.sub("", trimmed)) < preview.stop_text_len + 3
+
+
+def classify_voice_utterance(
+    text: str, *, partial: bool = False, active: bool = False, saw_stop_preview: bool = False
+) -> VoiceUtteranceClassification:
+    """Single-source backend classifier for voice stops, ambiguous openers, drafts, and fillers."""
+    cleaned = _strip_outer_voice_punct(text)
+    if not cleaned:
+        return VoiceUtteranceClassification(
+            is_filler=True, is_idle_noise=True, voice_route="filler"
+        )
+    is_final_stop, is_imm = _match_stop_utterance(cleaned)
+    is_stop = is_imm if partial else is_final_stop
+    is_ambig = bool(partial and is_final_stop and not is_imm)
+    if is_stop or is_ambig:
+        return VoiceUtteranceClassification(
+            is_stop=is_stop,
+            is_ambiguous_stop_preview=is_ambig,
+            voice_route="stop" if is_stop else "ambiguous_stop_preview",
+        )
+    if is_pure_voice_filler(cleaned):
+        return VoiceUtteranceClassification(
+            is_filler=True, is_idle_noise=True, voice_route="filler"
+        )
+    ambig_d = _is_ambiguous_stop_draft(cleaned, saw_stop_preview=saw_stop_preview)
+    short_d = _is_short_active_voice_draft(cleaned)
+    idle_n = is_idle_voice_noise(cleaned)
+    route: VoiceRouteKind = (
+        "draft"
+        if (ambig_d or (active and short_d))
+        else ("idle_noise" if not active and idle_n else "command")
+    )
+    return VoiceUtteranceClassification(
+        is_ambiguous_stop_draft=ambig_d,
+        is_short_active_draft=short_d,
+        is_idle_noise=idle_n,
+        voice_route=route,
     )
 
 

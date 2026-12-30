@@ -353,8 +353,7 @@ function postDaemonHotkeyCapture(origin, token, suspended) {
   });
 }
 
-async function relaunchMySkyApp(opts) {
-  const isAuto = Boolean(opts && opts.mode === "auto");
+async function relaunchMySkyApp() {
   if (shell.relaunchInFlight) return shell.relaunchInFlight;
   if (shell.settingsDirty && shell.settings && !shell.settings.isDestroyed()) {
     openPreferencesWindow();
@@ -368,20 +367,7 @@ async function relaunchMySkyApp(opts) {
     } catch (_err) {
       status = null;
     }
-    if (isAuto) {
-      // Auto-relaunch is fail-closed: only proceed when the daemon explicitly reports
-      // HTTP 200 JSON with both no active task and no active voice model download.
-      const explicitlyIdle =
-        Boolean(status) &&
-        !status._httpStatus &&
-        status.active === false &&
-        status.voice_model_downloading === false;
-      if (!explicitlyIdle) {
-        finishedEarly = true;
-        shell.relaunchInFlight = null;
-        return false;
-      }
-    } else if (
+    if (
       status &&
       !status._httpStatus &&
       (status.active === true || status.voice_model_downloading === true)
@@ -1830,11 +1816,11 @@ function registerIpcEndpoints() {
     return true;
   });
 
-  ipcMain.handle("app:relaunch", async (event, opts) => {
+  ipcMain.handle("app:relaunch", async (event) => {
     if (!isAnyShellWindow(event)) {
       throw new Error("Unauthorized IPC sender");
     }
-    return relaunchMySkyApp({ mode: opts && opts.mode === "auto" ? "auto" : "manual" });
+    return relaunchMySkyApp();
   });
 
   ipcMain.handle("shell:open-external", async (event, rawUrl) => {
@@ -2030,7 +2016,7 @@ function registerIpcEndpoints() {
             ? `重启生效（已更新至 ${latestVersionLabel}）`
             : "重启生效（已更新至新版本）",
           click: () => {
-            void relaunchMySkyApp({ mode: "manual" });
+            void relaunchMySkyApp();
           },
         });
       }
