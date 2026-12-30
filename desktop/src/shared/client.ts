@@ -773,18 +773,23 @@ export class MySkyHudClient {
     return this.sendJson(payload);
   }
 
-  bargeIn(): boolean {
-    return this.sendJson({ type: "task.barge_in" });
+  bargeIn(voiceMeta?: VoiceCommandMeta): boolean {
+    const payload: Record<string, unknown> = { type: "task.barge_in" };
+    this.attachVoiceMeta(payload, voiceMeta);
+    return this.sendJson(payload);
   }
 
   holdBargeIn(
     runId: number | null | undefined,
     reason: "speech" | "error" | "draft" = "error",
+    voiceMeta?: VoiceCommandMeta,
   ): boolean {
     if (typeof runId !== "number" || !Number.isInteger(runId)) {
       return false;
     }
-    return this.sendJson({ type: "task.barge_in_hold", reason, run_id: runId });
+    const payload: Record<string, unknown> = { type: "task.barge_in_hold", reason, run_id: runId };
+    this.attachVoiceMeta(payload, voiceMeta);
+    return this.sendJson(payload);
   }
 
   resumeAfterBargeIn(): boolean {

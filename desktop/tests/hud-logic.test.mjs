@@ -8551,6 +8551,26 @@ test("P0 real-audio boundary fixes: natural completion preserves in-flight follo
       }),
       true,
     );
+    assert.equal(hudClient.bargeIn(), true);
+    assert.equal(
+      hudClient.bargeIn({
+        stopEpoch: 0,
+        utteranceId: "2",
+        audioSessionId: "as-auth-1",
+        originRunId: 2,
+      }),
+      true,
+    );
+    assert.equal(hudClient.holdBargeIn(2, "error"), true);
+    assert.equal(
+      hudClient.holdBargeIn(2, "speech", {
+        stopEpoch: 0,
+        utteranceId: "2",
+        audioSessionId: "as-auth-1",
+        originRunId: 2,
+      }),
+      true,
+    );
     assert.deepEqual(hudSock.sent, [
       { type: "task.start", goal: "手动任务" },
       {
@@ -8564,6 +8584,24 @@ test("P0 real-audio boundary fixes: natural completion preserves in-flight follo
       {
         type: "task.steer",
         text: "语音改口",
+        stop_epoch: 0,
+        utterance_id: "2",
+        audio_session_id: "as-auth-1",
+        origin_run_id: 2,
+      },
+      { type: "task.barge_in" },
+      {
+        type: "task.barge_in",
+        stop_epoch: 0,
+        utterance_id: "2",
+        audio_session_id: "as-auth-1",
+        origin_run_id: 2,
+      },
+      { type: "task.barge_in_hold", reason: "error", run_id: 2 },
+      {
+        type: "task.barge_in_hold",
+        reason: "speech",
+        run_id: 2,
         stop_epoch: 0,
         utterance_id: "2",
         audio_session_id: "as-auth-1",
@@ -8622,6 +8660,16 @@ test("P0 real-audio boundary fixes: natural completion preserves in-flight follo
   assert.match(voiceHookSrc, /submitGoal\(clean, voiceMeta\)/);
   assert.match(voiceHookSrc, /steerGoal\(clean, \{ voiceMeta \}\)/);
   assert.equal(voiceHookSrc.includes("trackedPartialOriginRunId === lastCompletedNow"), false);
+  assert.match(voiceHookSrc, /clientRef\.current\?\.bargeIn\(speechVoiceMeta\)/);
+  assert.match(voiceHookSrc, /clientRef\.current\?\.holdBargeIn\(runId, "speech", speechVoiceMeta\)/);
+  assert.match(
+    voiceHookSrc,
+    /onSpeechStart:[\s\S]{0,650}isStaleEndedRunUtterance\(\{[\s\S]{0,300}awaitingStartedRunStatus:\s*awaitingStartedSpeechStatus/,
+  );
+  assert.match(
+    voiceHookSrc,
+    /const awaitingStartedRunStatus = Boolean\(\s*typeof payload\.originRunId === "number" &&\s*\(typeof currentRunId !== "number" \|\| payload\.originRunId > currentRunId\),/,
+  );
   assert.match(
     voiceHookSrc,
     /hasMatchingOpenUtterance\(payload\.utteranceId\) && statusRef\.current\?\.active[\s\S]{0,360}clientRef\.current\?\.bargeIn\(\)/,

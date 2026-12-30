@@ -1043,9 +1043,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       const lastCompletedRunId = statusRef.current?.last_completed_run_id;
       const currentRunId = statusRef.current?.run_id;
       const awaitingStartedRunStatus = Boolean(
-        startedIdleStreamingRun &&
-          !statusRef.current?.active &&
-          typeof payload.originRunId === "number" &&
+        typeof payload.originRunId === "number" &&
           (typeof currentRunId !== "number" || payload.originRunId > currentRunId),
       );
       const staleFromEndedRun = isStaleEndedRunUtterance({
@@ -1728,28 +1726,59 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       },
       onSpeechStart: (_isBargeIn, utteranceId, meta) => {
         if (signal.aborted) return;
+        const curStatus = statusRef.current;
+        const staleStopEpoch =
+          typeof meta?.stopEpoch === "number" &&
+          typeof curStatus?.stop_epoch === "number" &&
+          meta.stopEpoch !== curStatus.stop_epoch;
+        const awaitingStartedSpeechStatus = Boolean(
+          typeof meta?.originRunId === "number" &&
+            (typeof curStatus?.run_id !== "number" || meta.originRunId > curStatus.run_id),
+        );
+        if (
+          isStaleEndedRunUtterance({
+            statusActive: Boolean(curStatus?.active),
+            currentRunId: curStatus?.run_id,
+            originRunId: meta?.originRunId,
+            lastCompletedRunId: curStatus?.last_completed_run_id,
+            staleFromStopEpoch: staleStopEpoch,
+            awaitingStartedRunStatus: awaitingStartedSpeechStatus,
+          })
+        ) {
+          return;
+        }
         if (utteranceId) {
           openUtteranceIdsRef.current.add(utteranceId);
         } else {
           activeAnonPartialUidRef.current = null;
         }
-        syncAuthoritativeUtteranceMeta(utteranceId, meta);
+        const resolvedStopEpoch = syncAuthoritativeUtteranceMeta(utteranceId, meta);
         activeSpeechUtteranceIdRef.current = utteranceId ?? null;
         pulseUserSpeaking(900);
         stopSpeech();
         const speechAction = decideSpeechStartAction({
-          statusActive: Boolean(statusRef.current?.active),
+          statusActive: Boolean(curStatus?.active),
           bargeInActive: bargeInActiveRef.current,
         });
-        if (speechAction === "barge_in" && clientRef.current?.bargeIn()) {
+        const speechVoiceMeta: VoiceCommandMeta = {
+          stopEpoch: resolvedStopEpoch,
+          utteranceId,
+          audioSessionId: audioStreamRef.current?.getSessionId(),
+          originRunId: typeof meta?.originRunId === "number" ? meta.originRunId : undefined,
+        };
+        if (speechAction === "barge_in" && clientRef.current?.bargeIn(speechVoiceMeta)) {
           const runId =
-            typeof statusRef.current?.run_id === "number" ? statusRef.current.run_id : null;
+            typeof meta?.originRunId === "number"
+              ? meta.originRunId
+              : typeof curStatus?.run_id === "number"
+                ? curStatus.run_id
+                : null;
           bargeInActiveRef.current = true;
           setHoldReason(null);
           bargeInRunIdRef.current = runId;
           setBargeInActive(true);
           if (runId !== null) {
-            clientRef.current?.holdBargeIn(runId, "speech");
+            clientRef.current?.holdBargeIn(runId, "speech", speechVoiceMeta);
           }
         }
         setVoiceHint(bargeInActiveRef.current ? getActiveBargeInHint() : "聆听中…");
@@ -1847,12 +1876,9 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
           partialSteerStartedIdleRunRef.current.has(previewKey) ||
           isUnpromotedStreamingInit(previewKey);
         const awaitingStartedPartialStatus = Boolean(
-          isIdleStreamingRun &&
-            ((statusActiveNow && statusRef.current?.streaming_init === true) ||
-              (!statusActiveNow &&
-                typeof trackedPartialOriginRunId === "number" &&
-                (typeof currentRunIdNow !== "number" ||
-                  trackedPartialOriginRunId > currentRunIdNow))),
+          (isIdleStreamingRun && statusActiveNow && statusRef.current?.streaming_init === true) ||
+            (typeof meta?.originRunId === "number" &&
+              (typeof currentRunIdNow !== "number" || meta.originRunId > currentRunIdNow)),
         );
         if (
           isStaleEndedRunUtterance({

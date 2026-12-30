@@ -2573,16 +2573,8 @@ class UiControlHub:
         if not bool(payload.get("chunk_truncated")):
             rec.is_open = False
         payload["stop_epoch"] = rec.stop_epoch
+        payload["origin_run_id"] = rec.origin_run_id
         stale = self._is_utterance_record_stale(rec)
-        active_rid = self.active_run_id()
-        naturally_completed_idle = (
-            not stale
-            and rec.origin_run_id is not None
-            and active_rid is None
-            and self._last_completed_run_id is not None
-            and rec.origin_run_id == self._last_completed_run_id
-        )
-        payload["origin_run_id"] = None if naturally_completed_idle else rec.origin_run_id
         if not payload.get("is_stop") and stale:
             payload["text"] = ""
             payload["suppressed"] = True
@@ -3483,10 +3475,24 @@ class UiControlHub:
             self._updater.notify_hub_idle()
         return had_active or cleared_stuck
 
-    async def barge_in(self) -> bool:
+    async def barge_in(
+        self,
+        *,
+        expected_stop_epoch: int | None = None,
+        utterance_id: str | None = None,
+        audio_session_id: str | None = None,
+        origin_run_id: int | None = None,
+    ) -> bool:
         """Pause the active task for live voice interruption without killing the run."""
         ctrl = self._controller
         if ctrl is None or self._state == "idle":
+            return False
+        if self._is_voice_command_stale(
+            expected_stop_epoch=expected_stop_epoch,
+            utterance_id=utterance_id,
+            audio_session_id=audio_session_id,
+            origin_run_id=origin_run_id,
+        ):
             return False
         if not ctrl.barge_in():
             return False
@@ -3506,8 +3512,10 @@ class UiControlHub:
         run_id: int | None = None,
         reason: str = "error",
         require_run_id: bool = False,
+        expected_stop_epoch: int | None = None,
         utterance_id: str | None = None,
         audio_session_id: str | None = None,
+        origin_run_id: int | None = None,
     ) -> bool:
         """Pin an active barge-in pause (disabling auto-resume) for the matching run."""
         ctrl = self._controller
@@ -3516,6 +3524,13 @@ class UiControlHub:
         if require_run_id and run_id is None:
             return False
         if run_id is not None and run_id != self._run_id:
+            return False
+        if self._is_voice_command_stale(
+            expected_stop_epoch=expected_stop_epoch,
+            utterance_id=utterance_id,
+            audio_session_id=audio_session_id,
+            origin_run_id=origin_run_id,
+        ):
             return False
         clean_reason = (reason or "error").strip().lower() or "error"
         invalidate_partials = clean_reason != "speech"
@@ -4431,14 +4446,27 @@ async def _handle_hud_ws_message(ws: WebSocket, ctx: _UiAppContext, msg: dict[st
         cancel_req_id = raw_cancel_id if isinstance(raw_cancel_id, str) else None
         await ctx.hub.stop_goal(reason, cancel_req_id=cancel_req_id)
     elif mtype == "task.barge_in":
-        await ctx.hub.barge_in()
+        stop_epoch, uid, sid, origin_run_id = _parse_hud_voice_meta(msg)
+        await ctx.hub.barge_in(
+            expected_stop_epoch=stop_epoch,
+            utterance_id=uid,
+            audio_session_id=sid,
+            origin_run_id=origin_run_id,
+        )
     elif mtype == "task.barge_in_hold":
         raw_run_id = msg.get("run_id")
         if isinstance(raw_run_id, int) and not isinstance(raw_run_id, bool):
             raw_reason = msg.get("reason")
             reason = raw_reason.strip()[:40] if isinstance(raw_reason, str) else "error"
+            stop_epoch, uid, sid, origin_run_id = _parse_hud_voice_meta(msg)
             await ctx.hub.hold_barge_in(
-                run_id=raw_run_id, reason=reason or "error", require_run_id=True
+                run_id=raw_run_id,
+                reason=reason or "error",
+                require_run_id=True,
+                expected_stop_epoch=stop_epoch,
+                utterance_id=uid,
+                audio_session_id=sid,
+                origin_run_id=origin_run_id,
             )
     elif mtype == "task.resume":
         await ctx.hub.resume_after_barge_in()

@@ -5820,12 +5820,53 @@ async def test_p0_overlapping_utt_steer_keeps_barge_in_and_natural_completion_pr
             assert hub_a.active_run_id() is None
 
             # Start an independent manual task in epoch 1 while old utt=3 is STILL open:
-            # manual steer MUST NOT be paused by stale utt=3 and MUST finish immediately (P1-3)!
+            # 1) Stale barge_in / hold_barge_in carrying old origin_run_id=1 or stop_epoch=0 MUST be rejected (Rev 3 P1-2)!
+            # 2) Stale late steer_goal carrying origin_run_id=1 after mic-off cleared _audio_utterances MUST be rejected (Rev 3 P1-1)!
+            # 3) Manual steer MUST NOT be paused by stale utt=3 and MUST finish immediately (P1-3)!
             assert await hub_a.start_goal("独立新任务整理笔记") is True
             await asyncio.wait_for(second_run_started.wait(), timeout=3.0)
             new_rid = hub_a.active_run_id()
             assert new_rid is not None and new_rid >= 2
             assert hub_a.has_open_audio_utterance() is False
+            assert (
+                await hub_a.barge_in(
+                    expected_stop_epoch=0,
+                    utterance_id="3",
+                    audio_session_id="as-1",
+                    origin_run_id=1,
+                )
+                is False
+            )
+            assert (
+                await hub_a.barge_in(
+                    expected_stop_epoch=1,
+                    origin_run_id=1,
+                )
+                is False
+            )
+            assert hub_a.status_dict()["barge_in"] is False
+            # Simulate mic-off clearing the audio session table while run 2 is active (tailOff):
+            hub_a.clear_audio_utterances("as-1")
+            assert (
+                await hub_a.steer_goal(
+                    "然后发送草稿给同事",
+                    expected_stop_epoch=1,
+                    utterance_id="2",
+                    audio_session_id="as-1",
+                    origin_run_id=1,
+                )
+                is False
+            )
+            assert (
+                await hub_a.hold_barge_in(
+                    run_id=new_rid,
+                    reason="speech",
+                    require_run_id=True,
+                    expected_stop_epoch=1,
+                    origin_run_id=1,
+                )
+                is False
+            )
             assert await hub_a.steer_goal("换成整理表格") is True
             assert hub_a.status_dict()["barge_in"] is False
             for _ in range(100):
@@ -5834,6 +5875,16 @@ async def test_p0_overlapping_utt_steer_keeps_barge_in_and_natural_completion_pr
                 await asyncio.sleep(0.02)
             assert hub_a.active_run_id() is None
             assert hub_a.last_completed_run_id() == new_rid
+            # Legitimate mic-off natural-completion handoff (table cleared, idle, origin == last_completed_run_id) stays valid:
+            assert (
+                hub_a._is_voice_command_stale(
+                    expected_stop_epoch=1,
+                    utterance_id="9",
+                    audio_session_id="as-closed",
+                    origin_run_id=new_rid,
+                )
+                is False
+            )
         finally:
             await hub_a.close()
     finally:
@@ -5841,7 +5892,7 @@ async def test_p0_overlapping_utt_steer_keeps_barge_in_and_natural_completion_pr
         await gw_task
 
     # Part B: Local /ws/hud-audio single-source scenarios:
-    # - natural_complete: utt=2 after run 1 natural completion passes with origin_run_id=None, stop_epoch=0;
+    # - natural_complete: utt=2 after run 1 natural completion preserves true origin_run_id=1, stop_epoch=0, and text;
     # - natural_partial_steer: partial_steer starts streaming_init run 2 & atomically rebinds rec.origin_run_id=2;
     # - foreign_after_short_partial: short partial while idle does NOT clear origin_run_id=1 -> external run 2 blocks final;
     # - streaming_init_failed_after_rebind: partial_steer binds run 2 -> run 2 fails -> utt=2 final blocked (no run 3!);
@@ -6032,13 +6083,13 @@ async def test_p0_overlapping_utt_steer_keeps_barge_in_and_natural_completion_pr
         await hub.close()
         return [m for m in sent if m.get("type") == "transcript.final"]
 
-    # Positive 1: natural completion idle handoff -> origin_run_id=None, stop_epoch=0, text preserved.
+    # Positive 1: natural completion idle handoff -> keeps true origin_run_id=1, stop_epoch=0, text preserved.
     nat_finals = await _run_single_case("natural_complete")
     assert len(nat_finals) == 1
     assert nat_finals[0]["text"] == "然后提这个 issue"
     assert nat_finals[0]["suppressed"] is False
     assert nat_finals[0].get("stale_after_stop") is None
-    assert nat_finals[0]["origin_run_id"] is None
+    assert nat_finals[0]["origin_run_id"] == 1
     assert nat_finals[0]["stop_epoch"] == 0
 
     # Positive 2 (Neon P1-1(a)): partial_steer atomically rebinds origin_run_id=2 -> final passes with origin_run_id=2!
