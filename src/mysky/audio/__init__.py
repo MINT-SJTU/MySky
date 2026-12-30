@@ -40,8 +40,6 @@ from .enhancer import (
     resolve_silero_vad_model,
 )
 from .models import (
-    FIRERED_ASR2_DIR_NAME,
-    FIRERED_ASR2_URL,
     GTCRN_DENOISER_FILENAME,
     GTCRN_DENOISER_URL,
     QWEN3_ASR_06B_ONNX_URL,
@@ -78,8 +76,6 @@ from .session import AudioStreamSession
 __all__ = [
     "DEFAULT_QWEN3_ASR_HOTWORDS",
     "FINAL_ONLY_STOP_PHRASES",
-    "FIRERED_ASR2_DIR_NAME",
-    "FIRERED_ASR2_URL",
     "GTCRN_DENOISER_FILENAME",
     "GTCRN_DENOISER_URL",
     "IMMEDIATE_STOP_PHRASES",

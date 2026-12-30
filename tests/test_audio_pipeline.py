@@ -21,6 +21,25 @@ def _sine_wave(freq_hz: float, duration_s: float, amplitude: float, sr: int = 16
     return _pcm_from_float(amplitude * np.sin(2.0 * np.pi * freq_hz * t))
 
 
+def _make_minimal_onnx_bytes(payload_bytes: int = 1_050_000) -> bytes:
+    """Build a minimal valid top-level ONNX protobuf (ir_version=8, graph field 7, opset field 8)."""
+
+    def _varint(val: int) -> bytes:
+        out = bytearray()
+        while True:
+            b = val & 0x7F
+            val >>= 7
+            out.append(b | 0x80 if val else b)
+            if not val:
+                return bytes(out)
+
+    def _ld(fnum: int, data: bytes) -> bytes:
+        return _varint((fnum << 3) | 2) + _varint(len(data)) + data
+
+    graph = _ld(5, _ld(9, b"\x00" * max(1, payload_bytes)))
+    return b"\x08\x08" + _ld(7, graph) + _ld(8, b"\x10\x0d")
+
+
 def _make_qwen3_onnx_dir(
     root: pathlib.Path,
     *,
@@ -32,9 +51,10 @@ def _make_qwen3_onnx_dir(
 
     tok_dir = root / "tokenizer"
     tok_dir.mkdir(parents=True, exist_ok=True)
-    (root / "conv_frontend.onnx").write_bytes(b"C" * file_bytes)
-    (root / "encoder.int8.onnx").write_bytes(b"E" * file_bytes)
-    (root / "decoder.int8.onnx").write_bytes(b"D" * file_bytes)
+    blob = _make_minimal_onnx_bytes(file_bytes)
+    (root / "conv_frontend.onnx").write_bytes(blob)
+    (root / "encoder.int8.onnx").write_bytes(blob)
+    (root / "decoder.int8.onnx").write_bytes(blob)
     (tok_dir / "vocab.json").write_text(
         json.dumps({"a": 0} if vocab is None else vocab), encoding="utf-8"
     )
@@ -2085,8 +2105,6 @@ def test_qwen3_asr_default_mlx_backend_installer_and_no_firered_download(
     import mysky.audio.enhancer as enh_mod
     from mysky.audio import (
         DEFAULT_QWEN3_ASR_HOTWORDS,
-        FIRERED_ASR2_DIR_NAME,
-        FIRERED_ASR2_URL,
         GTCRN_DENOISER_URL,
         QWEN3_ASR_06B_DIR_NAME,
         QWEN3_ASR_17B_DIR_NAME,
@@ -2116,7 +2134,7 @@ def test_qwen3_asr_default_mlx_backend_installer_and_no_firered_download(
 
     def _fake_qwen3_download(url: str, dest_tmp: pathlib.Path) -> None:
         dl_urls.append(url)
-        assert url != FIRERED_ASR2_URL, "Default Qwen3-ASR install MUST NEVER download FireRedASR2!"
+        assert "fire-red" not in url.lower() and "firered" not in url.lower()
         if url == SILERO_VAD_URL:
             dest_tmp.write_bytes(b"v" * 120_000)
         elif url == GTCRN_DENOISER_URL:
@@ -2152,7 +2170,6 @@ def test_qwen3_asr_default_mlx_backend_installer_and_no_firered_download(
     assert summary["asr_model"] == "qwen3_asr_06b"
     assert summary["artifacts"]["qwen3_asr_06b"]["status"] == "downloaded"
     assert "firered_asr2" not in summary["artifacts"]
-    assert not (cache_root / FIRERED_ASR2_DIR_NAME).exists()
     assert not any("fire-red" in u.lower() or "firered" in u.lower() for u in dl_urls)
     assert any("Qwen3-ASR-0.6B-8bit/resolve/main/model.safetensors" in u for u in dl_urls)
 
@@ -2180,7 +2197,7 @@ def test_qwen3_asr_default_mlx_backend_installer_and_no_firered_download(
         == "https://modelscope.cn/models/mlx-community/Qwen3-ASR-1.7B-4bit/resolve/master/model.safetensors"
         for u in dl_urls
     )
-    assert not (cache_root / FIRERED_ASR2_DIR_NAME).exists()
+    assert not any("fire-red" in u.lower() or "firered" in u.lower() for u in dl_urls)
 
     # 2. Variant discovery keeps 0.6B and 1.7B strictly distinct.
     dir_06 = resolve_local_qwen3_asr_dir("", model="qwen3_asr_06b")
@@ -2309,26 +2326,32 @@ def test_qwen3_asr_default_mlx_backend_installer_and_no_firered_download(
     asyncio.run(_run_qwen3())
 
     built_default = build_local_asr_backend(AudioSettings())
-    built_legacy = build_local_asr_backend(AudioSettings(local_asr_model="firered_asr2"))
+    monkeypatch.setenv("MYSKY_LOCAL_ASR_MODEL", "firered_asr2")
+    migrated_env_cfg = AudioSettings.from_env()
+    assert migrated_env_cfg.local_asr_model == "qwen3_asr_06b"
+    built_legacy = build_local_asr_backend(migrated_env_cfg)
     assert isinstance(built_default, Qwen3MlxLocalASRBackend)
     assert built_default.model == "qwen3_asr_06b"
     assert isinstance(built_legacy, Qwen3MlxLocalASRBackend)
     assert built_legacy.model == "qwen3_asr_06b"
+    assert coerce_local_asr_model("firered_asr2") == "qwen3_asr_06b"
     assert coerce_local_asr_model("firered_asr2_ctc") == "qwen3_asr_06b"
     assert coerce_local_asr_model("sensevoice") == "qwen3_asr_06b"
     assert coerce_local_asr_model("qwen3_asr_0_6b_pt") == "qwen3_asr_06b"
     asyncio.run(built_default.close())
     asyncio.run(built_legacy.close())
 
-    # 7. CLI `mysky setup-voice` parses --asr-model and --source cleanly.
+    # 7. CLI `mysky setup-voice` parses active --asr-model values and rejects retired firered_asr2.
     parsed_default = build_parser().parse_args(["setup-voice"])
     assert parsed_default.asr_model is None
     assert parsed_default.source == "huggingface"
-    parsed_fr = build_parser().parse_args(
-        ["setup-voice", "--asr-model", "firered_asr2", "--source", "modelscope"]
+    parsed_17b = build_parser().parse_args(
+        ["setup-voice", "--asr-model", "qwen3_asr_17b", "--source", "modelscope"]
     )
-    assert parsed_fr.asr_model == "firered_asr2"
-    assert parsed_fr.source == "modelscope"
+    assert parsed_17b.asr_model == "qwen3_asr_17b"
+    assert parsed_17b.source == "modelscope"
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["setup-voice", "--asr-model", "firered_asr2"])
 
 
 def test_qwen3_asr_strict_safetensors_symlink_variant_and_atomic_install(
@@ -2759,7 +2782,6 @@ def test_qwen3_asr_cross_platform_sherpa_onnx_backend_and_security(
     import mysky.audio.enhancer as enh_mod
     from mysky.audio import (
         DEFAULT_QWEN3_ASR_HOTWORDS,
-        FIRERED_ASR2_DIR_NAME,
         GTCRN_DENOISER_URL,
         QWEN3_ASR_06B_ONNX_DIR_NAME,
         QWEN3_ASR_06B_ONNX_URL,
@@ -2804,11 +2826,12 @@ def test_qwen3_asr_cross_platform_sherpa_onnx_backend_and_security(
         tag: str = "v1",
         file_bytes: int = 1_050_000,
     ) -> None:
+        blob = _make_minimal_onnx_bytes(file_bytes)
         with tarfile.open(dest, "w:bz2") as tf:
             entries: list[tuple[str, bytes]] = [
-                (f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/conv_frontend.onnx", b"C" * file_bytes),
-                (f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/encoder.int8.onnx", b"E" * file_bytes),
-                (f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/decoder.int8.onnx", b"D" * file_bytes),
+                (f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/conv_frontend.onnx", blob),
+                (f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/encoder.int8.onnx", blob),
+                (f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/decoder.int8.onnx", blob),
                 (
                     f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/tokenizer/vocab.json",
                     json.dumps({"tag": tag}).encode("utf-8"),
@@ -2840,7 +2863,6 @@ def test_qwen3_asr_cross_platform_sherpa_onnx_backend_and_security(
     assert summary_onnx["artifacts"]["qwen3_asr_06b"]["status"] == "downloaded"
     assert summary_onnx["artifacts"]["qwen3_asr_06b"]["engine"] == "sherpa_onnx"
     assert QWEN3_ASR_06B_ONNX_URL in onnx_urls
-    assert not (cache_root / FIRERED_ASR2_DIR_NAME).exists()
 
     # Re-run skips cleanly.
     onnx_urls.clear()

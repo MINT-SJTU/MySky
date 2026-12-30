@@ -30,7 +30,6 @@ from .asr import (
     _default_model_cache_root,
     _inspect_qwen3_asr_dir,
     _inspect_qwen3_onnx_files,
-    _is_contained_regular_file,
     _list_visible_safetensors,
     _qwen3_meta,
     _qwen3_onnx_files_in_dir,
@@ -47,15 +46,25 @@ VoiceModelProgressPhase = Literal["downloading", "extracting", "verifying"]
 DEFAULT_HF_BASE_URL, MODELSCOPE_BASE_URL = "https://huggingface.co", "https://modelscope.cn"
 QWEN3_ASR_INDEX_FILENAME = "model.safetensors.index.json"
 _SHERPA_BASE = "https://github.com/k2-fsa/sherpa-onnx/releases/download"
-
-# transitional compat: test_ui_server.py imports these until Batch 3 drops firered_asr2
-FIRERED_ASR2_DIR_NAME = "sherpa-onnx-fire-red-asr2-ctc-zh_en-int8-2026-02-25"
-FIRERED_ASR2_URL = f"{_SHERPA_BASE}/asr-models/{FIRERED_ASR2_DIR_NAME}.tar.bz2"
 QWEN3_ASR_06B_ONNX_URL = f"{_SHERPA_BASE}/asr-models/{QWEN3_ASR_06B_ONNX_DIR_NAME}.tar.bz2"
 SILERO_VAD_FILENAME = "silero_vad.onnx"
 SILERO_VAD_URL = f"{_SHERPA_BASE}/asr-models/{SILERO_VAD_FILENAME}"
 GTCRN_DENOISER_FILENAME = "gtcrn_simple.onnx"
 GTCRN_DENOISER_URL = f"{_SHERPA_BASE}/speech-enhancement-models/{GTCRN_DENOISER_FILENAME}"
+_TRUSTED_REDIRECT_SUFFIXES = (
+    "huggingface.co",
+    "hf.co",
+    "hf-mirror.com",
+    "modelscope.cn",
+    "github.com",
+)
+_TRUSTED_REDIRECT_EXACT_HOSTS = frozenset(
+    {
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "github-releases.githubusercontent.com",
+    }
+)
 
 
 class VoiceModelDownloadCancelled(RuntimeError):
@@ -124,8 +133,6 @@ def _require_known_model(asr_model: str) -> LocalAsrModel:
 def _install_engine(
     mid: LocalAsrModel, *, model_dir: str = "", explicit: Qwen3AsrEngine | None = None
 ) -> Qwen3AsrEngine:
-    if mid == "firered_asr2":  # transitional compat
-        return "sherpa_onnx"
     return (
         explicit
         if explicit is not None
@@ -232,7 +239,7 @@ class _ProgressTracker:
 def _target_install_lock(
     target_dir: pathlib.Path, *, timeout_s: float = _INSTALL_LOCK_TIMEOUT_S
 ) -> Iterator[None]:
-    """Serialize atomic publish, rollback, and cleanup for the same model target directory."""
+    """Serialize atomic publish, rollback, and cleanup across threads and processes without TMPDIR drift."""
 
     def _flock(fd: int, *, unlock: bool) -> None:
         if sys.platform == "win32":
@@ -246,8 +253,10 @@ def _target_install_lock(
             fcntl.flock(fd, fcntl.LOCK_UN if unlock else (fcntl.LOCK_EX | fcntl.LOCK_NB))
 
     try:
-        slot = str(target_dir.parent.resolve() / target_dir.name)
+        parent_res = target_dir.parent.resolve()
+        slot = str(parent_res / target_dir.name)
     except OSError:
+        parent_res = target_dir.parent
         slot = str(target_dir)
     key = hashlib.sha256(slot.encode("utf-8", errors="surrogateescape")).hexdigest()[:24]
     with _INPROC_LOCKS_GUARD:
@@ -256,19 +265,46 @@ def _target_install_lock(
     busy = f"Another MySky installer is updating {target_dir.name}"
     if not lock.acquire(timeout=max(0.05, deadline - time.monotonic())):
         raise BlockingIOError(busy)
+
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    lock_path: pathlib.Path | None = None
+    unlink_on_exit = False
+    if not target_dir.parent.is_symlink() and parent_res.is_dir():
+        lock_path = parent_res / f".mysky_model_{key}.lock"
+        unlink_on_exit = True
     fd, locked = cast(int | None, None), False
     try:
-        uid = os.getuid() if hasattr(os, "getuid") else 0
-        ldir = pathlib.Path(tempfile.gettempdir()) / f"mysky-model-locks-{uid}"
-        with contextlib.suppress(OSError):
-            ldir.mkdir(mode=0o700, exist_ok=True)
-            st = ldir.lstat()
-            if stat.S_ISDIR(st.st_mode) and (not hasattr(os, "getuid") or st.st_uid == uid):
-                flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-                fd = os.open(str(ldir / f"{key}.lock"), flags, 0o600)
+        if lock_path is not None:
+            try:
+                fd = os.open(str(lock_path), flags, 0o600)
+            except OSError:
+                lock_path, unlink_on_exit = None, False
+        if fd is None:
+            uid = os.getuid() if hasattr(os, "getuid") else 0
+            ldir = pathlib.Path(tempfile.gettempdir()) / f"mysky-model-locks-{uid}"
+            with contextlib.suppress(OSError):
+                ldir.mkdir(mode=0o700, exist_ok=True)
+                st = ldir.lstat()
+                if stat.S_ISDIR(st.st_mode) and (not hasattr(os, "getuid") or st.st_uid == uid):
+                    lock_path = ldir / f"{key}.lock"
+                    fd = os.open(str(lock_path), flags, 0o600)
         while fd is not None and not locked:
             try:
                 _flock(fd, unlock=False)
+                if unlink_on_exit and lock_path is not None and sys.platform != "win32":
+                    try:
+                        fst, lst = os.fstat(fd), os.lstat(lock_path)
+                        same_inode = fst.st_ino == lst.st_ino and fst.st_dev == lst.st_dev
+                    except OSError:
+                        same_inode = False
+                    if not same_inode:
+                        with contextlib.suppress(OSError):
+                            _flock(fd, unlock=True)
+                        with contextlib.suppress(OSError):
+                            os.close(fd)
+                        fd = None
+                        fd = os.open(str(lock_path), flags, 0o600)
+                        continue
                 locked = True
             except OSError as exc:
                 if time.monotonic() >= deadline:
@@ -277,11 +313,17 @@ def _target_install_lock(
         yield
     finally:
         if fd is not None:
+            if locked and unlink_on_exit and lock_path is not None and sys.platform != "win32":
+                with contextlib.suppress(OSError):
+                    lock_path.unlink(missing_ok=True)
             if locked:
                 with contextlib.suppress(OSError):
                     _flock(fd, unlock=True)
             with contextlib.suppress(OSError):
                 os.close(fd)
+            if locked and unlink_on_exit and lock_path is not None and sys.platform == "win32":
+                with contextlib.suppress(OSError):
+                    lock_path.unlink(missing_ok=True)
         lock.release()
 
 
@@ -290,6 +332,19 @@ def _validate_https_url(url: str, *, label: str = "model URL") -> str:
     if p.scheme.lower() != "https" or not p.hostname:
         raise ValueError(f"Refusing non-HTTPS {label}: {url!r}")
     return url
+
+
+def _is_trusted_redirect_host(target_host: str, origin_host: str) -> bool:
+    h, o = target_host.lower(), origin_host.lower()
+    if h == o or h in _TRUSTED_REDIRECT_EXACT_HOSTS:
+        return True
+    if any(h == s or h.endswith(f".{s}") for s in _TRUSTED_REDIRECT_SUFFIXES):
+        return True
+    if hf_ep := os.environ.get("HF_ENDPOINT", "").strip():
+        ep = urlsplit(hf_ep)
+        if ep.scheme.lower() == "https" and ep.hostname and h == ep.hostname.lower():
+            return True
+    return False
 
 
 async def _default_download_async(
@@ -302,6 +357,7 @@ async def _default_download_async(
 ) -> None:
     _check_cancelled(cancel_event)
     cur_url, cap = _validate_https_url(url), max(1, int(max_bytes))
+    orig_host = (urlsplit(cur_url).hostname or "").lower()
     timeout = httpx.Timeout(connect=15.0, read=120.0, write=30.0, pool=15.0)
     cap_msg = f"Download exceeds maximum allowed size ({cap} bytes)"
 
@@ -317,10 +373,21 @@ async def _default_download_async(
                             raise ValueError(f"Redirect response ({st}) missing Location header")
                         nxt = urljoin(str(getattr(resp, "url", "") or cur_url), loc)
                         cur_url = _validate_https_url(nxt, label="redirect target")
+                        nxt_host = (urlsplit(cur_url).hostname or "").lower()
+                        if not _is_trusted_redirect_host(nxt_host, orig_host):
+                            raise ValueError(
+                                f"Refusing cross-host redirect to untrusted host: {nxt_host!r}"
+                            )
                         continue
                     resp.raise_for_status()
                     if (sch := str(getattr(resp.url, "scheme", "") or "").lower()) != "https":
                         raise ValueError(f"Refusing non-HTTPS redirect target: {sch!r}")
+                    if (
+                        resp_host := str(getattr(resp.url, "host", "") or "").lower()
+                    ) and not _is_trusted_redirect_host(resp_host, orig_host):
+                        raise ValueError(
+                            f"Refusing cross-host redirect to untrusted host: {resp_host!r}"
+                        )
                     total: int | None = None
                     if hdrs and (raw := hdrs.get("content-length")) is not None:
                         with contextlib.suppress(ValueError, TypeError):
@@ -470,22 +537,6 @@ def _safe_extract_tar_bz2(
         _prog(arc_sz or max(rdr.bytes_read, extracted), label)
 
 
-# transitional compat: file-existence/size check for firered_asr2 (test_ui_server.py:5149-5633)
-def _firered_compat_files(directory: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path] | None:
-    if directory.is_symlink() or not directory.is_dir():
-        return None
-    try:
-        base = directory.resolve(strict=True)
-    except (OSError, RuntimeError):
-        return None
-    if not _is_contained_regular_file(tokens := directory / "tokens.txt", base):
-        return None
-    for name in ("model.int8.onnx", "model.onnx"):
-        if _is_contained_regular_file(p := directory / name, base, min_bytes=1_000_000):
-            return p, tokens
-    return None
-
-
 def qwen3_asr_file_url(
     model: LocalAsrModel,
     filename: str,
@@ -603,31 +654,15 @@ class _Installer:
             if _exists(stage):
                 _rm(stage)
 
-    def install_tar(self, *, is_firered: bool) -> dict[str, Any]:
-        if is_firered:  # transitional compat
-            dname, url, tag, extra = FIRERED_ASR2_DIR_NAME, FIRERED_ASR2_URL, "firered", None
-            miss_m = "Extracted FireRedASR2 archive missing model.onnx/tokens.txt"
-            inc_m = "Extracted FireRedASR2 model or tokens.txt failed completeness check"
-            has_fn: Callable[[pathlib.Path], Any] = _firered_compat_files
-        else:
-            dname, url, tag = QWEN3_ASR_06B_ONNX_DIR_NAME, QWEN3_ASR_06B_ONNX_URL, "qwen3-onnx"
-            extra = {"engine": "sherpa_onnx"}
-            miss_m = (
-                "Extracted Qwen3-ASR ONNX archive missing conv_frontend/encoder/decoder/tokenizer"
-            )
-            inc_m = "Extracted Qwen3-ASR ONNX files failed completeness check"
-            has_fn = _qwen3_onnx_files_in_dir
+    def install_qwen3_onnx(self) -> dict[str, Any]:
+        dname, url, tag = QWEN3_ASR_06B_ONNX_DIR_NAME, QWEN3_ASR_06B_ONNX_URL, "qwen3-onnx"
+        arc_name = pathlib.PurePosixPath(urlsplit(url).path).name or f"{dname}.tar.bz2"
 
         def _probe(d: pathlib.Path) -> int | None:
-            if is_firered:
-                fr = _firered_compat_files(d)
-                return fr[0].stat().st_size if fr is not None else None
             ox = _qwen3_onnx_files_in_dir(d)
             if ox is None or not _inspect_qwen3_onnx_files(*ox)[0]:
                 return None
             return sum(p.stat().st_size for p in ox[:3])
-
-        arc_name = pathlib.PurePosixPath(urlsplit(url).path).name or f"{dname}.tar.bz2"
 
         def _populate(stage: pathlib.Path) -> pathlib.Path:
             fd, tmp = tempfile.mkstemp(prefix=f".{tag}.", suffix=".tar.bz2.tmp", dir=str(self.root))
@@ -655,17 +690,22 @@ class _Installer:
             if not ext.is_dir():
                 cand = (
                     stage
-                    if has_fn(stage)
-                    else next((p for p in stage.iterdir() if p.is_dir() and has_fn(p)), None)
+                    if _qwen3_onnx_files_in_dir(stage)
+                    else next(
+                        (p for p in stage.iterdir() if p.is_dir() and _qwen3_onnx_files_in_dir(p)),
+                        None,
+                    )
                 )
                 if cand is None:
-                    raise ValueError(miss_m)
+                    raise ValueError(
+                        "Extracted Qwen3-ASR ONNX archive missing conv_frontend/encoder/decoder/tokenizer"
+                    )
                 ext = cand
             if _probe(ext) is None:
-                raise ValueError(inc_m)
+                raise ValueError("Extracted Qwen3-ASR ONNX files failed completeness check")
             return ext
 
-        return self.staged_dir(self.root / dname, tag, _probe, _populate, extra)
+        return self.staged_dir(self.root / dname, tag, _probe, _populate, {"engine": "sherpa_onnx"})
 
     def install_qwen3_mlx(
         self, model: LocalAsrModel, source: DownloadSource, extra: int
@@ -730,16 +770,12 @@ def _dir_bytes_no_symlink(path: pathlib.Path) -> int:
 
 
 def _known_dirs(asr_model: LocalAsrModel) -> tuple[str, ...]:
-    if asr_model == "firered_asr2":  # transitional compat
-        return (FIRERED_ASR2_DIR_NAME,)
     if asr_model == "qwen3_asr_17b":
         return (_qwen3_meta("qwen3_asr_17b")[1],)
     return (_qwen3_meta("qwen3_asr_06b")[1], QWEN3_ASR_06B_ONNX_DIR_NAME)
 
 
 def _is_installed(root: pathlib.Path, *, asr_model: LocalAsrModel, engine: Qwen3AsrEngine) -> bool:
-    if asr_model == "firered_asr2":  # transitional compat
-        return _firered_compat_files(root / FIRERED_ASR2_DIR_NAME) is not None
     if engine == "mlx":
         return _inspect_qwen3_asr_dir(root / _qwen3_meta(asr_model)[1], model=asr_model)[0]
     if engine == "sherpa_onnx" and asr_model == "qwen3_asr_06b":
@@ -765,9 +801,9 @@ def inspect_local_voice_models(models_dir: str | pathlib.Path = "") -> dict[str,
         if blocked:
             inst, able, hint, nbytes, sel = False, False, blocked, 0, False
         else:
-            able = mid == "firered_asr2" or eng != "unsupported"
+            able = eng != "unsupported"
             hint = "" if able else _unsupported_msg(mid)
-            sel = mid != "firered_asr2" and eng == "mlx"
+            sel = eng == "mlx"
             inst = _is_installed(root, asr_model=mid, engine=eng) if root_ok else False
             nbytes = (
                 sum(_dir_bytes_no_symlink(root / d) for d in _known_dirs(mid)) if root_ok else 0
@@ -848,7 +884,8 @@ def setup_local_voice_models(
     qwen3_engine: Qwen3AsrEngine | None = None,
     cancel_event: threading.Event | None = None,
     progress_cb: ProgressCallback | None = None,
-    reject_symlink_root: bool = False,
+    allow_symlink_root: bool = False,
+    reject_symlink_root: bool | None = None,
 ) -> dict[str, Any]:
     """Download and verify MySky's active on-device voice bundle (Qwen3-ASR + Silero VAD + GTCRN)."""
     _check_cancelled(cancel_event)
@@ -856,7 +893,10 @@ def setup_local_voice_models(
     if source not in ("huggingface", "modelscope"):
         raise ValueError(f"Unsupported source={source!r}; expected 'huggingface' or 'modelscope'")
     root = _models_root(models_dir)
-    if reject_symlink_root:
+    reject_sym = (
+        (not allow_symlink_root) if reject_symlink_root is None else bool(reject_symlink_root)
+    )
+    if reject_sym:
         if root.is_symlink():
             raise ValueError(_SYMLINK_HINT)
         if root.exists() and not root.is_dir():
@@ -878,7 +918,7 @@ def setup_local_voice_models(
     extra = sum(
         1 for _, sk, _, dst, mb in shared if not sk and (force or not _valid_model_file(dst, mb))
     )
-    is_tar = typed == "firered_asr2" or eng == "sherpa_onnx"
+    is_tar = eng == "sherpa_onnx"
     asr_dl = force or not _is_installed(root, asr_model=typed, engine=eng)
     asr_w = (_W_TAR_DL + _W_TAR_EXT + _W_VERIFY) if is_tar else (_W_META + _W_SHARDS + _W_VERIFY)
     sh_w, tot_w = (_W_SHARED, asr_w + extra * _W_SHARED) if asr_dl else (1.0, float(max(1, extra)))
@@ -888,11 +928,7 @@ def setup_local_voice_models(
         else None
     )
     inst = _Installer(root, force, download_fn, cancel_event, trk)
-    asr_res = (
-        inst.install_tar(is_firered=(typed == "firered_asr2"))
-        if is_tar
-        else inst.install_qwen3_mlx(typed, source, extra)
-    )
+    asr_res = inst.install_qwen3_onnx() if is_tar else inst.install_qwen3_mlx(typed, source, extra)
     artifacts: dict[str, Any] = {typed: asr_res}
     for key, skip, url, dest, min_b in shared:
         _check_cancelled(cancel_event)

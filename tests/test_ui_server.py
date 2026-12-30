@@ -2154,10 +2154,11 @@ def test_doctor_checks_local_asr_status_and_conditional_warning(
     assert "sherpa-onnx" in rep_qwen_onnx_inconsistent["local_asr_detail"]
     assert any("local ASR not ready" in w for w in rep_qwen_onnx_inconsistent["warnings"])
 
-    # sherpa_onnx_installed=False overrides local_asr_ready when optional FireRedASR2 is selected.
+    # Legacy MYSKY_LOCAL_ASR_MODEL=firered_asr2 smoothly coerces to active qwen3_asr_06b.
     monkeypatch.setenv("MYSKY_LOCAL_ASR_MODEL", "firered_asr2")
     monkeypatch.setattr(desktop_mod, "_has_module", lambda name: name != "sherpa_onnx")
     rep_inconsistent = desktop_mod.doctor_checks()
+    assert rep_inconsistent["local_asr_model"] == "qwen3_asr_06b"
     assert rep_inconsistent["sherpa_onnx_installed"] is False
     assert rep_inconsistent["local_asr_ready"] is False
     assert rep_inconsistent["local_asr_files_present"] is False
@@ -3981,7 +3982,8 @@ def test_ui_denoise_modes_sensitivity_health_capabilities_and_audio_ready(
                     break
             assert seen_final is True
 
-        # 4. Switching local_asr_model persists, rejects invalid values, and guards expected_local_asr_model.
+        # 4. Switching local_asr_model persists, migrates legacy firered_asr2, rejects invalid values,
+        #    and guards expected_local_asr_model.
         bad_asr = client.put(
             "/api/settings",
             headers=headers,
@@ -3989,15 +3991,15 @@ def test_ui_denoise_modes_sensitivity_health_capabilities_and_audio_ready(
         )
         assert bad_asr.status_code == 422
 
-        upd_fr = client.put(
+        upd_17b = client.put(
             "/api/settings",
             headers=headers,
-            json={"expected_revision": s1["revision"], "local_asr_model": "firered_asr2"},
+            json={"expected_revision": s1["revision"], "local_asr_model": "qwen3_asr_17b"},
         )
-        assert upd_fr.status_code == 200
-        assert upd_fr.json()["local_asr_model"] == "firered_asr2"
-        h_fr = client.get("/api/health", headers=headers).json()
-        assert h_fr["audio_capabilities"]["local_asr_model"] == "firered_asr2"
+        assert upd_17b.status_code == 200
+        assert upd_17b.json()["local_asr_model"] == "qwen3_asr_17b"
+        h_17b = client.get("/api/health", headers=headers).json()
+        assert h_17b["audio_capabilities"]["local_asr_model"] == "qwen3_asr_17b"
 
         tk_mismatch = client.post(
             "/api/ws-ticket", headers=headers, json={"scope": "audio"}
@@ -4010,16 +4012,28 @@ def test_ui_denoise_modes_sensitivity_health_capabilities_and_audio_ready(
             assert err_msg["type"] == "audio.error"
             assert err_msg["code"] == "settings_mismatch"
 
-        tk_fr = client.post("/api/ws-ticket", headers=headers, json={"scope": "audio"}).json()[
+        tk_17b = client.post("/api/ws-ticket", headers=headers, json={"scope": "audio"}).json()[
             "ticket"
         ]
         with client.websocket_connect(
-            "/ws/hud-audio?expected_voice_channel=local&expected_local_asr_model=firered_asr2",
-            subprotocols=[WS_SUBPROTOCOL, f"{WS_TICKET_PREFIX}{tk_fr}"],
-        ) as ws_fr:
-            ready_fr = ws_fr.receive_json()
-            assert ready_fr["type"] == "audio.ready"
-            assert ready_fr["asr_backend"] == "firered_asr2"
+            "/ws/hud-audio?expected_voice_channel=local&expected_local_asr_model=qwen3_asr_17b",
+            subprotocols=[WS_SUBPROTOCOL, f"{WS_TICKET_PREFIX}{tk_17b}"],
+        ) as ws_17b:
+            ready_17b = ws_17b.receive_json()
+            assert ready_17b["type"] == "audio.ready"
+            assert ready_17b["asr_backend"] == "qwen3_asr_17b"
+
+        # Legacy persisted/submitted "firered_asr2" migrates cleanly to "qwen3_asr_06b".
+        upd_legacy = client.put(
+            "/api/settings",
+            headers=headers,
+            json={
+                "expected_revision": upd_17b.json()["revision"],
+                "local_asr_model": "firered_asr2",
+            },
+        )
+        assert upd_legacy.status_code == 200
+        assert upd_legacy.json()["local_asr_model"] == "qwen3_asr_06b"
 
 
 @pytest.mark.asyncio
@@ -4609,31 +4623,31 @@ async def test_ui_hub_local_asr_model_hot_switch_refcounted_close(
         assert model_qwen == "qwen3_asr_06b"
         assert isinstance(b_qwen, _StubBackend) and b_qwen.closed is False
 
-        # 2. Switch to firered_asr2 while b_qwen is still referenced -> must stay open until released.
+        # 2. Switch to qwen3_asr_17b while b_qwen is still referenced -> must stay open until released.
         updated = store.update(
-            UiSettingsPatch(expected_revision=store.get().revision, local_asr_model="firered_asr2")
+            UiSettingsPatch(expected_revision=store.get().revision, local_asr_model="qwen3_asr_17b")
         )
         await hub.reconcile_local_asr(updated)
         assert b_qwen.closed is False
 
-        # Acquiring new model returns firered_asr2 immediately.
-        b_fr, model_fr = await hub.acquire_local_asr()
-        assert model_fr == "firered_asr2"
-        assert isinstance(b_fr, _StubBackend) and b_fr is not b_qwen and b_fr.closed is False
+        # Acquiring new model returns qwen3_asr_17b immediately.
+        b_17, model_17 = await hub.acquire_local_asr()
+        assert model_17 == "qwen3_asr_17b"
+        assert isinstance(b_17, _StubBackend) and b_17 is not b_qwen and b_17.closed is False
 
         # Releasing the last ref on retired b_qwen closes it automatically.
         await hub.release_local_asr(b_qwen)
         assert b_qwen.closed is True
-        assert b_fr.closed is False
+        assert b_17.closed is False
 
-        # 3. Switching voice_channel off when idle closes b_fr immediately.
-        await hub.release_local_asr(b_fr)
-        assert b_fr.closed is False
+        # 3. Switching voice_channel off when idle closes b_17 immediately.
+        await hub.release_local_asr(b_17)
+        assert b_17.closed is False
         off_cfg = store.update(
             UiSettingsPatch(expected_revision=store.get().revision, voice_channel="off")
         )
         await hub.reconcile_local_asr(off_cfg)
-        assert b_fr.closed is True
+        assert b_17.closed is True
     finally:
         await hub.close()
 
@@ -5147,17 +5161,17 @@ def test_ui_server_voice_models_api_auth_download_cancel_delete_and_guards(
     from dataclasses import replace
 
     from mysky.audio import (
-        FIRERED_ASR2_DIR_NAME,
-        FIRERED_ASR2_URL,
         GTCRN_DENOISER_FILENAME,
         GTCRN_DENOISER_URL,
+        QWEN3_ASR_06B_ONNX_DIR_NAME,
+        QWEN3_ASR_06B_ONNX_URL,
         SILERO_VAD_FILENAME,
         SILERO_VAD_URL,
         ASRBackend,
     )
     from mysky.audio import asr as asr_mod
     from mysky.audio import enhancer as enh_mod
-    from mysky.ui_server import UiControlHub
+    from mysky.ui_server import UiControlHub, UiSettings
 
     def _varint(val: int) -> bytes:
         out = bytearray()
@@ -5173,22 +5187,21 @@ def test_ui_server_voice_models_api_auth_download_cancel_delete_and_guards(
     def _ld(fnum: int, payload: bytes) -> bytes:
         return _varint((fnum << 3) | 2) + _varint(len(payload)) + payload
 
-    kv_mt = _ld(1, b"model_type") + _ld(2, b"fire-red-asr-2-ctc")
-    kv_vs = _ld(1, b"vocab_size") + _ld(2, b"1005")
-    model_raw = _ld(14, kv_mt) + _ld(14, kv_vs) + _ld(99, b"\x00" * 1_050_000)
-    tokens_raw = ("\n".join(["<blk> 0"] + [f"t{i} {i}" for i in range(1, 1005)]) + "\n").encode(
-        "utf-8"
-    )
+    model_raw = b"\x08\x08" + _ld(7, _ld(5, _ld(9, b"\x00" * 1_050_000))) + _ld(8, b"\x10\x0d")
     tar_buf = io.BytesIO()
     with tarfile.open(fileobj=tar_buf, mode="w:bz2") as tf:
         for name, raw in (
-            (f"{FIRERED_ASR2_DIR_NAME}/model.int8.onnx", model_raw),
-            (f"{FIRERED_ASR2_DIR_NAME}/tokens.txt", tokens_raw),
+            (f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/conv_frontend.onnx", model_raw),
+            (f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/encoder.int8.onnx", model_raw),
+            (f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/decoder.int8.onnx", model_raw),
+            (f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/tokenizer/vocab.json", b'{"a": 0}'),
+            (f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/tokenizer/merges.txt", b"a b\n"),
+            (f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/tokenizer/tokenizer_config.json", b"{}"),
         ):
             info = tarfile.TarInfo(name=name)
             info.size = len(raw)
             tf.addfile(info, io.BytesIO(raw))
-    firered_tar = tar_buf.getvalue()
+    onnx_tar = tar_buf.getvalue()
 
     models_dir = tmp_path / "models"
     models_dir.mkdir()
@@ -5196,16 +5209,19 @@ def test_ui_server_voice_models_api_auth_download_cancel_delete_and_guards(
     allow_finish = threading.Event()
 
     def _slow_fake_download(url: str, dest: pathlib.Path) -> None:
-        if url == FIRERED_ASR2_URL:
+        if url == QWEN3_ASR_06B_ONNX_URL:
             download_started.set()
             assert allow_finish.wait(timeout=5.0)
-            dest.write_bytes(firered_tar)
+            dest.write_bytes(onnx_tar)
         elif url == SILERO_VAD_URL:
             dest.write_bytes(b"v" * 120_000)
         elif url == GTCRN_DENOISER_URL:
             dest.write_bytes(b"g" * 60_000)
         else:
             raise AssertionError(f"Unexpected download URL: {url}")
+
+    # Legacy UiSettings(local_asr_model="firered_asr2") migrates cleanly to active default.
+    assert UiSettings(local_asr_model="firered_asr2").local_asr_model == "qwen3_asr_06b"  # type: ignore[arg-type]
 
     token = "voice-mgr-test-token"
     hdrs = {UI_TOKEN_HEADER: token}
@@ -5239,37 +5255,39 @@ def test_ui_server_voice_models_api_auth_download_cancel_delete_and_guards(
             assert tc.get("/api/audio/models").status_code == 401
             assert (
                 tc.post(
-                    "/api/audio/models/download", json={"asr_model": "firered_asr2"}
+                    "/api/audio/models/download", json={"asr_model": "qwen3_asr_06b"}
                 ).status_code
                 == 401
             )
             assert tc.post("/api/audio/models/cancel").status_code == 401
-            assert tc.delete("/api/audio/models/firered_asr2").status_code == 401
+            assert tc.delete("/api/audio/models/qwen3_asr_06b").status_code == 401
 
-            # 2. Initial inventory.
+            # 2. Initial inventory exposes only active models (no retired firered_asr2).
             init_resp = tc.get("/api/audio/models", headers=hdrs)
             assert init_resp.status_code == 200
             init_data = init_resp.json()
             assert init_data["ok"] is True
             assert init_data["download"]["state"] == "idle"
             by_id = {m["id"]: m for m in init_data["models"]}
-            assert by_id["firered_asr2"]["installed"] is False
+            assert set(by_id) == {"qwen3_asr_06b", "qwen3_asr_17b"}
+            assert by_id["qwen3_asr_06b"]["installed"] is False
             assert by_id["qwen3_asr_17b"]["installable"] is False
 
-            # 3. 400 validation errors: invalid model, invalid source, unsupported platform 1.7B.
+            # 3. 400 validation errors: invalid/retired model, invalid source, unsupported platform 1.7B.
+            for bad_id in ("bad_model", "firered_asr2"):
+                assert (
+                    tc.post(
+                        "/api/audio/models/download",
+                        headers=hdrs,
+                        json={"asr_model": bad_id},
+                    ).status_code
+                    == 400
+                )
             assert (
                 tc.post(
                     "/api/audio/models/download",
                     headers=hdrs,
-                    json={"asr_model": "bad_model"},
-                ).status_code
-                == 400
-            )
-            assert (
-                tc.post(
-                    "/api/audio/models/download",
-                    headers=hdrs,
-                    json={"asr_model": "firered_asr2", "source": "invalid_src"},
+                    json={"asr_model": "qwen3_asr_06b", "source": "invalid_src"},
                 ).status_code
                 == 400
             )
@@ -5286,7 +5304,7 @@ def test_ui_server_voice_models_api_auth_download_cancel_delete_and_guards(
             r_start = tc.post(
                 "/api/audio/models/download",
                 headers=hdrs,
-                json={"asr_model": "firered_asr2"},
+                json={"asr_model": "qwen3_asr_06b"},
             )
             assert r_start.status_code == 200
             assert download_started.wait(timeout=3.0)
@@ -5294,11 +5312,11 @@ def test_ui_server_voice_models_api_auth_download_cancel_delete_and_guards(
             r_conflict = tc.post(
                 "/api/audio/models/download",
                 headers=hdrs,
-                json={"asr_model": "firered_asr2"},
+                json={"asr_model": "qwen3_asr_06b"},
             )
             assert r_conflict.status_code == 409
 
-            r_del_while_dl = tc.delete("/api/audio/models/firered_asr2", headers=hdrs)
+            r_del_while_dl = tc.delete("/api/audio/models/qwen3_asr_06b", headers=hdrs)
             assert r_del_while_dl.status_code == 409
 
             r_cancel = tc.post("/api/audio/models/cancel", headers=hdrs)
@@ -5315,7 +5333,7 @@ def test_ui_server_voice_models_api_auth_download_cancel_delete_and_guards(
                 time.sleep(0.02)
             assert final_cancel_state == "cancelled"
             assert [p for p in models_dir.iterdir() if p.name.startswith(".")] == []
-            assert not (models_dir / FIRERED_ASR2_DIR_NAME).exists()
+            assert not (models_dir / QWEN3_ASR_06B_ONNX_DIR_NAME).exists()
 
             # Idempotent cancel when idle/terminal.
             r_cancel_idle = tc.post("/api/audio/models/cancel", headers=hdrs)
@@ -5328,7 +5346,7 @@ def test_ui_server_voice_models_api_auth_download_cancel_delete_and_guards(
             r_start2 = tc.post(
                 "/api/audio/models/download",
                 headers=hdrs,
-                json={"asr_model": "firered_asr2"},
+                json={"asr_model": "qwen3_asr_06b"},
             )
             assert r_start2.status_code == 200
             done_overview: dict[str, Any] = {}
@@ -5338,17 +5356,21 @@ def test_ui_server_voice_models_api_auth_download_cancel_delete_and_guards(
                     break
                 time.sleep(0.02)
             assert done_overview["download"]["state"] == "completed"
+            # Re-fetch after terminal state to avoid reading pre-publish inventory from the polling tick.
+            done_overview = tc.get("/api/audio/models", headers=hdrs).json()
+            assert done_overview["download"]["state"] == "completed"
             by_id_done = {m["id"]: m for m in done_overview["models"]}
-            assert by_id_done["firered_asr2"]["installed"] is True
-            assert by_id_done["firered_asr2"]["bytes_on_disk"] > 1_000_000
+            assert by_id_done["qwen3_asr_06b"]["installed"] is True
+            assert by_id_done["qwen3_asr_06b"]["bytes_on_disk"] > 1_000_000
             assert done_overview["silero_vad_ready"] is True
             assert done_overview["gtcrn_denoiser_ready"] is True
 
             # 6. DELETE rejects invalid model (400) and rejects when active audio session uses model (409).
             assert tc.delete("/api/audio/models/not_a_model", headers=hdrs).status_code == 400
-            hub.register_active_audio_session("as-live-1", "firered_asr2")
+            assert tc.delete("/api/audio/models/firered_asr2", headers=hdrs).status_code == 400
+            hub.register_active_audio_session("as-live-1", "qwen3_asr_06b")
             try:
-                r_in_use = tc.delete("/api/audio/models/firered_asr2", headers=hdrs)
+                r_in_use = tc.delete("/api/audio/models/qwen3_asr_06b", headers=hdrs)
                 assert r_in_use.status_code == 409
                 assert "关闭语音" in r_in_use.json()["detail"]
             finally:
@@ -5368,9 +5390,9 @@ def test_ui_server_voice_models_api_auth_download_cancel_delete_and_guards(
 
             cached_backend = _TrackedAsr()
             hub._local_asr = cached_backend
-            hub._local_asr_model_loaded = "firered_asr2"
+            hub._local_asr_model_loaded = "qwen3_asr_06b"
 
-            r_del = tc.delete("/api/audio/models/firered_asr2", headers=hdrs)
+            r_del = tc.delete("/api/audio/models/qwen3_asr_06b", headers=hdrs)
             assert r_del.status_code == 200
             del_data = r_del.json()
             assert cached_backend.closed is True
@@ -5382,8 +5404,8 @@ def test_ui_server_voice_models_api_auth_download_cancel_delete_and_guards(
             assert del_data["gtcrn_denoiser_ready"] is True
             assert (models_dir / SILERO_VAD_FILENAME).is_file()
             assert (models_dir / GTCRN_DENOISER_FILENAME).is_file()
-            assert not (models_dir / FIRERED_ASR2_DIR_NAME).exists()
-            assert {m["id"]: m["installed"] for m in del_data["models"]}["firered_asr2"] is False
+            assert not (models_dir / QWEN3_ASR_06B_ONNX_DIR_NAME).exists()
+            assert {m["id"]: m["installed"] for m in del_data["models"]}["qwen3_asr_06b"] is False
 
         # 8. Lifespan shutdown cancels an active download cleanly and leaves zero temp files.
         shutdown_started = threading.Event()
@@ -5413,7 +5435,7 @@ def test_ui_server_voice_models_api_auth_download_cancel_delete_and_guards(
             r_sd = tc_sd.post(
                 "/api/audio/models/download",
                 headers=hdrs,
-                json={"asr_model": "firered_asr2"},
+                json={"asr_model": "qwen3_asr_06b"},
             )
             assert r_sd.status_code == 200
             assert shutdown_started.wait(timeout=3.0)
@@ -5435,7 +5457,7 @@ def test_ui_server_voice_models_rev2_stalled_cancel_symlink_lock409_status_and_e
     from collections.abc import AsyncIterator
     from dataclasses import replace
 
-    from mysky.audio import FIRERED_ASR2_DIR_NAME
+    from mysky.audio import QWEN3_ASR_17B_DIR_NAME
     from mysky.audio import asr as asr_mod
     from mysky.audio import enhancer as enh_mod
     from mysky.audio import models as models_mod
@@ -5579,7 +5601,7 @@ def test_ui_server_voice_models_rev2_stalled_cancel_symlink_lock409_status_and_e
             r_sym = tc_sym.post(
                 "/api/audio/models/download",
                 headers=hdrs,
-                json={"asr_model": "firered_asr2"},
+                json={"asr_model": "qwen3_asr_06b"},
             )
             assert r_sym.status_code == 400
             assert "符号链接" in r_sym.json()["detail"]
@@ -5589,8 +5611,8 @@ def test_ui_server_voice_models_rev2_stalled_cancel_symlink_lock409_status_and_e
     # 3. DELETE lock contention (BlockingIOError) returns 409 (not 500), and deleting a non-selected
     #    model preserves the selected model's _local_asr_load_error.
     lock_dir = tmp_path / "models_lock"
-    (lock_dir / FIRERED_ASR2_DIR_NAME).mkdir(parents=True)
-    (lock_dir / FIRERED_ASR2_DIR_NAME / "dummy.bin").write_bytes(b"abc")
+    (lock_dir / QWEN3_ASR_17B_DIR_NAME).mkdir(parents=True)
+    (lock_dir / QWEN3_ASR_17B_DIR_NAME / "dummy.bin").write_bytes(b"abc")
     cfg_lock = replace(
         base_cfg,
         audio=replace(
@@ -5621,12 +5643,12 @@ def test_ui_server_voice_models_rev2_stalled_cancel_symlink_lock409_status_and_e
 
             with mp.context() as mp2:
                 mp2.setattr(models_mod, "_target_install_lock", _busy_lock)
-                r_busy = tc_lock.delete("/api/audio/models/firered_asr2", headers=hdrs)
+                r_busy = tc_lock.delete("/api/audio/models/qwen3_asr_17b", headers=hdrs)
                 assert r_busy.status_code == 409
                 assert "占用" in r_busy.json()["detail"]
 
-            # Delete non-selected firered_asr2 cleanly; selected qwen3_asr_06b load error must stay intact.
-            r_ok_del = tc_lock.delete("/api/audio/models/firered_asr2", headers=hdrs)
+            # Delete non-selected qwen3_asr_17b cleanly; selected qwen3_asr_06b load error must stay intact.
+            r_ok_del = tc_lock.delete("/api/audio/models/qwen3_asr_17b", headers=hdrs)
             assert r_ok_del.status_code == 200
             assert r_ok_del.json()["deleted"] is True
             assert hub_lock._local_asr_load_error == (("fp",), "本机 Qwen3 加载错误应保留")

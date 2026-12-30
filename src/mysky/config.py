@@ -7,8 +7,10 @@ import math
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Any, Literal, cast
+from typing import Annotated, Any, Literal, cast
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
+
+from pydantic import BeforeValidator
 
 from .protocol import DEFAULT_AX_MAX_DEPTH, MAX_AX_MAX_DEPTH
 
@@ -19,14 +21,28 @@ PromptProtocol = Literal["skydive_17", "v32_stream"]
 ActionFormat = Literal["skydive_17", "json"]
 DenoiseMode = Literal["off", "balanced", "neural"]
 VoiceSensitivity = Literal["high", "balanced", "strict"]
-LocalAsrModel = Literal["qwen3_asr_06b", "qwen3_asr_17b", "firered_asr2"]
 UpdateChannel = Literal["release", "main"]
+
+_RETIRED_LOCAL_ASR_MODELS = frozenset(
+    {"firered_asr2", "firered_asr2_ctc", "sensevoice", "qwen3_asr_0_6b_pt"}
+)
+
+
+def _migrate_local_asr_model(value: object) -> object:
+    if isinstance(value, str) and value.strip().lower() in _RETIRED_LOCAL_ASR_MODELS:
+        return "qwen3_asr_06b"
+    return value
+
+
+LocalAsrModel = Annotated[
+    Literal["qwen3_asr_06b", "qwen3_asr_17b"],
+    BeforeValidator(_migrate_local_asr_model),
+]
 
 DEFAULT_LOCAL_ASR_MODEL: LocalAsrModel = "qwen3_asr_06b"
 LOCAL_ASR_MODELS: tuple[LocalAsrModel, ...] = (
     "qwen3_asr_06b",
     "qwen3_asr_17b",
-    "firered_asr2",
 )
 ALLOWED_AUTO_UPDATE_INTERVAL_HOURS: tuple[int, ...] = (0, 6, 12, 24)
 DEFAULT_UPDATE_REPO = "MINT-SJTU/MySky"
@@ -334,6 +350,14 @@ class AudioSettings:
                 "must be finite"
             )
         partial_window_seconds = min(30.0, max(4.0, raw_partial_window_s))
+        raw_local_asr = _env_str("MYSKY_LOCAL_ASR_MODEL", "").lower()
+        if raw_local_asr in _RETIRED_LOCAL_ASR_MODELS:
+            local_asr_model: LocalAsrModel = DEFAULT_LOCAL_ASR_MODEL
+        else:
+            local_asr_model = cast(
+                LocalAsrModel,
+                _env_choice("MYSKY_LOCAL_ASR_MODEL", LOCAL_ASR_MODELS, DEFAULT_LOCAL_ASR_MODEL),
+            )
         return cls(
             sample_rate=max(8000, _env_int("MYSKY_AUDIO_SAMPLE_RATE", 16000)),
             frame_ms=max(10, _env_int("MYSKY_AUDIO_FRAME_MS", 32)),
@@ -357,10 +381,7 @@ class AudioSettings:
             local_asr_model_dir=_env_str("MYSKY_LOCAL_ASR_MODEL_DIR", ""),
             local_asr_threads=max(0, min(8, _env_int("MYSKY_LOCAL_ASR_THREADS", 0))),
             act_while_speaking=_env_bool("MYSKY_ACT_WHILE_SPEAKING", True),
-            local_asr_model=cast(
-                LocalAsrModel,
-                _env_choice("MYSKY_LOCAL_ASR_MODEL", LOCAL_ASR_MODELS, DEFAULT_LOCAL_ASR_MODEL),
-            ),
+            local_asr_model=local_asr_model,
             local_asr_hotwords=tuple(
                 part.strip()
                 for part in re.split(r"[,，\r\n]+", _env_str("MYSKY_LOCAL_ASR_HOTWORDS", ""))

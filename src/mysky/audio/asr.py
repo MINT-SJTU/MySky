@@ -8,11 +8,13 @@ import contextlib
 import hashlib
 import importlib.util
 import json
+import mmap
 import os
 import pathlib
 import platform
 import re
 import stat
+import struct
 import sys
 import threading
 from abc import ABC, abstractmethod
@@ -73,11 +75,11 @@ DEFAULT_QWEN3_ASR_HOTWORDS = (
 )
 ROLLING_CONTEXT_MAX_CHARS = 120
 _MIN_QWEN3_ONNX_FILE_BYTES, _MIN_SAFETENSORS_FILE_BYTES = 1_000_000, 16
+_MAX_SAFETENSORS_HEADER_BYTES = 32 * 1024 * 1024
 Qwen3AsrEngine = Literal["mlx", "sherpa_onnx", "unsupported"]
 _MODEL_COERCE: dict[str, LocalAsrModel] = {
     "qwen3_asr_06b": "qwen3_asr_06b",
     "qwen3_asr_17b": "qwen3_asr_17b",
-    "firered_asr2": "firered_asr2",  # transitional compat: config.py & test_ui_server.py
 }
 _MISSING_SHERPA_ONNX_MSG = "未安装 sherpa-onnx（运行 pip install 'mysky[local-asr]'）"
 _MISSING_MLX_AUDIO_MSG = "未安装 mlx-audio（运行 pip install 'mysky[local-asr]'）"
@@ -213,6 +215,94 @@ def _read_contained_json_dict(
     except (OSError, UnicodeDecodeError, ValueError):
         return None
     return obj if isinstance(obj, dict) else None
+
+
+def _verify_safetensors_file(path: pathlib.Path) -> bool:
+    """Verify safetensors 8-byte header length, JSON tensor map, and exact data-offset EOF."""
+    try:
+        with path.open("rb") as fh:
+            st_size = os.fstat(fh.fileno()).st_size
+            if st_size < _MIN_SAFETENSORS_FILE_BYTES:
+                return False
+            hdr_len = struct.unpack("<Q", fh.read(8))[0]
+            if not (0 < hdr_len <= _MAX_SAFETENSORS_HEADER_BYTES) or 8 + hdr_len > st_size:
+                return False
+            hdr = json.loads(
+                fh.read(hdr_len).decode("utf-8", errors="strict"),
+                object_pairs_hook=_no_dup_pairs,
+            )
+    except (OSError, UnicodeDecodeError, ValueError, struct.error):
+        return False
+    if not isinstance(hdr, dict):
+        return False
+    tensors = max_end = 0
+    for k, meta in hdr.items():
+        if k == "__metadata__":
+            continue
+        if not isinstance(meta, dict):
+            return False
+        offs = meta.get("data_offsets")
+        if not (isinstance(offs, list) and len(offs) == 2):
+            return False
+        start, end = offs
+        if any(isinstance(v, bool) or not isinstance(v, int) for v in (start, end)) or not (
+            0 <= start <= end
+        ):
+            return False
+        max_end = max(max_end, end)
+        tensors += 1
+    return tensors >= 1 and 8 + hdr_len + max_end == st_size
+
+
+def _verify_onnx_wire_file(path: pathlib.Path) -> bool:
+    """Verify top-level ONNX protobuf wire framing ends exactly at EOF with ir_version and graph."""
+    try:
+        with path.open("rb") as fh:
+            if (size := os.fstat(fh.fileno()).st_size) < _MIN_QWEN3_ONNX_FILE_BYTES:
+                return False
+            with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                pos, has_ir, has_graph = 0, False, False
+
+                def _varint() -> int | None:
+                    nonlocal pos
+                    val = shift = 0
+                    while pos < size and shift < 64:
+                        b = mm[pos]
+                        pos += 1
+                        if shift == 63 and b > 1:
+                            return None
+                        val |= (b & 0x7F) << shift
+                        if not (b & 0x80):
+                            return val
+                        shift += 7
+                    return None
+
+                while pos < size:
+                    if (tag := _varint()) is None or (field := tag >> 3) == 0:
+                        return False
+                    wire = tag & 7
+                    if wire == 0:
+                        if (val := _varint()) is None:
+                            return False
+                        if field == 1 and val > 0:
+                            has_ir = True
+                    elif wire == 1:
+                        pos += 8
+                    elif wire == 2:
+                        if (length := _varint()) is None:
+                            return False
+                        pos += length
+                        if field == 7 and length > 0:
+                            has_graph = True
+                    elif wire == 5:
+                        pos += 4
+                    else:
+                        return False
+                    if pos > size:
+                        return False
+                return pos == size and has_ir and has_graph
+    except (OSError, ValueError):
+        return False
 
 
 def _verify_optional_sha256_manifest(
@@ -399,6 +489,7 @@ def _inspect_qwen3_onnx_files(
     onnx_files = [conv_path, encoder_path, decoder_path]
     if any(
         not _is_contained_regular_file(p, base, min_bytes=_MIN_QWEN3_ONNX_FILE_BYTES)
+        or not _verify_onnx_wire_file(p)
         for p in onnx_files
     ):
         return False, _INCOMPLETE_QWEN3_ONNX_MSG
@@ -485,7 +576,9 @@ def _inspect_qwen3_asr_dir(
         return False, _qwen3_msg(target, "incomplete")
     paths = [directory / s for s in shards]
     for p in paths:
-        if not _is_contained_regular_file(p, base, min_bytes=_MIN_SAFETENSORS_FILE_BYTES):
+        if not _is_contained_regular_file(
+            p, base, min_bytes=_MIN_SAFETENSORS_FILE_BYTES
+        ) or not _verify_safetensors_file(p):
             return False, _qwen3_msg(target, "incomplete")
     if not _verify_optional_sha256_manifest(directory, base, paths):
         return False, _qwen3_msg(target, "incomplete")
