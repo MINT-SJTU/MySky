@@ -1024,7 +1024,10 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       // be mis-dispatched as `task.start` or `task.steer`.
       if (
         payload.isStop ||
-        (!payload.suppressed && !payload.error && text && isEmergencyStopUtterance(text))
+        (!payload.suppressed &&
+          !payload.error &&
+          text &&
+          isEmergencyStopUtterance(text, { partial: Boolean(payload.chunkTruncated) }))
       ) {
         triggerVoiceEmergencyStop({
           utteranceId: payload.utteranceId,

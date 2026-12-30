@@ -3162,12 +3162,15 @@ async def test_macos_cross_window_click_safety_gate_dock_and_default_drag(
         assert out_sd is _DispatchOutcome.BLOCKED and "drag requires moving" in det_sd.lower()
         assert posted == [] and warps == []
 
-    # 11. Unit test _macos_app_info_via_lsappinfo direct PID lookup, find fallback, and PID mismatch rejection.
+    # 11. Unit test _macos_app_info_via_lsappinfo direct PID lookup, find fallback, PID mismatch,
+    #     tight 0.8s timeout, and abort_check cancellation.
     monkeypatch.setattr(desktop_mod, "_lsappinfo_available", lambda: True)
     ls_calls: list[list[str]] = []
+    ls_timeouts: list[Any] = []
 
-    def _fake_ls_direct(cmd: list[str], **_kw: Any) -> Any:
+    def _fake_ls_direct(cmd: list[str], **kw: Any) -> Any:
         ls_calls.append(list(cmd))
+        ls_timeouts.append(kw.get("timeout"))
         if cmd[1] == "info" and cmd[-1] == "500":
             return SimpleNamespace(
                 returncode=0,
@@ -3193,3 +3196,80 @@ async def test_macos_cross_window_click_safety_gate_dock_and_default_drag(
     assert desktop_mod._macos_app_info_via_lsappinfo(500) == ("Google Chrome", "com.google.Chrome")
     assert desktop_mod._macos_app_info_via_lsappinfo(150) == ("Dock", "com.apple.dock")
     assert desktop_mod._macos_app_info_via_lsappinfo(600) is None
+    assert all(isinstance(t, float) and t <= 0.8 for t in ls_timeouts)
+    pre_abort_calls = len(ls_calls)
+    with pytest.raises(desktop_mod.DispatchAborted):
+        desktop_mod._macos_app_info_via_lsappinfo(500, abort_check=lambda: True)
+    assert len(ls_calls) == pre_abort_calls
+
+    # 12. TOCTOU hardening: target swap during lookup, target swap after move, and user pointer
+    #     movement during lookup are all caught BEFORE mouse-down (zero clicks onto protected target).
+    monkeypatch.delenv("MYSKY_MACOS_STRICT_INDEPENDENT_CURSOR", raising=False)
+    for swap_mode in ("duringLookup", "afterMove", "user"):
+        posted.clear()
+        warps.clear()
+        cursor_px[0] = (80, 400)
+        ctrl.guard.record_dispatched_pointer((80, 400))
+        toctou_wins = [
+            {
+                "kCGWindowNumber": 7002,
+                "kCGWindowOwnerPID": 500,
+                "kCGWindowOwnerName": "Google Chrome",
+                "kCGWindowName": "Docs",
+                "kCGWindowLayer": 0,
+                "kCGWindowBounds": {"X": 200, "Y": 500, "Width": 500, "Height": 300},
+            }
+        ]
+        prot_win = {
+            "kCGWindowNumber": 8002,
+            "kCGWindowOwnerPID": 901,
+            "kCGWindowOwnerName": "SettingsHost",
+            "kCGWindowName": "",
+            "kCGWindowLayer": 0,
+            "kCGWindowBounds": {"X": 200, "Y": 500, "Width": 500, "Height": 300},
+        }
+
+        def _swap_apps(
+            pid: int, _mode: str = swap_mode, _wins: Any = toctou_wins, _pw: Any = prot_win
+        ) -> Any:
+            if _mode == "duringLookup" and pid == 500:
+                _wins[0] = _pw
+            if _mode == "user" and pid == 500:
+                cursor_px[0] = (700, 700)
+            return pid_apps.get(pid)
+
+        def _swap_warp(
+            pt: tuple[float, float],
+            _mode: str = swap_mode,
+            _wins: Any = toctou_wins,
+            _pw: Any = prot_win,
+        ) -> int:
+            warps.append(pt)
+            cursor_px[0] = (round(pt[0]), round(pt[1]))
+            if _mode == "afterMove":
+                _wins[0] = _pw
+            return 0
+
+        toctou_quartz = SimpleNamespace(
+            **{
+                **fake_quartz.__dict__,
+                "CGWindowListCopyWindowInfo": lambda _o, _n, _w=toctou_wins: list(_w),
+                "CGWarpMouseCursorPosition": _swap_warp,
+            }
+        )
+        with (
+            patch.dict(sys.modules, {"Quartz": toctou_quartz}),
+            patch.object(desktop_mod, "_macos_app_info_for_pid", _swap_apps),
+        ):
+            out_t, _rec_t, det_t = await _run_act(
+                DesktopAction(kind=ActionKind.CLICK, target=NormCoord(250, 667)),
+                f"c-toctou-{swap_mode}",
+            )
+        assert out_t is _DispatchOutcome.BLOCKED, (swap_mode, out_t, det_t)
+        assert all(ev[0] not in {"left_down", "left_up"} for ev in posted), (swap_mode, posted)
+        if swap_mode in {"duringLookup", "user"}:
+            assert warps == [] and posted == [], (swap_mode, warps, posted)
+        if swap_mode == "user":
+            assert "takeover" in det_t.lower()
+        else:
+            assert "protected target window" in det_t.lower()

@@ -4253,26 +4253,46 @@ def test_immediate_vs_final_stop_phrases_and_correction_opener_streaming() -> No
     from mysky.audio import AudioStreamSession, MockASRBackend, is_immediate_stop_phrase
     from mysky.audio.pipeline import AudioEvent
 
-    # 1. Hard immediate stops match both partial=True and partial=False.
+    # 1. Hard immediate stops match both partial=True and partial=False (1-to-1 with Desktop).
     for hard in (
-        "stop",
-        "STOP!",
-        "cancel",
+        "STOP now!",
+        "stop it",
+        "please stop",
         "halt",
         "abort",
-        "停",
-        "停下！",
-        "停止",
-        "取消",
         "别动",
+        "不要动",
         "停下来",
+        "停手",
+        "停止操作",
     ):
         assert is_immediate_stop_phrase(hard) is True, hard
         assert is_stop_phrase(hard, partial=True) is True, hard
         assert is_stop_phrase(hard) is True, hard
 
-    # 2. Correction/steering openers match ONLY finalized standalone utterances, never partials.
-    for opener in ("不对", "不对。", "哦，不对。", "等等", "等等！", "wait", "Wait."):
+    # 2. Ambiguous & correction openers match ONLY finalized standalone utterances, never partials.
+    for opener in (
+        "stop",
+        "STOP!",
+        "cancel",
+        "cancel it",
+        "pause",
+        "wait",
+        "Wait.",
+        "停",
+        "停下！",
+        "停一下",
+        "停住",
+        "停止",
+        "暂停",
+        "取消",
+        "算了",
+        "不对",
+        "不对。",
+        "哦，不对。",
+        "等等",
+        "等等！",
+    ):
         assert is_immediate_stop_phrase(opener) is False, opener
         assert is_stop_phrase(opener, partial=True) is False, opener
         assert is_stop_phrase(opener) is True, opener
@@ -4356,6 +4376,12 @@ def test_immediate_vs_final_stop_phrases_and_correction_opener_streaming() -> No
                 active=True,
             )
             await _drain()
+            asr.supports_rolling_context = True  # type: ignore[attr-defined]
+            for stop_final in ("暂停", "算了", "停一下", "停住"):
+                sess._record_rolling_context(stop_final)
+            assert list(sess._rolling_context_chunks) == []
+            sess._record_rolling_context(correction)
+            assert list(sess._rolling_context_chunks) == [correction]
         finally:
             await sess.close()
 

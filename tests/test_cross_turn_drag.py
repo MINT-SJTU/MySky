@@ -744,6 +744,18 @@ def test_macos_quartz_cross_turn_drag_dispatch_and_auto_release(
     warps: list[tuple[float, float]] = []
 
     quartz = SimpleNamespace(
+        kCGWindowListOptionOnScreenOnly=1,
+        kCGNullWindowID=0,
+        CGWindowListCopyWindowInfo=lambda _o, _n: [
+            {
+                "kCGWindowNumber": 1,
+                "kCGWindowOwnerPID": 1,
+                "kCGWindowOwnerName": "Safari",
+                "kCGWindowName": "Safari",
+                "kCGWindowLayer": 0,
+                "kCGWindowBounds": {"X": 0, "Y": 0, "Width": 1001, "Height": 1001},
+            }
+        ],
         kCGMouseButtonLeft=0,
         kCGMouseButtonRight=1,
         kCGMouseButtonCenter=2,
@@ -773,7 +785,13 @@ def test_macos_quartz_cross_turn_drag_dispatch_and_auto_release(
         title="Safari", app_name="Safari", window_id="cgwin:1:1"
     )  # type: ignore[method-assign]
 
-    with patch.dict(sys.modules, {"Quartz": quartz}):
+    with (
+        patch.dict(sys.modules, {"Quartz": quartz}),
+        patch(
+            "mysky.runtime.desktop._macos_app_info_for_pid",
+            lambda _p: ("Safari", "com.apple.Safari"),
+        ),
+    ):
         # Unheld release is a zero-event idempotent NOOP.
         r_noop = rt.dispatch(DesktopAction(kind=ActionKind.RELEASE), "m0")
         assert r_noop.ok and r_noop.detail == "release noop" and posted == []
@@ -1051,6 +1069,18 @@ def test_pointer_lease_retry_stuck_recovery_late_down_timeout_and_inflight_cance
     # 4. macOS RELEASE cancelled mid-interpolation posts LeftMouseUp at last dragged pixel (not start!).
     posted: list[tuple[str, tuple[float, float], int]] = []
     quartz = SimpleNamespace(
+        kCGWindowListOptionOnScreenOnly=1,
+        kCGNullWindowID=0,
+        CGWindowListCopyWindowInfo=lambda _o, _n: [
+            {
+                "kCGWindowNumber": 1,
+                "kCGWindowOwnerPID": 1,
+                "kCGWindowOwnerName": "Safari",
+                "kCGWindowName": "Safari",
+                "kCGWindowLayer": 0,
+                "kCGWindowBounds": {"X": 0, "Y": 0, "Width": 1001, "Height": 1001},
+            }
+        ],
         kCGMouseButtonLeft=0,
         kCGMouseButtonRight=1,
         kCGMouseButtonCenter=2,
@@ -1067,13 +1097,17 @@ def test_pointer_lease_retry_stuck_recovery_late_down_timeout_and_inflight_cance
     rt_mac = LocalDesktopRuntime(independent_cursor=False)
     rt_mac.system = "darwin"
     rt_mac.screen_bounds = lambda: (0, 0, 1001, 1001)  # type: ignore[method-assign]
-    cancel_calls = [0]
 
     def _cancel_step3() -> bool:
-        cancel_calls[0] += 1
-        return cancel_calls[0] >= 3
+        return sum(1 for ev in posted if ev[0] == "left_drag") >= 2
 
-    with patch.dict(sys.modules, {"Quartz": quartz}):
+    with (
+        patch.dict(sys.modules, {"Quartz": quartz}),
+        patch(
+            "mysky.runtime.desktop._macos_app_info_for_pid",
+            lambda _p: ("Safari", "com.apple.Safari"),
+        ),
+    ):
         rt_mac.dispatch(DesktopAction(ActionKind.DRAG_START, target=NormCoord(100, 100)), "mc1")
         posted.clear()
         with (
@@ -1895,7 +1929,45 @@ def test_macos_default_independent_cursor_allows_cross_turn_drag_and_strict_env_
     """macOS default independent_cursor=True permits controlled cross-turn drag; strict env blocks."""
     monkeypatch.delenv("MYSKY_MACOS_STRICT_INDEPENDENT_CURSOR", raising=False)
     posted: list[tuple[str, tuple[float, float], int]] = []
+    fail_first_up = [False]
+
+    def _post(_tap: Any, ev: tuple[str, tuple[float, float], int]) -> None:
+        if ev[0] == "left_up" and fail_first_up[0]:
+            fail_first_up[0] = False
+            raise RuntimeError("injected first mouse-up failure")
+        posted.append(ev)
+
+    windows = [
+        {
+            "kCGWindowNumber": 9001,
+            "kCGWindowOwnerPID": 777,
+            "kCGWindowOwnerName": "MySky",
+            "kCGWindowName": "HUD",
+            "kCGWindowLayer": 1001,
+            "kCGWindowBounds": {"X": 0, "Y": 700, "Width": 250, "Height": 200},
+        },
+        {
+            "kCGWindowNumber": 1001,
+            "kCGWindowOwnerPID": 200,
+            "kCGWindowOwnerName": "TextEdit",
+            "kCGWindowName": "Untitled",
+            "kCGWindowLayer": 0,
+            "kCGWindowBounds": {"X": 0, "Y": 0, "Width": 600, "Height": 1001},
+        },
+        {
+            "kCGWindowNumber": 8001,
+            "kCGWindowOwnerPID": 900,
+            "kCGWindowOwnerName": "1Password",
+            "kCGWindowName": "Vault",
+            "kCGWindowLayer": 0,
+            "kCGWindowBounds": {"X": 600, "Y": 0, "Width": 401, "Height": 1001},
+        },
+    ]
+    monkeypatch.setenv("MYSKY_SHELL_PID", "777")
     quartz = SimpleNamespace(
+        kCGWindowListOptionOnScreenOnly=1,
+        kCGNullWindowID=0,
+        CGWindowListCopyWindowInfo=lambda _o, _n: list(windows),
         kCGMouseButtonLeft=0,
         kCGMouseButtonRight=1,
         kCGMouseButtonCenter=2,
@@ -1905,7 +1977,7 @@ def test_macos_default_independent_cursor_allows_cross_turn_drag_and_strict_env_
         kCGEventLeftMouseDragged="left_drag",
         kCGEventLeftMouseUp="left_up",
         CGEventCreateMouseEvent=lambda _s, typ, pt, b: (typ, pt, b),
-        CGEventPost=lambda _tap, ev: posted.append(ev),
+        CGEventPost=_post,
         CGWarpMouseCursorPosition=lambda _pt: 0,
         CGAssociateMouseAndMouseCursorPosition=lambda _yes: 0,
     )
@@ -1913,6 +1985,7 @@ def test_macos_default_independent_cursor_allows_cross_turn_drag_and_strict_env_
     rt = LocalDesktopRuntime(independent_cursor=True)
     rt.system = "darwin"
     rt.screen_bounds = lambda: (0, 0, 1001, 1001)  # type: ignore[method-assign]
+    rt._pointer_lease._retry_delay_s = 0.0
 
     click_act = DesktopAction(kind=ActionKind.CLICK, target=NormCoord(100, 100))
     start_act = DesktopAction(kind=ActionKind.DRAG_START, target=NormCoord(100, 200))
@@ -1921,7 +1994,14 @@ def test_macos_default_independent_cursor_allows_cross_turn_drag_and_strict_env_
     assert rt.uses_independent_cursor(start_act) is False
     assert rt.uses_independent_cursor(move_act) is False
 
-    with patch.dict(sys.modules, {"Quartz": quartz}):
+    pid_map = {
+        200: ("TextEdit", "com.apple.TextEdit"),
+        900: ("1Password", "com.1password.1password"),
+    }
+    with (
+        patch.dict(sys.modules, {"Quartz": quartz}),
+        patch("mysky.runtime.desktop._macos_app_info_for_pid", lambda p: pid_map.get(p)),
+    ):
         r_start = rt.dispatch(start_act, "ind-1")
         assert r_start.ok and rt.held_pointer == HeldPointer("left", 100, 200)
         r_move = rt.dispatch(
@@ -1932,6 +2012,59 @@ def test_macos_default_independent_cursor_allows_cross_turn_drag_and_strict_env_
         assert r_rel.ok and rt.held_pointer is None
         assert ("left_down", (100.0, 200.0), 0) in posted
         assert ("left_up", (300.0, 250.0), 0) in posted
+
+        # Protected window / HUD blocking on DRAG, DRAG_START, DRAG_MOVE, and RELEASE(target):
+        # zero events enter 1Password or HUD, and any held button releases cleanly at safe cur_px.
+        posted.clear()
+        r_prot_start = rt.dispatch(
+            DesktopAction(kind=ActionKind.DRAG_START, target=NormCoord(700, 200)), "ind-prot-start"
+        )
+        assert r_prot_start.ok is False and r_prot_start.blocked is True
+        assert "protected target window" in r_prot_start.detail.lower()
+        assert posted == [] and rt.held_pointer is None
+
+        r_hud_drag = rt.dispatch(
+            DesktopAction(
+                kind=ActionKind.DRAG, target=NormCoord(100, 200), end_target=NormCoord(100, 800)
+            ),
+            "ind-hud-drag",
+        )
+        assert r_hud_drag.ok is False and r_hud_drag.blocked is True
+        assert "excluded mysky window" in r_hud_drag.detail.lower()
+        assert posted == [] and rt.held_pointer is None
+
+        # DRAG_MOVE onto 1Password releases held button in-place on safe TextEdit.
+        assert rt.dispatch(start_act, "ind-safe-s1").ok
+        posted.clear()
+        r_prot_move = rt.dispatch(
+            DesktopAction(kind=ActionKind.DRAG_MOVE, target=NormCoord(700, 200)), "ind-prot-move"
+        )
+        assert r_prot_move.ok is False and r_prot_move.blocked is True
+        assert rt.held_pointer is None
+        assert posted == [("left_up", (100.0, 200.0), 0)]
+
+        # RELEASE(target=1Password) releases held button at safe cur_px (never moves into vault).
+        assert rt.dispatch(start_act, "ind-safe-s2").ok
+        posted.clear()
+        r_prot_rel = rt.dispatch(
+            DesktopAction(kind=ActionKind.RELEASE, target=NormCoord(700, 200)), "ind-prot-rel"
+        )
+        assert r_prot_rel.ok is False and r_prot_rel.blocked is True
+        assert rt.held_pointer is None
+        assert posted == [("left_up", (100.0, 200.0), 0)]
+
+        # Single-turn DRAG uses PointerLease retry on transient first mouse-up fault.
+        posted.clear()
+        fail_first_up[0] = True
+        r_retry_drag = rt.dispatch(
+            DesktopAction(
+                kind=ActionKind.DRAG, target=NormCoord(100, 200), end_target=NormCoord(300, 250)
+            ),
+            "ind-drag-up-retry",
+        )
+        assert r_retry_drag.ok is True
+        assert rt.held_pointer is None and rt.pointer_stuck is False
+        assert posted[-1] == ("left_up", (300.0, 250.0), 0)
 
         # Opt-in strict env var blocks DRAG_START with zero Quartz calls.
         posted.clear()

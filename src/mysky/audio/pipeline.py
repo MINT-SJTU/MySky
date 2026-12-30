@@ -14,20 +14,15 @@ import numpy as np
 from ..config import AudioSettings
 
 # Unconditional immediate hard-stop phrases safe to trigger even on mid-speech partials
-# or truncated chunks (never includes steering openers like "不对" / "哦不对" / "等等").
+# or truncated chunks (1-to-1 aligned with Desktop ZH_IMMEDIATE_STOP_UNITS / EN_IMMEDIATE_STOP_SET).
 IMMEDIATE_STOP_PHRASES: frozenset[str] = frozenset(
     {
-        "stop",
         "stopnow",
         "stopit",
         "pleasestop",
-        "cancel",
         "halt",
         "abort",
-        "停",
-        "停下",
         "停下来",
-        "停止",
         "停止执行",
         "停止操作",
         "停止任务",
@@ -35,7 +30,6 @@ IMMEDIATE_STOP_PHRASES: frozenset[str] = frozenset(
         "停手",
         "停停",
         "停停停",
-        "取消",
         "别动",
         "不要动",
         "别点",
@@ -48,11 +42,33 @@ IMMEDIATE_STOP_PHRASES: frozenset[str] = frozenset(
         "不要操作了",
     }
 )
-# Steering / correction openers: only treated as stop commands when finalized standalone,
-# never as immediate mid-speech partial stops (e.g. "不对, 先别搜那个, 改成打开计算器").
+# Ambiguous / steering / correction openers: only treated as stop commands when finalized standalone,
+# never as immediate mid-speech partial or truncated-chunk stops (1-to-1 aligned with Desktop final stops).
 FINAL_ONLY_STOP_PHRASES: frozenset[str] = frozenset(
     {
+        "stop",
+        "cancel",
+        "cancelit",
+        "cancelthat",
+        "pause",
         "wait",
+        "停",
+        "停下",
+        "停一下",
+        "停住",
+        "停止",
+        "停止运行",
+        "暂停",
+        "暂停一下",
+        "暂停执行",
+        "暂停操作",
+        "暂停任务",
+        "暂停运行",
+        "取消",
+        "取消执行",
+        "取消操作",
+        "取消任务",
+        "算了",
         "不对",
         "哦不对",
         "等等",
@@ -157,24 +173,7 @@ _HOTWORD_UI_ACTIONS: frozenset[str] = frozenset(
     }
 )
 _ASR_HOTWORD_LEXICON: frozenset[str] = _HOTWORD_BROWSERS | _HOTWORD_SITES_APPS | _HOTWORD_UI_ACTIONS
-_EMERGENCY_STOP_GUARD_PHRASES: frozenset[str] = STOP_PHRASES | frozenset(
-    {
-        "停一下",
-        "停住",
-        "暂停执行",
-        "暂停操作",
-        "暂停任务",
-        "暂停",
-        "暂停一下",
-        "取消执行",
-        "取消操作",
-        "取消任务",
-        "算了",
-        "pause",
-        "cancelit",
-        "cancelthat",
-    }
-)
+_EMERGENCY_STOP_GUARD_PHRASES: frozenset[str] = STOP_PHRASES
 _EN_CLAUSE_LEAD_WORDS: frozenset[str] = frozenset(
     {
         "open",

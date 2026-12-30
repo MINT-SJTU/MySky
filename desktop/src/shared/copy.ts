@@ -64,6 +64,7 @@ const EN_FINAL_STOP_SET = new Set([
   "cancel that",
   "pause",
 ]);
+const EN_STANDALONE_FINAL_STOP_SET = new Set(["wait"]);
 const EN_FINAL_STOP_TOKEN_UNITS: string[][] = [...EN_FINAL_STOP_SET]
   .map((phrase) => phrase.split(" "))
   .sort((a, b) => b.length - a.length);
@@ -166,6 +167,9 @@ export function isEmergencyStopUtterance(raw: string, opts?: { partial?: boolean
     .split(/[，,。.！!？?、；;]+/)
     .map((c) => c.replace(/\s+/g, " ").trim())
     .filter(Boolean);
+  if (!partial && enClauses.length === 1 && EN_STANDALONE_FINAL_STOP_SET.has(enClauses[0])) {
+    return true;
+  }
   if (enClauses.length > 0) {
     const collectedEn: string[] = [];
     let allEnMatched = true;
@@ -493,6 +497,12 @@ export function humanizeNoticeText(
   }
   if (/^blocked:\s*protected target window\b/i.test(text)) {
     return "目标窗口受保护，已暂停操作。";
+  }
+  if (/^blocked:\s*unable to verify macOS drag target window\b/i.test(text)) {
+    return "无法确认拖动目标窗口，已暂停操作。";
+  }
+  if (/^blocked:\s*macOS target window changed before input\b/i.test(text)) {
+    return "目标窗口在操作前发生变化，已暂停操作。";
   }
   if (/^blocked:\s*unable to verify foreground window\b/i.test(text)) {
     return "无法确认当前前台窗口，请先切回目标应用后重试。";

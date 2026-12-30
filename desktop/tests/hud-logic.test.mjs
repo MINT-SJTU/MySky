@@ -8683,12 +8683,29 @@ test("P0 real-audio boundary fixes: natural completion preserves in-flight follo
 });
 
 test("P1/P0 alignment: correction openers never immediate-stop mid-speech and protected target copy humanizes cleanly", () => {
-  // 1. Steering/correction openers ("不对"/"哦不对"/"等等") never trigger immediate partial stop,
-  //    while standalone finalized utterances still stop cleanly.
-  for (const opener of ["不对", "不对。", "哦不对。", "哦，不对。", "等等", "等等！"]) {
+  // 1. Steering/correction openers ("不对"/"哦不对"/"等等"/"wait") and the 6 ambiguous openers
+  //    never trigger immediate partial stop, while standalone finalized utterances still stop.
+  for (const opener of [
+    "不对",
+    "不对。",
+    "哦不对。",
+    "哦，不对。",
+    "等等",
+    "等等！",
+    "wait",
+    "Wait.",
+    "停",
+    "停下",
+    "停止",
+    "取消",
+    "stop",
+    "cancel",
+  ]) {
     assert.equal(isEmergencyStopUtterance(opener, { partial: true }), false, opener);
     assert.equal(isEmergencyStopUtterance(opener), true, opener);
   }
+  assert.equal(isEmergencyStopUtterance("wait, open calculator"), false);
+  assert.equal(isAmbiguousStopDraft("wait open calculator"), false);
 
   // 2. Real-world correction stream: 74ms partial "不对。" -> full correction steers cleanly,
   //    never stopping or swallowing the second clause.
@@ -8728,15 +8745,32 @@ test("P1/P0 alignment: correction openers never immediate-stop mid-speech and pr
     "steer",
   );
 
-  // 3. Standalone short hard stops ("停" / "别动") remain responsive.
+  // 3. Standalone short hard stops ("停" / "别动") remain responsive, and useHudVoice respects
+  //    chunkTruncated when checking emergency stops so truncated openers never falsely abort.
   assert.equal(isEmergencyStopUtterance("别动", { partial: true }), true);
   assert.equal(isEmergencyStopUtterance("别动"), true);
   assert.equal(isEmergencyStopUtterance("停"), true);
+  const useHudVoiceSrc = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../src/hud/useHudVoice.ts"),
+    "utf8",
+  );
+  assert.match(
+    useHudVoiceSrc,
+    /isEmergencyStopUtterance\(\s*text\s*,\s*\{\s*partial:\s*Boolean\(payload\.chunkTruncated\)\s*\}\s*\)/,
+  );
 
-  // 4. Cross-window protected target & drag_start strict-mode copy humanization.
+  // 4. Cross-window protected target & drag safety copy humanization.
   assert.equal(
     humanizeNoticeText("blocked: protected target window"),
     "目标窗口受保护，已暂停操作。",
+  );
+  assert.equal(
+    humanizeNoticeText("blocked: unable to verify macOS drag target window"),
+    "无法确认拖动目标窗口，已暂停操作。",
+  );
+  assert.equal(
+    humanizeNoticeText("blocked: macOS target window changed before input"),
+    "目标窗口在操作前发生变化，已暂停操作。",
   );
   assert.equal(
     humanizeNoticeText(

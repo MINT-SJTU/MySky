@@ -3090,6 +3090,18 @@ async def test_r13_macos_post_move_recheck_cgerror_drag_up_and_quartz_unicode_fi
             return warp_rc
 
         return SimpleNamespace(
+            kCGWindowListOptionOnScreenOnly=1,
+            kCGNullWindowID=0,
+            CGWindowListCopyWindowInfo=lambda _o, _n: [
+                {
+                    "kCGWindowNumber": 1,
+                    "kCGWindowOwnerPID": 1,
+                    "kCGWindowOwnerName": "Notes",
+                    "kCGWindowName": "Notes",
+                    "kCGWindowLayer": 0,
+                    "kCGWindowBounds": {"X": 0, "Y": 0, "Width": 1000, "Height": 1000},
+                }
+            ],
             kCGMouseButtonLeft=0,
             kCGMouseButtonRight=1,
             kCGHIDEventTap=0,
@@ -3123,7 +3135,12 @@ async def test_r13_macos_post_move_recheck_cgerror_drag_up_and_quartz_unicode_fi
     assert "down" not in events
 
     events.clear()
-    with patch.dict(sys.modules, {"Quartz": _mk_quartz(fail_second_warp=True)}):
+    with (
+        patch.dict(sys.modules, {"Quartz": _mk_quartz(fail_second_warp=True)}),
+        patch.object(
+            desktop_mod, "_macos_app_info_for_pid", lambda _pid: ("Notes", "com.apple.Notes")
+        ),
+    ):
         drag_receipt = rt_err.dispatch(
             DesktopAction(
                 kind=ActionKind.DRAG,
