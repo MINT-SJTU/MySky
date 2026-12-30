@@ -1585,20 +1585,35 @@ async def test_p1c_disabling_settings_cancels_queued_and_inflight_partials(
     """P1-C: PUT /api/settings turning off act_while_speaking or voice_auto_send aborts queue."""
     for setting_key in ("act_while_speaking", "voice_auto_send"):
         ready = asyncio.Event()
+        second_ready = asyncio.Event()
+        second_cancelled = asyncio.Event()
         release = asyncio.Event()
         seen_goals: list[str] = []
+        cancelled_goals: list[str] = []
 
         async def _plan(
             ctx: TurnContext,
             *,
             _ready: asyncio.Event = ready,
+            _second_ready: asyncio.Event = second_ready,
+            _second_cancelled: asyncio.Event = second_cancelled,
             _release: asyncio.Event = release,
             _seen: list[str] = seen_goals,
+            _cancelled: list[str] = cancelled_goals,
         ) -> DesktopAction:
             if ctx.streaming_partial:
                 _seen.append(ctx.goal)
-                _ready.set()
-                await asyncio.wait_for(_release.wait(), timeout=2.0)
+                if ctx.goal == "请看看":
+                    _ready.set()
+                else:
+                    _second_ready.set()
+                try:
+                    await asyncio.wait_for(_release.wait(), timeout=2.0)
+                except asyncio.CancelledError:
+                    _cancelled.append(ctx.goal)
+                    if ctx.goal != "请看看":
+                        _second_cancelled.set()
+                    raise
                 if ctx.goal == "请看看":
                     return DesktopAction(kind=ActionKind.WAIT, duration_ms=500)
                 return DesktopAction(
@@ -1658,7 +1673,7 @@ async def test_p1c_disabling_settings_cancels_queued_and_inflight_partials(
                             }
                         )
                     )
-                    await asyncio.sleep(0.1)
+                    await asyncio.wait_for(second_ready.wait(), timeout=2.0)
 
                     cur = (await http.get("/api/settings")).json()
                     upd = await http.put(
@@ -1668,10 +1683,25 @@ async def test_p1c_disabling_settings_cancels_queued_and_inflight_partials(
                     assert upd.status_code == 200
                     assert upd.json()[setting_key] is False
 
+                    # Wait for the controller's abort to cancel the in-flight gateway partial task.
+                    await asyncio.wait_for(second_cancelled.wait(), timeout=2.0)
+
+                    # Any partial sent after disabling must be rejected and never planned.
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "task.partial_steer",
+                                "text": "关闭后不应触发的新预览",
+                                "utterance_id": "voice-1",
+                            }
+                        )
+                    )
+
                     release.set()
                     await asyncio.sleep(0.3)
                     assert rt.buttons[0].clicked_count == 0
-                    assert seen_goals == ["请看看"]
+                    assert "请看看然后点蓝色按钮" in cancelled_goals
+                    assert "关闭后不应触发的新预览" not in seen_goals
                     await ws.send(json.dumps({"type": "task.resume"}))
                     await asyncio.sleep(0.1)
         finally:
@@ -1875,6 +1905,7 @@ async def test_rev3_p1_mid_task_error_hold_aborts_inflight_and_queued_partials(
         release = asyncio.Event()
         plan_cancelled = asyncio.Event()
         seen_partials: list[str] = []
+        cancelled_partials: list[str] = []
 
         async def _plan(
             ctx: TurnContext,
@@ -1884,6 +1915,7 @@ async def test_rev3_p1_mid_task_error_hold_aborts_inflight_and_queued_partials(
             _release: asyncio.Event = release,
             _cancelled: asyncio.Event = plan_cancelled,
             _seen: list[str] = seen_partials,
+            _cancelled_list: list[str] = cancelled_partials,
         ) -> DesktopAction:
             if not ctx.streaming_partial:
                 _main.set()
@@ -1898,6 +1930,7 @@ async def test_rev3_p1_mid_task_error_hold_aborts_inflight_and_queued_partials(
             try:
                 await asyncio.wait_for(_release.wait(), timeout=3.0)
             except asyncio.CancelledError:
+                _cancelled_list.append(ctx.goal)
                 _cancelled.set()
                 raise
             return DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500), label="CONFIRM")
@@ -1960,7 +1993,9 @@ async def test_rev3_p1_mid_task_error_hold_aborts_inflight_and_queued_partials(
             else:
                 assert rt.buttons[0].clicked_count == 0
                 assert plan_cancelled.is_set()
-                assert seen_partials == ["点击打开第一个视频"]
+                assert seen_partials
+                assert set(seen_partials) <= {"点击打开第一个视频", "点击打开第一个视频然后放大"}
+                assert len(cancelled_partials) == len(seen_partials)
                 # Late partial of the failed utterance is rejected.
                 assert (
                     await hub.partial_steer(
@@ -2879,3 +2914,119 @@ async def test_p0_rev2_revision_preemption_barge_in_freeze_limit_release_takeove
         await _run_drag_case(drag_case)
 
     assert asyncio.all_tasks() - before_tasks == set()
+
+
+@pytest.mark.asyncio
+async def test_p0_rev3_first_step_intent_preemption_and_normal_continuation() -> None:
+    """P0 Rev 3: first-step partials bind intent_seq so mid-plan revisions abort stale actions."""
+    cfg = AppSettings(
+        gateway=GatewaySettings(max_fps=15.0),
+        safety=SafetySettings(mode="supervised", max_steps=16),
+    )
+
+    async def _run_first_step_case(scenario: str) -> None:
+        started = asyncio.Event()
+        hold_ev = asyncio.Event()
+        step1_done = asyncio.Event()
+        old = "请按回车发送" if scenario == "first" else "请点输入框然后按回车发送"
+        new = f"{old}，不对，先别发送，还要修改"
+        initial = "请点输入框" if scenario == "next" else old
+        calls = [0]
+
+        async def _plan(ctx: TurnContext) -> DesktopAction:
+            if not ctx.streaming_partial or "先别发送" in ctx.goal:
+                return DesktopAction(kind=ActionKind.WAIT, duration_ms=200, reason="silent")
+            calls[0] += 1
+            if scenario == "next" and old not in ctx.goal:
+                if calls[0] == 1:
+                    return DesktopAction(
+                        kind=ActionKind.CLICK, target=NormCoord(500, 250), label="input"
+                    )
+                return DesktopAction(kind=ActionKind.WAIT, duration_ms=200, reason="silent")
+            if not started.is_set():
+                started.set()
+                await asyncio.sleep(0.42)
+                return DesktopAction(kind=ActionKind.HOTKEY, keys=("enter",))
+            return DesktopAction(kind=ActionKind.WAIT, duration_ms=200, reason="silent")
+
+        gw = create_gateway_app(cfg, planner=_CallbackPlanner(_plan))
+        srv, srv_task, port = await _start_uvicorn(gw)
+        try:
+            rt = VirtualDesktopRuntime()
+            ctrl = MySkyController(
+                rt,
+                cfg,
+                on_step=lambda i, _a, _r: step1_done.set() if i == 1 else None,
+                on_trace=lambda ev: (
+                    hold_ev.set()
+                    if ev.get("kind") == "step.partial_hold" and started.is_set()
+                    else None
+                ),
+            )
+            ctrl.arm_streaming_start()
+            assert ctrl.partial_steer(initial, utterance_id="u-rev3") is True
+            run_task = asyncio.create_task(
+                ctrl.run_goal(
+                    "",
+                    gateway_url=f"ws://127.0.0.1:{port}/ws/session",
+                    start_in_barge_in=True,
+                )
+            )
+            if scenario == "next":
+                await asyncio.wait_for(step1_done.wait(), timeout=3.0)
+                await asyncio.sleep(0.12)
+                assert ctrl.partial_steer(old, utterance_id="u-rev3") is True
+            await asyncio.wait_for(started.wait(), timeout=3.0)
+            await asyncio.sleep(0.08)
+            assert ctrl.partial_steer(new, utterance_id="u-rev3") is True
+            await asyncio.wait_for(hold_ev.wait(), timeout=3.0)
+            await asyncio.sleep(0.45)
+            assert rt.hotkeys == []
+            ctrl.cancel()
+            summary = await asyncio.wait_for(run_task, timeout=3.0)
+            expected_steps = 1 if scenario == "next" else 0
+            assert summary.steps == expected_steps
+            assert len(summary.receipts) == expected_steps
+        finally:
+            await _stop_uvicorn(srv, srv_task)
+
+    for scenario in ("first", "next"):
+        await _run_first_step_case(scenario)
+
+    # Positive control: normal continuous speech that revises/expands still executes cleanly.
+    typed_done = asyncio.Event()
+
+    async def _plan_positive(ctx: TurnContext) -> DesktopAction:
+        if not ctx.streaming_partial:
+            return DesktopAction(kind=ActionKind.DONE, reason="done")
+        if "GitHub" in ctx.goal:
+            return DesktopAction(kind=ActionKind.TYPE_TEXT, text="MySky GitHub")
+        await asyncio.sleep(0.25)
+        return DesktopAction(kind=ActionKind.TYPE_TEXT, text="stale")
+
+    gw_pos = create_gateway_app(cfg, planner=_CallbackPlanner(_plan_positive))
+    srv_p, srv_p_task, port_p = await _start_uvicorn(gw_pos)
+    try:
+        rt_p = VirtualDesktopRuntime()
+        ctrl_p = MySkyController(
+            rt_p,
+            cfg,
+            on_step=lambda _i, a, _r: typed_done.set() if a.kind is ActionKind.TYPE_TEXT else None,
+        )
+        ctrl_p.arm_streaming_start()
+        assert ctrl_p.partial_steer("帮我搜一下", utterance_id="u-pos") is True
+        run_p = asyncio.create_task(
+            ctrl_p.run_goal(
+                "",
+                gateway_url=f"ws://127.0.0.1:{port_p}/ws/session",
+                start_in_barge_in=True,
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert ctrl_p.partial_steer("帮我搜一下 MySky GitHub", utterance_id="u-pos") is True
+        await asyncio.wait_for(typed_done.wait(), timeout=3.0)
+        assert rt_p.typed_text == "MySky GitHub"
+        ctrl_p.cancel()
+        await asyncio.wait_for(run_p, timeout=3.0)
+    finally:
+        await _stop_uvicorn(srv_p, srv_p_task)

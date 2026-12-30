@@ -65,7 +65,7 @@ export function updateUtteranceStopPreview(
     return {
       stopTextLen: Math.max(prev?.stopTextLen ?? 0, cleaned.length),
       ...(nextVoicedMs !== undefined ? { stopVoicedMs: nextVoicedMs } : {}),
-      sawNonStopContinuation: prev?.sawNonStopContinuation ?? false,
+      sawNonStopContinuation: false,
     };
   }
   if (!prev) return undefined;

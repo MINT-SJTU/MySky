@@ -1706,6 +1706,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         if (isStopLikePartial && (statusNowActive || bargeInActiveRef.current)) {
           if (!stopPreviewFrozenKeysRef.current.has(previewKey)) {
             rememberBoundedId(stopPreviewFrozenKeysRef.current, previewKey);
+            lastPartialSteerTextRef.current.delete(previewKey);
             clientRef.current?.bargeIn();
           }
           setStopPreviewFrozen(true);

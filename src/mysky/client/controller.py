@@ -2721,7 +2721,7 @@ class MySkyController:
                 state.drain_stale_wire = True
                 return None, "timeout"
             if kind == "steer":
-                # Newer partial arrived within the same valid epoch; let this ~200ms turn finish.
+                # Spurious wakeup with same epoch/intent; continue waiting.
                 continue
             assert raw_msg is not None
             try:
@@ -3346,10 +3346,9 @@ class MySkyController:
         monitor = state.token.monitor or self.monitor
 
         while True:
-            step_intent_seq = base_intent_seq if auto_steps > 0 else None
             if state.token.is_cancelled():
                 return await self._cancel_run(ws, state, state.steps_done)
-            if state.token.is_partial_aborted(expected_epoch, expected_intent_seq=step_intent_seq):
+            if state.token.is_partial_aborted(expected_epoch, expected_intent_seq=base_intent_seq):
                 return None
             if state.steps_done >= self.settings.safety.max_steps:
                 return None
@@ -3359,7 +3358,7 @@ class MySkyController:
                 state,
                 monitor=monitor,
                 expected_epoch=expected_epoch,
-                expected_intent_seq=step_intent_seq,
+                expected_intent_seq=base_intent_seq,
                 uid=uid,
             )
             if frame_summary is not None:
@@ -3394,7 +3393,7 @@ class MySkyController:
                 state,
                 p_seq=p_seq,
                 expected_epoch=expected_epoch,
-                expected_intent_seq=step_intent_seq,
+                expected_intent_seq=base_intent_seq,
                 uid=uid,
                 p_text=p_text,
                 frame=frame,

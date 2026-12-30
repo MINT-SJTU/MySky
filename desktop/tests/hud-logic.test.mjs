@@ -8288,4 +8288,47 @@ test("act_while_speaking HUD keeps live-act copy and non-paused visual states wh
     }),
     "steer",
   );
+
+  // Same-UID stop-preview re-arming (Astra Rev 2 P2): reverting from non-stop continuation back
+  // to a standalone exact stop word (`停` / `取消` / `stop`) resets sawNonStopContinuation=false,
+  // re-freezes partial dispatch, and requires fresh voiced evidence (>=160ms) to unfreeze again.
+  for (const stopWord of ["停", "取消", "stop"]) {
+    const pRearmed = updateUtteranceStopPreview(pCont, stopWord, isEmergencyStopUtterance, {
+      voicedMs: 1650,
+    });
+    assert.ok(pRearmed);
+    assert.equal(pRearmed.sawNonStopContinuation, false);
+    assert.equal(pRearmed.stopVoicedMs, 1650);
+    assert.equal(
+      shouldDispatchPartialSteer({
+        text: stopWord,
+        actWhileSpeaking: true,
+        voiceAutoSend: true,
+        isStopPreview: !pRearmed.sawNonStopContinuation,
+        isNoise: false,
+        statusActive: true,
+        bargeInActive: true,
+      }),
+      false,
+    );
+    // Trailing-silence drift (<160ms additional voiced audio) stays frozen and conflicting.
+    const pDrift = updateUtteranceStopPreview(pRearmed, "平一下继续试试看", isEmergencyStopUtterance, {
+      voicedMs: 1700,
+    });
+    assert.equal(pDrift?.sawNonStopContinuation, false);
+    assert.equal(
+      isConflictingStopPreviewFinal(pDrift, "平一下继续试试看", isEmergencyStopUtterance, {
+        voicedMs: 1720,
+      }),
+      true,
+    );
+    // Genuine subsequent speech (>=160ms fresh voiced audio) unfreezes cleanly again.
+    const pResumed = updateUtteranceStopPreview(
+      pRearmed,
+      "停一下，我想改成搜索 OpenAI",
+      isEmergencyStopUtterance,
+      { voicedMs: 1900 },
+    );
+    assert.equal(pResumed?.sawNonStopContinuation, true);
+  }
 });
