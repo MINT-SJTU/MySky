@@ -138,6 +138,7 @@ export interface HudStatus {
   stop_epoch?: number;
   confirmation: ConfirmRequest | null;
   run_id?: number;
+  last_completed_run_id?: number | null;
   status_seq?: number;
   client_req_id?: string | null;
   voice_model_downloading?: boolean;

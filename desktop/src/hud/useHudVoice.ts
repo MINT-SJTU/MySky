@@ -36,6 +36,7 @@ import {
   formatVoiceSettingsChangeToast,
   isConflictingStopPreviewFinal,
   isLiveActWhileSpeakingBargeIn,
+  isStaleEndedRunUtterance,
   isUnpromotedStreamingInitStatus,
   mergeUtteranceChunk,
   quantizeAudioLevel,
@@ -725,6 +726,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         bargeInRunId: bargeInRunIdRef.current,
         currentRunId: statusRef.current?.run_id,
         originRunId: payload.originRunId,
+        lastCompletedRunId: statusRef.current?.last_completed_run_id,
         staleAfterStop: payload.staleAfterStop,
       });
       if (resolvedRoute === "stop") {
@@ -772,6 +774,16 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       if (resolvedRoute === "steer") {
         if (steerGoal(clean)) {
           showRecognized(clean, 3000);
+          if (openUtteranceIdsRef.current.size > 0 && statusRef.current?.active) {
+            const runId =
+              typeof statusRef.current?.run_id === "number" ? statusRef.current.run_id : null;
+            bargeInActiveRef.current = true;
+            setHoldReason(null);
+            bargeInRunIdRef.current = runId;
+            setBargeInActive(true);
+            setVoiceHint(getActiveBargeInHint());
+            clientRef.current?.bargeIn();
+          }
         }
         return;
       }
@@ -782,6 +794,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       clientRef,
       discardUnpromotedStreamingInit,
       expandHud,
+      getActiveBargeInHint,
       inputRef,
       isUnpromotedStreamingInit,
       resumeBargeInIfNeeded,
@@ -898,16 +911,21 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       }
 
       // Drop stale mid-task or pre-stop utterances whose origin run or stop_epoch has ended
-      // so a late ASR final after `POST /api/stop` can never launch an unintended `task.start`.
+      // so a late ASR final after `POST /api/stop` can never launch an unintended `task.start`,
+      // while allowing an already-started follow-up utterance to proceed after natural completion.
       const staleFromStopEpoch =
         typeof uttStopEpoch === "number" &&
         typeof statusRef.current?.stop_epoch === "number" &&
         uttStopEpoch !== statusRef.current.stop_epoch;
-      const staleFromEndedRun =
-        Boolean(payload.staleAfterStop) ||
-        staleFromStopEpoch ||
-        (typeof originRunId === "number" &&
-          (!statusRef.current?.active || statusRef.current?.run_id !== originRunId));
+      const lastCompletedRunId = statusRef.current?.last_completed_run_id;
+      const staleFromEndedRun = isStaleEndedRunUtterance({
+        statusActive: Boolean(statusRef.current?.active),
+        currentRunId: statusRef.current?.run_id,
+        originRunId,
+        lastCompletedRunId,
+        staleAfterStop: payload.staleAfterStop,
+        staleFromStopEpoch,
+      });
       if (staleFromEndedRun) {
         if (!payload.utteranceId || pendingUtteranceRef.current?.key === payload.utteranceId) {
           clearPendingUtterance();
@@ -1251,6 +1269,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         bargeInRunId: bargeInRunIdRef.current,
         currentRunId: statusRef.current?.run_id,
         originRunId,
+        lastCompletedRunId,
         staleAfterStop: payload.staleAfterStop,
         stopPreviewConflict,
       });
@@ -1660,12 +1679,36 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         const previewKey = utteranceId ?? "__unnamed__";
         const uttStopEpoch = rememberUtteranceStopEpoch(previewKey);
         const currentStopEpoch = statusRef.current?.stop_epoch;
-        if (
+        const stalePartialStopEpoch =
           typeof uttStopEpoch === "number" &&
           typeof currentStopEpoch === "number" &&
-          uttStopEpoch !== currentStopEpoch
+          uttStopEpoch !== currentStopEpoch;
+        const trackedPartialOriginRunId = utteranceId
+          ? utteranceOriginRunIdRef.current.get(utteranceId)
+          : (unnamedSpeechOriginRunIdRef.current ?? undefined);
+        const statusActiveNow = Boolean(statusRef.current?.active);
+        const lastCompletedNow = statusRef.current?.last_completed_run_id;
+        if (
+          isStaleEndedRunUtterance({
+            statusActive: statusActiveNow,
+            currentRunId: statusRef.current?.run_id,
+            originRunId: trackedPartialOriginRunId,
+            lastCompletedRunId: lastCompletedNow,
+            staleFromStopEpoch: stalePartialStopEpoch,
+          })
         ) {
           return;
+        }
+        if (
+          !statusActiveNow &&
+          typeof trackedPartialOriginRunId === "number" &&
+          trackedPartialOriginRunId === lastCompletedNow
+        ) {
+          if (utteranceId) {
+            utteranceOriginRunIdRef.current.delete(utteranceId);
+          } else {
+            unnamedSpeechOriginRunIdRef.current = null;
+          }
         }
         const nextPreview = updateUtteranceStopPreview(
           utteranceStopPreviewRef.current.get(previewKey),

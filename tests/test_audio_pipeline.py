@@ -4084,3 +4084,163 @@ def test_p0_qwen3_mlx_rolling_context_hotwords_ttl_reset_and_echo_guard(
             await compat_backend.close()
 
     asyncio.run(_exercise())
+
+
+def test_p0_short_onset_rolling_context_echo_guard_and_session_voiced_ms(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Short sub-500ms onset echoes of 4-11 char rolling_context are suppressed while normal repeats and stops pass."""
+    import asyncio
+    import json
+    from types import SimpleNamespace
+
+    import mysky.audio.asr as asr_mod
+    from mysky.audio import (
+        AudioEvent,
+        AudioStreamSession,
+        Qwen3MlxLocalASRBackend,
+        is_asr_hallucination,
+        should_suppress_transcript,
+    )
+
+    # 1. Direct guard checks reproducing the exact 11-norm-char real-world echo.
+    ctx_11 = "OK，帮我打开这个浏览器。"
+    assert is_asr_hallucination(ctx_11, rolling_context=ctx_11, voiced_ms=120) is True
+    assert is_asr_hallucination(f"{ctx_11}{ctx_11}", rolling_context=ctx_11, voiced_ms=120) is True
+    assert (
+        should_suppress_transcript(ctx_11, active=True, rolling_context=ctx_11, voiced_ms=120)
+        is True
+    )
+    assert is_asr_hallucination(ctx_11, rolling_context=ctx_11, voiced_ms=499) is True
+    # Normal duration (>= 500ms) and synthetic defaults (0 / None) preserve legitimate short repeats.
+    assert is_asr_hallucination(ctx_11, rolling_context=ctx_11, voiced_ms=500) is False
+    assert is_asr_hallucination(ctx_11, rolling_context=ctx_11, voiced_ms=1200) is False
+    assert is_asr_hallucination(ctx_11, rolling_context=ctx_11, voiced_ms=0) is False
+    assert is_asr_hallucination(ctx_11, rolling_context=ctx_11, voiced_ms=None) is False
+    assert (
+        should_suppress_transcript(ctx_11, active=True, rolling_context=ctx_11, voiced_ms=1200)
+        is False
+    )
+    # 4-char floor applies on sub-500ms frames; <4-char commands and different speech pass.
+    assert is_asr_hallucination("打开终端", rolling_context="打开终端", voiced_ms=120) is True
+    assert is_asr_hallucination("打开终端", rolling_context="打开终端", voiced_ms=1200) is False
+    assert is_asr_hallucination("继续", rolling_context="继续", voiced_ms=120) is False
+    assert is_asr_hallucination("改成打开终端", rolling_context=ctx_11, voiced_ms=120) is False
+    # Emergency stop phrases MUST ALWAYS pass regardless of voiced_ms or rolling_context.
+    for stop_word in ("停", "停下", "停止执行", "取消任务", "stop"):
+        assert is_asr_hallucination(stop_word, rolling_context=stop_word, voiced_ms=120) is False
+        assert (
+            should_suppress_transcript(
+                stop_word, active=True, rolling_context=stop_word, voiced_ms=120
+            )
+            is False
+        )
+
+    # 2. AudioStreamSession passes voiced_ms on both partial and final emissions.
+    monkeypatch.setattr(asr_mod, "is_apple_silicon", lambda: True)
+    qwen_dir = tmp_path / "mlx-community--Qwen3-ASR-0.6B-8bit"
+    qwen_dir.mkdir()
+    (qwen_dir / "config.json").write_text(
+        json.dumps({"model_type": "qwen3_asr", "quantization": {"bits": 8}}),
+        encoding="utf-8",
+    )
+    voiced_pcm = _sine_wave(440.0, 0.25, 0.18)
+
+    async def _exercise() -> None:
+        scripted = [
+            "OK，帮我打开这个浏览器。",  # utt 1 final (voiced_ms=1400) -> passes, recorded
+            "OK，帮我打开这个浏览器。",  # utt 2 partial 1 (voiced_ms=120) -> suppressed echo
+            "改成打开终端",  # utt 2 partial 2 (voiced_ms=420) -> passes
+            "改成打开终端",  # utt 2 final (voiced_ms=1200) -> passes
+            "OK，帮我打开这个浏览器。 改成打开终端",  # utt 3 final (voiced_ms=150) -> suppressed echo
+            "改成打开终端",  # utt 4 final (voiced_ms=1200, len<12) -> normal repeat passes
+        ]
+
+        class _FakeQwen3Gen:
+            def generate(self, _audio: np.ndarray, **_kwargs: object) -> object:
+                return SimpleNamespace(text=scripted.pop(0))
+
+        backend = Qwen3MlxLocalASRBackend(
+            model="qwen3_asr_06b",
+            model_dir=str(qwen_dir),
+            model_loader=lambda _p: _FakeQwen3Gen(),
+        )
+        sent: list[dict[str, object]] = []
+        flushed = asyncio.Event()
+
+        async def _send(msg: dict[str, object]) -> None:
+            sent.append(msg)
+            if msg.get("type") == "audio.flushed":
+                flushed.set()
+
+        session = AudioStreamSession(send_json=_send, asr=backend, sample_rate=16000)
+
+        async def _drain() -> None:
+            flushed.clear()
+            await session.emit_flushed()
+            await asyncio.wait_for(flushed.wait(), timeout=2.0)
+
+        async def _wait_partial() -> None:
+            for _ in range(50):
+                if session._partial_task is None or session._partial_task.done():
+                    break
+                await asyncio.sleep(0.01)
+
+        try:
+            await session.emit(
+                AudioEvent(kind="utterance_end", pcm16=voiced_pcm, utterance_id=1, voiced_ms=1400),
+                active=False,
+            )
+            await _drain()
+
+            # utt 2 onset partial at 120ms echoes utt 1 verbatim -> must be dropped.
+            await session.emit(
+                AudioEvent(
+                    kind="utterance_partial", pcm16=voiced_pcm, utterance_id=2, voiced_ms=120
+                ),
+                active=True,
+            )
+            await _wait_partial()
+            assert [m for m in sent if m.get("type") == "transcript.partial"] == []
+
+            # utt 2 genuine speech partial at 420ms + final at 1200ms pass cleanly.
+            await session.emit(
+                AudioEvent(
+                    kind="utterance_partial", pcm16=voiced_pcm, utterance_id=2, voiced_ms=420
+                ),
+                active=True,
+            )
+            await _wait_partial()
+            await session.emit(
+                AudioEvent(kind="utterance_end", pcm16=voiced_pcm, utterance_id=2, voiced_ms=1200),
+                active=True,
+            )
+            await _drain()
+
+            # utt 3 short final echo -> suppressed; utt 4 normal-duration short repeat -> passes.
+            await session.emit(
+                AudioEvent(kind="utterance_end", pcm16=voiced_pcm, utterance_id=3, voiced_ms=150),
+                active=True,
+            )
+            await session.emit(
+                AudioEvent(kind="utterance_end", pcm16=voiced_pcm, utterance_id=4, voiced_ms=1200),
+                active=True,
+            )
+            await _drain()
+
+            partials = [m for m in sent if m.get("type") == "transcript.partial"]
+            assert [m["text"] for m in partials] == ["改成打开终端"]
+            finals = [m for m in sent if m.get("type") == "transcript.final"]
+            assert [m["text"] for m in finals] == [
+                "OK，帮我打开这个浏览器。",
+                "改成打开终端",
+                "",
+                "改成打开终端",
+            ]
+            assert [m["suppressed"] for m in finals] == [False, False, True, False]
+        finally:
+            await session.close()
+            await backend.close()
+
+    asyncio.run(_exercise())

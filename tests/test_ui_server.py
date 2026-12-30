@@ -5670,3 +5670,291 @@ async def test_ui_hangup_outcome_reports_cancelled_not_done() -> None:
         _classify_end_reason_code(completed=False, has_ask=True, raw_reason="skydive_hangup")
         == "cancelled"
     )
+
+
+@pytest.mark.asyncio
+async def test_p0_overlapping_utt_steer_keeps_barge_in_and_natural_completion_preserves_followup(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Overlapping steer keeps barge-in while utt=2 speaks; natural completion preserves utt=2 while stop/fail/new-run still block."""
+    from mysky.audio.asr import ASRBackend
+    from mysky.config import GatewaySettings, SafetySettings
+    from mysky.providers import PlannerResult, TurnContext, VisionPlanner
+    from mysky.ui_server import (
+        UiControlHub,
+        _apply_stale_run_guard,
+        _is_utt_stale,
+        _run_local_asr_loop,
+        _UiAppContext,
+        _WsTicketStore,
+    )
+
+    # Part A: Live gateway + controller + UiControlHub verifying overlapping utt=1 steer
+    # while utt=2 is open applies utt=1 first, re-asserts barge_in without spinning, keeps
+    # run 1 alive across a DONE proposal, and records last_completed_run_id once utt=2 finishes.
+    turn_calls: list[tuple[int, str]] = []
+    first_step_done = asyncio.Event()
+    utt1_steered_seen = asyncio.Event()
+
+    class _OverlapPlanner(VisionPlanner):
+        model_name = "overlap-test"
+
+        async def plan(self, ctx: TurnContext) -> PlannerResult:
+            turn_calls.append((len(turn_calls) + 1, ctx.goal))
+            if "utt2" in ctx.goal:
+                act = DesktopAction(kind=ActionKind.DONE, reason="skydive_stop")
+            elif "utt1" in ctx.goal:
+                utt1_steered_seen.set()
+                act = DesktopAction(kind=ActionKind.DONE, reason="skydive_stop")
+            else:
+                first_step_done.set()
+                act = DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500), label="btn")
+            return PlannerResult(action=act, latency_ms=1.0, model=self.model_name)
+
+    gw_app = create_gateway_app(
+        AppSettings(gateway=GatewaySettings(max_fps=15.0)),
+        planner=_OverlapPlanner(),
+    )
+    gw_srv = uvicorn.Server(uvicorn.Config(gw_app, host="127.0.0.1", port=0, log_level="error"))
+    gw_task = asyncio.create_task(gw_srv.serve())
+    while not gw_srv.started:
+        await asyncio.sleep(0.01)
+    gw_port = gw_srv.servers[0].sockets[0].getsockname()[1]
+
+    try:
+        cfg_a = AppSettings(
+            gateway=GatewaySettings(max_fps=15.0),
+            safety=SafetySettings(mode="autonomous", max_steps=6),
+            gateway_url=f"ws://127.0.0.1:{gw_port}/ws/session",
+        )
+        store_a = UiSettingsStore(tmp_path / "overlap_a", UiSettings.from_app_settings(cfg_a))
+        hub_a = UiControlHub(cfg_a, store_a, virtual_runtime=True, auto_update_background=False)
+        try:
+            assert await hub_a.start_goal("initial goal") is True
+            await asyncio.wait_for(first_step_done.wait(), timeout=3.0)
+            assert hub_a.active_run_id() == 1
+            assert hub_a.last_completed_run_id() is None
+
+            # utt=2 opens while run 1 is running -> barge_in active, open utterance tracked.
+            hub_a.mark_audio_utterance_open("as-1", 2)
+            assert hub_a.has_open_audio_utterance() is True
+            assert await hub_a.barge_in() is True
+            assert hub_a.status_dict()["barge_in"] is True
+
+            # Late utt=1 final sends steer_goal while utt=2 is STILL open:
+            # must NOT clear barge_in or let run 1 exit early on skydive_stop!
+            assert await hub_a.steer_goal("utt1") is True
+            assert hub_a.status_dict()["barge_in"] is True
+            await asyncio.sleep(0.15)
+            assert hub_a.active_run_id() == 1
+            assert hub_a.status_dict()["barge_in"] is True
+            assert not utt1_steered_seen.is_set()
+
+            # utt=2 finishes speaking -> closes open utterance and steers -> clears barge_in -> completes!
+            hub_a.mark_audio_utterance_closed("as-1", 2)
+            assert hub_a.has_open_audio_utterance() is False
+            assert await hub_a.steer_goal("utt2") is True
+            assert hub_a.status_dict()["barge_in"] is False
+
+            for _ in range(100):
+                if hub_a.active_run_id() is None:
+                    break
+                await asyncio.sleep(0.02)
+            assert hub_a.active_run_id() is None
+            assert hub_a.last_completed_run_id() == 1
+            assert hub_a.status_dict()["last_completed_run_id"] == 1
+            assert any("utt1" in g and "utt2" in g for _, g in turn_calls)
+
+            # Calling stop_goal while idle immediately clears last_completed_run_id & bumps stop_epoch.
+            assert await hub_a.stop_goal("manual_stop") is False
+            assert hub_a.last_completed_run_id() is None
+            assert hub_a.status_dict()["last_completed_run_id"] is None
+        finally:
+            await hub_a.close()
+    finally:
+        gw_srv.should_exit = True
+        await gw_task
+
+    # Part B: Local /ws/hud-audio race — utt=2 starts during run 1, run 1 naturally completes
+    # (completed=True, stop_epoch unchanged), utt=2 partial & final BOTH survive without
+    # stale_from_ended_run suppression (including when partial triggers streaming_init run 2);
+    # meanwhile stop_goal / failed-run / manual new-run controls all stay 100% blocked.
+    t = np.arange(int(16000 * 0.50), dtype=np.float32) / 16000.0
+    pcm_speech = (
+        np.clip(0.30 * np.sin(2.0 * np.pi * 440.0 * t) * 32767.0, -32768, 32767)
+        .astype(np.int16)
+        .tobytes()
+    )
+
+    class _ControlledAsr(ASRBackend):
+        def __init__(self) -> None:
+            self.final_started = asyncio.Event()
+            self.release_final = asyncio.Event()
+            self.reply = "然后提这个 issue"
+
+        async def transcribe(self, pcm16: bytes, *, sample_rate: int = 16000) -> str:
+            _ = (pcm16, sample_rate)
+            self.final_started.set()
+            await self.release_final.wait()
+            return self.reply
+
+    async def _run_single_case(
+        mode: str,
+    ) -> list[dict[str, Any]]:
+        asr = _ControlledAsr()
+        cfg = AppSettings()
+        store = UiSettingsStore(tmp_path / f"case_{mode}", UiSettings.from_app_settings(cfg))
+        hub = UiControlHub(
+            cfg, store, virtual_runtime=True, local_asr=asr, auto_update_background=False
+        )
+        ctx = _UiAppContext(
+            store=store,
+            hub=hub,
+            tickets=_WsTicketStore(),
+            ui_token=f"tok-{mode}",
+            instance_id=f"inst-{mode}",
+            virtual_runtime=True,
+            dist_dir=tmp_path / "dist",
+        )
+        in_q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        sent: list[dict[str, Any]] = []
+        partial_ev = asyncio.Event()
+        final_ev = asyncio.Event()
+
+        class _QueueWs:
+            async def receive(self) -> dict[str, Any]:
+                return await in_q.get()
+
+            async def send_json(self, payload: dict[str, Any]) -> None:
+                sent.append(payload)
+                if payload.get("type") == "transcript.partial":
+                    partial_ev.set()
+                elif payload.get("type") == "transcript.final":
+                    final_ev.set()
+
+        # Simulate active run 1 when utt begins.
+        hub._run_id = 1
+        hub._state = "running"
+        loop_task = asyncio.create_task(
+            _run_local_asr_loop(_QueueWs(), asyncio.Lock(), ctx)  # type: ignore[arg-type]
+        )
+        partial_ms = 250 if mode == "natural_complete_partial_promote" else 0
+        await in_q.put(
+            {
+                "type": "websocket.receive",
+                "text": json.dumps(
+                    {"type": "state", "active": True, "partial_interval_ms": partial_ms}
+                ),
+            }
+        )
+        await in_q.put({"type": "websocket.receive", "bytes": pcm_speech})
+        if mode == "natural_complete_partial_promote":
+            # Run 1 completes naturally BEFORE utt=2 emits its partial; partial promotes utt=2
+            # to idle origin, so starting streaming_init run 2 on partial does NOT kill utt=2 final.
+            await asyncio.wait_for(asr.final_started.wait(), timeout=2.0)
+            await hub._finalize_worker_run(1, completed=True)
+            asr.release_final.set()
+            await asyncio.wait_for(partial_ev.wait(), timeout=2.0)
+            hub._invalidate_active_sync(release_task_lock=False)
+            hub._state = "running"
+            assert hub.active_run_id() == 2
+            await in_q.put({"type": "websocket.receive", "text": json.dumps({"type": "flush"})})
+            await asyncio.wait_for(final_ev.wait(), timeout=2.0)
+            await in_q.put({"type": "websocket.disconnect"})
+            await asyncio.wait_for(loop_task, timeout=2.0)
+            await hub.close()
+            return [m for m in sent if m.get("type") == "transcript.final"]
+
+        await in_q.put({"type": "websocket.receive", "text": json.dumps({"type": "flush"})})
+        await asyncio.wait_for(asr.final_started.wait(), timeout=2.0)
+
+        if mode == "natural_complete":
+            await hub._finalize_worker_run(1, completed=True)
+            assert hub.active_run_id() is None
+            assert hub.last_completed_run_id() == 1
+        elif mode == "failed_run":
+            await hub._finalize_worker_run(1, completed=False)
+            assert hub.active_run_id() is None
+            assert hub.last_completed_run_id() is None
+        elif mode == "stop_goal":
+            await hub._finalize_worker_run(1, completed=True)
+            await hub.stop_goal("emergency_stop")
+            assert hub.last_completed_run_id() is None
+        elif mode == "new_run":
+            await hub._finalize_worker_run(1, completed=True)
+            hub._invalidate_active_sync(release_task_lock=False)
+            hub._state = "running"
+            assert hub.active_run_id() == 2
+            assert hub.last_completed_run_id() is None
+
+        asr.release_final.set()
+        await asyncio.wait_for(final_ev.wait(), timeout=2.0)
+        await in_q.put({"type": "websocket.disconnect"})
+        await asyncio.wait_for(loop_task, timeout=2.0)
+        await hub.close()
+        return [m for m in sent if m.get("type") == "transcript.final"]
+
+    # Natural completion (direct final AND partial->streaming_init run 2) preserves utt=2 cleanly.
+    for ok_mode in ("natural_complete", "natural_complete_partial_promote"):
+        nat_finals = await _run_single_case(ok_mode)
+        assert len(nat_finals) == 1, ok_mode
+        assert nat_finals[0]["text"] == "然后提这个 issue", ok_mode
+        assert nat_finals[0]["suppressed"] is False, ok_mode
+        assert nat_finals[0].get("stale_after_stop") is None, ok_mode
+        assert "origin_run_id" not in nat_finals[0], ok_mode
+
+    # Negative controls: failed/cancelled run, explicit stop_goal, and newer run 2 MUST block.
+    for blocked_mode in ("failed_run", "stop_goal", "new_run"):
+        blocked_finals = await _run_single_case(blocked_mode)
+        assert len(blocked_finals) == 1, blocked_mode
+        assert blocked_finals[0]["text"] == "", blocked_mode
+        assert blocked_finals[0]["suppressed"] is True, blocked_mode
+        assert blocked_finals[0]["stale_after_stop"] is True, blocked_mode
+        assert blocked_finals[0]["stale_from_ended_run"] is True, blocked_mode
+        assert blocked_finals[0]["origin_run_id"] == 1, blocked_mode
+
+    # Direct stale-guard invariant checks for partial + final transitions.
+    origins: dict[str, int | None] = {"2": 1}
+    epochs: dict[str, int] = {"2": 0}
+    assert (
+        _is_utt_stale(
+            2,
+            origins,
+            None,
+            stop_epochs=epochs,
+            current_stop_epoch=0,
+            last_completed_run_id=1,
+        )
+        is False
+    )
+    # Bumping stop_epoch overrides natural completion immediately.
+    assert (
+        _is_utt_stale(
+            2,
+            origins,
+            None,
+            stop_epochs=epochs,
+            current_stop_epoch=1,
+            last_completed_run_id=1,
+        )
+        is True
+    )
+    payload_nat: dict[str, Any] = {
+        "type": "transcript.final",
+        "utterance_id": 2,
+        "text": "继续提 issue",
+        "suppressed": False,
+        "is_stop": False,
+    }
+    _apply_stale_run_guard(
+        payload_nat,
+        dict(origins),
+        None,
+        stop_epochs=dict(epochs),
+        current_stop_epoch=0,
+        last_completed_run_id=1,
+    )
+    assert payload_nat["text"] == "继续提 issue"
+    assert payload_nat["suppressed"] is False
+    assert "origin_run_id" not in payload_nat
+    assert "stale_after_stop" not in payload_nat

@@ -298,6 +298,7 @@ class AudioStreamSession:
                             partial_text,
                             prompt_hints=self._prompt_hints,
                             rolling_context=rolling_ctx,
+                            voiced_ms=current_ev.voiced_ms,
                         ):
                             partial_text = ""
                         if (
@@ -412,6 +413,7 @@ class AudioStreamSession:
                 transcript,
                 prompt_hints=self._prompt_hints,
                 rolling_context=rolling_ctx,
+                voiced_ms=ev.voiced_ms,
             )
         )
         suppressed = bool(
@@ -425,6 +427,7 @@ class AudioStreamSession:
                     active=active,
                     prompt_hints=self._prompt_hints,
                     rolling_context=rolling_ctx,
+                    voiced_ms=ev.voiced_ms,
                 )
             )
         )

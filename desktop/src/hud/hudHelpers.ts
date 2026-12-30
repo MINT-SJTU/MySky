@@ -408,6 +408,36 @@ function isMatchingBargeInRun(
 }
 
 /**
+ * Single source of truth for whether a voice utterance originating during `originRunId`
+ * is now stale. Allows seamless continuation only when the origin run completed naturally
+ * (`lastCompletedRunId === originRunId`), desktop is idle, and `stop_epoch` did not change.
+ * Any explicit stop, error/cancel (`lastCompletedRunId` cleared), or newer run remains blocked.
+ */
+export function isStaleEndedRunUtterance(params: {
+  statusActive: boolean;
+  currentRunId?: number | null;
+  originRunId?: number | null;
+  lastCompletedRunId?: number | null;
+  staleAfterStop?: boolean;
+  staleFromStopEpoch?: boolean;
+}): boolean {
+  if (params.staleAfterStop || params.staleFromStopEpoch) {
+    return true;
+  }
+  if (typeof params.originRunId !== "number") {
+    return false;
+  }
+  if (
+    !params.statusActive &&
+    typeof params.lastCompletedRunId === "number" &&
+    params.originRunId === params.lastCompletedRunId
+  ) {
+    return false;
+  }
+  return !params.statusActive || params.currentRunId !== params.originRunId;
+}
+
+/**
  * Pure final-utterance routing shared between live voice capture and zero-DOM tests.
  *
  * Priority order:
@@ -439,6 +469,7 @@ export function decideVoiceFinalRoute(params: {
   bargeInRunId?: number | null;
   currentRunId?: number | null;
   originRunId?: number | null;
+  lastCompletedRunId?: number | null;
   staleAfterStop?: boolean;
   stopPreviewConflict?: boolean;
   holdAsDraft?: boolean;
@@ -449,10 +480,13 @@ export function decideVoiceFinalRoute(params: {
   if (params.audioError) {
     return "ignore";
   }
-  const staleFromEndedRun =
-    Boolean(params.staleAfterStop) ||
-    (typeof params.originRunId === "number" &&
-      (!params.statusActive || params.currentRunId !== params.originRunId));
+  const staleFromEndedRun = isStaleEndedRunUtterance({
+    statusActive: params.statusActive,
+    currentRunId: params.currentRunId,
+    originRunId: params.originRunId,
+    lastCompletedRunId: params.lastCompletedRunId,
+    staleAfterStop: params.staleAfterStop,
+  });
   if (staleFromEndedRun) {
     return "ignore";
   }

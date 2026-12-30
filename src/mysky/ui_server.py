@@ -1672,6 +1672,7 @@ class UiControlHub:
         self._local_asr_model_loaded: LocalAsrModel | None = None
         self._local_asr_refs: dict[int, int] = {}
         self._active_audio_sessions: dict[str, LocalAsrModel] = {}
+        self._open_audio_utterances: dict[str, set[str]] = {}
         self._retired_local_asrs: dict[int, ASRBackend] = {}
         self._voice_models = VoiceModelDownloadManager(
             models_dir_getter=lambda: self.audio_settings.local_asr_model_dir,
@@ -1718,6 +1719,7 @@ class UiControlHub:
         self._goal: str = ""
         self._step: int = 0
         self._run_id: int = 0
+        self._last_completed_run_id: int | None = None
         self._stop_epoch: int = 0
         self._status_seq: int = 0
         self._active_client_req_id: str | None = None
@@ -2417,6 +2419,31 @@ class UiControlHub:
     def unregister_active_audio_session(self, session_id: str) -> None:
         if session_id:
             self._active_audio_sessions.pop(session_id, None)
+            self._open_audio_utterances.pop(session_id, None)
+
+    def mark_audio_utterance_open(self, session_id: str, utt_id: Any) -> None:
+        if not session_id or utt_id is None:
+            return
+        key = str(utt_id).strip()
+        if key:
+            self._open_audio_utterances.setdefault(session_id, set()).add(key)
+
+    def mark_audio_utterance_closed(self, session_id: str, utt_id: Any) -> None:
+        if not session_id or utt_id is None:
+            return
+        key = str(utt_id).strip()
+        bucket = self._open_audio_utterances.get(session_id)
+        if bucket is not None:
+            bucket.discard(key)
+            if not bucket:
+                self._open_audio_utterances.pop(session_id, None)
+
+    def clear_open_audio_utterances(self, session_id: str) -> None:
+        if session_id:
+            self._open_audio_utterances.pop(session_id, None)
+
+    def has_open_audio_utterance(self) -> bool:
+        return any(self._open_audio_utterances.values())
 
     def is_audio_session_using_model(self, model: LocalAsrModel) -> bool:
         return model in self._active_audio_sessions.values()
@@ -2536,6 +2563,10 @@ class UiControlHub:
     def active_run_id(self) -> int | None:
         """Return the active run generation when a task is in progress, else `None`."""
         return self._run_id if self._state != "idle" else None
+
+    def last_completed_run_id(self) -> int | None:
+        """Return the most recently completed run ID while idle (cleared on stop/error/new run)."""
+        return self._last_completed_run_id if self._state == "idle" else None
 
     def update_gateway_capabilities(
         self,
@@ -2671,6 +2702,7 @@ class UiControlHub:
             "act_while_speaking": act_while_speaking,
             "confirmation": confirm_payload,
             "run_id": self._run_id,
+            "last_completed_run_id": self.last_completed_run_id(),
             "status_seq": self._status_seq,
             "client_req_id": self._active_client_req_id,
             "voice_model_downloading": self._voice_models.is_active(),
@@ -2801,6 +2833,7 @@ class UiControlHub:
         """Synchronously cancel active controller/task and bump generation on the event loop."""
         had_active = (self._task is not None and not self._task.done()) or self._state != "idle"
         self._run_id += 1
+        self._last_completed_run_id = None
         denied = self._deny_pending_confirm_sync()
         ctrl = self._controller
         task = self._task
@@ -3400,7 +3433,7 @@ class UiControlHub:
         if ctrl is None or self._state == "idle" or not ctrl.steer_goal(clean):
             return await self.start_goal(clean)
         was_streaming_init = not self._goal
-        self._barge_in = False
+        self._barge_in = bool(self.has_open_audio_utterance() and ctrl.barge_in())
         denied = self._deny_pending_confirm_sync()
         if self._state == "waiting_user":
             self._state = "running"
@@ -3468,10 +3501,11 @@ class UiControlHub:
                 {"type": "notice", "kind": "error", "text": summary.reason, "ok": False}
             )
 
-    async def _finalize_worker_run(self, run_id: int) -> None:
+    async def _finalize_worker_run(self, run_id: int, *, completed: bool = False) -> None:
         if run_id != self._run_id:
             return
         denied = self._deny_pending_confirm_sync()
+        self._last_completed_run_id = run_id if completed else None
         self._state = "idle"
         self._barge_in = False
         self._active_client_req_id = None
@@ -3511,6 +3545,7 @@ class UiControlHub:
         end_reason_detail = "cancelled"
         outcome_locked = False
         stuck_notice_sent = False
+        entry_stop_epoch = self._stop_epoch
         started_at = t_run_start if t_run_start is not None else time.perf_counter()
         prev_tasks: tuple[asyncio.Task[None], ...] = (
             ()
@@ -3663,7 +3698,10 @@ class UiControlHub:
                             "elapsed_ms": round((time.perf_counter() - started_at) * 1000.0, 1),
                         }
                     )
-            await self._finalize_worker_run(run_id)
+            await self._finalize_worker_run(
+                run_id,
+                completed=bool(end_completed and self._stop_epoch == entry_stop_epoch),
+            )
 
     async def close(self) -> None:
         self._closed = True
@@ -4339,17 +4377,22 @@ def _is_utt_stale(
     *,
     stop_epochs: dict[str, int] | None = None,
     current_stop_epoch: int | None = None,
+    last_completed_run_id: int | None = None,
 ) -> bool:
     key = str(utt_id).strip() if utt_id is not None else ""
     if not key:
         return False
-    origin_run = origins.get(key)
-    if origin_run is not None and current_active_run_id != origin_run:
-        return True
     if stop_epochs is not None and current_stop_epoch is not None:
         utt_epoch = stop_epochs.get(key)
         if utt_epoch is not None and utt_epoch != current_stop_epoch:
             return True
+    origin_run = origins.get(key)
+    if origin_run is not None and current_active_run_id != origin_run:
+        return not (
+            current_active_run_id is None
+            and last_completed_run_id is not None
+            and origin_run == last_completed_run_id
+        )
     return False
 
 
@@ -4360,6 +4403,7 @@ def _apply_stale_run_guard(
     *,
     stop_epochs: dict[str, int] | None = None,
     current_stop_epoch: int | None = None,
+    last_completed_run_id: int | None = None,
 ) -> None:
     """Attach `origin_run_id` and suppress stale finals after origin run ends or stop bumps."""
     raw_uid = payload.get("utterance_id")
@@ -4373,11 +4417,24 @@ def _apply_stale_run_guard(
         if stop_epochs is not None
         else None
     )
-    if origin_run is not None:
-        payload["origin_run_id"] = origin_run
-    stale_run = origin_run is not None and current_active_run_id != origin_run
     stale_stop = (
         utt_epoch is not None and current_stop_epoch is not None and utt_epoch != current_stop_epoch
+    )
+    naturally_completed_idle = (
+        origin_run is not None
+        and current_active_run_id is None
+        and last_completed_run_id is not None
+        and origin_run == last_completed_run_id
+        and not stale_stop
+    )
+    if origin_run is not None and not naturally_completed_idle:
+        payload["origin_run_id"] = origin_run
+    elif naturally_completed_idle:
+        payload.pop("origin_run_id", None)
+    stale_run = (
+        origin_run is not None
+        and current_active_run_id != origin_run
+        and not naturally_completed_idle
     )
     if not payload.get("is_stop") and (stale_run or stale_stop):
         payload["text"] = ""
@@ -4422,10 +4479,12 @@ async def _run_local_asr_loop(
                     ctx.hub.active_run_id(),
                     stop_epochs=utt_stop_epoch,
                     current_stop_epoch=ctx.hub.stop_epoch,
+                    last_completed_run_id=ctx.hub.last_completed_run_id(),
                 )
                 if uid_clean:
                     utt_origin_run.pop(uid_clean, None)
                     utt_stop_epoch.pop(uid_clean, None)
+                    ctx.hub.mark_audio_utterance_closed(session_tag, uid_clean)
                 if not stale_err:
                     await ctx.hub.hold_barge_in(
                         reason="error",
@@ -4433,14 +4492,29 @@ async def _run_local_asr_loop(
                         audio_session_id=session_tag,
                     )
             elif mtype == "transcript.partial":
+                raw_uid = payload.get("utterance_id")
+                uid_clean = str(raw_uid).strip() if raw_uid is not None else ""
+                active_rid = ctx.hub.active_run_id()
+                last_done_rid = ctx.hub.last_completed_run_id()
                 if _is_utt_stale(
-                    payload.get("utterance_id"),
+                    raw_uid,
                     utt_origin_run,
-                    ctx.hub.active_run_id(),
+                    active_rid,
                     stop_epochs=utt_stop_epoch,
                     current_stop_epoch=ctx.hub.stop_epoch,
+                    last_completed_run_id=last_done_rid,
                 ):
                     return
+                if (
+                    uid_clean
+                    and active_rid is None
+                    and last_done_rid is not None
+                    and utt_origin_run.get(uid_clean) == last_done_rid
+                ):
+                    # Promote an already-speaking follow-up to idle origin once its prior run
+                    # completed naturally, so idle `partial_steer` -> `streaming_init` run 2
+                    # won't later suppress this same utterance's final.
+                    utt_origin_run[uid_clean] = None
             elif mtype == "transcript.final":
                 _apply_stale_run_guard(
                     payload,
@@ -4448,6 +4522,7 @@ async def _run_local_asr_loop(
                     ctx.hub.active_run_id(),
                     stop_epochs=utt_stop_epoch,
                     current_stop_epoch=ctx.hub.stop_epoch,
+                    last_completed_run_id=ctx.hub.last_completed_run_id(),
                 )
             await _send_audio_json(ws, send_lock, payload)
 
@@ -4498,10 +4573,12 @@ async def _run_local_asr_loop(
                             runner.on_reset()
                             runner.set_utterance_enhancer(extract_utterance_enhancer(gate))
                             utt_origin_run.clear()
+                            ctx.hub.clear_open_audio_utterances(session_tag)
                     elif ctrl.get("type") == "reset":
                         runner.on_reset()
                         utt_origin_run.clear()
                         utt_stop_epoch.clear()
+                        ctx.hub.clear_open_audio_utterances(session_tag)
                     flush_ack = ctrl.get("type") == "flush" and ctrl.get("ack") is True
                     events = _apply_local_audio_control(gate, ctrl)
             elif pkt.get("bytes") is not None:
@@ -4512,6 +4589,11 @@ async def _run_local_asr_loop(
                         utt_origin_run, ev.utterance_id, ctx.hub.active_run_id()
                     )
                     _remember_utt_stop_epoch(utt_stop_epoch, ev.utterance_id, ctx.hub.stop_epoch)
+                    if ev.kind == "utterance_end":
+                        if not ev.truncated:
+                            ctx.hub.mark_audio_utterance_closed(session_tag, ev.utterance_id)
+                    else:
+                        ctx.hub.mark_audio_utterance_open(session_tag, ev.utterance_id)
                 await runner.emit(ev, active=gate.active)
             if flush_ack:
                 await runner.emit_flushed()

@@ -3732,13 +3732,13 @@ class MySkyController:
                 if err_summary is not None:
                     return err_summary
                 continue
-            if state.token.is_barge_in_active():
-                err_summary = await self._handle_barge_in_pause(ws, state, steps_done)
+            if state.token.has_pending_steer():
+                err_summary = await self._apply_pending_steering(ws, state, steps_done)
                 if err_summary is not None:
                     return err_summary
                 continue
-            if state.token.has_pending_steer():
-                err_summary = await self._apply_pending_steering(ws, state, steps_done)
+            if state.token.is_barge_in_active():
+                err_summary = await self._handle_barge_in_pause(ws, state, steps_done)
                 if err_summary is not None:
                     return err_summary
                 continue

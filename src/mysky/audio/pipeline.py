@@ -286,6 +286,7 @@ def is_asr_hallucination(
     *,
     prompt_hints: tuple[str, ...] = (),
     rolling_context: str = "",
+    voiced_ms: int | None = None,
 ) -> bool:
     """Detect Whisper `initial_prompt` echoes, rolling `system_prompt` echoes, and hotword-list hallucinations."""
     raw_norm = normalize_phrase(text)
@@ -294,9 +295,15 @@ def is_asr_hallucination(
 
     # 0. Exact/repeated verbatim echo of a non-trivial rolling `system_prompt` (never substring
     #    match, so legitimate follow-ups reusing earlier terms like "然后提这个 issue" pass).
+    #    On sub-500ms onset frames it is physically impossible to repeat a full prior sentence,
+    #    so lower the verbatim-echo floor from 12 to 4 normalized chars while keeping normal
+    #    duration and synthetic voiced_ms=0/None behavior unchanged.
     if rolling_context:
         ctx_norm = normalize_phrase(rolling_context)
-        if len(ctx_norm) >= 12 and (raw_norm == ctx_norm or raw_norm.replace(ctx_norm, "") == ""):
+        min_ctx_len = 4 if voiced_ms is not None and 0 < voiced_ms < 500 else 12
+        if len(ctx_norm) >= min_ctx_len and (
+            raw_norm == ctx_norm or raw_norm.replace(ctx_norm, "") == ""
+        ):
             return True
 
     # 1. Explicit match or high token overlap against operator-configured ASR prompt hints.
@@ -357,6 +364,7 @@ def should_suppress_transcript(
     active: bool,
     prompt_hints: tuple[str, ...] = (),
     rolling_context: str = "",
+    voiced_ms: int | None = None,
 ) -> bool:
     """Suppress empty, prompt-echo/hotword hallucinations, or active filler-noise transcripts."""
     norm = normalize_phrase(text)
@@ -364,7 +372,12 @@ def should_suppress_transcript(
         return True
     if is_stop_phrase(norm):
         return False
-    if is_asr_hallucination(text, prompt_hints=prompt_hints, rolling_context=rolling_context):
+    if is_asr_hallucination(
+        text,
+        prompt_hints=prompt_hints,
+        rolling_context=rolling_context,
+        voiced_ms=voiced_ms,
+    ):
         return True
     if not active:
         return False

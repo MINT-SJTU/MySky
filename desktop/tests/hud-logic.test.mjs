@@ -123,6 +123,7 @@ import {
   isConflictingStopPreviewFinal,
   isLiveActWhileSpeakingBargeIn,
   isPointInHudRegions,
+  isStaleEndedRunUtterance,
   isUnpromotedStreamingInitStatus,
   joinUtteranceParts,
   mergeUtteranceChunk,
@@ -8331,4 +8332,132 @@ test("act_while_speaking HUD keeps live-act copy and non-paused visual states wh
     );
     assert.equal(pResumed?.sawNonStopContinuation, true);
   }
+});
+
+test("P0 real-audio boundary fixes: natural completion preserves in-flight follow-up, stop/fail/new-run stays blocked, and overlapping steer keeps barge-in", () => {
+  // 1. Single-source stale-run guard: natural completion (idle + matching lastCompletedRunId
+  //    + unchanged stop_epoch) allows an already-started follow-up utterance to launch next task.
+  assert.equal(
+    isStaleEndedRunUtterance({
+      statusActive: false,
+      currentRunId: 1,
+      originRunId: 1,
+      lastCompletedRunId: 1,
+      staleAfterStop: false,
+      staleFromStopEpoch: false,
+    }),
+    false,
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "然后提这个 issue",
+      statusActive: false,
+      bargeInActive: false,
+      voiceAutoSend: true,
+      isStop: false,
+      originRunId: 1,
+      currentRunId: 1,
+      lastCompletedRunId: 1,
+    }),
+    "start",
+  );
+
+  // 2. Safety controls MUST remain 100% blocked:
+  //    - explicit stop (`staleAfterStop` or `staleFromStopEpoch`),
+  //    - failed/cancelled run (`lastCompletedRunId` is null/undefined),
+  //    - newer active run (`currentRunId !== originRunId`),
+  //    - different completed run (`lastCompletedRunId !== originRunId`).
+  assert.equal(
+    isStaleEndedRunUtterance({
+      statusActive: false,
+      currentRunId: 1,
+      originRunId: 1,
+      lastCompletedRunId: 1,
+      staleAfterStop: true,
+    }),
+    true,
+  );
+  assert.equal(
+    isStaleEndedRunUtterance({
+      statusActive: false,
+      currentRunId: 1,
+      originRunId: 1,
+      lastCompletedRunId: 1,
+      staleFromStopEpoch: true,
+    }),
+    true,
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "然后提这个 issue",
+      statusActive: false,
+      bargeInActive: false,
+      voiceAutoSend: true,
+      isStop: false,
+      originRunId: 1,
+      currentRunId: 1,
+      lastCompletedRunId: null,
+    }),
+    "ignore",
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "然后提这个 issue",
+      statusActive: true,
+      bargeInActive: false,
+      voiceAutoSend: true,
+      isStop: false,
+      originRunId: 1,
+      currentRunId: 2,
+      lastCompletedRunId: 1,
+    }),
+    "ignore",
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "然后提这个 issue",
+      statusActive: false,
+      bargeInActive: false,
+      voiceAutoSend: true,
+      isStop: false,
+      originRunId: 1,
+      currentRunId: 2,
+      lastCompletedRunId: 2,
+    }),
+    "ignore",
+  );
+  // Emergency stop ALWAYS wins even on a stale/ended run.
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "停止",
+      statusActive: false,
+      bargeInActive: false,
+      voiceAutoSend: true,
+      isStop: true,
+      originRunId: 1,
+      currentRunId: 2,
+      lastCompletedRunId: null,
+      staleAfterStop: true,
+    }),
+    "stop",
+  );
+
+  // 3. Source wiring verification in useHudVoice.ts & shared/types.ts:
+  //    - overlapping `steerGoal` keeps barge-in alive when `openUtteranceIdsRef.current.size > 0`,
+  //    - both `onPartial` and `handleFinalVoiceText` share `isStaleEndedRunUtterance` + `last_completed_run_id`.
+  const voiceHookSrc = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../src/hud/useHudVoice.ts"),
+    "utf8",
+  );
+  assert.match(voiceHookSrc, /isStaleEndedRunUtterance\(/);
+  assert.match(voiceHookSrc, /last_completed_run_id/);
+  assert.match(
+    voiceHookSrc,
+    /openUtteranceIdsRef\.current\.size > 0 && statusRef\.current\?\.active[\s\S]{0,360}clientRef\.current\?\.bargeIn\(\)/,
+  );
+  const sharedTypesSrc = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../src/shared/types.ts"),
+    "utf8",
+  );
+  assert.match(sharedTypesSrc, /last_completed_run_id\?:\s*number\s*\|\s*null/);
 });
