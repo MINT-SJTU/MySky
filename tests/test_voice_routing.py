@@ -543,3 +543,276 @@ async def test_local_asr_loop_authoritative_freeze_and_stop_without_hud_ws_round
     assert fin3["is_short_active_draft"] is True
 
     await hub.close()
+
+
+@pytest.mark.asyncio
+async def test_rev3_same_uid_stop_idempotent_late_final_and_new_uid_stop(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Astra P1-1 + Neon P1-1a: same-uid stop partial suppresses late final; new uid still stops."""
+    import asyncio
+    import json
+    from unittest.mock import patch
+
+    from mysky.audio.asr import ASRBackend
+    from mysky.audio.pipeline import AudioEvent, AudioGatePipeline
+    from mysky.ui_server import _run_local_asr_loop, _UiAppContext, _WsTicketStore
+
+    class _FakeCtrl:
+        has_active_session = False
+
+        def __init__(self) -> None:
+            self.barge_in_calls = 0
+            self.hold_calls: list[bool] = []
+            self.cancelled = False
+
+        def barge_in(self) -> bool:
+            self.barge_in_calls += 1
+            return True
+
+        def hold_barge_in(self, *, invalidate_partials: bool = False) -> bool:
+            self.hold_calls.append(invalidate_partials)
+            return True
+
+        def cancel(self) -> None:
+            self.cancelled = True
+
+    class _EchoASR(ASRBackend):
+        async def transcribe(self, pcm16: bytes, sample_rate: int = 16000) -> str:
+            _ = sample_rate
+            return pcm16.decode("utf-8").strip("\0")
+
+        async def close(self) -> None:
+            return None
+
+    def _fake_push(_gate: AudioGatePipeline, frame: bytes) -> list[AudioEvent]:
+        kind, uid, text = json.loads(frame.decode("utf-8"))
+        return [
+            AudioEvent(
+                kind=kind,
+                utterance_id=uid,
+                pcm16=text.encode("utf-8").ljust(32000, b"\0") if text else b"",
+                voiced_ms=400,
+            )
+        ]
+
+    cfg = AppSettings()
+    store = UiSettingsStore(tmp_path / "state", UiSettings.from_app_settings(cfg))
+    hub = UiControlHub(
+        cfg, store, virtual_runtime=True, local_asr=_EchoASR(), auto_update_background=False
+    )
+    ctx = _UiAppContext(store, hub, _WsTicketStore(), "tok", "inst", True, tmp_path / "dist")
+
+    ctrl1 = _FakeCtrl()
+    hub._run_id = 1
+    hub._state = "running"
+    hub._goal = "第一项处理"
+    hub._controller = ctrl1  # type: ignore[assignment]
+
+    in_q: asyncio.Queue[dict] = asyncio.Queue()
+    sent: list[dict] = []
+    ready_ev = asyncio.Event()
+    wait_count = [0]
+    got_ev = asyncio.Event()
+
+    class _Ws:
+        async def receive(self) -> dict:
+            return await in_q.get()
+
+        async def send_json(self, payload: dict) -> None:
+            if payload.get("type") == "audio.ready":
+                ready_ev.set()
+                return
+            sent.append(payload)
+            if len(sent) >= wait_count[0]:
+                got_ev.set()
+
+    async def _feed(kind: str, uid: int, text: str = "", expect_delta: int = 1) -> None:
+        wait_count[0] = len(sent) + expect_delta
+        got_ev.clear()
+        await in_q.put(
+            {"type": "websocket.receive", "bytes": json.dumps([kind, uid, text]).encode()}
+        )
+        if expect_delta > 0:
+            await asyncio.wait_for(got_ev.wait(), timeout=2.0)
+
+    with patch.object(AudioGatePipeline, "push_pcm16", _fake_push):
+        task = asyncio.create_task(
+            _run_local_asr_loop(_Ws(), asyncio.Lock(), ctx, audio_session_id="as-rev3")  # type: ignore[arg-type]
+        )
+        await asyncio.wait_for(ready_ev.wait(), timeout=2.0)
+
+        # 1. uid=2 stop partial stops Run 1 immediately with stop_handled=True and stop_epoch=1.
+        await _feed("barge_in", 2, "")
+        await _feed("utterance_partial", 2, "别动")
+        assert ctrl1.cancelled is True
+        assert hub.is_active() is False
+        assert hub.stop_epoch == 1
+        p_stop = next(m for m in sent if m.get("type") == "transcript.partial")
+        assert p_stop["is_stop"] is True
+        assert p_stop["stop_handled"] is True
+
+        # 2. User immediately launches Run 2; delayed uid=2 final MUST NOT stop Run 2!
+        ctrl2 = _FakeCtrl()
+        hub._run_id = 2
+        hub._state = "running"
+        hub._goal = "新的独立任务"
+        hub._controller = ctrl2  # type: ignore[assignment]
+        await _feed("utterance_end", 2, "别动")
+        assert ctrl2.cancelled is False
+        assert hub.is_active() is True
+        assert hub.stop_epoch == 1
+        f_late = next(
+            m for m in sent if m.get("type") == "transcript.final" and m.get("utterance_id") == 2
+        )
+        assert f_late["stale_after_stop"] is True
+        assert f_late["suppressed"] is True
+        assert f_late["is_stop"] is False
+        assert f_late["voice_route"] == "filler"
+
+        # 3. Brand-new uid=3 stop final still stops Run 2 with stop_handled=True.
+        await _feed("barge_in", 3, "")
+        await _feed("utterance_end", 3, "别动")
+        assert ctrl2.cancelled is True
+        assert hub.is_active() is False
+        assert hub.stop_epoch == 2
+        f_new = next(
+            m for m in sent if m.get("type") == "transcript.final" and m.get("utterance_id") == 3
+        )
+        assert f_new["is_stop"] is True
+        assert f_new["stop_handled"] is True
+
+        # 4. Overlapping uid=4 ("打开") while uid=5 is open MUST NOT lock draft hold;
+        #    uid=5 ("计算器") merges to "command" and STILL must not lock draft hold!
+        ctrl3 = _FakeCtrl()
+        hub._run_id = 3
+        hub._state = "running"
+        hub._goal = "第三项处理"
+        hub._barge_in = False
+        hub._controller = ctrl3  # type: ignore[assignment]
+        await _feed("barge_in", 4, "")
+        await _feed("barge_in", 5, "")
+        await _feed("utterance_end", 4, "打开")
+        assert ctrl3.hold_calls == []
+        await _feed("utterance_end", 5, "计算器")
+        assert ctrl3.hold_calls == []
+        f5 = next(
+            m for m in sent if m.get("type") == "transcript.final" and m.get("utterance_id") == 5
+        )
+        assert f5["merged_voice_route"] == "command"
+
+        await in_q.put({"type": "websocket.disconnect"})
+        await asyncio.wait_for(task, timeout=2.0)
+
+    await hub.close()
+
+
+def test_rev3_deferred_merged_draft_no_draft_guards_and_models_overview_order(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Astra P1-2 + Neon P1-1c + Neon P2-1: merged classification, no-draft guards, read order."""
+    from unittest.mock import patch
+
+    from mysky.ui_server import _audio_models_overview, _UiAppContext, _WsTicketStore
+
+    cfg = AppSettings()
+    store = UiSettingsStore(tmp_path / "state", UiSettings.from_app_settings(cfg))
+    hub = UiControlHub(cfg, store, virtual_runtime=True, auto_update_background=False)
+    hub._run_id = 1
+    hub._state = "running"
+    hub._goal = "测试任务"
+
+    # 1. All 5 overlapping short-draft pairs classify as merged_voice_route="draft"; full command as "command".
+    for idx, (first, second, expected_route) in enumerate(
+        [
+            ("打开", "设置", "draft"),
+            ("打开", "页面了", "draft"),
+            ("打开", "打开", "draft"),
+            ("打。", "开。", "draft"),
+            ("open", "open", "draft"),
+            ("打开", "计算器", "command"),
+        ],
+        start=1,
+    ):
+        sid = f"as-split-{idx}"
+        hub.record_audio_utterance_event(sid, 10, is_open=True)
+        hub.record_audio_utterance_event(sid, 11, is_open=True)
+        p1: dict = {"type": "transcript.final", "utterance_id": 10, "text": first}
+        hub.apply_audio_final_guard(p1, session_id=sid)
+        assert "merged_voice_route" not in p1
+        assert hub._deferred_audio_parts[sid] == [first]
+
+        p2: dict = {"type": "transcript.final", "utterance_id": 11, "text": second}
+        hub.apply_audio_final_guard(p2, session_id=sid)
+        assert p2["merged_voice_route"] == expected_route
+        assert sid not in hub._deferred_audio_parts
+
+    # 2. Filler second utterance clears deferred parts cleanly without emitting merged_*.
+    hub.record_audio_utterance_event("as-fill", 1, is_open=True)
+    hub.record_audio_utterance_event("as-fill", 2, is_open=True)
+    hub.apply_audio_final_guard(
+        {"type": "transcript.final", "utterance_id": 1, "text": "打开"}, session_id="as-fill"
+    )
+    assert hub._deferred_audio_parts["as-fill"] == ["打开"]
+    pf: dict = {"type": "transcript.final", "utterance_id": 2, "text": "嗯"}
+    hub.apply_audio_final_guard(pf, session_id="as-fill")
+    assert "merged_voice_route" not in pf
+    assert "as-fill" not in hub._deferred_audio_parts
+
+    # 3. chunk_truncated, audio_incomplete, error, and multi-chunk never emit voice_route="draft".
+    for bad_payload, exp_route in (
+        (
+            {
+                "type": "transcript.final",
+                "utterance_id": 20,
+                "text": "打开",
+                "chunk_truncated": True,
+            },
+            "command",
+        ),
+        (
+            {
+                "type": "transcript.final",
+                "utterance_id": 21,
+                "text": "打开",
+                "audio_incomplete": True,
+            },
+            "filler",
+        ),
+        (
+            {"type": "transcript.final", "utterance_id": 22, "text": "打开", "error": "asr_failed"},
+            "filler",
+        ),
+        (
+            {"type": "transcript.final", "utterance_id": 23, "text": "打开", "chunk_index": 1},
+            "command",
+        ),
+    ):
+        hub.record_audio_utterance_event("as-guard", bad_payload["utterance_id"], is_open=True)
+        hub.apply_audio_final_guard(bad_payload, session_id="as-guard")
+        assert bad_payload["voice_route"] == exp_route
+        assert bad_payload["is_short_active_draft"] is False
+        assert bad_payload["is_ambiguous_stop_draft"] is False
+
+    # 4. _audio_models_overview reads download snapshot BEFORE inspecting disk inventory.
+    import mysky.audio as audio_pkg
+
+    order: list[str] = []
+    orig_dl = hub.voice_model_download_snapshot
+    orig_inv = audio_pkg.inspect_local_voice_models
+
+    def _rec_dl() -> dict:
+        order.append("download_snapshot")
+        return orig_dl()
+
+    def _rec_inv(models_dir: str | pathlib.Path) -> dict:
+        order.append("inspect_inventory")
+        return orig_inv(models_dir)
+
+    ctx = _UiAppContext(store, hub, _WsTicketStore(), "tok", "inst", True, tmp_path / "dist")
+    with (
+        patch.object(hub, "voice_model_download_snapshot", side_effect=_rec_dl),
+        patch.object(audio_pkg, "inspect_local_voice_models", side_effect=_rec_inv),
+    ):
+        _audio_models_overview(ctx)
+    assert order == ["download_snapshot", "inspect_inventory"]

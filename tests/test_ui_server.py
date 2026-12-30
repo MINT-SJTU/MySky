@@ -5297,7 +5297,9 @@ def test_ui_server_voice_models_api_auth_download_cancel_delete_and_guards(
                 json={"asr_model": "qwen3_asr_17b"},
             )
             assert r_unsup.status_code == 400
-            assert "local-asr-torch" in r_unsup.json()["detail"]
+            detail_17 = r_unsup.json()["detail"]
+            assert "Apple Silicon" in detail_17 and "Qwen3-ASR-0.6B" in detail_17
+            assert "local-asr-torch" not in detail_17
             assert tc.get("/api/audio/models", headers=hdrs).json()["download"]["state"] == "idle"
 
             # 4. Start download, verify 409 concurrent conflict & 409 delete-while-downloading, then cancel & clean.

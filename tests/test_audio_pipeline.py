@@ -2221,8 +2221,11 @@ def test_qwen3_asr_default_mlx_backend_installer_and_no_firered_download(
     built_no_deps = asr_mod.build_local_asr_backend(AudioSettings())
     assert isinstance(built_no_deps, asr_mod.Qwen3OnnxLocalASRBackend)
     asyncio.run(built_no_deps.close())
-    with pytest.raises(RuntimeError, match="local-asr-torch"):
+    with pytest.raises(RuntimeError) as exc_info:
         setup_local_voice_models(models_dir=cache_root, asr_model="qwen3_asr_17b")
+    err_17 = str(exc_info.value)
+    assert "Apple Silicon" in err_17 and "Qwen3-ASR-0.6B" in err_17
+    assert "local-asr-torch" not in err_17
 
     # 4. On Apple Silicon + mlx_audio installed (even WITHOUT sherpa_onnx!), Qwen3-ASR reports ready.
     monkeypatch.setattr(asr_mod, "is_apple_silicon", lambda: True)
@@ -2816,7 +2819,8 @@ def test_qwen3_asr_cross_platform_sherpa_onnx_backend_and_security(
     assert probe_local_asr_status("", model="qwen3_asr_06b")[0] is False
     ok_17_unsup, detail_17 = probe_local_asr_status("", model="qwen3_asr_17b")
     assert ok_17_unsup is False
-    assert "local-asr-torch" in detail_17
+    assert "Apple Silicon" in detail_17 and "Qwen3-ASR-0.6B" in detail_17
+    assert "local-asr-torch" not in detail_17
 
     onnx_urls: list[str] = []
 

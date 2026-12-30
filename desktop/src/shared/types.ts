@@ -185,6 +185,7 @@ export interface AudioTranscriptEvent {
   type: "transcript.partial" | "transcript.final";
   text?: string;
   is_stop?: boolean;
+  stop_handled?: boolean;
   is_ambiguous_stop_preview?: boolean;
   is_ambiguous_stop_draft?: boolean;
   is_short_active_draft?: boolean;
@@ -192,6 +193,9 @@ export interface AudioTranscriptEvent {
   is_idle_noise?: boolean;
   stop_preview_conflict?: boolean;
   voice_route?: VoiceRouteKind;
+  merged_voice_route?: VoiceRouteKind;
+  merged_is_short_active_draft?: boolean;
+  merged_is_ambiguous_stop_draft?: boolean;
   suppressed?: boolean;
   bytes?: number;
   voiced_ms?: number;

@@ -1310,6 +1310,7 @@ class _AudioUtteranceRecord:
     is_open: bool = True
     stop_preview: _ap.StopPreviewState | None = None
     chunk_parts: list[str] = field(default_factory=list)
+    stop_triggered: bool = False
 
 
 class UiControlHub:
@@ -1334,6 +1335,7 @@ class UiControlHub:
         self._local_asr_refs: dict[int, int] = {}
         self._active_audio_sessions: dict[str, LocalAsrModel] = {}
         self._audio_utterances: dict[tuple[str, str], _AudioUtteranceRecord] = {}
+        self._deferred_audio_parts: dict[str, list[str]] = {}
         self._retired_local_asrs: dict[int, ASRBackend] = {}
         self._closing_local_asr_tasks: dict[int, asyncio.Task[None]] = {}
         self._local_asr_load_lock, self._stuck_release_lock = asyncio.Lock(), asyncio.Lock()
@@ -1898,6 +1900,7 @@ class UiControlHub:
         if sid := _clean_id(session_id):
             for key in [k for k in self._audio_utterances if k[0] == sid]:
                 self._audio_utterances.pop(key, None)
+            self._deferred_audio_parts.pop(sid, None)
 
     def record_audio_utterance_event(
         self, session_id: str, utt_id: Any, *, is_open: bool
@@ -1968,9 +1971,29 @@ class UiControlHub:
         target_run = self.active_run_id() if run_id is None else run_id
         target_epoch = self._stop_epoch if stop_epoch is None else stop_epoch
         return target_run is not None and any(
-            rec.is_open and rec.stop_epoch == target_epoch and rec.origin_run_id == target_run
+            rec.is_open
+            and not rec.stop_triggered
+            and rec.stop_epoch == target_epoch
+            and rec.origin_run_id == target_run
             for key, rec in self._audio_utterances.items()
             if exclude_utterance is None or key != exclude_utterance
+        )
+
+    def _has_newer_open_in_session(
+        self, session_id: str, exclude_uid: str | None, stop_epoch: int | None
+    ) -> bool:
+        if not (sid := _clean_id(session_id)):
+            return False
+        ex = _clean_id(exclude_uid) or None
+        target_epoch = self._stop_epoch if stop_epoch is None else stop_epoch
+        return any(
+            k_sid == sid
+            and (ex is None or k_uid != ex)
+            and rec.is_open
+            and not rec.stop_triggered
+            and rec.stop_epoch == target_epoch
+            and not self._is_utterance_record_stale(rec)
+            for (k_sid, k_uid), rec in self._audio_utterances.items()
         )
 
     @staticmethod
@@ -1987,7 +2010,7 @@ class UiControlHub:
         )
         rec = found[1] if found is not None else None
         if rec is not None:
-            if drop_if_stale and self._is_utterance_record_stale(rec):
+            if drop_if_stale and (rec.stop_triggered or self._is_utterance_record_stale(rec)):
                 return False
             payload["stop_epoch"], payload["origin_run_id"] = rec.stop_epoch, rec.origin_run_id
         if payload.get("type") == "transcript.partial":
@@ -2028,20 +2051,28 @@ class UiControlHub:
             multi = len(parts) > 1 or has_idx
             eff_text = _ap.join_utterance_parts(parts) if prev else text
 
+        sid = _clean_id(session_id)
+        uid_str = _clean_id(payload.get("utterance_id")) or None
+        audio_inc = bool(payload.get("audio_incomplete"))
         empty_sup = suppressed and not eff_text
         sp = rec.stop_preview if rec is not None else None
         cls = _ap.classify_voice_utterance(
-            "" if (empty_sup or has_error) else eff_text,
+            "" if (empty_sup or has_error or audio_inc) else eff_text,
             partial=truncated,
             active=self.is_active(),
             saw_stop_preview=sp is not None,
         )
-        is_stop = bool(payload.get("is_stop") or (not has_error and not empty_sup and cls.is_stop))
+        is_stop = bool(
+            payload.get("is_stop")
+            or (not has_error and not empty_sup and not audio_inc and cls.is_stop)
+        )
         if rec is not None:
             if not truncated:
                 rec.is_open = False
             payload["stop_epoch"], payload["origin_run_id"] = rec.stop_epoch, rec.origin_run_id
-            if not is_stop and self._is_utterance_record_stale(rec):
+            if rec.stop_triggered or (not is_stop and self._is_utterance_record_stale(rec)):
+                if sid and not rec.stop_triggered:
+                    self._deferred_audio_parts.pop(sid, None)
                 payload.update(
                     text="",
                     suppressed=True,
@@ -2065,28 +2096,59 @@ class UiControlHub:
             or cls.is_filler
             or _ap.is_conflicting_stop_preview_final(sp, eff_text, multi_chunk=False, voiced_ms=vo)
         )
-        conflict = not (truncated or is_stop or multi or has_error) and (
+        conflict = not (truncated or is_stop or multi or has_error or audio_inc) and (
             cls.is_ambiguous_stop_draft or drift
         )
-        route: _ap.VoiceRouteKind = (
-            "stop"
-            if is_stop
-            else (
-                "draft"
-                if (conflict and eff_text and not cls.is_filler)
-                else ("filler" if empty_sup else cls.voice_route)
+        no_draft = multi or truncated or empty_sup or has_error or audio_inc
+        if is_stop:
+            route: _ap.VoiceRouteKind = "stop"
+        elif no_draft:
+            route = (
+                "filler"
+                if (empty_sup or audio_inc or has_error)
+                else ("command" if cls.voice_route == "draft" else cls.voice_route)
             )
-        )
+        elif conflict and eff_text and not cls.is_filler:
+            route = "draft"
+        else:
+            route = cls.voice_route
         payload.update(
             cls.to_wire(
                 is_stop=is_stop,
                 is_ambiguous_stop_preview=False,
-                no_draft=multi or truncated or empty_sup or has_error,
+                no_draft=no_draft,
                 empty_suppressed=empty_sup,
                 voice_route=route,
                 stop_preview_conflict=conflict,
             )
         )
+        if sid:
+            if is_stop or has_error or audio_inc or conflict:
+                self._deferred_audio_parts.pop(sid, None)
+            elif not truncated:
+                has_newer = self._has_newer_open_in_session(
+                    sid, uid_str, rec.stop_epoch if rec is not None else self._stop_epoch
+                )
+                if empty_sup or cls.is_filler or not eff_text:
+                    if not has_newer:
+                        self._deferred_audio_parts.pop(sid, None)
+                else:
+                    prev_parts = self._deferred_audio_parts.get(sid, [])
+                    if prev_parts:
+                        combined = " ".join([*prev_parts, eff_text])
+                        mcls = _ap.classify_voice_utterance(
+                            combined,
+                            partial=False,
+                            active=self.is_active(),
+                            saw_stop_preview=False,
+                        )
+                        payload["merged_voice_route"] = mcls.voice_route
+                        payload["merged_is_short_active_draft"] = mcls.is_short_active_draft
+                        payload["merged_is_ambiguous_stop_draft"] = mcls.is_ambiguous_stop_draft
+                    if has_newer:
+                        self._deferred_audio_parts[sid] = ([*prev_parts, eff_text])[-8:]
+                    else:
+                        self._deferred_audio_parts.pop(sid, None)
         self._reset_utt_final(rec, truncated)
 
     def _on_voice_model_active_changed(self) -> None:
@@ -2639,6 +2701,7 @@ class UiControlHub:
                     return True
 
             prev_task, _, denied_req = self._invalidate_active_sync(release_task_lock=False)
+            self._deferred_audio_parts.clear()
             prev_tasks = tuple(
                 t for t in ({prev_task} | self._draining_tasks) if t is not None and not t.done()
             )
@@ -2769,6 +2832,7 @@ class UiControlHub:
                 return False
         old_epoch = self._stop_epoch
         self._stop_epoch += 1
+        self._deferred_audio_parts.clear()
         self._invalidate_active_partials(epoch=old_epoch, include_legacy_uid=True)
         task, had_active, denied_req = self._invalidate_active_sync()
         await _drain_tasks([task] if task else list(self._draining_tasks), timeout=0.20)
@@ -3143,6 +3207,7 @@ class UiControlHub:
                 t.cancel()
             await asyncio.gather(*prewarms, return_exceptions=True)
         await self.stop_goal("shutdown")
+        self._deferred_audio_parts.clear()
         self._updater.release_task_lock()
         await _drain_tasks(list(self._draining_tasks), timeout=2.0)
         asrs = ([self._local_asr] if self._local_asr is not None else []) + list(
@@ -3272,6 +3337,7 @@ def _health_audio_caps(ctx: _UiAppContext) -> dict[str, Any]:
 
 def _audio_models_overview(ctx: _UiAppContext) -> dict[str, Any]:
     cfg = ctx.hub.audio_settings
+    dl = ctx.hub.voice_model_download_snapshot()
     inv = _audio.inspect_local_voice_models(cfg.local_asr_model_dir)
     return {
         "ok": True,
@@ -3279,7 +3345,7 @@ def _audio_models_overview(ctx: _UiAppContext) -> dict[str, Any]:
         "models": inv["models"],
         "silero_vad_ready": inv["silero_vad_ready"],
         "gtcrn_denoiser_ready": inv["gtcrn_denoiser_ready"],
-        "download": ctx.hub.voice_model_download_snapshot(),
+        "download": dl,
         "audio_capabilities": _health_audio_caps(ctx),
     }
 
@@ -3599,6 +3665,26 @@ async def _run_local_asr_loop(
     try:
         gate, meta = _build_ui_audio_gate(ctx)
 
+        async def _consume_voice_stop(
+            uid: str | None, payload: dict[str, Any], *, is_open: bool
+        ) -> bool:
+            found = hub.lookup_audio_utterance(uid or "", audio_session_id=sid)
+            rec = (
+                found[1]
+                if found is not None
+                else (hub.record_audio_utterance_event(sid, uid, is_open=is_open) if uid else None)
+            )
+            if rec is not None and rec.stop_triggered:
+                return False
+            if rec is not None:
+                rec.stop_triggered = True
+                rec.is_open = False
+            hub._deferred_audio_parts.pop(sid, None)
+            if hub.is_active():
+                await hub.stop_goal("voice_stop")
+                payload["stop_handled"] = True
+            return True
+
         async def _send_locked(payload: dict[str, Any]) -> None:
             mtype = payload.get("type")
             uid = _clean_id(payload.get("utterance_id")) or None
@@ -3607,12 +3693,14 @@ async def _run_local_asr_loop(
                     payload, session_id=sid, drop_if_stale=(mtype == "transcript.partial")
                 ):
                     return
-                if mtype == "transcript.partial" and hub.is_active():
+                if mtype == "transcript.partial":
                     ep, ori = payload.get("stop_epoch"), payload.get("origin_run_id")
                     if payload.get("is_stop"):
-                        await hub.stop_goal("voice_stop")
+                        if not await _consume_voice_stop(uid, payload, is_open=True):
+                            return
                     elif (
-                        payload.get("is_ambiguous_stop_preview")
+                        hub.is_active()
+                        and payload.get("is_ambiguous_stop_preview")
                         and await hub.barge_in(
                             expected_stop_epoch=ep,
                             utterance_id=uid,
@@ -3634,16 +3722,27 @@ async def _run_local_asr_loop(
                 stale = found is not None and hub._is_utterance_record_stale(found[1])
                 if uid:
                     hub.record_audio_utterance_event(sid, uid, is_open=False)
+                hub._deferred_audio_parts.pop(sid, None)
                 if not stale:
                     await hub.hold_barge_in(reason="error", utterance_id=uid, audio_session_id=sid)
             elif mtype == "transcript.final":
                 hub.apply_audio_final_guard(payload, session_id=sid)
-                if hub.is_active() and not payload.get("stale_after_stop"):
+                if not payload.get("stale_after_stop"):
                     ep, ori = payload.get("stop_epoch"), payload.get("origin_run_id")
                     if payload.get("is_stop"):
-                        await hub.stop_goal("voice_stop")
-                    elif payload.get("voice_route") == "draft" or payload.get(
-                        "stop_preview_conflict"
+                        if not await _consume_voice_stop(uid, payload, is_open=False):
+                            return
+                    elif (
+                        hub.is_active()
+                        and not payload.get("chunk_truncated")
+                        and not payload.get("audio_incomplete")
+                        and not payload.get("error")
+                        and not hub._has_newer_open_in_session(sid, uid, ep)
+                        and (
+                            payload.get("stop_preview_conflict")
+                            or (payload.get("merged_voice_route") or payload.get("voice_route"))
+                            == "draft"
+                        )
                     ):
                         if not hub._barge_in:
                             await hub.barge_in(

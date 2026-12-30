@@ -413,7 +413,9 @@ def test_inspect_and_delete_local_voice_models_security_and_shared_preservation(
         by_non_mac = {m["id"]: m for m in inv_non_mac["models"]}
         assert by_non_mac["qwen3_asr_17b"]["installable"] is False
         assert by_non_mac["qwen3_asr_17b"]["engine"] == "unsupported"
-        assert "local-asr-torch" in by_non_mac["qwen3_asr_17b"]["install_hint"]
+        hint_17 = by_non_mac["qwen3_asr_17b"]["install_hint"]
+        assert "Apple Silicon" in hint_17 and "Qwen3-ASR-0.6B" in hint_17
+        assert "local-asr-torch" not in hint_17
         assert by_non_mac["qwen3_asr_06b"]["engine"] == "sherpa_onnx"
         assert by_non_mac["qwen3_asr_06b"]["supports_source_select"] is False
 
@@ -802,3 +804,91 @@ def test_safe_extract_tar_bz2_streaming_cancel_aborts_immediately_and_cleans_up(
     )
     assert res["ok"] is True
     assert [p for p in models_ok.iterdir() if p.name.startswith(".")] == []
+
+
+def test_target_install_lock_posix_reopen_oserror_fail_closed_and_transient_retry(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Neon P1-3: POSIX inode-mismatch reopen OSError must retry & fail-closed, never yield unlocked."""
+    import errno
+    import sys
+
+    from mysky.audio import models as models_mod
+
+    if sys.platform == "win32":
+        pytest.skip("POSIX inode-mismatch lock test")
+
+    real_open = os.open
+    real_lstat = os.lstat
+
+    # 1. Persistent OSError on reopen after inode mismatch MUST raise BlockingIOError (never enter body).
+    target_fail = tmp_path / "model_fail"
+    open_calls = 0
+    lstat_mismatched = False
+
+    def _fail_open(path: str, flags: int, mode: int = 0o777) -> int:
+        nonlocal open_calls
+        if ".mysky_model_" in str(path):
+            open_calls += 1
+            if open_calls >= 2:
+                raise OSError(errno.ELOOP, "synthetic symlink loop on reopen")
+        return real_open(path, flags, mode)
+
+    def _mismatch_lstat(path: os.PathLike[str] | str) -> os.stat_result:
+        nonlocal lstat_mismatched
+        res = real_lstat(path)
+        if ".mysky_model_" in str(path) and not lstat_mismatched:
+            lstat_mismatched = True
+            return os.stat_result((res.st_mode, -1, res.st_dev, *res[3:]))
+        return res
+
+    monkeypatch.setattr(os, "open", _fail_open)
+    monkeypatch.setattr(os, "lstat", _mismatch_lstat)
+    entered = False
+    with (
+        pytest.raises(BlockingIOError),
+        models_mod._target_install_lock(target_fail, timeout_s=0.12),
+    ):
+        entered = True
+    assert entered is False
+    assert open_calls >= 2
+
+    # 2. Transient OSError on reopen retries and acquires lock cleanly once os.open recovers.
+    import fcntl
+
+    target_ok = tmp_path / "model_retry"
+    retry_opens = 0
+    retry_lstat_mismatched = False
+    flock_fds: list[int] = []
+    real_flock = fcntl.flock
+
+    def _retry_open(path: str, flags: int, mode: int = 0o777) -> int:
+        nonlocal retry_opens
+        if ".mysky_model_" in str(path):
+            retry_opens += 1
+            if retry_opens == 2:
+                raise OSError(errno.EAGAIN, "transient reopen error")
+        return real_open(path, flags, mode)
+
+    def _retry_lstat(path: os.PathLike[str] | str) -> os.stat_result:
+        nonlocal retry_lstat_mismatched
+        res = real_lstat(path)
+        if ".mysky_model_" in str(path) and not retry_lstat_mismatched:
+            retry_lstat_mismatched = True
+            return os.stat_result((res.st_mode, -1, res.st_dev, *res[3:]))
+        return res
+
+    def _rec_flock(fd: int, operation: int) -> None:
+        if operation & fcntl.LOCK_EX:
+            flock_fds.append(fd)
+        real_flock(fd, operation)
+
+    monkeypatch.setattr(os, "open", _retry_open)
+    monkeypatch.setattr(os, "lstat", _retry_lstat)
+    monkeypatch.setattr(fcntl, "flock", _rec_flock)
+    entered_retry = False
+    with models_mod._target_install_lock(target_ok, timeout_s=0.5):
+        entered_retry = True
+    assert entered_retry is True
+    assert retry_opens == 3
+    assert len(flock_fds) == 2

@@ -288,10 +288,12 @@ def _target_install_lock(
                 if stat.S_ISDIR(st.st_mode) and (not hasattr(os, "getuid") or st.st_uid == uid):
                     lock_path = ldir / f"{key}.lock"
                     fd = os.open(str(lock_path), flags, 0o600)
-        while fd is not None and not locked:
+        while lock_path is not None and not locked:
             try:
+                if fd is None:
+                    fd = os.open(str(lock_path), flags, 0o600)
                 _flock(fd, unlock=False)
-                if unlink_on_exit and lock_path is not None and sys.platform != "win32":
+                if unlink_on_exit and sys.platform != "win32":
                     try:
                         fst, lst = os.fstat(fd), os.lstat(lock_path)
                         same_inode = fst.st_ino == lst.st_ino and fst.st_dev == lst.st_dev
@@ -303,7 +305,6 @@ def _target_install_lock(
                         with contextlib.suppress(OSError):
                             os.close(fd)
                         fd = None
-                        fd = os.open(str(lock_path), flags, 0o600)
                         continue
                 locked = True
             except OSError as exc:

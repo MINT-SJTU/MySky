@@ -112,6 +112,7 @@ export interface AudioUtteranceMeta {
   originRunId?: number | null;
   stopEpoch?: number;
   isStop?: boolean;
+  stopHandled?: boolean;
   isAmbiguousStopPreview?: boolean;
   isAmbiguousStopDraft?: boolean;
   isShortActiveDraft?: boolean;
@@ -130,12 +131,16 @@ export interface VoiceCommandMeta {
 export interface AudioFinalPayload {
   text: string;
   isStop: boolean;
+  stopHandled?: boolean;
   isAmbiguousStopDraft?: boolean;
   isShortActiveDraft?: boolean;
   isFiller?: boolean;
   isIdleNoise?: boolean;
   stopPreviewConflict?: boolean;
   voiceRoute?: VoiceRouteKind;
+  mergedVoiceRoute?: VoiceRouteKind;
+  mergedIsShortActiveDraft?: boolean;
+  mergedIsAmbiguousStopDraft?: boolean;
   suppressed?: boolean;
   bytes?: number;
   voicedMs?: number;
@@ -177,6 +182,7 @@ export interface AudioStreamCallbacks {
 const VALID_VOICE_ROUTES = new Set<VoiceRouteKind>(["stop", "ambiguous_stop_preview", "draft", "filler", "idle_noise", "command"]);
 const WIRE_META_BOOLS: readonly [string, keyof AudioUtteranceMeta][] = [
   ["is_stop", "isStop"],
+  ["stop_handled", "stopHandled"],
   ["is_ambiguous_stop_preview", "isAmbiguousStopPreview"],
   ["is_ambiguous_stop_draft", "isAmbiguousStopDraft"],
   ["is_short_active_draft", "isShortActiveDraft"],
@@ -313,16 +319,21 @@ export class AudioStreamHandle {
         if (!chunkTruncated && utteranceId) this.openUtteranceIds.delete(utteranceId);
         const shouldClose = this.drainTimer !== null && !chunkTruncated && !this.supportsFlushAck && this.openUtteranceIds.size === 0;
         const p = parseUtteranceMeta(msg, true);
+        const mergedRoute = parseVoiceRoute(f.merged_voice_route);
         try {
           this.cb.onFinal({
             text: String(f.text || "").trim(),
             isStop: Boolean(f.is_stop),
+            ...(p?.stopHandled !== undefined ? { stopHandled: p.stopHandled } : {}),
             ...(p?.isAmbiguousStopDraft !== undefined ? { isAmbiguousStopDraft: p.isAmbiguousStopDraft } : {}),
             ...(p?.isShortActiveDraft !== undefined ? { isShortActiveDraft: p.isShortActiveDraft } : {}),
             ...(p?.isFiller !== undefined ? { isFiller: p.isFiller } : {}),
             ...(p?.isIdleNoise !== undefined ? { isIdleNoise: p.isIdleNoise } : {}),
             ...(typeof f.stop_preview_conflict === "boolean" ? { stopPreviewConflict: f.stop_preview_conflict } : {}),
             ...(p?.voiceRoute ? { voiceRoute: p.voiceRoute } : {}),
+            ...(mergedRoute ? { mergedVoiceRoute: mergedRoute } : {}),
+            ...(typeof f.merged_is_short_active_draft === "boolean" ? { mergedIsShortActiveDraft: f.merged_is_short_active_draft } : {}),
+            ...(typeof f.merged_is_ambiguous_stop_draft === "boolean" ? { mergedIsAmbiguousStopDraft: f.merged_is_ambiguous_stop_draft } : {}),
             suppressed: typeof f.suppressed === "boolean" ? f.suppressed : undefined,
             bytes: typeof f.bytes === "number" ? f.bytes : undefined,
             voicedMs: parseNonNegNumber(f.voiced_ms),

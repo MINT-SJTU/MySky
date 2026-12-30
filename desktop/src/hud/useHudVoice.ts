@@ -60,7 +60,7 @@ export interface UseHudVoiceOptions {
   isRunning: boolean;
   ttsSpeaking: boolean;
   stopSpeech: () => void;
-  stopTaskCore: (reason: string) => boolean;
+  stopTaskCore: (reason: string, opts?: { skipSend?: boolean }) => boolean;
   submitGoal: (rawText?: string, voiceMeta?: VoiceCommandMeta) => void;
   steerGoal: (text: string, steerOpts?: { isManualText?: boolean; voiceMeta?: VoiceCommandMeta }) => boolean;
   expandHud: (opts?: { focus?: boolean }) => void;
@@ -121,8 +121,6 @@ const createRuntimeState = (o: UseHudVoiceOptions) => ({
 type VoiceRuntimeState = ReturnType<typeof createRuntimeState>;
 
 const mergeEpoch = (a?: number, b?: number) => (typeof a === "number" && (b === undefined || a < b) ? a : b);
-const mergeDeferredDraft = (prevDraft: boolean, nextDraft: boolean, mergedText: string) =>
-  Boolean(prevDraft && nextDraft && mergedText.replace(/\s+/g, "").length < 4);
 
 export function useHudVoice(opts: UseHudVoiceOptions) {
   const optsRef = useRef(opts);
@@ -277,6 +275,10 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     }
     return false;
   };
+  const isAwaitingStartedRun = (originRunId?: number | null): boolean => {
+    const c = optsRef.current.statusRef.current;
+    return typeof originRunId === "number" && (typeof c?.run_id !== "number" || originRunId > c.run_id);
+  };
   const isStaleEvent = (
     originRunId: number | null | undefined,
     uttStopEpoch: number | undefined,
@@ -291,8 +293,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       staleAfterStop: extra?.staleAfterStop,
       staleFromStopEpoch: typeof uttStopEpoch === "number" && typeof cur?.stop_epoch === "number" && uttStopEpoch !== cur.stop_epoch,
       awaitingStartedRunStatus: Boolean(
-        (extra?.isIdleStreamingRun && cur?.active && cur?.streaming_init === true) ||
-          (typeof extra?.wireOriginRunId === "number" && (typeof cur?.run_id !== "number" || extra.wireOriginRunId > cur.run_id)),
+        (extra?.isIdleStreamingRun && cur?.active && cur?.streaming_init === true) || isAwaitingStartedRun(extra?.wireOriginRunId),
       ),
     });
   };
@@ -355,7 +356,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     s.stream?.setActive(false, false, LOCAL_AUDIO_PARTIAL_INTERVAL_MS);
   };
 
-  const triggerVoiceEmergencyStop = (so: { utteranceId?: string; fromPartial?: boolean }) => {
+  const triggerVoiceEmergencyStop = (so: { utteranceId?: string; fromPartial?: boolean; alreadyStopped?: boolean }) => {
     const o = optsRef.current;
     abortUtterance(so.utteranceId, { clearDeferred: true, forcePending: true });
     clearBargeInState();
@@ -363,6 +364,12 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     if (!so.fromPartial) s.activeSpeechUid = null;
     s.droppedAudioInFlight = false;
     const keepMic = (!so.fromPartial || Boolean(so.utteranceId)) && o.settingsRef.current?.work_mode === "continuous" && s.ui.micOn;
+    if (so.alreadyStopped) {
+      resetForStop({ keepMic });
+      o.stopTaskCore("voice_stop", { skipSend: true });
+      o.showToast("已停止", 2000, { tone: "warn" });
+      return;
+    }
     if (o.statusRef.current?.active) {
       resetForStop({ keepMic });
       const sent = o.stopTaskCore("voice_stop");
@@ -408,7 +415,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       staleAfterStop: payload.staleAfterStop,
       awaitingStartedRunStatus: d?.awaitingStartedRunStatus,
     });
-    if (route === "stop") return triggerVoiceEmergencyStop({ utteranceId: payload.utteranceId });
+    if (route === "stop") return triggerVoiceEmergencyStop({ utteranceId: payload.utteranceId, alreadyStopped: Boolean(payload.stopHandled) });
     if (route === "resume") return void resumeBargeInIfNeeded();
     if (route === "ignore") return;
 
@@ -421,7 +428,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     if (route === "draft") {
       if (isUnpromotedStreamingInit()) discardUnpromotedStreamingInit();
       else if (
-        (cur?.active || typeof voiceMeta.originRunId === "number") &&
+        (cur?.active || Boolean(d?.awaitingStartedRunStatus)) &&
         ensureBargeInActive(voiceMeta) &&
         isSameBargeInRun(voiceMeta.originRunId)
       ) {
@@ -489,10 +496,9 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       if (s.pendingUtterance?.key === uid) clearPendingUtterance();
       return patchUi({ livePartial: "" });
     }
-    if (payload.isStop) return triggerVoiceEmergencyStop({ utteranceId: uid });
+    if (payload.isStop) return triggerVoiceEmergencyStop({ utteranceId: uid, alreadyStopped: Boolean(payload.stopHandled) });
 
-    const cur = o.statusRef.current;
-    const awaitingStarted = Boolean(typeof payload.originRunId === "number" && (typeof cur?.run_id !== "number" || payload.originRunId > cur.run_id));
+    const awaitingStarted = isAwaitingStartedRun(payload.originRunId);
     if (isStaleEvent(originRunId, uttStopEpoch, { staleAfterStop: payload.staleAfterStop, wireOriginRunId: payload.originRunId })) {
       return abortUtterance(uid, { clearDeferred: true });
     }
@@ -575,7 +581,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     const finalText = merged.joined;
     const isMulti = merged.parts.length > 1 || (payload.chunkIndex ?? 0) > 0;
     const active = Boolean(o.statusRef.current?.active);
-    const backendActive = active || typeof payload.originRunId === "number";
+    const backendActive = active || awaitingStarted;
     const autoSend = o.settingsRef.current?.voice_auto_send !== false;
     const isFiller = Boolean(payload.isFiller ?? !finalText);
     const isNoise = !backendActive && autoSend ? Boolean(payload.isIdleNoise ?? isFiller) : isFiller;
@@ -585,11 +591,23 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         !isFiller &&
         finalText &&
         (conflict ||
-          payload.voiceRoute === "draft" ||
+          (payload.voiceRoute === "draft" && (backendActive || !payload.isShortActiveDraft)) ||
           payload.isAmbiguousStopDraft ||
           (backendActive && payload.isShortActiveDraft)),
     );
     if (conflict && !holdAsDraft) return holdOnConflict();
+    const resolveMergedDraft = (prevDraft: boolean) =>
+      payload.mergedVoiceRoute !== undefined ||
+      payload.mergedIsShortActiveDraft !== undefined ||
+      payload.mergedIsAmbiguousStopDraft !== undefined
+        ? Boolean(
+            !isMulti &&
+              (conflict ||
+                (payload.mergedVoiceRoute === "draft" && (backendActive || !payload.mergedIsShortActiveDraft)) ||
+                payload.mergedIsAmbiguousStopDraft ||
+                (backendActive && payload.mergedIsShortActiveDraft)),
+          )
+        : Boolean(prevDraft && holdAsDraft);
 
     const route = routeFinal({
       text: finalText,
@@ -609,7 +627,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       s.deferred = {
         text: nextText,
         voiceMeta: p ? { ...p.voiceMeta, stopEpoch: mergeEpoch(p.voiceMeta.stopEpoch, voiceMeta.stopEpoch) } : voiceMeta,
-        holdAsDraft: p ? mergeDeferredDraft(p.holdAsDraft, holdAsDraft, nextText) : holdAsDraft,
+        holdAsDraft: p ? resolveMergedDraft(p.holdAsDraft) : holdAsDraft,
       };
       return;
     }
@@ -624,7 +642,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     s.deferred = null;
     const combinedText = prevDef ? `${prevDef.text} ${finalText}` : finalText;
     dispatchResolvedVoiceText(combinedText, payload, {
-      holdAsDraft: prevDef ? mergeDeferredDraft(prevDef.holdAsDraft, holdAsDraft, combinedText) : holdAsDraft,
+      holdAsDraft: prevDef ? resolveMergedDraft(prevDef.holdAsDraft) : holdAsDraft,
       voiceMeta: prevDef ? { ...voiceMeta, stopEpoch: mergeEpoch(prevDef.voiceMeta.stopEpoch, voiceMeta.stopEpoch) } : voiceMeta,
       awaitingStartedRunStatus: awaitingStarted,
     });
@@ -804,7 +822,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
           if (signal.aborted) return;
           optsRef.current.stopSpeech();
           if (utteranceId && s.stoppedIds.has(utteranceId)) return;
-          if (meta?.isStop) return triggerVoiceEmergencyStop({ utteranceId, fromPartial: true });
+          if (meta?.isStop) return triggerVoiceEmergencyStop({ utteranceId, fromPartial: true, alreadyStopped: Boolean(meta.stopHandled) });
           if (audioIncomplete) return (dropUidTracking(utteranceId), utteranceId ? rememberBoundedId(s.settledIds, utteranceId) : undefined);
           if ((utteranceId && s.settledIds.has(utteranceId)) || s.droppedAudioInFlight) return;
           const uttStopEpoch = syncAuthoritativeUtteranceMeta(utteranceId, meta);
@@ -824,7 +842,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
           const isAmbigDraft = Boolean(meta?.isAmbiguousStopDraft);
           const isStopLike = isStopPreview || isAmbigDraft;
           const audioSessionId = handle?.getSessionId() ?? s.stream?.getSessionId();
-          if (isStopLike && (active || s.ui.bargeInActive || typeof meta?.originRunId === "number")) {
+          if (isStopLike && (active || s.ui.bargeInActive || isAwaitingStartedRun(meta?.originRunId))) {
             if (track && !track.stopPreviewFrozen) {
               track.stopPreviewFrozen = true;
               delete track.lastPartialSteer;

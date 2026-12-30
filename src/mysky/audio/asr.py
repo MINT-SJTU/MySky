@@ -90,9 +90,8 @@ _NON_APPLE_SILICON_QWEN3_MSG = (
     "Qwen3-ASR (MLX) 仅支持 Apple Silicon macOS；当前平台请使用跨平台默认模型 Qwen3-ASR-0.6B"
     "（sherpa-onnx，运行 mysky setup-voice 一键下载）"
 )
-# transitional compat: test_ui_server.py:5282 expects "local-asr-torch" in unsupported 1.7B hint
 _UNSUPPORTED_QWEN3_17B_MSG = (
-    "Qwen3-ASR-1.7B 仅支持 Apple Silicon (MLX) 或 local-asr-torch 环境；"
+    "Qwen3-ASR-1.7B 仅支持 Apple Silicon macOS (MLX)；"
     "当前平台请切换为跨平台默认模型 Qwen3-ASR-0.6B（sherpa-onnx）"
 )
 _MISSING_QWEN3_ONNX_MSG = (

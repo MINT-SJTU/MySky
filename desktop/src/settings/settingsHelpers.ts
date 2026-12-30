@@ -197,7 +197,7 @@ export function buildSparsePatch(
 
 const ASR_DESC: Record<LocalAsrModel, string> = {
   qwen3_asr_06b: "默认 · 跨平台推荐（Apple Silicon 走 MLX 8bit，Windows / Linux 走 sherpa-onnx INT8），中英专有名词与口音表现大幅领先",
-  qwen3_asr_17b: "高精档（Apple Silicon 走 MLX 4bit；Windows / Linux 装 local-asr-torch 后可走 CUDA / PyTorch），强噪与中英混说准确率最高",
+  qwen3_asr_17b: "高精档（仅 Apple Silicon macOS · MLX 4bit；Windows / Linux 请使用默认 Qwen3-ASR-0.6B），强噪与中英混说准确率最高",
 };
 const DENOISE_DESC: Record<VoiceDenoiseMode, string> = {
   off: "关闭浏览器与后端降噪，仅保留 80 Hz 低频滤除，适合安静房间或已开启系统语音突显",

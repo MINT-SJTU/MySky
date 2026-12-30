@@ -43,6 +43,7 @@ import {
   DEFAULT_LOCAL_ASR_MODEL as SETTINGS_DEFAULT_LOCAL_ASR_MODEL,
   DEFAULT_VOICE_HOTKEY_MAC as SETTINGS_DEFAULT_VOICE_HOTKEY_MAC,
   DEFAULT_VOICE_HOTKEY_OTHER as SETTINGS_DEFAULT_VOICE_HOTKEY_OTHER,
+  describeLocalAsrModel,
   describeLocalAudioCapabilities,
   describeUpdateState,
   describeVoiceModelCardState,
@@ -6734,7 +6735,7 @@ test("voice model manager helpers format sizes, progress states, card states, an
       engine: "unsupported",
       installed: false,
       installable: false,
-      install_hint: "需要安装 local-asr-torch",
+      install_hint: "仅支持 Apple Silicon macOS (MLX)",
       bytes_on_disk: 0,
       supports_source_select: false,
     },
@@ -6742,7 +6743,11 @@ test("voice model manager helpers format sizes, progress states, card states, an
   );
   assert.equal(unsupportedCard.statusTone, "error");
   assert.equal(unsupportedCard.needsDownload, false);
-  assert.equal(unsupportedCard.installHint, "需要安装 local-asr-torch");
+  assert.equal(unsupportedCard.installHint, "仅支持 Apple Silicon macOS (MLX)");
+  const desc17b = describeLocalAsrModel("qwen3_asr_17b");
+  assert.match(desc17b, /Apple Silicon/);
+  assert.match(desc17b, /Qwen3-ASR-0\.6B/);
+  assert.equal(desc17b.includes("local-asr-torch"), false);
 
   // 3. Progress bar view model: determinate, indeterminate, extracting, verifying, cancelling, cancelled, error.
   assert.equal(isVoiceModelDownloadActive(baseOverview.download), false);
@@ -7544,8 +7549,11 @@ test("P0 real-audio boundary fixes: natural completion preserves in-flight follo
   assert.equal(voiceHookSrc.includes('holdBargeIn(effectiveRunId, "draft")'), false);
   assert.match(voiceHookSrc, /ensureBargeInActive\(voiceMeta\)/);
   assert.match(voiceHookSrc, /holdBargeIn\(s\.bargeInRunId \?\? voiceMeta\.originRunId \?\? cur\?\.run_id \?\? null, "draft", voiceMeta\)/);
-  assert.match(voiceHookSrc, /holdAsDraft: p \? mergeDeferredDraft\(p\.holdAsDraft, holdAsDraft, nextText\) : holdAsDraft/);
-  assert.match(voiceHookSrc, /holdAsDraft: prevDef \? mergeDeferredDraft\(prevDef\.holdAsDraft, holdAsDraft, combinedText\) : holdAsDraft/);
+  assert.equal(voiceHookSrc.includes("mergeDeferredDraft"), false);
+  assert.match(voiceHookSrc, /holdAsDraft: p \? resolveMergedDraft\(p\.holdAsDraft\) : holdAsDraft/);
+  assert.match(voiceHookSrc, /holdAsDraft: prevDef \? resolveMergedDraft\(prevDef\.holdAsDraft\) : holdAsDraft/);
+  assert.match(voiceHookSrc, /isAwaitingStartedRun\(/);
+  assert.match(voiceHookSrc, /stopTaskCore\("voice_stop", \{ skipSend: true \}\)/);
   assert.match(voiceHookSrc, /preserveBargeInHoldOnError\(false, voiceMeta\)/);
   assert.match(voiceHookSrc, /holdBargeIn\(s\.bargeInRunId \?\? o\.statusRef\.current\?\.run_id \?\? null, "error", voiceMeta\)/);
   assert.match(
@@ -7581,6 +7589,8 @@ test("P0 real-audio boundary fixes: natural completion preserves in-flight follo
   );
   assert.match(sharedTypesSrc, /last_completed_run_id\?:\s*number\s*\|\s*null/);
   assert.match(sharedTypesSrc, /stop_epoch\?:\s*number/);
+  assert.match(sharedTypesSrc, /stop_handled\?:\s*boolean/);
+  assert.match(sharedTypesSrc, /merged_voice_route\?:\s*VoiceRouteKind/);
   assert.match(sharedTypesSrc, /is_ambiguous_stop_preview\?:\s*boolean/);
   assert.match(sharedTypesSrc, /stop_preview_conflict\?:\s*boolean/);
 });
@@ -7679,13 +7689,46 @@ test("P1/P0 alignment: AudioStreamHandle parses backend voice classification wir
     assert.equal(finals[0].isIdleNoise, false);
     assert.equal(finals[0].stopPreviewConflict, false);
     assert.equal(finals[0].voiceRoute, "command");
+    lastSocket.onmessage?.({
+      data: JSON.stringify({
+        type: "transcript.partial",
+        utterance_id: 10,
+        text: "别动",
+        origin_run_id: 3,
+        stop_epoch: 1,
+        is_stop: true,
+        stop_handled: true,
+        voice_route: "stop",
+      }),
+    });
+    lastSocket.onmessage?.({
+      data: JSON.stringify({
+        type: "transcript.final",
+        utterance_id: 11,
+        text: "设置",
+        origin_run_id: 3,
+        stop_epoch: 1,
+        is_stop: false,
+        stop_handled: false,
+        is_short_active_draft: true,
+        voice_route: "draft",
+        merged_voice_route: "draft",
+        merged_is_short_active_draft: true,
+        merged_is_ambiguous_stop_draft: false,
+      }),
+    });
+    assert.equal(partials[1].meta.stopHandled, true);
+    assert.equal(finals[1].stopHandled, false);
+    assert.equal(finals[1].mergedVoiceRoute, "draft");
+    assert.equal(finals[1].mergedIsShortActiveDraft, true);
+    assert.equal(finals[1].mergedIsAmbiguousStopDraft, false);
     handle.closeImmediate();
   } finally {
     globalThis.WebSocket = origWs;
     globalThis.window = origWin;
   }
 
-  // 2. Real-world correction final routes cleanly to steer.
+  // 2. Real-world correction final routes cleanly to steer, and naturally-completed originRunId routes idle start / noise ignore.
   assert.equal(
     decideVoiceFinalRoute({
       text: "不对，先别搜那个，改成打开计算器",
@@ -7696,6 +7739,35 @@ test("P1/P0 alignment: AudioStreamHandle parses backend voice classification wir
       staleAfterStop: false,
     }),
     "steer",
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "打开设置",
+      statusActive: false,
+      bargeInActive: false,
+      voiceAutoSend: true,
+      isStop: false,
+      originRunId: 1,
+      currentRunId: 1,
+      lastCompletedRunId: 1,
+      awaitingStartedRunStatus: false,
+    }),
+    "start",
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "好",
+      statusActive: false,
+      bargeInActive: false,
+      voiceAutoSend: true,
+      isStop: false,
+      isNoise: true,
+      originRunId: 1,
+      currentRunId: 1,
+      lastCompletedRunId: 1,
+      awaitingStartedRunStatus: false,
+    }),
+    "ignore",
   );
 
   // 3. Cross-window protected target & drag safety copy humanization.

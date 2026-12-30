@@ -324,7 +324,7 @@ export function HudApp() {
   );
 
   const stopTaskCore = useCallback(
-    (reason: string): boolean => {
+    (reason: string, opts?: { skipSend?: boolean }): boolean => {
       const pending = r.pendingStart;
       const scopePending = Boolean(pending && !statusRef.current?.active);
       clearPendingStart();
@@ -334,6 +334,7 @@ export function HudApp() {
       r.lastOverlayCaption = null;
       window.myskyDesktop?.sendOverlayEvent?.({ type: "overlay.reset" });
       setNotice((prev) => (prev?.kind === "ask" || prev?.kind === "error" ? null : prev));
+      if (opts?.skipSend) return true;
       return Boolean(clientRef.current?.stopGoal(reason, scopePending && pending ? { cancelReqId: pending.reqId } : undefined));
     },
     [stopSpeech],
