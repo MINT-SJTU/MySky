@@ -18,7 +18,7 @@ import tempfile
 import threading
 import time
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from subprocess import (
     CalledProcessError as _SubprocessCalledProcessError,
 )
@@ -1109,6 +1109,18 @@ class LocalDesktopRuntime(DesktopRuntime):
                 Quartz, (float(end_px[0]), float(end_px[1])), label="macOS drag cursor"
             )
 
+    @contextlib.contextmanager
+    def _release_pointer_on_error(self) -> Iterator[None]:
+        """Release the held mouse button if an OS drag/move step raises."""
+        try:
+            yield
+        except Exception:
+            self._pointer_lease.release_all(suppress_stuck=False)
+            raise
+        except BaseException:
+            self._pointer_lease.release_all(suppress_stuck=True)
+            raise
+
     def _dispatch_drag_start(self, action: DesktopAction) -> str:
         assert action.target is not None
         bounds = self._effective_screen_bounds()
@@ -1127,16 +1139,10 @@ class LocalDesktopRuntime(DesktopRuntime):
         tag = _PLATFORM_TAGS[self.system]
         if action.end_target is not None:
             ex, ey = self._to_drag_screen(action.end_target, bounds)
-            try:
+            with self._release_pointer_on_error():
                 if (ex, ey) != (sx, sy):
                     self._os_drag_move(btn, (sx, sy), (ex, ey))
                 self._pointer_lease.touch(cur_gen, action.end_target, (ex, ey))
-            except Exception:
-                self._pointer_lease.release_all(suppress_stuck=False)
-                raise
-            except BaseException:
-                self._pointer_lease.release_all(suppress_stuck=True)
-                raise
             return f"{tag} drag_start {btn} ({sx},{sy})->({ex},{ey})"
         self._to_drag_screen(action.target, bounds)
         return f"{tag} drag_start {btn} ({sx},{sy})"
@@ -1149,15 +1155,9 @@ class LocalDesktopRuntime(DesktopRuntime):
         if held is None:
             raise RuntimeError("no_held_pointer")
         ex, ey = self._to_drag_screen(action.target, bounds)
-        try:
+        with self._release_pointer_on_error():
             self._os_drag_move(held.button, cur_px or (ex, ey), (ex, ey))
             self._pointer_lease.touch(cur_gen, action.target, (ex, ey))
-        except Exception:
-            self._pointer_lease.release_all(suppress_stuck=False)
-            raise
-        except BaseException:
-            self._pointer_lease.release_all(suppress_stuck=True)
-            raise
         return f"{_PLATFORM_TAGS[self.system]} drag_move {held.button} ({ex},{ey})"
 
     def _dispatch_release(self, action: DesktopAction) -> str:
@@ -1166,18 +1166,12 @@ class LocalDesktopRuntime(DesktopRuntime):
         if held is None:
             return f"{tag} release noop"
         tx, ty = cur_px if cur_px is not None else self._to_screen(held.coord)
-        try:
+        with self._release_pointer_on_error():
             if action.target is not None and not self._pointer_lease.stuck:
                 ex, ey = self._to_drag_screen(action.target, self._effective_screen_bounds())
                 if (ex, ey) != (tx, ty):
                     self._os_drag_move(held.button, (tx, ty), (ex, ey))
                 tx, ty = ex, ey
-        except Exception:
-            self._pointer_lease.release_all(suppress_stuck=False)
-            raise
-        except BaseException:
-            self._pointer_lease.release_all(suppress_stuck=True)
-            raise
         self._pointer_lease.release_all(target_px=(tx, ty), suppress_stuck=False)
         return f"{tag} release {held.button} ({tx},{ty})"
 
@@ -2367,8 +2361,29 @@ class LocalDesktopRuntime(DesktopRuntime):
             return win32_pointer_position()
         return None
 
+    def _classify_dispatch_failure(self, action: DesktopAction, exc: Exception) -> tuple[str, bool]:
+        """Classify a `dispatch()` failure into `(detail, blocked)`, re-raising pinned aborts."""
+        if isinstance(exc, PointerStuck) or self._pointer_lease.stuck:
+            return "pointer_release_failed", False
+        if isinstance(exc, DispatchAborted):
+            if self._get_pinned_prep() is not None:
+                raise exc
+            return exc.reason or "aborted before input", (exc.kind == "blocked")
+        if isinstance(exc, _OpenAppNotFoundError) or (
+            isinstance(exc, _SubprocessCalledProcessError)
+            and action.kind is ActionKind.OPEN_APP
+            and self.system == "darwin"
+        ):
+            return _APP_NOT_FOUND_DETAIL, False
+        if isinstance(exc, _SubprocessTimeoutError):
+            return f"dispatch_timeout:{action.kind.value}", False
+        if isinstance(exc, _SubprocessCalledProcessError):
+            return f"dispatch_exit_error:{action.kind.value}:rc={exc.returncode}", False
+        return f"dispatch_error:{action.kind.value}:{type(exc).__name__}", False
+
     def dispatch(self, action: DesktopAction, action_id: str) -> ExecutionReceipt:
         t0 = time.perf_counter()
+        ok, blocked = True, False
         try:
             action = self._pointer_lease.prepare_action(action)
             if action.kind is ActionKind.RELEASE and self._pointer_lease.held is None:
@@ -2397,80 +2412,16 @@ class LocalDesktopRuntime(DesktopRuntime):
                 detail = self._dispatch_macos(action)
             else:
                 detail = self._dispatch_windows(action)
-            return ExecutionReceipt(
-                action_id=action_id,
-                ok=True,
-                detail=detail,
-                latency_ms=(time.perf_counter() - t0) * 1000.0,
-            )
-        except PointerStuck:
-            return ExecutionReceipt(
-                action_id=action_id,
-                ok=False,
-                detail="pointer_release_failed",
-                latency_ms=(time.perf_counter() - t0) * 1000.0,
-            )
-        except DispatchAborted as exc:
-            if self._pointer_lease.stuck:
-                return ExecutionReceipt(
-                    action_id=action_id,
-                    ok=False,
-                    detail="pointer_release_failed",
-                    latency_ms=(time.perf_counter() - t0) * 1000.0,
-                )
-            if self._get_pinned_prep() is not None:
-                raise
-            return ExecutionReceipt(
-                action_id=action_id,
-                ok=False,
-                detail=exc.reason or "aborted before input",
-                blocked=(exc.kind == "blocked"),
-                latency_ms=(time.perf_counter() - t0) * 1000.0,
-            )
-        except _OpenAppNotFoundError:
-            return ExecutionReceipt(
-                action_id=action_id,
-                ok=False,
-                detail=_APP_NOT_FOUND_DETAIL,
-                latency_ms=(time.perf_counter() - t0) * 1000.0,
-            )
-        except _SubprocessTimeoutError:
-            detail = (
-                "pointer_release_failed"
-                if self._pointer_lease.stuck
-                else f"dispatch_timeout:{action.kind.value}"
-            )
-            return ExecutionReceipt(
-                action_id=action_id,
-                ok=False,
-                detail=detail,
-                latency_ms=(time.perf_counter() - t0) * 1000.0,
-            )
-        except _SubprocessCalledProcessError as exc:
-            if self._pointer_lease.stuck:
-                detail = "pointer_release_failed"
-            elif action.kind is ActionKind.OPEN_APP and self.system == "darwin":
-                detail = _APP_NOT_FOUND_DETAIL
-            else:
-                detail = f"dispatch_exit_error:{action.kind.value}:rc={exc.returncode}"
-            return ExecutionReceipt(
-                action_id=action_id,
-                ok=False,
-                detail=detail,
-                latency_ms=(time.perf_counter() - t0) * 1000.0,
-            )
         except Exception as exc:
-            detail = (
-                "pointer_release_failed"
-                if self._pointer_lease.stuck
-                else f"dispatch_error:{action.kind.value}:{type(exc).__name__}"
-            )
-            return ExecutionReceipt(
-                action_id=action_id,
-                ok=False,
-                detail=detail,
-                latency_ms=(time.perf_counter() - t0) * 1000.0,
-            )
+            detail, blocked = self._classify_dispatch_failure(action, exc)
+            ok = False
+        return ExecutionReceipt(
+            action_id=action_id,
+            ok=ok,
+            detail=detail,
+            blocked=blocked,
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+        )
 
     def _linux_dispatch_pointer(self, action: DesktopAction) -> str:
         assert action.target is not None

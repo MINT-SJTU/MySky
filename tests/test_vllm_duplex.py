@@ -1101,8 +1101,154 @@ async def test_vllm_mysky_zero_secret_body_and_thought_leak(
         msg = str(err.value)
         assert canary not in msg, label
         assert thought not in msg, label
+        assert canary not in repr(err.value), label
+        assert thought not in repr(err.value), label
+        assert err.value.__cause__ is None, label
+        if label in {"http_503", "sse_error", "transport_err"}:
+            assert err.value.parse_detail is None, label
+            assert err.value.raw_text_snippet is None, label
         await planner.close()
         await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_vllm_mysky_parse_error_offline_diagnostics_without_str_leak(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Attach non-serialized parse_detail & 120-char raw_text_snippet while str(err) stays redacted."""
+    # 1) Direct PlannerError compatibility & 120-char truncation without leaking into str/repr
+    plain = PlannerError("plain failure")
+    assert str(plain) == "plain failure"
+    assert plain.parse_detail is None
+    assert plain.raw_text_snippet is None
+
+    long_raw = "BAD_TOKEN_" + ("Z" * 180)
+    detailed = PlannerError(
+        "Duplex model emitted invalid Skydive-17 action",
+        parse_detail="Unknown Skydive verb 'tap'",
+        raw_text_snippet=long_raw,
+    )
+    assert str(detailed) == "Duplex model emitted invalid Skydive-17 action"
+    assert repr(detailed) == "PlannerError('Duplex model emitted invalid Skydive-17 action')"
+    assert detailed.parse_detail == "Unknown Skydive verb 'tap'"
+    assert detailed.raw_text_snippet == long_raw[:120]
+    assert len(detailed.raw_text_snippet) == 120
+
+    # 2) Offline diagnostics across skydive_17, v32_stream (with retry keeping last attempt), and json
+    frame = _mk_frame(1)
+    long_bad_v32 = "<|respond|>bogus_verb " + ("x" * 150)
+    cases: list[tuple[str, DuplexSettings, list[str], str, str, str]] = [
+        (
+            "skydive_17",
+            DuplexSettings(profile="vllm_mysky", action_format="skydive_17", max_parse_retries=0),
+            ["<|respond|>tap 100,200"],
+            "Duplex model emitted invalid Skydive-17 action",
+            "tap",
+            "<|respond|>tap 100,200",
+        ),
+        (
+            "v32_retry_last_attempt",
+            DuplexSettings(
+                profile="vllm_mysky",
+                prompt_protocol="v32_stream",
+                max_parse_retries=1,
+            ),
+            ["missing_respond_prefix", long_bad_v32],
+            "Duplex model emitted invalid Skydive-17 action",
+            "bogus_verb",
+            long_bad_v32[:120],
+        ),
+        (
+            "json",
+            DuplexSettings(profile="vllm_mysky", action_format="json", max_parse_retries=0),
+            ['<|respond|>{"action":"not_a_real_kind"}'],
+            "Duplex model emitted invalid action JSON",
+            "not_a_real_kind",
+            '<|respond|>{"action":"not_a_real_kind"}',
+        ),
+    ]
+
+    def _v32_sse(content: str) -> bytes:
+        chunk = {
+            "id": "req-diag",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"content": content},
+                    "finish_reason": "stop",
+                    "stop_reason": 248046,
+                }
+            ],
+        }
+        return f"data: {json.dumps(chunk, ensure_ascii=False)}\n\ndata: [DONE]\n\n".encode()
+
+    for label, cfg, outputs, expected_msg, detail_needle, expected_snippet in cases:
+        queue = list(outputs)
+        use_v32_sse = cfg.prompt_protocol == "v32_stream"
+
+        def _handler(
+            request: httpx.Request,
+            q: list[str] = queue,
+            v32_wire: bool = use_v32_sse,
+        ) -> httpx.Response:
+            _ = request
+            raw = _v32_sse(q.pop(0)) if v32_wire else _single_chunk_sse(q.pop(0))
+            return httpx.Response(200, content=raw)
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+        planner = VllmDuplexPlanner(cfg, client=client)
+        with pytest.raises(PlannerError) as err_info:
+            await planner.plan(
+                TurnContext(f"s-diag-{label}", 1, 1, "Work", frame, platform_os="darwin")
+            )
+        exc = err_info.value
+        assert str(exc) == expected_msg, label
+        assert detail_needle not in str(exc), label
+        assert detail_needle not in repr(exc), label
+        assert exc.__cause__ is None, label
+        assert exc.parse_detail is not None and detail_needle in exc.parse_detail, label
+        assert exc.raw_text_snippet == expected_snippet, label
+        assert len(exc.raw_text_snippet) <= 120, label
+        await planner.close()
+        await client.aclose()
+
+    # 3) Reserved tokens are pre-cached in VllmDuplexPlanner.__init__ (not re-derived per step)
+    import mysky.duplex.v32_stream as v32_mod
+    import mysky.duplex.vllm_duplex as vllm_mod
+
+    derive_calls = 0
+    orig_derive = v32_mod.derive_reserved_tokens
+
+    def _counting_derive(tokenizer: Any | None = None) -> tuple[str, ...]:
+        nonlocal derive_calls
+        derive_calls += 1
+        return orig_derive(tokenizer)
+
+    monkeypatch.setattr(vllm_mod, "derive_reserved_tokens", _counting_derive)
+    monkeypatch.setattr(v32_mod, "derive_reserved_tokens", _counting_derive)
+
+    client_cache = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(200, content=_v32_sse("<|respond|>stop"))
+        )
+    )
+    planner_cache = VllmDuplexPlanner(
+        DuplexSettings(
+            profile="vllm_mysky",
+            prompt_protocol="v32_stream",
+            allow_post_respond_think=True,
+        ),
+        client=client_cache,
+    )
+    assert derive_calls == 1
+    for step in (1, 2):
+        res = await planner_cache.plan(
+            TurnContext("s-cache", 1, step, "Finish", frame, platform_os="darwin")
+        )
+        assert res.action.kind is ActionKind.DONE
+    assert derive_calls == 1
+    await planner_cache.close()
+    await client_cache.aclose()
 
 
 @pytest.mark.asyncio

@@ -2994,33 +2994,22 @@ class UiControlHub:
 
         return _on_step
 
+    async def _broadcast_pointer_stuck_notice(self, text: str = "pointer_release_failed") -> None:
+        await self.broadcast({"type": "notice", "kind": "error", "text": text, "ok": False})
+
     async def _clear_stuck_pointer_runtime(self) -> bool:
         """Release any held/stuck pointer retained from a prior run before starting new work."""
         async with self._stuck_release_lock:
             stuck_rt = self._stuck_pointer_runtime
             if stuck_rt is None:
                 return True
+            failed = False
             try:
                 await asyncio.to_thread(stuck_rt.release_held_pointer)
             except PointerStuck:
-                await self.broadcast(
-                    {
-                        "type": "notice",
-                        "kind": "error",
-                        "text": "pointer_release_failed",
-                        "ok": False,
-                    }
-                )
-                return False
-            if stuck_rt.pointer_stuck or stuck_rt.held_pointer is not None:
-                await self.broadcast(
-                    {
-                        "type": "notice",
-                        "kind": "error",
-                        "text": "pointer_release_failed",
-                        "ok": False,
-                    }
-                )
+                failed = True
+            if failed or stuck_rt.pointer_stuck or stuck_rt.held_pointer is not None:
+                await self._broadcast_pointer_stuck_notice()
                 return False
             self._stuck_pointer_runtime = None
             return True
@@ -3448,9 +3437,7 @@ class UiControlHub:
 
     async def _broadcast_run_outcome(self, summary: Any, last_ask: list[str]) -> None:
         if (summary.reason or "").startswith("pointer_release_failed"):
-            await self.broadcast(
-                {"type": "notice", "kind": "error", "text": summary.reason, "ok": False}
-            )
+            await self._broadcast_pointer_stuck_notice(summary.reason)
         elif summary.completed:
             await self.broadcast(
                 {
@@ -3650,14 +3637,7 @@ class UiControlHub:
                     end_reason_detail = "pointer_release_failed"
                     stuck_notice_sent = True
                     with contextlib.suppress(BaseException):
-                        await self.broadcast(
-                            {
-                                "type": "notice",
-                                "kind": "error",
-                                "text": "pointer_release_failed",
-                                "ok": False,
-                            }
-                        )
+                        await self._broadcast_pointer_stuck_notice()
             if recorder is not None:
                 with contextlib.suppress(OSError):
                     recorder.end(

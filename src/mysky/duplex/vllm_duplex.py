@@ -302,6 +302,7 @@ class VllmDuplexPlanner(VisionPlanner):
                 else None
             )
         )
+        self._reserved_tokens = derive_reserved_tokens(self._memo_tokenizer)
         self.model_name = settings.model
         self._max_image_rounds = max(1, min(16, int(settings.max_image_rounds)))
         self._evict_image_rounds = max(
@@ -866,9 +867,7 @@ class VllmDuplexPlanner(VisionPlanner):
                 preserve_framing=True,
                 allow_post_respond_think=self.settings.allow_post_respond_think,
                 reserved_tokens=(
-                    derive_reserved_tokens(self._memo_tokenizer)
-                    if self.settings.allow_post_respond_think
-                    else None
+                    self._reserved_tokens if self.settings.allow_post_respond_think else None
                 ),
             )
             if not any(ord(ch) < 32 and ch != "\n" for ch in framed) and framed.lstrip().startswith(
@@ -1136,6 +1135,8 @@ class VllmDuplexPlanner(VisionPlanner):
         skydive_17 = self._uses_skydive_17()
         turn_ctx = ctx
         parse_attempts = 0
+        last_parse_exc: ProtocolError | None = None
+        last_raw_text: str | None = None
         session_id = ctx.session_id if sess is not None else ""
 
         turns = sess.turns if sess is not None else []
@@ -1269,6 +1270,7 @@ class VllmDuplexPlanner(VisionPlanner):
                         initial_pos=ctx.last_pointer_coord,
                         stopped_on_silent=outcome.stopped_on_silent,
                         tokenizer=self._memo_tokenizer,
+                        reserved_tokens=self._reserved_tokens,
                     )
                     action = v32_decision_to_desktop_action(decision)
                     if decision.decision_kind == "silent":
@@ -1295,6 +1297,8 @@ class VllmDuplexPlanner(VisionPlanner):
                         initial_pos=ctx.last_pointer_coord,
                     )
             except ProtocolError as exc:
+                last_parse_exc = exc
+                last_raw_text = outcome.raw_text
                 if parse_attempts >= max_parse_retries:
                     break
                 parse_attempts += 1
@@ -1327,9 +1331,16 @@ class VllmDuplexPlanner(VisionPlanner):
                 )
             return self._make_result(action, t0=t0, raw_text=outcome.raw_text)
 
-        if skydive_17:
-            raise PlannerError("Duplex model emitted invalid Skydive-17 action") from None
-        raise PlannerError("Duplex model emitted invalid action JSON") from None
+        err_msg = (
+            "Duplex model emitted invalid Skydive-17 action"
+            if skydive_17
+            else "Duplex model emitted invalid action JSON"
+        )
+        raise PlannerError(
+            err_msg,
+            parse_detail=str(last_parse_exc) if last_parse_exc is not None else None,
+            raw_text_snippet=last_raw_text[:120] if last_raw_text is not None else None,
+        ) from None
 
     async def plan(self, ctx: TurnContext) -> PlannerResult:
         t0 = time.perf_counter()

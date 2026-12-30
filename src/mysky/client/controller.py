@@ -908,7 +908,7 @@ class MySkyController:
         state.wait_screen_changed = False
         state.consecutive_static_waits = 0
         state.last_static_wait = FrameVisual()
-        await asyncio.to_thread(self.runtime.release_held_pointer)
+        await self._release_held_pointer()
         next_rev = self._bump_token_revision(state.token)
         await ws.send(json.dumps(self._build_goal_set_payload(state)))
         if send_barge_in and state.supports_live_steering and state.token.is_barge_in_active():
@@ -1233,7 +1233,13 @@ class MySkyController:
     @staticmethod
     def _format_stuck_reason(orig_reason: str) -> str:
         clean = (orig_reason or "").strip()
-        if not clean or clean in {"cancelled", "skydive_stop", "done", "pointer_release_failed"}:
+        if not clean or clean in {
+            "cancelled",
+            "skydive_stop",
+            "skydive_hangup",
+            "done",
+            "pointer_release_failed",
+        }:
             return "pointer_release_failed"
         if clean.startswith("pointer_release_failed"):
             return clean
@@ -1246,18 +1252,22 @@ class MySkyController:
     async def _release_held_pointer(self) -> None:
         await asyncio.to_thread(self.runtime.release_held_pointer)
 
+    async def _ensure_pointer_released(self, state: _GoalLoopState) -> bool:
+        """Release any held pointer at the run boundary; return True iff pointer is stuck."""
+        if state.pointer_stuck_abort or self.runtime.pointer_stuck:
+            return True
+        try:
+            await self._release_held_pointer()
+        except PointerStuck:
+            return True
+        return self.runtime.pointer_stuck
+
     def _resolve_effective_action(self, action: DesktopAction) -> DesktopAction:
         return self.runtime.resolve_held_action(action)
 
     async def _cancel_run(self, ws: Any, state: _GoalLoopState, steps: int) -> ControllerRunSummary:
-        stuck = state.pointer_stuck_abort or self.runtime.pointer_stuck
-        if not stuck:
-            try:
-                await self._release_held_pointer()
-            except PointerStuck:
-                stuck = True
         await self._send_cancel_best_effort(ws, state.revision, send_lock=state.ws_send_lock)
-        return state.fail(steps, "pointer_release_failed" if stuck else "cancelled")
+        return state.fail(steps, "cancelled")
 
     @staticmethod
     def _wire_rejection_code(reason: str, *, blocked: bool, denied: bool) -> str:
@@ -1347,29 +1357,18 @@ class MySkyController:
         denied: bool = False,
         card_id: str = "",
     ) -> ControllerRunSummary:
-        stuck = state.pointer_stuck_abort or self.runtime.pointer_stuck
-        if not stuck:
-            try:
-                await self._release_held_pointer()
-            except PointerStuck:
-                stuck = True
-        final_reason = self._format_stuck_reason(reason) if stuck else reason
         await self._emit_rejected_receipt(
             ws,
             state,
             step=step,
             action_id=action_id,
-            reason=final_reason,
-            wire_detail=(
-                "pointer_release_failed"
-                if stuck
-                else self._wire_rejection_code(reason, blocked=blocked, denied=denied)
-            ),
+            reason=reason,
+            wire_detail=self._wire_rejection_code(reason, blocked=blocked, denied=denied),
             blocked=blocked,
             denied=denied,
             card_id=card_id,
         )
-        return state.fail(step, final_reason)
+        return state.fail(step, reason)
 
     @staticmethod
     def _expect_wire(
@@ -2166,6 +2165,7 @@ class MySkyController:
         # In independent green-cursor mode, `expected_ptr` is None: keep the user's baseline A
         # intact without waiting for the OS pointer to move to B, while still catching user moves.
         if receipt.ok and not token.is_cancelled():
+            takeover = False
             if expected_ptr is not None:
                 guard.record_dispatched_pointer(expected_ptr)
                 post_ptr = self._wait_for_dispatched_pointer_sync(
@@ -2174,20 +2174,14 @@ class MySkyController:
                     token=token,
                     partial_epoch=partial_epoch,
                 )
-                if (
+                takeover = (
                     not token.is_cancelled()
                     and not self._is_dispatch_preempted(token, partial_epoch=partial_epoch)
                     and guard.detect_human_takeover(post_ptr)
-                ):
-                    self.runtime.release_held_pointer()
-                    return (
-                        _DispatchOutcome.DISPATCHED,
-                        receipt,
-                        "Human pointer takeover detected; yielding control",
-                    )
+                )
             elif self.runtime.uses_independent_cursor(action):
                 post_ptr = self.runtime.pointer_position()
-                if (
+                takeover = (
                     not token.is_cancelled()
                     and not self._is_dispatch_preempted(token, partial_epoch=partial_epoch)
                     and self._check_pointer_takeover(
@@ -2197,13 +2191,14 @@ class MySkyController:
                         ptr_after=post_ptr,
                     )
                     is not None
-                ):
-                    self.runtime.release_held_pointer()
-                    return (
-                        _DispatchOutcome.DISPATCHED,
-                        receipt,
-                        "Human pointer takeover detected; yielding control",
-                    )
+                )
+            if takeover:
+                self.runtime.release_held_pointer()
+                return (
+                    _DispatchOutcome.DISPATCHED,
+                    receipt,
+                    "Human pointer takeover detected; yielding control",
+                )
         return _DispatchOutcome.DISPATCHED, receipt, ""
 
     def _start_run_token(self, loop: asyncio.AbstractEventLoop) -> _RunToken:
@@ -2358,10 +2353,7 @@ class MySkyController:
             return "ok", None
         if speculative:
             return "hold", None
-        try:
-            await self._release_held_pointer()
-        except PointerStuck:
-            return "rejected", state.fail(step, "pointer_release_failed")
+        await self._release_held_pointer()
         card_id, raw_reason = confirm
         confirm_reason = raw_reason or "Confirmation required for pending confirmation card"
         reject_reason = ""
@@ -2852,16 +2844,9 @@ class MySkyController:
         action_id, action, confirm_card = proposal
         ctrl = v32_control(action)
         if ctrl == "hangup":
-            stuck = False
-            try:
-                await self._release_held_pointer()
-            except PointerStuck:
-                stuck = True
             await self._send_cancel_best_effort(ws, state.revision, send_lock=state.ws_send_lock)
             state.token.cancel()
-            return state.fail(
-                state.steps_done, "pointer_release_failed" if stuck else "skydive_hangup"
-            )
+            return state.fail(state.steps_done, "skydive_hangup")
         if ctrl in {"confirm", "confirm_cancel"}:
             if ctrl == "confirm":
                 await self._release_held_pointer()
@@ -2913,7 +2898,6 @@ class MySkyController:
         require_wid = self.runtime.requires_stable_window_id()
         live_err = self._validate_live_window(state.guard, live_fg, require_window_id=require_wid)
         if live_err is None and state.guard.detect_human_takeover(live_ptr):
-            await self._release_held_pointer()
             return state.fail(state.steps_done, "Human pointer takeover detected; yielding control")
         if live_err is None and not self._matches_captured_window(live_fg, frame):
             live_err = "blocked: foreground window changed since screenshot capture"
@@ -2981,9 +2965,6 @@ class MySkyController:
         )
         try:
             outcome, maybe_receipt, detail = await asyncio.shield(dispatch_task)
-        except PointerStuck:
-            state.guard.restore_loop_state(loop_snapshot)
-            return state.fail(state.steps_done, "pointer_release_failed")
         except asyncio.CancelledError:
             state.token.cancel()
             dispatch_task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
@@ -3063,8 +3044,6 @@ class MySkyController:
         )
         if state.token.is_cancelled():
             return await self._cancel_run(ws, state, state.steps_done)
-        if not maybe_receipt.ok and maybe_receipt.detail == "pointer_release_failed":
-            return state.fail(state.steps_done, "pointer_release_failed")
         if detail:
             return state.fail(state.steps_done, detail)
         return None
@@ -4073,18 +4052,14 @@ class MySkyController:
         live_title = live_fg.title or live_fg.app_name or frame.window_title
         loop_snapshot = state.guard.snapshot_loop_state()
         screen_changed = state.last_frame.changed(frame)
-        try:
-            verdict = await asyncio.to_thread(
-                state.guard.check_action,
-                action,
-                window_title=live_title,
-                frame_digest=frame.digest,
-                current_pointer_px=live_ptr,
-                screen_changed=screen_changed,
-            )
-        except PointerStuck:
-            state.guard.restore_loop_state(loop_snapshot)
-            return _StepDispatchResult(summary=state.fail(step, "pointer_release_failed"))
+        verdict = await asyncio.to_thread(
+            state.guard.check_action,
+            action,
+            window_title=live_title,
+            frame_digest=frame.digest,
+            current_pointer_px=live_ptr,
+            screen_changed=screen_changed,
+        )
         if state.token.is_cancelled():
             return _StepDispatchResult(summary=await self._cancel_run(ws, state, step - 1))
         if state.token.has_live_interrupt():
@@ -4136,11 +4111,6 @@ class MySkyController:
             return await self._dispatch_wait_action(
                 ws, state, step, action_id, action, live_title, FrameVisual.from_frame(frame)
             )
-        if action.kind in {ActionKind.DONE, ActionKind.ASK}:
-            try:
-                await self._release_held_pointer()
-            except PointerStuck:
-                return _StepDispatchResult(summary=state.fail(step, "pointer_release_failed"))
 
         dispatch_task = asyncio.create_task(
             asyncio.to_thread(
@@ -4157,9 +4127,6 @@ class MySkyController:
         )
         try:
             outcome, maybe_receipt, detail = await asyncio.shield(dispatch_task)
-        except PointerStuck:
-            state.guard.restore_loop_state(loop_snapshot)
-            return _StepDispatchResult(summary=state.fail(step, "pointer_release_failed"))
         except asyncio.CancelledError:
             state.token.cancel()
             dispatch_task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
@@ -4464,29 +4431,15 @@ class MySkyController:
             try:
                 summary = await self._run_goal_loop(state, url, headers)
             except Exception as exc:
-                if not self.runtime.pointer_stuck:
-                    try:
-                        await asyncio.to_thread(self.runtime.release_held_pointer)
-                    except PointerStuck:
-                        raise PointerStuck(f"pointer_release_failed:{type(exc).__name__}") from exc
-                if self.runtime.pointer_stuck and not isinstance(exc, PointerStuck):
+                if await self._ensure_pointer_released(state) and not isinstance(exc, PointerStuck):
                     raise PointerStuck(f"pointer_release_failed:{type(exc).__name__}") from exc
                 raise
 
-            stuck = state.pointer_stuck_abort or self.runtime.pointer_stuck
-            if not stuck:
-                try:
-                    await asyncio.to_thread(self.runtime.release_held_pointer)
-                except PointerStuck:
-                    stuck = True
-            if stuck:
-                return ControllerRunSummary(
-                    goal=summary.goal,
+            if await self._ensure_pointer_released(state):
+                return replace(
+                    summary,
                     completed=False,
-                    steps=summary.steps,
-                    revision=summary.revision,
                     reason=self._format_stuck_reason(summary.reason),
-                    receipts=summary.receipts,
                 )
             return summary
         finally:
@@ -4607,11 +4560,6 @@ class MySkyController:
                     )
                     if token.is_cancelled():
                         return await self._cancel_run(ws, state, step)
-                    if (
-                        not dispatched.receipt.ok
-                        and dispatched.receipt.detail == "pointer_release_failed"
-                    ):
-                        return state.fail(step, "pointer_release_failed")
                     if dispatched.post_takeover:
                         return state.fail(step, dispatched.post_takeover)
                     ctrl = v32_control(action)
@@ -4627,7 +4575,6 @@ class MySkyController:
                         ):
                             step += 1
                             continue
-                        await self._release_held_pointer()
                         if abort_done:
                             await self._send_cancel_best_effort(
                                 ws, state.revision, send_lock=state.ws_send_lock
@@ -4665,7 +4612,6 @@ class MySkyController:
                         if token.has_barge_in_or_steer() and step < self.settings.safety.max_steps:
                             step += 1
                             continue
-                        await self._release_held_pointer()
                         if state.prefetched_proposal is not None:
                             _, pf_aid, pf_action, _ = state.prefetched_proposal
                             state.prefetched_proposal = None
@@ -4688,7 +4634,6 @@ class MySkyController:
                             )
                         return noop_summary
                     step += 1
-                await self._release_held_pointer()
             except PointerStuck:
                 return state.fail(
                     min(self.settings.safety.max_steps, max(state.steps_done, step)),

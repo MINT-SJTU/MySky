@@ -10,7 +10,24 @@ from ..protocol import DesktopAction, FrameRecord, NormCoord
 
 
 class PlannerError(RuntimeError):
-    """Raised when the backing model fails or returns an invalid action."""
+    """Raised when the backing model fails or returns an invalid action.
+
+    `str(err)` remains wire-safe and redacted (forwarded to HTTP/WebSocket clients and HUD).
+    Optional `parse_detail` and `raw_text_snippet` attributes are strictly in-process diagnostics
+    for offline evaluation scripts and are never included in `args` or `str(err)`.
+    """
+
+    def __init__(
+        self,
+        *args: object,
+        parse_detail: str | None = None,
+        raw_text_snippet: str | None = None,
+    ) -> None:
+        super().__init__(*args)
+        self.parse_detail: str | None = parse_detail
+        self.raw_text_snippet: str | None = (
+            raw_text_snippet[:120] if raw_text_snippet is not None else None
+        )
 
 
 @dataclass(frozen=True)
