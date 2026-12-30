@@ -95,6 +95,49 @@ def _os_flock(fd: int, *, exclusive: bool = False, unlock: bool = False) -> None
         fcntl.flock(fd, fcntl.LOCK_UN if unlock else (flag | fcntl.LOCK_NB))
 
 
+def _resolve_git_dir(repo_root: pathlib.Path) -> pathlib.Path | None:
+    dot_git = repo_root / ".git"
+    if dot_git.is_dir():
+        return dot_git.resolve()
+    if dot_git.is_file():
+        with contextlib.suppress(OSError):
+            lines = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()
+            if lines and lines[0].strip().lower().startswith("gitdir:"):
+                raw = lines[0].split(":", 1)[1].strip()
+                if raw:
+                    gd = pathlib.Path(raw)
+                    gd = gd.resolve() if gd.is_absolute() else (repo_root / gd).resolve()
+                    if gd.is_dir():
+                        return gd
+    return None
+
+
+def _try_open_lock(path: pathlib.Path, *, exclusive: bool) -> tuple[str, int | None]:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError:
+        return "unwritable", None
+    try:
+        _os_flock(fd, exclusive=exclusive)
+        return "ok", fd
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        return "busy", None
+
+
+def _probe_dir_writable(path: pathlib.Path) -> None:
+    probe = path / f".mysky_write_probe.{os.getpid()}.{threading.get_ident()}"
+    try:
+        probe.mkdir()
+        probe.rmdir()
+    except OSError as exc:
+        with contextlib.suppress(OSError):
+            probe.rmdir()
+        raise _UpdateError("desktop_build_failed", "前端目录不可写，未修改本地代码。") from exc
+
+
 class _RepoLock:
     """In-process + cross-process shared/exclusive repo lock without ctypes."""
 
@@ -102,20 +145,23 @@ class _RepoLock:
         self._mu, self._readers, self._writer = threading.Lock(), 0, False
         self._fd: int | None = None
 
-    def acquire(self, path: pathlib.Path, *, exclusive: bool) -> bool:
+    def acquire(self, paths: tuple[pathlib.Path, ...], *, exclusive: bool) -> bool:
         with self._mu:
             if self._writer or (exclusive and self._readers > 0):
                 return False
             if exclusive or self._readers == 0:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
-                try:
-                    _os_flock(fd, exclusive=exclusive)
-                except OSError:
-                    with contextlib.suppress(OSError):
-                        os.close(fd)
+                acquired_fd: int | None = None
+                opened = False
+                for path in paths:
+                    status, fd = _try_open_lock(path, exclusive=exclusive)
+                    if status == "ok":
+                        acquired_fd, opened = fd, True
+                        break
+                    if status == "busy":
+                        return False
+                if not opened and exclusive:
                     return False
-                self._fd = fd
+                self._fd = acquired_fd
             self._writer = exclusive or self._writer
             self._readers += 0 if exclusive else 1
             return True
@@ -264,14 +310,15 @@ def _git_out(root: pathlib.Path, *args: str, timeout: float = 5.0) -> str | None
 
 
 def _read_git_head(root: pathlib.Path) -> str | None:
-    with contextlib.suppress(OSError):
-        txt = (root / ".git" / "HEAD").read_text(encoding="utf-8").strip()
-        if _SHA_RE.fullmatch(txt):
-            return txt.lower()
-        if txt.startswith("ref: ") and (ref := root / ".git" / txt[5:].strip()).is_file():
-            sha = ref.read_text(encoding="utf-8").strip()
-            if _SHA_RE.fullmatch(sha):
-                return sha.lower()
+    if (gd := _resolve_git_dir(root)) is not None:
+        with contextlib.suppress(OSError):
+            txt = (gd / "HEAD").read_text(encoding="utf-8").strip()
+            if _SHA_RE.fullmatch(txt):
+                return txt.lower()
+            if txt.startswith("ref: ") and (ref := gd / txt[5:].strip()).is_file():
+                sha = ref.read_text(encoding="utf-8").strip()
+                if _SHA_RE.fullmatch(sha):
+                    return sha.lower()
     return _git_out(root, "rev-parse", "HEAD")
 
 
@@ -416,12 +463,17 @@ class UpdateManager:
         self._repo_root = (repo_root or pathlib.Path(__file__).resolve().parents[2]).resolve()
         with _REPO_LOCKS_MU:
             self._repo_lock = _REPO_LOCKS.setdefault(str(self._repo_root), _RepoLock())
-        git_dir = self._repo_root / ".git"
         repo_h = hashlib.sha256(str(self._repo_root).encode("utf-8")).hexdigest()[:16]
-        self._repo_lock_path = (
-            (git_dir / "mysky.updater.lock")
-            if git_dir.is_dir()
+        fallback_lock = (
+            (state_dir / f".repo_{repo_h}.lock")
+            if state_dir is not None
             else (pathlib.Path(tempfile.gettempdir()) / f"mysky_repo_{repo_h}.lock")
+        )
+        git_dir = _resolve_git_dir(self._repo_root)
+        self._repo_lock_paths: tuple[pathlib.Path, ...] = (
+            (git_dir / "mysky.updater.lock", fallback_lock)
+            if git_dir is not None
+            else (fallback_lock,)
         )
         self._is_busy_cb = is_busy or (lambda: False)
         self._now_fn = now_fn or (lambda: datetime.now(timezone.utc))
@@ -429,6 +481,7 @@ class UpdateManager:
         self._lock, self._op_lock = threading.Lock(), asyncio.Lock()
         self._target: tuple[UpdateChannel, str, str | None] | None = None
         self._apply_ctx: tuple[int, UpdateChannel] | None = None
+        self._pending_dist_commit: str | None = None
         self._config_gen = 0
         self._task_locked = self._applying = self._closed = False
         self._bg_task: asyncio.Task[None] | None = None
@@ -471,7 +524,7 @@ class UpdateManager:
                 return False
             if self._task_locked:
                 return True
-            if not self._repo_lock.acquire(self._repo_lock_path, exclusive=False):
+            if not self._repo_lock.acquire(self._repo_lock_paths, exclusive=False):
                 return False
             self._task_locked = True
             return True
@@ -501,10 +554,25 @@ class UpdateManager:
         with self._lock:
             snap = replace(self._snapshot, **kw)
             self._snapshot = snap
+            pending = self._pending_dist_commit
         if persist and self._state_path is not None:
+            payload = snap.to_dict()
+            if pending:
+                payload["pending_dist_commit"] = pending
             with contextlib.suppress(OSError):
-                _write_json_atomic(self._state_path, snap.to_dict())
+                _write_json_atomic(self._state_path, payload)
         return snap
+
+    def _set_pending_dist(self, commit: str | None) -> None:
+        with self._lock:
+            self._pending_dist_commit = commit
+            snap = self._snapshot
+        if self._state_path is not None:
+            payload = snap.to_dict()
+            if commit:
+                payload["pending_dist_commit"] = commit
+            with contextlib.suppress(OSError):
+                _write_json_atomic(self._state_path, payload)
 
     def _fail(self, code: str, msg: str, **kw: Any) -> UpdateStatusSnapshot:
         kw.update(state="error", restart_required=False, busy_deferred=False, message=msg)
@@ -539,11 +607,18 @@ class UpdateManager:
             st = cast(UpdateState, rs) if isinstance(rs, str) and rs in _STATES else "idle"
             req, avail = bool(raw.get("restart_required")), bool(raw.get("update_available"))
             cur_c = self._build_info.commit.lower()
+            raw_pend = raw.get("pending_dist_commit")
+            pend = (
+                raw_pend.strip().lower()
+                if isinstance(raw_pend, str) and _SHA_RE.fullmatch(raw_pend.strip())
+                else None
+            )
+            self._pending_dist_commit = pend
             cmp = compare_versions(self._build_info.version, ver) if ver else None
             done = bool(cur_c and commit == cur_c) or bool(
                 cmp is not None and cmp >= 0 and not (cur_c and commit)
             )
-            if req and done:
+            if req and done and not pend:
                 st, req, avail = "up_to_date", False, False
             elif req:
                 st, avail = "restart_required", False
@@ -905,6 +980,16 @@ class UpdateManager:
             if ctx is not None and (self._config_gen != ctx[0] or self._snapshot.channel != ctx[1]):
                 raise _ChannelSwitchedError()
 
+    def _heal_pending_dist(self, head: str) -> BuildInfo:
+        _probe_dir_writable(self._repo_root / "desktop")
+        stage_root, stage_dist = self._stage_desktop_dist(head)
+        try:
+            self._install_staged_dist(stage_dist)
+        finally:
+            shutil.rmtree(stage_root, ignore_errors=True)
+        self._set_pending_dist(None)
+        return resolve_build_info(self._repo_root)
+
     def _execute_git_ff_sync(self, fetch_ref: str, expected_commit: str | None) -> BuildInfo | None:
         prev_head = self._validate_clean_main_repo()
         fetch = _git(self._repo_root, "fetch", "--no-tags", "origin", fetch_ref, timeout=60.0)
@@ -918,18 +1003,25 @@ class UpdateManager:
         if expected_commit and not fetched.lower().startswith(expected_commit.lower()):
             raise _UpdateError("target_commit_mismatch", "远端提交与检查结果不一致。")
         self._check_channel_unmodified()
+        has_dist = (self._repo_root / "desktop" / "dist").is_dir()
+        with self._lock:
+            pending = self._pending_dist_commit
         if fetched == prev_head or self._is_ancestor(fetched):
+            if pending and has_dist:
+                return self._heal_pending_dist(prev_head)
             return None
         fwd = _git(self._repo_root, "merge-base", "--is-ancestor", prev_head, fetched, timeout=5.0)
         if fwd is None or fwd[0] != 0:
             raise _UpdateError("fast_forward_failed", "无法快进合并，请手动同步。")
         diff_out = ""
-        if (self._repo_root / "desktop" / "dist").is_dir():
+        if has_dist:
             span = f"{prev_head}..{fetched}"
             diff_out = (
                 _git_out(self._repo_root, "diff", "--name-only", span, "--", "desktop/") or ""
             )
-        needs_dist = any(_is_desktop_web_source(p) for p in diff_out.splitlines())
+        needs_dist = has_dist and (
+            bool(pending) or any(_is_desktop_web_source(p) for p in diff_out.splitlines())
+        )
         cnt = _git_out(self._repo_root, "rev-list", "--count", fetched)
         raw_dt = _git_out(self._repo_root, "show", "-s", "--format=%cI", fetched)
         rel = format_iso_utc(parse_iso_utc(raw_dt))
@@ -937,20 +1029,31 @@ class UpdateManager:
         stage_dist: pathlib.Path | None = None
         try:
             if needs_dist:
+                _probe_dir_writable(self._repo_root / "desktop")
                 stage_root, stage_dist = self._stage_desktop_dist(fetched)
             if self._is_busy():
                 raise UpdateBusyError(self.snapshot())
             if self._validate_clean_main_repo() != prev_head:
                 raise _UpdateError("fast_forward_failed", "更新期间本地提交已变化，已取消合并。")
             self._check_channel_unmodified()
+            if stage_dist is not None:
+                _probe_dir_writable(self._repo_root / "desktop")
+                self._set_pending_dist(fetched)
             merge = _git(self._repo_root, "merge", "--ff-only", fetched, timeout=15.0)
             if merge is None or merge[0] != 0:
+                if stage_dist is not None and not pending:
+                    self._set_pending_dist(None)
                 raise _UpdateError("fast_forward_failed", "无法快进合并，请手动同步。")
             new_head = _read_git_head(self._repo_root)
             if not new_head or new_head == prev_head:
+                if stage_dist is not None and not pending:
+                    self._set_pending_dist(None)
+                if pending and has_dist:
+                    return self._heal_pending_dist(prev_head)
                 return None
             if stage_dist is not None:
                 self._install_staged_dist(stage_dist)
+                self._set_pending_dist(None)
         finally:
             if stage_root is not None:
                 shutil.rmtree(stage_root, ignore_errors=True)
@@ -975,7 +1078,10 @@ class UpdateManager:
             fresh = await self._check_once()
             with self._lock:
                 checked = self._target
+                pending = self._pending_dist_commit
             if not fresh.update_available or checked is None:
+                if pending and fresh.state == "up_to_date":
+                    return (checked[1] if checked else "refs/heads/main"), None
                 return None, None
             new_t = (fresh.latest_tag, fresh.latest_version, fresh.latest_commit)
             if shown is not None and new_t != shown:
@@ -1099,7 +1205,7 @@ class UpdateManager:
                     reject = "channel"
                 elif self._task_locked:
                     reject = "busy"
-                elif not self._repo_lock.acquire(self._repo_lock_path, exclusive=True):
+                elif not self._repo_lock.acquire(self._repo_lock_paths, exclusive=True):
                     reject = "lock"
                 else:
                     self._applying, self._apply_ctx = True, (start_gen, start_ch)

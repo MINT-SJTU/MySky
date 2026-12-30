@@ -1008,3 +1008,138 @@ async def test_rev3_isolated_build_preserves_user_work_lock_path_queue_cancel_an
     m_q.release_task_lock()
     assert _git(l2, "rev-parse", "HEAD") == s2_1
     assert sha1 != sha2
+
+
+async def test_rev4_dist_install_self_heal_linked_worktree_and_readonly_git(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Unwritable desktop/ fails BEFORE merge (Layer 1) and retry succeeds once restored.
+    d1 = tmp_path / "dist_guard"
+    d1.mkdir()
+    local, remote, _s0 = _init_repo_with_origin(d1)
+    (local / ".gitignore").write_text("desktop/dist/\n", encoding="utf-8")
+    _git(local, "add", ".gitignore")
+    _git(local, "commit", "-m", "ignore dist")
+    _git(local, "push", "origin", "main")
+    base_head = _git(local, "rev-parse", "HEAD")
+    dist = local / "desktop" / "dist"
+    dist.mkdir(parents=True)
+    (dist / "settings.html").write_text("v1", encoding="utf-8")
+    sha2 = _push_remote_commit(
+        d1, remote, filename="desktop/src/item.ts", content="v2", tag="v99.0.0"
+    )
+
+    orig_run = subprocess.run
+
+    def _fake_build(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(cmd, list) and "build:web" in cmd:
+            out_dir = pathlib.Path(kwargs["cwd"]) / cmd[cmd.index("--outDir") + 1]
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "settings.html").write_text("v2", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "ok", "")
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _fake_build)
+    st1 = d1 / "state"
+    mgr = UpdateManager(UpdateSettings(channel="main"), state_dir=st1, repo_root=local)
+
+    if sys.platform != "win32" and os.geteuid() != 0:
+        (local / "desktop").chmod(0o555)
+        try:
+            snap_denied = await mgr.apply_update()
+        finally:
+            (local / "desktop").chmod(0o755)
+        assert snap_denied.error == "desktop_build_failed"
+        assert _git(local, "rev-parse", "HEAD") == base_head
+        assert (dist / "settings.html").read_text(encoding="utf-8") == "v1"
+
+    # 2. Layer 2: even if _install_staged_dist fails AFTER merge, pending_dist_commit self-heals
+    # across both same-manager retry and fresh restarted manager!
+    orig_install = mgr._install_staged_dist
+    fail_once = {"hit": False}
+
+    def _flaky_install(stage_dist: pathlib.Path) -> None:
+        if not fail_once["hit"]:
+            fail_once["hit"] = True
+            raise _UpdateError_for_test()
+        orig_install(stage_dist)
+
+    def _UpdateError_for_test() -> Exception:
+        from mysky.updater import _UpdateError
+
+        return _UpdateError("desktop_build_failed", "simulated post-merge swap failure")
+
+    mgr._install_staged_dist = _flaky_install  # type: ignore[method-assign]
+    snap_post_fail = await mgr.apply_update()
+    assert snap_post_fail.error == "desktop_build_failed"
+    assert _git(local, "rev-parse", "HEAD") == sha2
+    assert (dist / "settings.html").read_text(encoding="utf-8") == "v1"
+
+    # Fresh manager after simulated restart still sees pending_dist_commit and heals dist -> v2!
+    fresh_mgr = UpdateManager(UpdateSettings(channel="main"), state_dir=st1, repo_root=local)
+    healed = await fresh_mgr.apply_update()
+    assert healed.state == "restart_required"
+    assert healed.restart_required is True
+    assert (dist / "settings.html").read_text(encoding="utf-8") == "v2"
+    monkeypatch.setattr(subprocess, "run", orig_run)
+
+    # 3. Linked worktree shares <gitdir>/mysky.updater.lock across different TMPDIRs & state_dirs.
+    d2 = tmp_path / "wt_lock"
+    d2.mkdir()
+    main_repo, r2, s2_1 = _init_repo_with_origin(d2)
+    _push_remote_commit(d2, r2, content="v2\n")
+    _git(main_repo, "checkout", "-b", "other")
+    linked = d2 / "linked_tree"
+    _git(main_repo, "worktree", "add", str(linked), "main")
+    assert (linked / ".git").is_file()
+
+    sep_tmp = d2 / "sep_tmp"
+    sep_tmp.mkdir()
+    holder = (
+        "import pathlib, sys; "
+        "from mysky.config import UpdateSettings; "
+        "from mysky.updater import UpdateManager; "
+        "m = UpdateManager(UpdateSettings(channel='main'), "
+        "repo_root=pathlib.Path(sys.argv[1]), state_dir=pathlib.Path(sys.argv[2])); "
+        "print(m.acquire_task_lock(), flush=True); input(); m.release_task_lock()"
+    )
+    env_child = {
+        **os.environ,
+        "TMPDIR": str(sep_tmp),
+        "PYTHONPATH": str(pathlib.Path(__file__).resolve().parents[1] / "src"),
+    }
+    proc = subprocess.Popen(
+        [sys.executable, "-c", holder, str(linked), str(d2 / "child_state")],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+        env=env_child,
+    )
+    try:
+        assert proc.stdout is not None and proc.stdout.readline().strip() == "True"
+        m_parent = UpdateManager(
+            UpdateSettings(channel="main"), state_dir=d2 / "parent_state", repo_root=linked
+        )
+        assert (await m_parent.apply_update()).error == "update_in_progress"
+        assert _git(linked, "rev-parse", "HEAD") == s2_1
+    finally:
+        proc.communicate("\n", timeout=5)
+
+    # 4. Read-only .git/ gracefully falls back for acquire_task_lock without PermissionError.
+    if sys.platform != "win32" and os.geteuid() != 0:
+        d3 = tmp_path / "ro_git"
+        d3.mkdir()
+        ro_repo, _r3, _s3 = _init_repo_with_origin(d3)
+        (ro_repo / ".git").chmod(0o555)
+        try:
+            m_ro = UpdateManager(
+                UpdateSettings(channel="main", enabled=False),
+                state_dir=d3 / "state",
+                repo_root=ro_repo,
+            )
+            assert m_ro.acquire_task_lock() is True
+            m_ro.release_task_lock()
+            assert m_ro.acquire_task_lock() is True
+            m_ro.release_task_lock()
+        finally:
+            (ro_repo / ".git").chmod(0o755)
