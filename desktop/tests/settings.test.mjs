@@ -54,6 +54,13 @@ test("settings slimming: retired modules, dead controls, and duplicate polling b
   assert.ok(src.includes("Qwen3-ASR-1.7B"));
   assert.ok(src.includes("relaunchForUpdate"));
   assert.ok(src.includes("openReleaseNotesUrl"));
+
+  // Rev 2 behavioral wiring: 1-shot low-revision confirm read, foreground force refresh, and npm test script.
+  assert.ok(src.includes("const confirmRes = await fetch(`${http}/api/settings`"));
+  assert.ok(src.includes("voiceModelsRes.refresh(true)"));
+  const pkg = JSON.parse(fs.readFileSync(path.resolve(SETTINGS_DIR, "../../package.json"), "utf8"));
+  assert.ok(pkg.scripts.test.includes("tests/hud-logic.test.mjs"));
+  assert.ok(pkg.scripts.test.includes("tests/settings.test.mjs"));
 });
 
 test("settingsHelpers: draft/patch/rebase, update state description, and voice model card helpers", () => {

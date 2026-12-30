@@ -9,7 +9,7 @@
     "build:web": "vite build",
     "dev:web": "vite",
     "start": "npm run build:web && electron .",
-    "test": "node --experimental-strip-types --test tests/hud-logic.test.mjs"
+    "test": "node --experimental-strip-types --test tests/hud-logic.test.mjs tests/settings.test.mjs"
   },
   "dependencies": {
     "react": "^18.3.1",

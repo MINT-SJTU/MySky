@@ -121,9 +121,9 @@ function usePollingResource<T>(opts: {
     setLoaded(true);
   }, []);
 
-  const refresh = useCallback(() => {
+  const refresh = useCallback((force = false) => {
     const st = ref.current;
-    if (!st.alive || st.opts.paused) return;
+    if (!st.alive || (!force && st.opts.paused)) return;
     clearTimer();
     st.ctrl?.abort();
     const ctrl = new AbortController();
@@ -328,7 +328,7 @@ function SettingsEditor({ http, uiToken, platform, initial }: { http: string; ui
       const d = raw as VoiceModelsOverview | null;
       return d && Array.isArray(d.models) && d.download ? d : null;
     },
-    pollDelayMs: (d) => (isVoiceModelDownloadActive(d?.download) ? 400 : d === null ? 1500 : null),
+    pollDelayMs: (d, loaded) => (isVoiceModelDownloadActive(d?.download) ? 400 : loaded && d === null ? 1500 : null),
     onData: (d) => {
       const wasActive = liveRef.current.prevVoiceDlActive;
       const nowActive = isVoiceModelDownloadActive(d.download);
@@ -349,7 +349,7 @@ function SettingsEditor({ http, uiToken, platform, initial }: { http: string; ui
       const s = raw as UpdateStatusSnapshot | null;
       return s && typeof s.state === "string" ? s : null;
     },
-    pollDelayMs: (s) => (s?.state === "checking" || s?.state === "updating" ? 1500 : null),
+    pollDelayMs: (s, loaded) => ((loaded && s === null) || s?.state === "checking" || s?.state === "updating" ? 1500 : null),
   });
 
   const voiceModelsOverview = voiceModelsRes.data;
@@ -380,7 +380,7 @@ function SettingsEditor({ http, uiToken, platform, initial }: { http: string; ui
     const onVis = () => {
       const visible = !document.hidden;
       setPageVisible(visible);
-      if (visible && !liveRef.current.unmounted) voiceModelsRes.refresh();
+      if (visible && !liveRef.current.unmounted) voiceModelsRes.refresh(true);
     };
     document.addEventListener("visibilitychange", onVis);
     return () => document.removeEventListener("visibilitychange", onVis);
@@ -504,19 +504,31 @@ function SettingsEditor({ http, uiToken, platform, initial }: { http: string; ui
 
   useEffect(() => {
     const isSaving = () => liveRef.current.busy === "save";
+    let settingsCtrl: AbortController | null = null;
     const syncFromDaemon = async () => {
       if (isSaving()) return;
       const reqGen = ++fetchGenRef.current;
+      settingsCtrl?.abort();
+      const ctrl = new AbortController();
+      settingsCtrl = ctrl;
       healthRes.refresh();
       voiceModelsRes.refresh();
       updateRes.refresh();
       void window.myskyDesktop?.getVoiceHotkeyState?.().then((s) => !liveRef.current.unmounted && s && setHotkeyState(s)).catch(() => {});
       try {
-        const res = await fetch(`${http}/api/settings`, { cache: "no-store", headers: buildUiAuthHeaders(uiToken) });
+        const res = await fetch(`${http}/api/settings`, { cache: "no-store", signal: ctrl.signal, headers: buildUiAuthHeaders(uiToken) });
         if (!res.ok) return;
-        const fresh = (await res.json()) as UiSettings;
-        if (isSaving() || reqGen !== fetchGenRef.current) return;
-        if (!shouldApplyRemoteSnapshot(fresh.revision, latestRevisionRef.current)) return;
+        let fresh = (await res.json()) as UiSettings;
+        if (isSaving() || ctrl.signal.aborted || reqGen !== fetchGenRef.current) return;
+        if (!shouldApplyRemoteSnapshot(fresh.revision, latestRevisionRef.current)) {
+          if (liveRef.current.dirtyKeys.size > 0) return;
+          const confirmRes = await fetch(`${http}/api/settings`, { cache: "no-store", signal: ctrl.signal, headers: buildUiAuthHeaders(uiToken) });
+          if (!confirmRes.ok) return;
+          const confirmed = (await confirmRes.json()) as UiSettings;
+          if (isSaving() || ctrl.signal.aborted || reqGen !== fetchGenRef.current || liveRef.current.dirtyKeys.size > 0) return;
+          if (confirmed.revision !== fresh.revision && confirmed.revision < latestRevisionRef.current) return;
+          fresh = confirmed;
+        }
         if (JSON.stringify(fresh) === JSON.stringify(liveRef.current.saved)) return;
         const { nextDirty, safetyConflict, originTokenDropped, otherConflict } = applyRemoteRebase(fresh);
         if (originTokenDropped) setNotice({ ok: false, text: "其他窗口已修改网关地址，已清空未保存的鉴权令牌，请核对新地址后重新输入。" });
@@ -525,6 +537,8 @@ function SettingsEditor({ http, uiToken, platform, initial }: { http: string; ui
         else if (nextDirty.size === 0) setNotice(null);
       } catch {
         // Ignore transient focus sync errors.
+      } finally {
+        if (settingsCtrl === ctrl) settingsCtrl = null;
       }
     };
     const onFocus = () => void syncFromDaemon();
@@ -532,6 +546,7 @@ function SettingsEditor({ http, uiToken, platform, initial }: { http: string; ui
     const offRefresh = window.myskyDesktop?.onSettingsRefresh?.(() => void syncFromDaemon());
     return () => {
       fetchGenRef.current += 1;
+      settingsCtrl?.abort();
       window.removeEventListener("focus", onFocus);
       offRefresh?.();
     };
