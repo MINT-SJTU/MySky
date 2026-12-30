@@ -1,3 +1,4 @@
+import { LIVE_ACT_VOICE_HINT } from "../shared/copy.ts";
 import type {
   NoticeItem,
   OverlayActionKind,
@@ -206,6 +207,7 @@ export function deriveOverlayCaption(params: {
   voiceActive: boolean;
   voicePhase: VoiceActivityPhase;
   isBargeIn: boolean;
+  liveActWhileSpeaking?: boolean;
   audioLevel: number;
   livePartial: string;
   lastRecognized: string;
@@ -227,6 +229,17 @@ export function deriveOverlayCaption(params: {
       tone: "barge_in",
       tag: "打断纠偏",
       text: partial || params.voiceHint.trim() || "请直接说新指令…",
+      showWave: params.voiceActive,
+      audioLevel: level,
+      connecting: params.voicePhase === "connecting",
+    };
+  }
+
+  if (params.liveActWhileSpeaking) {
+    return {
+      tone: "speaking",
+      tag: "边听边做",
+      text: partial || params.voiceHint.trim() || LIVE_ACT_VOICE_HINT,
       showWave: params.voiceActive,
       audioLevel: level,
       connecting: params.voicePhase === "connecting",

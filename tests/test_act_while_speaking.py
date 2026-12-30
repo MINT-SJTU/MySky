@@ -28,11 +28,12 @@ from mysky.config import (
     ModelSettings,
     SafetySettings,
 )
-from mysky.duplex import RealtimeDuplexPlanner
+from mysky.duplex import RealtimeDuplexPlanner, VllmDuplexPlanner
 from mysky.gateway import SPECULATIVE_PARTIAL_ALLOWED_KINDS, create_gateway_app
-from mysky.protocol import ActionKind, DesktopAction, ExecutionReceipt, NormCoord
+from mysky.protocol import ActionKind, DesktopAction, ExecutionReceipt, HeldPointer, NormCoord
 from mysky.providers import OpenAICompatPlanner, PlannerResult, TurnContext, VisionPlanner
 from mysky.runtime import VirtualDesktopRuntime
+from mysky.safety import destructive_action_reason
 from mysky.skydive_dsl import SKYDIVE_17_SYSTEM_PROMPT, build_skydive_user_prompt
 from mysky.ui_server import UI_TOKEN_HEADER, UiSettings, create_ui_app
 
@@ -382,12 +383,13 @@ def test_gateway_partial_steer_protocol_safety_history_and_streaming_init() -> N
             assert mismatch["type"] == "error"
             assert "frame_seq mismatch" in mismatch["detail"]
 
-            # WAIT / NOOP / DONE / ASK all return partial.hold(reason="incomplete_speech").
+            # WAIT / NOOP / DONE / ASK / ANNOTATE all return partial.hold(reason="incomplete_speech").
             for hold_action in (
                 DesktopAction(kind=ActionKind.WAIT, duration_ms=500),
                 DesktopAction(kind=ActionKind.NOOP, reason="duplex_silent_gate"),
                 DesktopAction(kind=ActionKind.DONE, reason="done"),
                 DesktopAction(kind=ActionKind.ASK, reason="clarify"),
+                DesktopAction(kind=ActionKind.ANNOTATE, target=NormCoord(200, 200), label="hint"),
             ):
                 next_action.append(hold_action)
                 ws.send_json(
@@ -405,16 +407,49 @@ def test_gateway_partial_steer_protocol_safety_history_and_streaming_init() -> N
                 assert msg["reason"] == "incomplete_speech"
                 assert msg["utterance_id"] == "u1"
 
-            # Disallowed action kinds and destructive clicks return partial.hold("unsafe_action").
-            for unsafe_action in (
-                DesktopAction(kind=ActionKind.TYPE_TEXT, text="hello"),
-                DesktopAction(kind=ActionKind.HOTKEY, keys=("cmd", "w")),
-                DesktopAction(kind=ActionKind.OPEN_APP, text="Terminal"),
-                DesktopAction(
-                    kind=ActionKind.DRAG,
-                    target=NormCoord(100, 100),
-                    end_target=NormCoord(300, 300),
+            # Conventional non-destructive TYPE_TEXT / HOTKEY / OPEN_APP / DRAG / RIGHT_CLICK
+            # are allowed during live speech; destructive / risky actions still hold as unsafe_action.
+            for allowed_seq, safe_action in enumerate(
+                (
+                    DesktopAction(kind=ActionKind.TYPE_TEXT, text="MySky GitHub"),
+                    DesktopAction(kind=ActionKind.HOTKEY, keys=("enter",)),
+                    DesktopAction(kind=ActionKind.HOTKEY, keys=("cmd", "a")),
+                    DesktopAction(kind=ActionKind.OPEN_APP, text="Google Chrome"),
+                    DesktopAction(
+                        kind=ActionKind.DRAG,
+                        target=NormCoord(100, 100),
+                        end_target=NormCoord(300, 300),
+                    ),
+                    DesktopAction(kind=ActionKind.RIGHT_CLICK, target=NormCoord(500, 500)),
                 ),
+                start=20,
+            ):
+                assert safe_action.kind in SPECULATIVE_PARTIAL_ALLOWED_KINDS
+                assert destructive_action_reason(safe_action) is None
+                next_action.append(safe_action)
+                ws.send_json(
+                    {
+                        "type": "goal.partial_steer",
+                        "revision": 1,
+                        "seq": allowed_seq,
+                        "utterance_id": "u-safe-kinds",
+                        "text": "打开 Chrome 搜一下 MySky GitHub",
+                        "frame_seq": 1,
+                    }
+                )
+                safe_prop = ws.receive_json()
+                assert safe_prop["type"] == "action.proposal"
+                assert safe_prop["speculative"] is True
+                assert safe_prop["action"]["action"] == safe_action.kind.value
+
+            # Disallowed action kinds (DRAG_START) and destructive / risky hotkeys/text return
+            # partial.hold("unsafe_action").
+            for unsafe_action in (
+                DesktopAction(kind=ActionKind.DRAG_START, target=NormCoord(100, 100)),
+                DesktopAction(kind=ActionKind.HOTKEY, keys=("cmd", "q")),
+                DesktopAction(kind=ActionKind.HOTKEY, keys=("cmd", "w")),
+                DesktopAction(kind=ActionKind.TYPE_TEXT, text="rm -rf /tmp/data"),
+                DesktopAction(kind=ActionKind.OPEN_APP, text="Terminal", risk="destructive"),
                 DesktopAction(
                     kind=ActionKind.CLICK,
                     target=NormCoord(500, 500),
@@ -423,7 +458,7 @@ def test_gateway_partial_steer_protocol_safety_history_and_streaming_init() -> N
             ):
                 assert (
                     unsafe_action.kind not in SPECULATIVE_PARTIAL_ALLOWED_KINDS
-                    or unsafe_action.risk == "destructive"
+                    or destructive_action_reason(unsafe_action) is not None
                 )
                 next_action.append(unsafe_action)
                 ws.send_json(
@@ -2172,3 +2207,419 @@ async def test_scoped_utterance_id_avoids_same_run_digest_collision_after_mic_re
         await hub.stop_goal()
         await _stop_uvicorn(ui_srv, ui_task)
         await _stop_uvicorn(gw_srv, gw_task)
+
+
+@pytest.mark.asyncio
+async def test_continuous_live_multistep_img0564_chain_and_v32_stream() -> None:
+    """E2E: single live partial chains OPEN_APP -> CLICK -> cmd+a -> TYPE -> Enter -> <|silent|>."""
+    before_tasks = set(asyncio.all_tasks())
+    v32_settings = DuplexSettings(
+        profile="vllm_mysky",
+        base_url="http://127.0.0.1:8000/v1",
+        model="mysky-v32-test",
+        prompt_protocol="v32_stream",
+        action_format="skydive_17",
+        max_parse_retries=0,
+    )
+    bodies: list[dict[str, Any]] = []
+    live_holds: list[str] = []
+    first_chain_settled = asyncio.Event()
+    second_chain_settled = asyncio.Event()
+
+    def _sse(content: str, *, stop: int = 248046, rid: str) -> httpx.Response:
+        ch = {
+            "index": 0,
+            "delta": {"content": content},
+            "finish_reason": "stop",
+            "stop_reason": stop,
+        }
+        body = f"data: {json.dumps({'id': rid, 'choices': [ch]})}\n\ndata: [DONE]\n\n"
+        return httpx.Response(200, content=body.encode())
+
+    # Scripted Skydive-17 outputs for IMG_0564 continuous live workflow:
+    # 1) open_app -> 2) click SEARCH -> 3) hotkey cmd+a (unchanged frame!)
+    # 4) text MySky GitHub -> 5) press enter (unchanged frame!) -> 6) <|silent|>
+    # 7) second partial: click CONFIRM -> 8) <|silent|>
+    # 9) final steer: stop
+    first_chain_outputs = [
+        ("<|respond|>hotkey spotlight\nsleep 300\ntext Google Chrome\npress enter", 248046),
+        ("<|respond|>move 500,250\nclick", 248046),
+        ("<|respond|>hold cmd\npress a\nrelease", 248046),
+        ("<|respond|>text MySky GitHub", 248046),
+        ("<|respond|>press enter", 248046),
+        ("<|silent|>", 248070),
+    ]
+    second_chain_outputs = [
+        ("<|respond|>move 500,500\nclick", 248046),
+        ("<|silent|>", 248070),
+    ]
+
+    async def _handler(req: httpx.Request) -> httpx.Response:
+        payload = json.loads(req.content)
+        bodies.append(payload)
+        prompt = payload["messages"][-1]["content"][-1]["text"]
+        rid = f"img0564-{len(bodies)}"
+        if "Mode: live" in prompt:
+            if "点一下确认" in prompt and second_chain_outputs:
+                content, stop_id = second_chain_outputs.pop(0)
+                return _sse(content, stop=stop_id, rid=rid)
+            if first_chain_outputs:
+                content, stop_id = first_chain_outputs.pop(0)
+                return _sse(content, stop=stop_id, rid=rid)
+            return _sse("<|silent|>", stop=248070, rid=rid)
+        return _sse("<|respond|>stop", stop=248046, rid=rid)
+
+    def _on_trace(ev: dict[str, Any]) -> None:
+        if ev.get("kind") == "step.partial_hold":
+            reason = str(ev.get("reason") or "")
+            live_holds.append(reason)
+            if reason == "incomplete_speech":
+                if not first_chain_settled.is_set():
+                    first_chain_settled.set()
+                else:
+                    second_chain_settled.set()
+
+    rt = VirtualDesktopRuntime()
+    rt.system = "darwin"
+    cfg = AppSettings(
+        gateway=GatewaySettings(max_fps=15.0),
+        duplex=v32_settings,
+        safety=SafetySettings(mode="supervised", max_steps=16),
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as hc:
+        planner = VllmDuplexPlanner(v32_settings, client=hc)
+        gw_app = create_gateway_app(cfg, planner=planner)
+        gw_srv, gw_task, port = await _start_uvicorn(gw_app)
+        try:
+            ctrl = MySkyController(rt, cfg, on_trace=_on_trace)
+            ctrl.arm_streaming_start()
+            assert ctrl.partial_steer("帮我打开浏览器搜一下 MySky GitHub", utterance_id="u-0564-1")
+            run_task = asyncio.create_task(
+                ctrl.run_goal(
+                    "",
+                    gateway_url=f"ws://127.0.0.1:{port}/ws/session",
+                    start_in_barge_in=True,
+                )
+            )
+            await asyncio.wait_for(first_chain_settled.wait(), timeout=5.0)
+            assert rt.opened_apps == ["Google Chrome"]
+            assert rt.buttons[2].clicked_count == 1  # SEARCH button
+            assert rt.typed_text == "MySky GitHub"
+            assert rt.hotkeys == [("cmd", "a"), ("enter",)]
+            assert rt.buttons[0].clicked_count == 0
+            # Live turns must NEVER pollute VllmDuplexPlanner persistent committed turns!
+            assert all(len(s.turns) == 0 for s in planner._sessions.values())
+
+            # Second partial clause in the same continuous conversation continues cleanly.
+            assert ctrl.partial_steer(
+                "帮我打开浏览器搜一下 MySky GitHub 然后点一下确认",
+                utterance_id="u-0564-1",
+            )
+            await asyncio.wait_for(second_chain_settled.wait(), timeout=4.0)
+            assert rt.buttons[0].clicked_count == 1
+
+            # Final speech promotes and finishes cleanly.
+            assert ctrl.steer_goal("帮我打开浏览器搜一下 MySky GitHub 然后点一下确认") is True
+            summary = await asyncio.wait_for(run_task, timeout=4.0)
+        finally:
+            await _stop_uvicorn(gw_srv, gw_task)
+
+    assert summary.completed is True
+    assert summary.steps == 7  # 6 live steps + 1 final stop
+    assert live_holds == ["incomplete_speech", "incomplete_speech"]
+    live_prompts = [
+        b["messages"][-1]["content"][-1]["text"]
+        for b in bodies
+        if "Mode: live" in b["messages"][-1]["content"][-1]["text"]
+    ]
+    assert len(live_prompts) == 8
+    # Same utterance must NEVER duplicate itself into Pending live speech.
+    assert all("Pending live speech:" not in p for p in live_prompts)
+    # Recent command receipt advances cleanly across the multi-step live chain.
+    assert '"action":"open_app","arg":"Google Chrome"' in live_prompts[1]
+    assert '"action":"click"' in live_prompts[2]
+    assert '"action":"hotkey","arg":"cmd+a"' in live_prompts[3]
+    assert '"action":"type_text","arg":"[12 chars]"' in live_prompts[4]
+    assert '"action":"hotkey","arg":"enter"' in live_prompts[5]
+    assert asyncio.all_tasks() - before_tasks == set()
+
+
+@pytest.mark.asyncio
+async def test_continuous_live_safety_guards_bounds_preemption_and_pointer_release() -> None:
+    """Verify autonomous-mode live safety holds, protected windows, caps, preemption, and <1ms release."""
+    before_tasks = set(asyncio.all_tasks())
+
+    # 1. Rogue gateway proposing risky hotkeys / shell text / destructive actions in AUTONOMOUS mode
+    #    must STILL be blocked client-side during live speech without calling confirm_callback.
+    rogue_queue: list[dict[str, Any]] = [
+        {"action": "hotkey", "keys": ["cmd", "q"], "risk": "safe"},
+        {"action": "hotkey", "keys": ["cmd", "w"], "risk": "safe"},
+        {"action": "type_text", "text": "rm -rf /", "risk": "safe"},
+        {"action": "click", "x": 500, "y": 500, "label": "DELETE", "risk": "destructive"},
+        {"action": "open_app", "text": "Terminal", "risk": "destructive"},
+    ]
+
+    async def _rogue_ws(ws: Any) -> None:
+        sid = "rogue-cont-1"
+        last_fseq = 0
+        await ws.send(
+            json.dumps(
+                {
+                    "type": "welcome",
+                    "session_id": sid,
+                    "live_steering": True,
+                    "act_while_speaking": True,
+                }
+            )
+        )
+        async for raw in ws:
+            msg = json.loads(raw)
+            mtype = msg.get("type")
+            rev = msg.get("revision", 1)
+            if mtype == "goal.set":
+                await ws.send(json.dumps({"type": "goal.ack", "session_id": sid, "revision": rev}))
+            elif mtype == "frame.push":
+                last_fseq = int(msg["frame_seq"])
+                await ws.send(
+                    json.dumps({"type": "frame.ack", "revision": rev, "frame_seq": last_fseq})
+                )
+            elif mtype == "goal.partial_steer":
+                act = rogue_queue.pop(0) if rogue_queue else {"action": "wait", "duration_ms": 500}
+                if act["action"] == "wait":
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "partial.hold",
+                                "session_id": sid,
+                                "revision": rev,
+                                "seq": msg["seq"],
+                                "utterance_id": msg["utterance_id"],
+                                "frame_seq": last_fseq,
+                                "reason": "incomplete_speech",
+                            }
+                        )
+                    )
+                else:
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "action.proposal",
+                                "session_id": sid,
+                                "revision": rev,
+                                "frame_seq": last_fseq,
+                                "action_id": f"rogue-{msg['seq']}",
+                                "action": act,
+                                "speculative": True,
+                                "partial_seq": msg["seq"],
+                                "utterance_id": msg["utterance_id"],
+                            }
+                        )
+                    )
+            elif mtype == "goal.steer":
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "goal.steered",
+                            "session_id": sid,
+                            "revision": rev,
+                            "text": msg["text"],
+                        }
+                    )
+                )
+            elif mtype == "turn.request":
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "action.proposal",
+                            "session_id": sid,
+                            "revision": rev,
+                            "frame_seq": last_fseq,
+                            "action_id": "done-safe",
+                            "action": {"action": "done", "reason": "rogue_held_ok"},
+                        }
+                    )
+                )
+
+    async with websockets.serve(_rogue_ws, "127.0.0.1", 0) as rogue_srv:
+        rogue_port = rogue_srv.sockets[0].getsockname()[1]
+        rt_rogue = VirtualDesktopRuntime()
+        confirm_calls: list[str] = []
+        held_reasons: list[str] = []
+        held_ev = asyncio.Event()
+
+        def _rogue_trace(ev: dict[str, Any]) -> None:
+            if ev.get("kind") == "step.partial_hold":
+                held_reasons.append(str(ev.get("reason") or ""))
+                held_ev.set()
+
+        cfg_auto = AppSettings(
+            gateway=GatewaySettings(max_fps=15.0),
+            safety=SafetySettings(mode="autonomous", max_steps=10),
+        )
+        ctrl_rogue = MySkyController(
+            rt_rogue,
+            cfg_auto,
+            confirm_callback=lambda _a, r: confirm_calls.append(r) or True,
+            on_trace=_rogue_trace,
+        )
+        ctrl_rogue.arm_streaming_start()
+        t_rogue = asyncio.create_task(
+            ctrl_rogue.run_goal(
+                "",
+                gateway_url=f"ws://127.0.0.1:{rogue_port}/ws/session",
+                start_in_barge_in=True,
+            )
+        )
+        for idx in range(5):
+            held_ev.clear()
+            assert ctrl_rogue.partial_steer(f"高危指令测试第{idx + 1}次", utterance_id=f"u-r-{idx}")
+            await asyncio.wait_for(held_ev.wait(), timeout=2.0)
+
+        assert held_reasons == ["safety_held"] * 5
+        assert confirm_calls == []
+        assert rt_rogue.hotkeys == []
+        assert rt_rogue.typed_text == ""
+        assert rt_rogue.opened_apps == []
+        assert rt_rogue.buttons[0].clicked_count == 0
+        assert ctrl_rogue.steer_goal("结束") is True
+        sum_rogue = await asyncio.wait_for(t_rogue, timeout=3.0)
+        assert sum_rogue.completed is True
+
+    # 2. Unchanged-frame streak limit (<= 2) & continuation step limit (<= 6) prevent infinite spin.
+    unchanged_actions = [
+        DesktopAction(kind=ActionKind.HOTKEY, keys=("cmd", "a")),
+        DesktopAction(kind=ActionKind.HOTKEY, keys=("cmd", "c")),
+        DesktopAction(kind=ActionKind.HOTKEY, keys=("cmd", "v")),
+        DesktopAction(kind=ActionKind.HOTKEY, keys=("tab",)),
+    ]
+
+    async def _plan_unchanged(ctx: TurnContext) -> DesktopAction:
+        if ctx.streaming_partial and unchanged_actions:
+            return unchanged_actions.pop(0)
+        return DesktopAction(kind=ActionKind.DONE, reason="done")
+
+    cfg_bound = AppSettings(
+        gateway=GatewaySettings(max_fps=15.0),
+        safety=SafetySettings(mode="supervised", max_steps=16),
+    )
+    gw_unch = create_gateway_app(cfg_bound, planner=_CallbackPlanner(_plan_unchanged))
+    srv_u, task_u, port_u = await _start_uvicorn(gw_unch)
+    try:
+        rt_u = _StaticScreenRuntime()
+        u_holds: list[str] = []
+        u_done = asyncio.Event()
+
+        def _u_trace(ev: dict[str, Any]) -> None:
+            if ev.get("kind") == "step.partial_hold":
+                u_holds.append(str(ev.get("reason") or ""))
+                u_done.set()
+
+        ctrl_u = MySkyController(rt_u, cfg_bound, on_trace=_u_trace)
+        ctrl_u.arm_streaming_start()
+        assert ctrl_u.partial_steer("连续快捷键静态屏幕测试", utterance_id="u-unch")
+        t_u = asyncio.create_task(
+            ctrl_u.run_goal(
+                "",
+                gateway_url=f"ws://127.0.0.1:{port_u}/ws/session",
+                start_in_barge_in=True,
+            )
+        )
+        await asyncio.wait_for(u_done.wait(), timeout=3.0)
+        assert u_holds == ["unchanged_frame_limit"]
+        # Initial step + 2 allowed unchanged-frame continuations = 3 total, 4th stopped before plan.
+        assert len(rt_u.hotkeys) == 3
+        assert ctrl_u.steer_goal("结束") is True
+        assert (await asyncio.wait_for(t_u, timeout=3.0)).completed is True
+    finally:
+        await _stop_uvicorn(srv_u, task_u)
+
+    # 3. Continuation step cap stops at 6 steps even when screen changes every step.
+    step_counter = [0]
+
+    async def _plan_cap(ctx: TurnContext) -> DesktopAction:
+        if ctx.streaming_partial:
+            step_counter[0] += 1
+            return DesktopAction(kind=ActionKind.OPEN_APP, text=f"App{step_counter[0]}")
+        return DesktopAction(kind=ActionKind.DONE, reason="done")
+
+    gw_cap = create_gateway_app(cfg_bound, planner=_CallbackPlanner(_plan_cap))
+    srv_c, task_c, port_c = await _start_uvicorn(gw_cap)
+    try:
+        rt_c = VirtualDesktopRuntime()
+        c_holds: list[str] = []
+        c_done = asyncio.Event()
+
+        def _c_trace(ev: dict[str, Any]) -> None:
+            if ev.get("kind") == "step.partial_hold":
+                c_holds.append(str(ev.get("reason") or ""))
+                c_done.set()
+
+        ctrl_c = MySkyController(rt_c, cfg_bound, on_trace=_c_trace)
+        ctrl_c.arm_streaming_start()
+        assert ctrl_c.partial_steer("帮我连续打开好多应用", utterance_id="u-cap")
+        t_c = asyncio.create_task(
+            ctrl_c.run_goal(
+                "",
+                gateway_url=f"ws://127.0.0.1:{port_c}/ws/session",
+                start_in_barge_in=True,
+            )
+        )
+        await asyncio.wait_for(c_done.wait(), timeout=5.0)
+        assert c_holds == ["continuation_limit"]
+        assert len(rt_c.opened_apps) == MySkyController._LIVE_CONTINUATION_MAX_STEPS
+        assert ctrl_c.steer_goal("完成") is True
+        assert (await asyncio.wait_for(t_c, timeout=3.0)).completed is True
+    finally:
+        await _stop_uvicorn(srv_c, task_c)
+
+    # 4. Protected window mid-live-chain blocks immediately AND releases held pointer;
+    #    cancelling mid-settle releases held pointer BEFORE sending goal.cancel.
+    drag_started = asyncio.Event()
+    drag_moved = asyncio.Event()
+    protected_held = asyncio.Event()
+    phase = ["drag"]
+
+    async def _plan_drag_prot(ctx: TurnContext) -> DesktopAction:
+        if ctx.streaming_partial:
+            if phase[0] == "drag":
+                phase[0] = "prot"
+                return DesktopAction(kind=ActionKind.DRAG_MOVE, target=NormCoord(300, 320))
+            return DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500))
+        return DesktopAction(kind=ActionKind.DRAG_START, target=NormCoord(500, 320))
+
+    gw_dp = create_gateway_app(cfg_bound, planner=_CallbackPlanner(_plan_drag_prot))
+    srv_dp, task_dp, port_dp = await _start_uvicorn(gw_dp)
+    try:
+        rt_dp = VirtualDesktopRuntime()
+
+        def _dp_step(step: int, act: DesktopAction, _rec: Any) -> None:
+            if step == 1 and act.kind is ActionKind.DRAG_START:
+                drag_started.set()
+            elif act.kind is ActionKind.DRAG_MOVE:
+                rt_dp.window_title = "1Password Vault"
+                drag_moved.set()
+
+        def _dp_trace(ev: dict[str, Any]) -> None:
+            if ev.get("kind") == "step.partial_hold" and ev.get("reason") == "window_unverified":
+                protected_held.set()
+
+        ctrl_dp = MySkyController(rt_dp, cfg_bound, on_step=_dp_step, on_trace=_dp_trace)
+        t_dp = asyncio.create_task(
+            ctrl_dp.run_goal("Drag item", gateway_url=f"ws://127.0.0.1:{port_dp}/ws/session")
+        )
+        await asyncio.wait_for(drag_started.wait(), timeout=3.0)
+        assert rt_dp.held_pointer == HeldPointer("left", 500, 320)
+        assert ctrl_dp.barge_in() is True
+        assert ctrl_dp.partial_steer("往左拖一点然后点一下", utterance_id="u-dp") is True
+        await asyncio.wait_for(drag_moved.wait(), timeout=3.0)
+        await asyncio.wait_for(protected_held.wait(), timeout=3.0)
+        # Protected window on Step 2 released the held pointer immediately!
+        assert rt_dp.held_pointer is None
+        ctrl_dp.cancel()
+        sum_dp = await asyncio.wait_for(t_dp, timeout=3.0)
+        assert sum_dp.completed is False and sum_dp.reason == "cancelled"
+        assert rt_dp.held_pointer is None
+    finally:
+        await _stop_uvicorn(srv_dp, task_dp)
+
+    assert asyncio.all_tasks() - before_tasks == set()

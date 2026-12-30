@@ -15,6 +15,7 @@ import {
   isIdleVoiceNoise,
   isPureVoiceFiller,
   isShortActiveVoiceDraft,
+  LIVE_ACT_VOICE_HINT,
 } from "../shared/copy";
 import {
   normalizeLocalAsrModel,
@@ -34,11 +35,13 @@ import {
   formatAudioFinalErrorToast,
   formatVoiceSettingsChangeToast,
   isConflictingStopPreviewFinal,
+  isLiveActWhileSpeakingBargeIn,
   isUnpromotedStreamingInitStatus,
   mergeUtteranceChunk,
   quantizeAudioLevel,
   rememberBoundedEntry,
   rememberBoundedId,
+  resolveBargeInVoiceHint,
   shouldClearLocalBargeInOnStatus,
   shouldDispatchPartialSteer,
   shouldResumeBargeInOnTeardown,
@@ -61,6 +64,8 @@ export interface UseHudVoiceOptions {
   statusBargeIn: boolean;
   statusRunId?: number;
   statusStopEpoch?: number;
+  actWhileSpeaking?: boolean;
+  voiceAutoSend?: boolean;
   isRunning: boolean;
   ttsSpeaking: boolean;
   stopSpeech: () => void;
@@ -88,6 +93,8 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     statusBargeIn,
     statusRunId,
     statusStopEpoch,
+    actWhileSpeaking,
+    voiceAutoSend,
     isRunning,
     ttsSpeaking,
     stopSpeech,
@@ -112,6 +119,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
   const [livePartial, setLivePartial] = useState("");
   const [lastRecognized, setLastRecognized] = useState("");
   const [bargeInActive, setBargeInActive] = useState(false);
+  const [bargeInHoldReason, setBargeInHoldReason] = useState<BargeInHoldReason | null>(null);
   const [userSpeaking, setUserSpeaking] = useState(false);
 
   const micOnRef = useRef(micOn);
@@ -235,19 +243,36 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     droppedAudioInFlightRef.current = false;
   }, [clearDeferredVoiceAction, clearPendingUtterance, clearUtteranceRefs]);
 
+  const setHoldReason = useCallback((reason: BargeInHoldReason | null) => {
+    bargeInHoldReasonRef.current = reason;
+    setBargeInHoldReason(reason);
+  }, []);
+
+  const getActiveBargeInHint = useCallback(
+    () =>
+      resolveBargeInVoiceHint({
+        actWhileSpeaking: settingsRef.current?.act_while_speaking !== false,
+        voiceAutoSend: settingsRef.current?.voice_auto_send !== false,
+        holdReason: bargeInHoldReasonRef.current,
+      }),
+    [settingsRef],
+  );
+
   const clearBargeInState = useCallback(() => {
     bargeInActiveRef.current = false;
     bargeInRunIdRef.current = null;
-    bargeInHoldReasonRef.current = null;
+    setHoldReason(null);
     setBargeInActive(false);
     setVoiceHint((prev) =>
-      prev === BARGE_IN_VOICE_HINT || prev === BARGE_IN_DRAFT_HINT
+      prev === BARGE_IN_VOICE_HINT ||
+      prev === LIVE_ACT_VOICE_HINT ||
+      prev === BARGE_IN_DRAFT_HINT
         ? micOnRef.current
           ? "聆听中"
           : ""
         : prev,
     );
-  }, []);
+  }, [setHoldReason]);
 
   const resumeBargeInIfNeeded = useCallback(
     (resumeOpts?: { stoppingTask?: boolean; gracefulDrainActive?: boolean }): boolean => {
@@ -333,12 +358,15 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       bargeInRunIdRef.current === statusRef.current?.run_id;
     const shouldHold = Boolean(statusNowActive && bargeInActiveRef.current && sameBargeInRun);
     if (shouldHold) {
-      bargeInHoldReasonRef.current = "error";
+      setHoldReason("error");
+      if (micOnRef.current) {
+        setVoiceHint(BARGE_IN_VOICE_HINT);
+      }
       const effectiveRunId = bargeInRunIdRef.current ?? statusRef.current?.run_id ?? null;
       clientRef.current?.holdBargeIn(effectiveRunId, "error");
     }
     return shouldHold;
-  }, [clientRef, discardUnpromotedStreamingInit, isUnpromotedStreamingInit, statusRef]);
+  }, [clientRef, discardUnpromotedStreamingInit, isUnpromotedStreamingInit, setHoldReason, statusRef]);
 
   const resumeBargeInIfIdleSpeech = useCallback((): boolean => {
     if (
@@ -715,7 +743,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
               statusRef.current?.run_id === undefined ||
               bargeInRunIdRef.current === statusRef.current?.run_id;
             if (sameBargeInRun) {
-              bargeInHoldReasonRef.current = "draft";
+              setHoldReason("draft");
               const effectiveRunId = bargeInRunIdRef.current ?? statusRef.current?.run_id ?? null;
               clientRef.current?.holdBargeIn(effectiveRunId, "draft");
             }
@@ -746,6 +774,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       isUnpromotedStreamingInit,
       resumeBargeInIfNeeded,
       scheduleDomFocus,
+      setHoldReason,
       setInput,
       settingsRef,
       showRecognized,
@@ -1381,13 +1410,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     }
     setDispatchError("");
     setNotice((prev) => (prev?.kind === "error" ? null : prev));
-    setVoiceHint(
-      bargeInHoldReasonRef.current === "draft"
-        ? BARGE_IN_DRAFT_HINT
-        : bargeInActiveRef.current
-          ? BARGE_IN_VOICE_HINT
-          : "聆听中",
-    );
+    setVoiceHint(bargeInActiveRef.current ? getActiveBargeInHint() : "聆听中");
 
     const signal = captureAbortRef.current.signal;
     const voiceDenoiseMode: VoiceDenoiseMode =
@@ -1506,13 +1529,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
             statusRef.current?.active && statusRef.current?.state === "running",
           );
           handle?.setActive(running, ttsSpeakingRef.current, LOCAL_AUDIO_PARTIAL_INTERVAL_MS);
-          setVoiceHint(
-            bargeInHoldReasonRef.current === "draft"
-              ? BARGE_IN_DRAFT_HINT
-              : bargeInActiveRef.current
-                ? BARGE_IN_VOICE_HINT
-                : "聆听中",
-          );
+          setVoiceHint(bargeInActiveRef.current ? getActiveBargeInHint() : "聆听中");
         } else {
           teardownAudio({ graceful: false });
         }
@@ -1540,14 +1557,14 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
           const runId =
             typeof statusRef.current?.run_id === "number" ? statusRef.current.run_id : null;
           bargeInActiveRef.current = true;
-          bargeInHoldReasonRef.current = null;
+          setHoldReason(null);
           bargeInRunIdRef.current = runId;
           setBargeInActive(true);
           if (runId !== null) {
             clientRef.current?.holdBargeIn(runId, "speech");
           }
         }
-        setVoiceHint(bargeInActiveRef.current ? BARGE_IN_VOICE_HINT : "聆听中…");
+        setVoiceHint(bargeInActiveRef.current ? getActiveBargeInHint() : "聆听中…");
       },
       onBackpressureDrop: () => {
         if (signal.aborted) return;
@@ -1692,9 +1709,10 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
             if (wasIdle) {
               rememberBoundedId(partialSteerStartedIdleRunRef.current, previewKey);
               bargeInActiveRef.current = true;
-              bargeInHoldReasonRef.current = null;
+              setHoldReason(null);
               bargeInRunIdRef.current = null;
               setBargeInActive(true);
+              setVoiceHint(LIVE_ACT_VOICE_HINT);
             }
           }
         }
@@ -1848,6 +1866,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     clientRef,
     discardUnpromotedStreamingInit,
     expandHud,
+    getActiveBargeInHint,
     handleFinalVoiceText,
     isUnpromotedStreamingInit,
     markUtteranceSettled,
@@ -1859,6 +1878,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     resetCaptureSessionState,
     resumeBargeInIfNeeded,
     setDispatchError,
+    setHoldReason,
     setNotice,
     settingsRef,
     showToast,
@@ -1955,10 +1975,24 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     [showToast, teardownAudio, toggleVoiceImpl],
   );
 
+  const voiceActive = micOn || micStarting;
+  const effectiveActWhileSpeaking =
+    actWhileSpeaking ?? settingsRef.current?.act_while_speaking !== false;
+  const effectiveVoiceAutoSend =
+    voiceAutoSend ?? settingsRef.current?.voice_auto_send !== false;
+  const liveActWhileSpeaking = isLiveActWhileSpeakingBargeIn({
+    statusActive,
+    statusBargeIn,
+    bargeInActive,
+    actWhileSpeaking: effectiveActWhileSpeaking,
+    voiceAutoSend: effectiveVoiceAutoSend,
+    holdReason: bargeInHoldReason,
+    voiceActive,
+  });
   const voicePhase = deriveVoiceActivityPhase({
     micOn,
     micStarting,
-    isBargeIn: Boolean(statusActive && (statusBargeIn || bargeInActive)),
+    isBargeIn: Boolean(statusActive && (statusBargeIn || bargeInActive) && !liveActWhileSpeaking),
     userSpeaking,
     hasLivePartial: Boolean(livePartial),
   });
@@ -1970,13 +2004,15 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     micOnRef,
     micStartingRef,
     bargeInActive,
+    bargeInHoldReason,
+    liveActWhileSpeaking,
     userSpeaking,
     voicePhase,
     audioLevel,
     voiceHint,
     livePartial,
     lastRecognized,
-    voiceActive: micOn || micStarting,
+    voiceActive,
     teardownAudio,
     toggleVoice,
     handleVoiceSettingsChange,

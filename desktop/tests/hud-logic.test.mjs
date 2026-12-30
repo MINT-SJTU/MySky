@@ -85,6 +85,7 @@ import {
   isIdleVoiceNoise,
   isPureVoiceFiller,
   isShortActiveVoiceDraft,
+  LIVE_ACT_VOICE_HINT,
   STEER_SENT_TOAST,
 } from "../src/shared/copy.ts";
 import {
@@ -120,6 +121,7 @@ import {
   formatVoiceSettingsChangeToast,
   HUD_MOTION_TIMINGS,
   isConflictingStopPreviewFinal,
+  isLiveActWhileSpeakingBargeIn,
   isPointInHudRegions,
   isUnpromotedStreamingInitStatus,
   joinUtteranceParts,
@@ -130,6 +132,7 @@ import {
   quantizeAudioLevel,
   rememberBoundedEntry,
   rememberBoundedId,
+  resolveBargeInVoiceHint,
   sanitizeHudNoticeText,
   serializeHudInteractiveRects,
   shouldClearLocalBargeInOnStatus,
@@ -7965,4 +7968,242 @@ test("voice model manager helpers format sizes, progress states, card states, an
   assert.equal(confirmState, null);
   confirmState = nextDeleteConfirmState("firered_asr2", { type: "done" });
   assert.equal(confirmState, null);
+});
+
+test("act_while_speaking HUD keeps live-act copy and non-paused visual states while preserving pause/draft/error holds and emergency stop", () => {
+  const activeStatus = {
+    state: "running",
+    active: true,
+    barge_in: true,
+    goal: "帮我打开浏览器搜一下 MySky",
+    step: 2,
+    runtime: "virtual",
+    gateway_url: "http://127.0.0.1:8000",
+    work_mode: "continuous",
+    confirmation: null,
+  };
+
+  // 1. Single-source predicate `isLiveActWhileSpeakingBargeIn` distinguishes live act vs true pause.
+  assert.equal(
+    isLiveActWhileSpeakingBargeIn({
+      statusActive: true,
+      statusBargeIn: true,
+      bargeInActive: true,
+      actWhileSpeaking: true,
+      voiceAutoSend: true,
+      holdReason: null,
+      voiceActive: true,
+    }),
+    true,
+  );
+  // Idle streaming_init run before backend barge_in catches up still counts as live act.
+  assert.equal(
+    isLiveActWhileSpeakingBargeIn({
+      statusActive: true,
+      statusBargeIn: false,
+      bargeInActive: true,
+      actWhileSpeaking: true,
+      voiceAutoSend: true,
+      holdReason: null,
+      voiceActive: true,
+    }),
+    true,
+  );
+  // Disabling act_while_speaking or voice_auto_send, or entering draft/error hold, or closing mic -> NOT live act (true pause).
+  for (const pausedCase of [
+    { actWhileSpeaking: false, voiceAutoSend: true, holdReason: null, voiceActive: true },
+    { actWhileSpeaking: true, voiceAutoSend: false, holdReason: null, voiceActive: true },
+    { actWhileSpeaking: true, voiceAutoSend: true, holdReason: "draft", voiceActive: true },
+    { actWhileSpeaking: true, voiceAutoSend: true, holdReason: "error", voiceActive: true },
+    { actWhileSpeaking: true, voiceAutoSend: true, holdReason: null, voiceActive: false },
+  ]) {
+    assert.equal(
+      isLiveActWhileSpeakingBargeIn({
+        statusActive: true,
+        statusBargeIn: true,
+        bargeInActive: true,
+        ...pausedCase,
+      }),
+      false,
+    );
+  }
+
+  // 2. Hint copy: live act shows non-paused copy; draft/error/disabled keep paused copy.
+  assert.equal(
+    resolveBargeInVoiceHint({ actWhileSpeaking: true, voiceAutoSend: true, holdReason: null }),
+    LIVE_ACT_VOICE_HINT,
+  );
+  assert.equal(LIVE_ACT_VOICE_HINT.includes("已暂停"), false);
+  assert.equal(
+    resolveBargeInVoiceHint({ actWhileSpeaking: false, voiceAutoSend: true, holdReason: null }),
+    BARGE_IN_VOICE_HINT,
+  );
+  assert.equal(
+    resolveBargeInVoiceHint({ actWhileSpeaking: true, voiceAutoSend: false, holdReason: null }),
+    BARGE_IN_VOICE_HINT,
+  );
+  assert.equal(
+    resolveBargeInVoiceHint({ actWhileSpeaking: true, voiceAutoSend: true, holdReason: "draft" }),
+    BARGE_IN_DRAFT_HINT,
+  );
+  assert.equal(
+    resolveBargeInVoiceHint({ actWhileSpeaking: true, voiceAutoSend: true, holdReason: "error" }),
+    BARGE_IN_VOICE_HINT,
+  );
+  assert.equal(
+    resolveBargeInVoiceHint({
+      actWhileSpeaking: true,
+      voiceAutoSend: true,
+      holdReason: null,
+      voiceActive: false,
+    }),
+    BARGE_IN_VOICE_HINT,
+  );
+
+  // 3. Mood, visual tone, voice phase, brief text, and overlay caption stay active/non-paused during live act.
+  assert.equal(
+    deriveHudMood({
+      connected: true,
+      confirmReq: null,
+      voiceActive: true,
+      engineState: "running",
+      status: activeStatus,
+      hasPendingStart: false,
+      bargeInActive: true,
+      liveActWhileSpeaking: true,
+    }),
+    "listening",
+  );
+  assert.equal(
+    deriveHudVisualTone({
+      connected: true,
+      confirmReq: null,
+      voiceActive: true,
+      engineState: "running",
+      status: activeStatus,
+      hasPendingStart: false,
+      bargeInActive: true,
+      liveActWhileSpeaking: true,
+    }),
+    "listening",
+  );
+  assert.equal(
+    deriveBriefText({
+      livePartial: "然后搜一下 MySky…",
+      toastText: "",
+      lastRecognized: "",
+      engineState: "running",
+      statusActive: true,
+      statusBargeIn: true,
+      bargeInText: LIVE_ACT_VOICE_HINT,
+      noticeText: "边说边动 · 打开应用「Google Chrome」",
+      hasPendingStart: false,
+      voiceActive: true,
+      voiceHint: LIVE_ACT_VOICE_HINT,
+      suppressVoiceTranscript: true,
+    }),
+    LIVE_ACT_VOICE_HINT,
+  );
+  const liveOverlay = deriveOverlayCaption({
+    voiceActive: true,
+    voicePhase: "speaking",
+    isBargeIn: false,
+    liveActWhileSpeaking: true,
+    audioLevel: 0.35,
+    livePartial: "然后搜一下 MySky…",
+    lastRecognized: "",
+    voiceHint: LIVE_ACT_VOICE_HINT,
+    notice: null,
+    noticeText: "",
+    confirmOpen: false,
+  });
+  assert.deepEqual(liveOverlay, {
+    tone: "speaking",
+    tag: "边听边做",
+    text: "然后搜一下 MySky…",
+    showWave: true,
+    audioLevel: 0.35,
+    connecting: false,
+  });
+  const liveOverlayPauseBetweenClauses = deriveOverlayCaption({
+    voiceActive: true,
+    voicePhase: "listening",
+    isBargeIn: false,
+    liveActWhileSpeaking: true,
+    audioLevel: 0.02,
+    livePartial: "",
+    lastRecognized: "",
+    voiceHint: LIVE_ACT_VOICE_HINT,
+    notice: null,
+    noticeText: "",
+    confirmOpen: false,
+  });
+  assert.equal(liveOverlayPauseBetweenClauses?.tone, "speaking");
+  assert.equal(liveOverlayPauseBetweenClauses?.tag, "边听边做");
+  assert.equal(liveOverlayPauseBetweenClauses?.text, LIVE_ACT_VOICE_HINT);
+
+  // Draft / error hold or disabled act_while_speaking keeps amber paused state.
+  assert.equal(
+    deriveHudVisualTone({
+      connected: true,
+      confirmReq: null,
+      voiceActive: true,
+      engineState: "running",
+      status: activeStatus,
+      hasPendingStart: false,
+      bargeInActive: true,
+      liveActWhileSpeaking: false,
+    }),
+    "barge_in",
+  );
+  const pausedOverlay = deriveOverlayCaption({
+    voiceActive: true,
+    voicePhase: "barge_in",
+    isBargeIn: true,
+    liveActWhileSpeaking: false,
+    audioLevel: 0.1,
+    livePartial: "",
+    lastRecognized: "",
+    voiceHint: BARGE_IN_DRAFT_HINT,
+    notice: null,
+    noticeText: "",
+    confirmOpen: false,
+  });
+  assert.equal(pausedOverlay?.tone, "barge_in");
+  assert.equal(pausedOverlay?.tag, "打断纠偏");
+  assert.equal(pausedOverlay?.text, BARGE_IN_DRAFT_HINT);
+
+  // 4. Emergency stop phrases still stop immediately regardless of live-act mode.
+  for (const stopWord of ["停", "别动", "取消", "stop"]) {
+    assert.equal(
+      decideVoiceFinalRoute({
+        text: stopWord,
+        statusActive: true,
+        bargeInActive: true,
+        voiceAutoSend: true,
+        isStop: isEmergencyStopUtterance(stopWord),
+      }),
+      "stop",
+    );
+  }
+  assert.equal(isEmergencyStopUtterance("别动", { partial: true }), true);
+  assert.equal(isEmergencyStopUtterance("停下来", { partial: true }), true);
+
+  // 5. Source wiring checks in useHudVoice.ts and HudApp.tsx.
+  const voiceHookSrc = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../src/hud/useHudVoice.ts"),
+    "utf8",
+  );
+  assert.match(voiceHookSrc, /LIVE_ACT_VOICE_HINT/);
+  assert.match(voiceHookSrc, /resolveBargeInVoiceHint\(/);
+  assert.match(voiceHookSrc, /isLiveActWhileSpeakingBargeIn\(/);
+  assert.match(voiceHookSrc, /bargeInHoldReason/);
+
+  const hudAppSrc = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../src/hud/HudApp.tsx"),
+    "utf8",
+  );
+  assert.match(hudAppSrc, /resolveBargeInVoiceHint\(/);
+  assert.match(hudAppSrc, /pausedBargeIn/);
+  assert.match(hudAppSrc, /liveActWhileSpeaking/);
 });

@@ -299,10 +299,15 @@ SPECULATIVE_PARTIAL_ALLOWED_KINDS: frozenset[ActionKind] = frozenset(
     {
         ActionKind.CLICK,
         ActionKind.DOUBLE_CLICK,
+        ActionKind.RIGHT_CLICK,
         ActionKind.MOVE,
+        ActionKind.DRAG,
         ActionKind.DRAG_MOVE,
         ActionKind.RELEASE,
         ActionKind.SCROLL,
+        ActionKind.TYPE_TEXT,
+        ActionKind.HOTKEY,
+        ActionKind.OPEN_APP,
     }
 )
 

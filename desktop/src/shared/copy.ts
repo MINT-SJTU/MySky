@@ -3,6 +3,7 @@
  */
 
 export const BARGE_IN_VOICE_HINT = "已暂停，请直接说要改什么…";
+export const LIVE_ACT_VOICE_HINT = "边听边做中，可直接补充或说「停」";
 export const BARGE_IN_DRAFT_HINT = "已暂停，改好后按回车发送";
 export const STEER_SENT_TOAST = "已发送新指令";
 

@@ -52,6 +52,7 @@ from ..providers import (
     TurnContext,
     VisionPlanner,
 )
+from ..safety import destructive_action_reason
 from ..skydive_dsl import last_mutating_action_unchanged
 from ..visual import FrameVisual
 
@@ -957,7 +958,7 @@ def _start_plan_task(
 
 
 _PARTIAL_HOLD_KINDS: frozenset[ActionKind] = frozenset(
-    {ActionKind.WAIT, ActionKind.NOOP, ActionKind.DONE, ActionKind.ASK}
+    {ActionKind.WAIT, ActionKind.NOOP, ActionKind.DONE, ActionKind.ASK, ActionKind.ANNOTATE}
 )
 
 
@@ -1010,7 +1011,7 @@ async def _run_partial_plan_task(
                 payload = _hold("incomplete_speech", res)
             elif not is_ctrl and (
                 res.action.kind not in SPECULATIVE_PARTIAL_ALLOWED_KINDS
-                or res.action.risk == "destructive"
+                or destructive_action_reason(res.action) is not None
             ):
                 payload = _hold("unsafe_action", res)
             elif v32 and _is_v32_confirm_stale(session, res.action, ctx, ts_ms=commit_ms):
@@ -1623,7 +1624,7 @@ def _record_action_receipt(
     if spec_utt is None and msg.get("speculative") is True:
         raw_utt = msg.get("utterance_id")
         if isinstance(raw_utt, str) and raw_utt.strip():
-            spec_utt = raw_utt.strip()[:64]
+            spec_utt = raw_utt.strip()[:130]
     if spec_utt and spec_utt == session.partial_utterance_id:
         session.partial_utterance_history.append(entry)
         if len(session.partial_utterance_history) > 8:

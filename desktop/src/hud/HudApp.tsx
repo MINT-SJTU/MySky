@@ -2,8 +2,6 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import { cancelSpeech, speakText } from "../shared/audio";
 import { buildUiAuthHeaders, MySkyHudClient, resolveBrowserDaemonConfig } from "../shared/client";
 import {
-  BARGE_IN_DRAFT_HINT,
-  BARGE_IN_VOICE_HINT,
   humanizeNoticeText,
   STEER_SENT_TOAST,
 } from "../shared/copy";
@@ -34,6 +32,7 @@ import {
   isPointInHudRegions,
   normalizeReportedHudRects,
   rememberBoundedId,
+  resolveBargeInVoiceHint,
   sanitizeHudNoticeText,
   serializeHudInteractiveRects,
 } from "./hudHelpers";
@@ -551,6 +550,8 @@ export function HudApp() {
   const statusBargeIn = Boolean(status?.barge_in);
   const statusRunId = status?.run_id;
   const statusStopEpoch = status?.stop_epoch;
+  const actWhileSpeakingEnabled = settings?.act_while_speaking !== false;
+  const voiceAutoSendEnabled = settings?.voice_auto_send !== false;
   const isRunning = Boolean(status?.active && status?.state === "running");
   const voice = useHudVoice({
     clientRef,
@@ -562,6 +563,8 @@ export function HudApp() {
     statusBargeIn,
     statusRunId,
     statusStopEpoch,
+    actWhileSpeaking: actWhileSpeakingEnabled,
+    voiceAutoSend: voiceAutoSendEnabled,
     isRunning,
     ttsSpeaking,
     stopSpeech,
@@ -584,6 +587,8 @@ export function HudApp() {
     micOnRef,
     micStartingRef,
     bargeInActive,
+    bargeInHoldReason,
+    liveActWhileSpeaking,
     audioLevel,
     voiceHint,
     livePartial,
@@ -657,12 +662,13 @@ export function HudApp() {
   );
 
   const isBargeIn = Boolean(status?.active && (status?.barge_in || bargeInActive));
+  const pausedBargeIn = isBargeIn && !liveActWhileSpeaking;
   const canStopTask = Boolean(status?.active || hasPendingStart);
   const tracePassthrough = Boolean(
     connected &&
       status?.active &&
       status?.state === "running" &&
-      !isBargeIn &&
+      !pausedBargeIn &&
       !confirmReq,
   );
   const isOpen = expanded || Boolean(confirmReq);
@@ -1323,6 +1329,7 @@ export function HudApp() {
     status,
     hasPendingStart,
     bargeInActive,
+    liveActWhileSpeaking,
   });
   const visualTone = deriveHudVisualTone({
     connected,
@@ -1332,6 +1339,7 @@ export function HudApp() {
     status,
     hasPendingStart,
     bargeInActive,
+    liveActWhileSpeaking,
     dispatchError,
     noticeKind: notice?.kind ?? null,
     toastText,
@@ -1344,9 +1352,12 @@ export function HudApp() {
   const hudNoticeText = sanitizeHudNoticeText(noticeText, overlayHandlesCaption);
   const bargeInCopy = drainingReopen
     ? "上一句识别中，暂未收音…"
-    : voiceHint === BARGE_IN_DRAFT_HINT
-      ? BARGE_IN_DRAFT_HINT
-      : BARGE_IN_VOICE_HINT;
+    : resolveBargeInVoiceHint({
+        actWhileSpeaking: actWhileSpeakingEnabled,
+        voiceAutoSend: voiceAutoSendEnabled,
+        holdReason: bargeInHoldReason,
+        voiceActive,
+      });
   const briefText = deriveBriefText({
     livePartial,
     toastText,
@@ -1367,7 +1378,7 @@ export function HudApp() {
     (drainingReopen ? "上一句识别中，暂未收音…" : "") ||
     toastText ||
     (!overlayHandlesCaption ? lastRecognized : "") ||
-    (isBargeIn ? voiceHint || BARGE_IN_VOICE_HINT : voiceHint) ||
+    (isBargeIn ? bargeInCopy : voiceHint) ||
     (overlayHandlesCaption && (voicePhase === "speaking" || Boolean(livePartial))
       ? "收音中"
       : "聆听中");
@@ -1412,11 +1423,12 @@ export function HudApp() {
     const nextCaption = deriveOverlayCaption({
       voiceActive,
       voicePhase,
-      isBargeIn,
+      isBargeIn: pausedBargeIn,
+      liveActWhileSpeaking,
       audioLevel,
       livePartial,
       lastRecognized,
-      voiceHint,
+      voiceHint: isBargeIn ? bargeInCopy : voiceHint,
       notice: captionNotice,
       noticeText: captionNoticeText,
       confirmOpen: Boolean(confirmReq),
@@ -1432,10 +1444,13 @@ export function HudApp() {
     }
   }, [
     audioLevel,
+    bargeInCopy,
     captionNotice,
     captionNoticeText,
     confirmReq,
     isBargeIn,
+    pausedBargeIn,
+    liveActWhileSpeaking,
     lastRecognized,
     livePartial,
     overlayEnabled,

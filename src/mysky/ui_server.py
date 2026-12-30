@@ -1506,7 +1506,10 @@ _SAFE_TRACE_REASONS: frozenset[str] = frozenset(
         "unsafe_action",
         "safety_held",
         "confirm_required",
+        "confirm_expired",
         "duplicate_frame_digest",
+        "unchanged_frame_limit",
+        "continuation_limit",
         "window_unverified",
         "planner_error",
     }

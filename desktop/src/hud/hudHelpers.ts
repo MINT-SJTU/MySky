@@ -1,3 +1,8 @@
+import {
+  BARGE_IN_DRAFT_HINT,
+  BARGE_IN_VOICE_HINT,
+  LIVE_ACT_VOICE_HINT,
+} from "../shared/copy.ts";
 import type {
   ConfirmRequest,
   EngineState,
@@ -262,6 +267,48 @@ export type VoiceFinalRoute =
   | "defer";
 
 export type BargeInHoldReason = "draft" | "error";
+
+/**
+ * Single source of truth for whether an active barge-in state is actively running
+ * continuous `act_while_speaking` live voice execution rather than being paused.
+ */
+export function isLiveActWhileSpeakingBargeIn(params: {
+  statusActive: boolean;
+  statusBargeIn?: boolean;
+  bargeInActive?: boolean;
+  actWhileSpeaking?: boolean;
+  voiceAutoSend?: boolean;
+  holdReason?: BargeInHoldReason | null;
+  voiceActive?: boolean;
+}): boolean {
+  const isBargeIn = Boolean(params.statusActive && (params.statusBargeIn || params.bargeInActive));
+  return Boolean(
+    isBargeIn &&
+      params.actWhileSpeaking &&
+      params.voiceAutoSend &&
+      !params.holdReason &&
+      params.voiceActive !== false,
+  );
+}
+
+/**
+ * Resolve the concise HUD hint copy for an active barge-in window:
+ * draft/error holds or disabled `act_while_speaking` keep paused copy, while live
+ * `act_while_speaking` keeps reassuring non-paused live execution copy.
+ */
+export function resolveBargeInVoiceHint(params: {
+  actWhileSpeaking: boolean;
+  voiceAutoSend: boolean;
+  holdReason?: BargeInHoldReason | null;
+  voiceActive?: boolean;
+}): string {
+  if (params.holdReason === "draft") return BARGE_IN_DRAFT_HINT;
+  if (params.holdReason === "error") return BARGE_IN_VOICE_HINT;
+  if (params.actWhileSpeaking && params.voiceAutoSend && params.voiceActive !== false) {
+    return LIVE_ACT_VOICE_HINT;
+  }
+  return BARGE_IN_VOICE_HINT;
+}
 
 export type TextSubmitRoute = "start" | "steer" | "ignore";
 
@@ -658,10 +705,15 @@ export function deriveHudMood(params: {
   status: HudStatus | null;
   hasPendingStart: boolean;
   bargeInActive?: boolean;
+  liveActWhileSpeaking?: boolean;
 }): HudMood {
   if (!params.connected) return "offline";
   if (params.confirmReq) return "confirm";
-  if (params.status?.active && (params.status?.barge_in || params.bargeInActive)) {
+  if (
+    params.status?.active &&
+    (params.status?.barge_in || params.bargeInActive) &&
+    !params.liveActWhileSpeaking
+  ) {
     return "waiting";
   }
   if (params.voiceActive) return "listening";
@@ -684,6 +736,7 @@ export function deriveHudVisualTone(params: {
   status: HudStatus | null;
   hasPendingStart: boolean;
   bargeInActive?: boolean;
+  liveActWhileSpeaking?: boolean;
   dispatchError?: string;
   noticeKind?: NoticeItem["kind"] | null;
   toastText?: string;
@@ -691,7 +744,11 @@ export function deriveHudVisualTone(params: {
 }): HudVisualTone {
   if (!params.connected) return "offline";
   if (params.confirmReq) return "confirm";
-  if (params.status?.active && (params.status?.barge_in || params.bargeInActive)) {
+  if (
+    params.status?.active &&
+    (params.status?.barge_in || params.bargeInActive) &&
+    !params.liveActWhileSpeaking
+  ) {
     return "barge_in";
   }
   if (params.voiceActive) return "listening";
