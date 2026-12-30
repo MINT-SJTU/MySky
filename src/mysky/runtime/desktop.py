@@ -18,7 +18,7 @@ import tempfile
 import threading
 import time
 import weakref
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from subprocess import (
     CalledProcessError as _SubprocessCalledProcessError,
 )
@@ -500,6 +500,14 @@ def _macos_frontmost_info_via_lsappinfo() -> tuple[int, str, str] | None:
         return (pid, app_name, bundle_id)
     except Exception:
         return None
+
+
+class _MacOSBoundTarget(NamedTuple):
+    window_id: int
+    owner_pid: int
+    layer: int
+    owner_name: str
+    title: str
 
 
 _MACOS_LSAPPINFO_TIMEOUT_S = 0.8
@@ -1280,17 +1288,27 @@ class LocalDesktopRuntime(DesktopRuntime):
         end_px = (
             self._to_screen(action.end_target, bounds) if action.end_target is not None else None
         )
+        bound_targets: list[tuple[int, int, _MacOSBoundTarget]] = []
         if self.system == "darwin":
-            self._macos_require_safe_drag_target(sx, sy, bounds=bounds)
+            bound_targets.append(
+                (sx, sy, self._macos_require_safe_drag_target(sx, sy, bounds=bounds))
+            )
             if end_px is not None and end_px != (sx, sy):
-                self._macos_require_safe_drag_target(end_px[0], end_px[1], bounds=bounds)
+                bound_targets.append(
+                    (
+                        end_px[0],
+                        end_px[1],
+                        self._macos_require_safe_drag_target(end_px[0], end_px[1], bounds=bounds),
+                    )
+                )
             self._recheck_before_input(None)
+            self._macos_assert_bound_targets_unchanged(bound_targets, bounds=bounds)
         self._os_move_for_drag_start((sx, sy))
         self._recheck_before_input((sx, sy))
         if self.system == "darwin":
-            self._macos_require_safe_drag_target(sx, sy, bounds=bounds)
-            if end_px is not None and end_px != (sx, sy):
-                self._macos_require_safe_drag_target(end_px[0], end_px[1], bounds=bounds)
+            self._macos_assert_bound_targets_unchanged(bound_targets, bounds=bounds)
+            if self._is_dispatch_cancelled():
+                raise DispatchAborted("cancelled", "cancelled")
         cur_gen = self._pointer_lease.press(
             btn,
             action.target,
@@ -1319,8 +1337,15 @@ class LocalDesktopRuntime(DesktopRuntime):
         with self._release_pointer_on_error():
             if self.system == "darwin":
                 target_px = self._to_screen(action.target, bounds)
-                self._macos_require_safe_drag_target(target_px[0], target_px[1], bounds=bounds)
+                bound_target = self._macos_require_safe_drag_target(
+                    target_px[0], target_px[1], bounds=bounds
+                )
                 self._recheck_before_input(None)
+                self._macos_assert_bound_targets_unchanged(
+                    [(target_px[0], target_px[1], bound_target)], bounds=bounds
+                )
+                if self._is_dispatch_cancelled():
+                    raise DispatchAborted("cancelled", "cancelled")
             ex, ey = self._to_drag_screen(action.target, bounds)
             self._os_drag_move(held.button, cur_px or (ex, ey), (ex, ey))
             self._pointer_lease.touch(cur_gen, action.target, (ex, ey))
@@ -1337,8 +1362,15 @@ class LocalDesktopRuntime(DesktopRuntime):
                 bounds = self._effective_screen_bounds()
                 if self.system == "darwin":
                     target_px = self._to_screen(action.target, bounds)
-                    self._macos_require_safe_drag_target(target_px[0], target_px[1], bounds=bounds)
+                    bound_target = self._macos_require_safe_drag_target(
+                        target_px[0], target_px[1], bounds=bounds
+                    )
                     self._recheck_before_input(None)
+                    self._macos_assert_bound_targets_unchanged(
+                        [(target_px[0], target_px[1], bound_target)], bounds=bounds
+                    )
+                    if self._is_dispatch_cancelled():
+                        raise DispatchAborted("cancelled", "cancelled")
                 ex, ey = self._to_drag_screen(action.target, bounds)
                 if (ex, ey) != (tx, ty):
                     self._os_drag_move(held.button, (tx, ty), (ex, ey))
@@ -3115,6 +3147,93 @@ class LocalDesktopRuntime(DesktopRuntime):
                 quartz.CGEventKeyboardSetUnicodeString(ev, u16_len, text)
             quartz.CGEventPost(quartz.kCGHIDEventTap, ev)
 
+    def _macos_query_window_snapshot(
+        self,
+    ) -> tuple[list[Any], int, int, frozenset[int], set[int]] | None:
+        """Read one live Quartz on-screen window list and active MySky exclusion sets."""
+        try:
+            with _objc_autorelease_pool():
+                import Quartz
+
+                copy_fn = getattr(Quartz, "CGWindowListCopyWindowInfo", None)
+                if not callable(copy_fn):
+                    return None
+                opt_on_screen = getattr(Quartz, "kCGWindowListOptionOnScreenOnly", None)
+                null_wid = getattr(Quartz, "kCGNullWindowID", None)
+                if opt_on_screen is None or null_wid is None:
+                    return None
+                raw_windows = list(copy_fn(int(opt_on_screen), int(null_wid)) or [])
+                cursor_level = _macos_cursor_window_level(Quartz)
+                dock_level = _macos_dock_window_level(Quartz)
+        except Exception:
+            return None
+        if not raw_windows:
+            return None
+        excluded_wids, excluded_pids = self._active_macos_capture_exclusions()
+        own_pids: set[int] = {os.getpid(), *excluded_pids}
+        if self._env_shell_pid is not None:
+            own_pids.add(self._env_shell_pid)
+        return (raw_windows, cursor_level, dock_level, excluded_wids, own_pids)
+
+    @staticmethod
+    def _macos_hit_test_in_snapshot(
+        snapshot: tuple[list[Any], int, int, frozenset[int], set[int]],
+        px: int,
+        py: int,
+        *,
+        bounds: tuple[int, int, int, int],
+    ) -> tuple[str, None] | tuple[None, _MacOSBoundTarget]:
+        """Hit-test `(px, py)` in a Quartz window snapshot, passing through full-screen overlay."""
+        raw_windows, cursor_level, _dock_level, excluded_wids, own_pids = snapshot
+        ox, oy, sw, sh = bounds
+        for entry in raw_windows:
+            if not hasattr(entry, "get"):
+                continue
+            wid = _parse_positive_int(entry.get("kCGWindowNumber"))
+            if wid is None:
+                continue
+            layer = entry.get("kCGWindowLayer", 0)
+            if isinstance(layer, bool) or not isinstance(layer, int):
+                continue
+            if layer < 0 or layer >= cursor_level:
+                continue
+            alpha = entry.get("kCGWindowAlpha", 1.0)
+            if isinstance(alpha, int | float) and not isinstance(alpha, bool) and alpha <= 0:
+                continue
+            win_bounds = _parse_cg_window_bounds(entry.get("kCGWindowBounds"))
+            if win_bounds is None or win_bounds[2] <= 1 or win_bounds[3] <= 1:
+                continue
+            wx, wy, ww, wh = win_bounds
+            if not (wx <= px < wx + ww and wy <= py < wy + wh):
+                continue
+
+            owner_pid = _parse_positive_int(entry.get("kCGWindowOwnerPID"))
+            is_own_or_excluded = wid in excluded_wids or (
+                owner_pid is not None and owner_pid in own_pids
+            )
+            if is_own_or_excluded:
+                is_fullscreen_overlay = (
+                    layer >= _MACOS_FLOATING_OVERLAY_MIN_LAYER
+                    and wx <= ox + 2
+                    and wy <= oy + 2
+                    and (wx + ww) >= (ox + sw - 2)
+                    and (wy + wh) >= (oy + sh - 2)
+                )
+                if is_fullscreen_overlay:
+                    continue
+                return (
+                    "blocked: macOS independent activation unavailable "
+                    "(target is excluded MySky window)",
+                    None,
+                )
+
+            if owner_pid is None:
+                return ("", None)
+            owner_name = str(entry.get("kCGWindowOwnerName") or "").strip()
+            title = str(entry.get("kCGWindowName") or "").strip()
+            return (None, _MacOSBoundTarget(wid, owner_pid, layer, owner_name, title))
+        return ("", None)
+
     def _macos_verify_physical_pointer_target(
         self,
         px: int,
@@ -3127,156 +3246,120 @@ class LocalDesktopRuntime(DesktopRuntime):
         expected_cg_wid: int | None = None,
         is_protected_title: Callable[[str], bool] | None = None,
         is_protected_bundle_id: Callable[[str], bool] | None = None,
-    ) -> str | None:
-        """Verify a macOS physical pointer target at `(px, py)` via Quartz z-order hit-testing.
+    ) -> tuple[str | None, _MacOSBoundTarget | None]:
+        """Verify `(px, py)` once and return `(None, bound_target)` or `(block_reason, None)`.
 
-        Returns `None` iff `(px, py)` hits a verified non-protected target window (Layer 0, plus
-        `com.apple.dock` when `allow_dock=True`, excluding the foreground window when
-        `allow_foreground=False`), a non-empty `"blocked: ..."` reason on hard security refusals
-        (protected target or MySky HUD/excluded window), or `""` when unverifiable/disallowed.
+        Never retries onto a different window if z-order changes during PID lookup: any swap
+        fails closed immediately so a newly surfaced window (protected or unrelated) is never hit.
         """
         if self._is_dispatch_cancelled():
             raise DispatchAborted("cancelled", "cancelled")
 
-        excluded_wids, excluded_pids = self._active_macos_capture_exclusions()
-        own_pids: set[int] = {os.getpid(), *excluded_pids}
-        if self._env_shell_pid is not None:
-            own_pids.add(self._env_shell_pid)
-        ox, oy, sw, sh = bounds
         prot_title, prot_bid = self._resolve_protection_predicates(
             is_protected_title=is_protected_title,
             is_protected_bundle_id=is_protected_bundle_id,
         )
+        snapshot = self._macos_query_window_snapshot()
+        if snapshot is None:
+            return ("", None)
+        dock_level = snapshot[2]
+        hit_err, hit = self._macos_hit_test_in_snapshot(snapshot, px, py, bounds=bounds)
+        if hit_err is not None:
+            return (hit_err, None)
+        assert hit is not None
 
-        def _hit_test() -> tuple[str, None] | tuple[None, tuple[int, int, int, int, str, str]]:
-            try:
-                with _objc_autorelease_pool():
-                    import Quartz
-
-                    copy_fn = getattr(Quartz, "CGWindowListCopyWindowInfo", None)
-                    if not callable(copy_fn):
-                        return ("", None)
-                    opt_on_screen = getattr(Quartz, "kCGWindowListOptionOnScreenOnly", None)
-                    null_wid = getattr(Quartz, "kCGNullWindowID", None)
-                    if opt_on_screen is None or null_wid is None:
-                        return ("", None)
-                    raw_windows = copy_fn(int(opt_on_screen), int(null_wid)) or []
-                    cursor_level = _macos_cursor_window_level(Quartz)
-                    dock_level = _macos_dock_window_level(Quartz)
-            except Exception:
+        if not allow_foreground:
+            if expected_cg_wid is not None and hit.window_id == expected_cg_wid:
+                return ("", None)
+            if (
+                expected_cg_wid is None
+                and expected_pid is not None
+                and hit.owner_pid == expected_pid
+                and hit.layer == 0
+            ):
                 return ("", None)
 
-            if not raw_windows:
-                return ("", None)
+        if any(cand and prot_title(cand) for cand in (hit.owner_name, hit.title)):
+            return ("blocked: protected target window", None)
 
-            for entry in raw_windows:
-                if not hasattr(entry, "get"):
-                    continue
-                wid = _parse_positive_int(entry.get("kCGWindowNumber"))
-                if wid is None:
-                    continue
-                layer = entry.get("kCGWindowLayer", 0)
-                if isinstance(layer, bool) or not isinstance(layer, int):
-                    continue
-                if layer < 0 or layer >= cursor_level:
-                    continue
-                alpha = entry.get("kCGWindowAlpha", 1.0)
-                if isinstance(alpha, int | float) and not isinstance(alpha, bool) and alpha <= 0:
-                    continue
-                win_bounds = _parse_cg_window_bounds(entry.get("kCGWindowBounds"))
-                if win_bounds is None or win_bounds[2] <= 1 or win_bounds[3] <= 1:
-                    continue
-                wx, wy, ww, wh = win_bounds
-                if not (wx <= px < wx + ww and wy <= py < wy + wh):
-                    continue
-
-                owner_pid = _parse_positive_int(entry.get("kCGWindowOwnerPID"))
-                is_own_or_excluded = wid in excluded_wids or (
-                    owner_pid is not None and owner_pid in own_pids
-                )
-                if is_own_or_excluded:
-                    is_fullscreen_overlay = (
-                        layer >= _MACOS_FLOATING_OVERLAY_MIN_LAYER
-                        and wx <= ox + 2
-                        and wy <= oy + 2
-                        and (wx + ww) >= (ox + sw - 2)
-                        and (wy + wh) >= (oy + sh - 2)
-                    )
-                    if is_fullscreen_overlay:
-                        continue
-                    return (
-                        "blocked: macOS independent activation unavailable "
-                        "(target is excluded MySky window)",
-                        None,
-                    )
-
-                if owner_pid is None:
-                    return ("", None)
-                owner_name = str(entry.get("kCGWindowOwnerName") or "").strip()
-                title = str(entry.get("kCGWindowName") or "").strip()
-                return (None, (wid, owner_pid, layer, dock_level, owner_name, title))
+        allowed_layers = {0, dock_level} if allow_dock else {0}
+        if hit.layer not in allowed_layers:
             return ("", None)
 
-        # Up to 2 passes close the TOCTOU window if the target swaps during PID lookup.
-        for _attempt in range(2):
-            if self._is_dispatch_cancelled():
-                raise DispatchAborted("cancelled", "cancelled")
-            hit_err, hit = _hit_test()
+        with _macos_lookup_abort_scope(self._is_dispatch_cancelled):
+            app_info = _macos_app_info_for_pid(hit.owner_pid)
+        if self._is_dispatch_cancelled():
+            raise DispatchAborted("cancelled", "cancelled")
+        if app_info is None:
+            return ("", None)
+        app_name, bundle_id = app_info
+        if not bundle_id:
+            return ("", None)
+        if prot_bid(bundle_id) or any(
+            cand and prot_title(cand) for cand in (app_name, hit.owner_name, hit.title)
+        ):
+            return ("blocked: protected target window", None)
+        if allow_dock and hit.layer == dock_level and bundle_id.lower() != _MACOS_DOCK_BUNDLE_ID:
+            return ("", None)
+
+        # Single in-memory Quartz re-check closes swaps during PID lookup without re-approving.
+        post_snapshot = self._macos_query_window_snapshot()
+        if post_snapshot is None:
+            return ("blocked: macOS target window changed before input", None)
+        post_err, post_hit = self._macos_hit_test_in_snapshot(post_snapshot, px, py, bounds=bounds)
+        if post_err is not None:
+            return (post_err or "blocked: macOS target window changed before input", None)
+        if post_hit != hit:
+            if post_hit is not None and any(
+                cand and prot_title(cand) for cand in (post_hit.owner_name, post_hit.title)
+            ):
+                return ("blocked: protected target window", None)
+            return ("blocked: macOS target window changed before input", None)
+        return (None, hit)
+
+    def _macos_assert_bound_targets_unchanged(
+        self,
+        targets: Sequence[tuple[int, int, _MacOSBoundTarget]],
+        *,
+        bounds: tuple[int, int, int, int],
+        is_protected_title: Callable[[str], bool] | None = None,
+    ) -> None:
+        """Fast-path zero-subprocess check that every bound `(px, py)` hits the same window."""
+        if self._is_dispatch_cancelled():
+            raise DispatchAborted("cancelled", "cancelled")
+        if not targets:
+            return
+        snapshot = self._macos_query_window_snapshot()
+        if snapshot is None:
+            raise DispatchAborted("blocked", "blocked: macOS target window changed before input")
+        prep = self._get_pinned_prep() or {}
+        raw_prot_title = prep.get("_is_protected_title")
+        eff_prot_title: Callable[[str], bool] | None = (
+            is_protected_title
+            if is_protected_title is not None
+            else (raw_prot_title if callable(raw_prot_title) else self._configured_protected_title)
+        )
+        prot_title, _ = self._resolve_protection_predicates(is_protected_title=eff_prot_title)
+        for px, py, expected in targets:
+            hit_err, hit = self._macos_hit_test_in_snapshot(snapshot, px, py, bounds=bounds)
             if hit_err is not None:
-                return hit_err
-            assert hit is not None
-            hit_wid, hit_pid, hit_layer, dock_level, owner_name, title = hit
-
-            if not allow_foreground:
-                if expected_cg_wid is not None and hit_wid == expected_cg_wid:
-                    return ""
-                if (
-                    expected_cg_wid is None
-                    and expected_pid is not None
-                    and hit_pid == expected_pid
-                    and hit_layer == 0
+                raise DispatchAborted(
+                    "blocked",
+                    hit_err or "blocked: macOS target window changed before input",
+                )
+            if hit != expected:
+                if hit is not None and any(
+                    cand and prot_title(cand) for cand in (hit.owner_name, hit.title)
                 ):
-                    return ""
-
-            if any(cand and prot_title(cand) for cand in (owner_name, title)):
-                return "blocked: protected target window"
-
-            allowed_layers = {0, dock_level} if allow_dock else {0}
-            if hit_layer not in allowed_layers:
-                return ""
-
-            with _macos_lookup_abort_scope(self._is_dispatch_cancelled):
-                app_info = _macos_app_info_for_pid(hit_pid)
-            if self._is_dispatch_cancelled():
-                raise DispatchAborted("cancelled", "cancelled")
-            if app_info is None:
-                return ""
-            app_name, bundle_id = app_info
-            if not bundle_id:
-                return ""
-            if prot_bid(bundle_id) or any(
-                cand and prot_title(cand) for cand in (app_name, owner_name, title)
-            ):
-                return "blocked: protected target window"
-            if (
-                allow_dock
-                and hit_layer == dock_level
-                and bundle_id.lower() != _MACOS_DOCK_BUNDLE_ID
-            ):
-                return ""
-
-            # Confirm the window under `(px, py)` did not change while resolving `hit_pid`.
-            post_err, post_hit = _hit_test()
-            if post_err is not None:
-                return post_err
-            if post_hit == hit:
-                return None
-        return ""
+                    raise DispatchAborted("blocked", "blocked: protected target window")
+                raise DispatchAborted(
+                    "blocked", "blocked: macOS target window changed before input"
+                )
 
     def _macos_require_safe_drag_target(
         self, px: int, py: int, *, bounds: tuple[int, int, int, int]
-    ) -> None:
-        """Fail-closed target-window check for macOS physical drag endpoints."""
+    ) -> _MacOSBoundTarget:
+        """Fail-closed target-window check returning the bound identity for a macOS drag point."""
         prep = self._get_pinned_prep() or {}
         raw_prot_title = prep.get("_is_protected_title")
         is_protected_title: Callable[[str], bool] | None = (
@@ -3286,7 +3369,7 @@ class LocalDesktopRuntime(DesktopRuntime):
         is_protected_bundle_id: Callable[[str], bool] | None = (
             raw_prot_bid if callable(raw_prot_bid) else self._configured_protected_bundle_id
         )
-        block = self._macos_verify_physical_pointer_target(
+        block, bound = self._macos_verify_physical_pointer_target(
             px,
             py,
             bounds=bounds,
@@ -3295,11 +3378,12 @@ class LocalDesktopRuntime(DesktopRuntime):
             is_protected_title=is_protected_title,
             is_protected_bundle_id=is_protected_bundle_id,
         )
-        if block is not None:
+        if block is not None or bound is None:
             raise DispatchAborted(
                 "blocked",
                 block or "blocked: unable to verify macOS drag target window",
             )
+        return bound
 
     def _macos_physical_click_at(
         self,
@@ -3308,38 +3392,30 @@ class LocalDesktopRuntime(DesktopRuntime):
         *,
         clicks: int = 1,
         right: bool = False,
-        verify_target: Callable[[], str | None] | None = None,
+        verify_target: Callable[[], None] | None = None,
     ) -> None:
         if self._is_dispatch_cancelled():
             raise DispatchAborted("cancelled", "cancelled")
-        # Check old-anchor human pointer takeover BEFORE moving the physical cursor.
+        # Check old-anchor human pointer takeover BEFORE moving the physical cursor, then
+        # verify the bound target is unchanged via fast in-memory Quartz snapshot.
         self._recheck_before_input(None)
+        if verify_target is not None:
+            verify_target()
         if self._is_dispatch_cancelled():
             raise DispatchAborted("cancelled", "cancelled")
         import Quartz
 
         pt = (float(px), float(py))
         self._macos_move_cursor(Quartz, pt)
-        self._recheck_before_input((px, py))
-        if self._is_dispatch_cancelled():
-            raise DispatchAborted("cancelled", "cancelled")
-
-        def _verify_before_press() -> None:
-            if self._is_dispatch_cancelled():
-                raise DispatchAborted("cancelled", "cancelled")
-            if verify_target is not None:
-                block = verify_target()
-                if block is not None:
-                    raise DispatchAborted(
-                        "blocked",
-                        block or "blocked: macOS target window changed before input",
-                    )
 
         def _recheck_and_verify() -> None:
             self._recheck_before_input((px, py))
-            _verify_before_press()
+            if verify_target is not None:
+                verify_target()
+            if self._is_dispatch_cancelled():
+                raise DispatchAborted("cancelled", "cancelled")
 
-        _verify_before_press()
+        _recheck_and_verify()
         if right:
             self._cg_click(
                 Quartz,
@@ -3449,23 +3525,29 @@ class LocalDesktopRuntime(DesktopRuntime):
             res.reason_code == "window_unverified"
             or (res.reason_code == "no_pressable_target" and res.ax_error != 0)
         ):
-
-            def _verify_cross_window() -> str | None:
-                return self._macos_verify_physical_pointer_target(
+            fallback_block, bound_target = self._macos_verify_physical_pointer_target(
+                px,
+                py,
+                bounds=bounds,
+                allow_foreground=False,
+                allow_dock=True,
+                expected_pid=pid,
+                expected_cg_wid=expected_cg_wid,
+                is_protected_title=is_protected_title,
+                is_protected_bundle_id=is_protected_bundle_id,
+            )
+            if fallback_block is None and bound_target is not None:
+                bound_snapshot = [(px, py, bound_target)]
+                self._macos_physical_click_at(
                     px,
                     py,
-                    bounds=bounds,
-                    allow_foreground=False,
-                    allow_dock=True,
-                    expected_pid=pid,
-                    expected_cg_wid=expected_cg_wid,
-                    is_protected_title=is_protected_title,
-                    is_protected_bundle_id=is_protected_bundle_id,
+                    clicks=1,
+                    verify_target=lambda: self._macos_assert_bound_targets_unchanged(
+                        bound_snapshot,
+                        bounds=bounds,
+                        is_protected_title=is_protected_title,
+                    ),
                 )
-
-            fallback_block = _verify_cross_window()
-            if fallback_block is None:
-                self._macos_physical_click_at(px, py, clicks=1, verify_target=_verify_cross_window)
                 return f"macos click ({px}, {py})"
             if fallback_block:
                 raise DispatchAborted("blocked", fallback_block)
@@ -3499,15 +3581,20 @@ class LocalDesktopRuntime(DesktopRuntime):
 
         sx, sy = self._to_screen(action.target, bounds)
         ex, ey = self._to_screen(action.end_target, bounds)
-        self._macos_require_safe_drag_target(sx, sy, bounds=bounds)
+        bound_targets: list[tuple[int, int, _MacOSBoundTarget]] = [
+            (sx, sy, self._macos_require_safe_drag_target(sx, sy, bounds=bounds))
+        ]
         if (ex, ey) != (sx, sy):
-            self._macos_require_safe_drag_target(ex, ey, bounds=bounds)
+            bound_targets.append(
+                (ex, ey, self._macos_require_safe_drag_target(ex, ey, bounds=bounds))
+            )
         self._recheck_before_input(None)
+        self._macos_assert_bound_targets_unchanged(bound_targets, bounds=bounds)
         self._os_move_for_drag_start((sx, sy))
         self._recheck_before_input((sx, sy))
-        self._macos_require_safe_drag_target(sx, sy, bounds=bounds)
-        if (ex, ey) != (sx, sy):
-            self._macos_require_safe_drag_target(ex, ey, bounds=bounds)
+        self._macos_assert_bound_targets_unchanged(bound_targets, bounds=bounds)
+        if self._is_dispatch_cancelled():
+            raise DispatchAborted("cancelled", "cancelled")
 
         btn: MouseButton = action.button or "left"
         cur_gen = self._pointer_lease.press(

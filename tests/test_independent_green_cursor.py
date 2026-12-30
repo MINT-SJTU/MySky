@@ -3202,12 +3202,14 @@ async def test_macos_cross_window_click_safety_gate_dock_and_default_drag(
         desktop_mod._macos_app_info_via_lsappinfo(500, abort_check=lambda: True)
     assert len(ls_calls) == pre_abort_calls
 
-    # 12. TOCTOU hardening: target swap during lookup, target swap after move, and user pointer
-    #     movement during lookup are all caught BEFORE mouse-down (zero clicks onto protected target).
+    # 12. Atomic snapshot TOCTOU hardening: swaps during lookup (to protected OR unrelated Mail),
+    #     swaps after move, and user pointer movement during lookup are all caught with zero
+    #     duplicate PID lookups and zero clicks onto the replacement window.
     monkeypatch.delenv("MYSKY_MACOS_STRICT_INDEPENDENT_CURSOR", raising=False)
-    for swap_mode in ("duringLookup", "afterMove", "user"):
+    for swap_mode in ("duringLookup", "safeSwapMail", "afterMove", "afterMoveMail", "user"):
         posted.clear()
         warps.clear()
+        lookup_pids: list[int] = []
         cursor_px[0] = (80, 400)
         ctrl.guard.record_dispatched_pointer((80, 400))
         toctou_wins = [
@@ -3220,34 +3222,52 @@ async def test_macos_cross_window_click_safety_gate_dock_and_default_drag(
                 "kCGWindowBounds": {"X": 200, "Y": 500, "Width": 500, "Height": 300},
             }
         ]
-        prot_win = {
-            "kCGWindowNumber": 8002,
-            "kCGWindowOwnerPID": 901,
-            "kCGWindowOwnerName": "SettingsHost",
-            "kCGWindowName": "",
-            "kCGWindowLayer": 0,
-            "kCGWindowBounds": {"X": 200, "Y": 500, "Width": 500, "Height": 300},
-        }
+        replacement_win = (
+            {
+                "kCGWindowNumber": 8003,
+                "kCGWindowOwnerPID": 903,
+                "kCGWindowOwnerName": "Mail",
+                "kCGWindowName": "Inbox",
+                "kCGWindowLayer": 0,
+                "kCGWindowBounds": {"X": 200, "Y": 500, "Width": 500, "Height": 300},
+            }
+            if "Mail" in swap_mode
+            else {
+                "kCGWindowNumber": 8002,
+                "kCGWindowOwnerPID": 901,
+                "kCGWindowOwnerName": "SettingsHost",
+                "kCGWindowName": "",
+                "kCGWindowLayer": 0,
+                "kCGWindowBounds": {"X": 200, "Y": 500, "Width": 500, "Height": 300},
+            }
+        )
+        local_pid_apps = {**pid_apps, 903: ("Mail", "com.apple.mail")}
 
         def _swap_apps(
-            pid: int, _mode: str = swap_mode, _wins: Any = toctou_wins, _pw: Any = prot_win
+            pid: int,
+            _mode: str = swap_mode,
+            _wins: Any = toctou_wins,
+            _rw: Any = replacement_win,
+            _seen: list[int] = lookup_pids,
+            _map: Any = local_pid_apps,
         ) -> Any:
-            if _mode == "duringLookup" and pid == 500:
-                _wins[0] = _pw
+            _seen.append(pid)
+            if _mode in {"duringLookup", "safeSwapMail"} and pid == 500:
+                _wins[0] = _rw
             if _mode == "user" and pid == 500:
                 cursor_px[0] = (700, 700)
-            return pid_apps.get(pid)
+            return _map.get(pid)
 
         def _swap_warp(
             pt: tuple[float, float],
             _mode: str = swap_mode,
             _wins: Any = toctou_wins,
-            _pw: Any = prot_win,
+            _rw: Any = replacement_win,
         ) -> int:
             warps.append(pt)
             cursor_px[0] = (round(pt[0]), round(pt[1]))
-            if _mode == "afterMove":
-                _wins[0] = _pw
+            if _mode in {"afterMove", "afterMoveMail"}:
+                _wins[0] = _rw
             return 0
 
         toctou_quartz = SimpleNamespace(
@@ -3266,10 +3286,116 @@ async def test_macos_cross_window_click_safety_gate_dock_and_default_drag(
                 f"c-toctou-{swap_mode}",
             )
         assert out_t is _DispatchOutcome.BLOCKED, (swap_mode, out_t, det_t)
+        assert lookup_pids == [500], (swap_mode, lookup_pids)
         assert all(ev[0] not in {"left_down", "left_up"} for ev in posted), (swap_mode, posted)
-        if swap_mode in {"duringLookup", "user"}:
+        if swap_mode in {"duringLookup", "safeSwapMail", "user"}:
             assert warps == [] and posted == [], (swap_mode, warps, posted)
         if swap_mode == "user":
             assert "takeover" in det_t.lower()
         else:
-            assert "protected target window" in det_t.lower()
+            assert "target window changed" in det_t.lower()
+
+    # 13. Multi-endpoint drag source-swap & fg-wait swap during DRAG_MOVE/RELEASE:
+    #     caught atomically via in-memory snapshot with zero events entering 1Password.
+    posted.clear()
+    warps.clear()
+    cursor_px[0] = (80, 400)
+    ctrl.guard.record_dispatched_pointer((80, 400))
+    drag_wins = [
+        {
+            "kCGWindowNumber": 7002,
+            "kCGWindowOwnerPID": 500,
+            "kCGWindowOwnerName": "Google Chrome",
+            "kCGWindowName": "Docs",
+            "kCGWindowLayer": 0,
+            "kCGWindowBounds": {"X": 200, "Y": 500, "Width": 500, "Height": 300},
+        },
+        {
+            "kCGWindowNumber": 1001,
+            "kCGWindowOwnerPID": 200,
+            "kCGWindowOwnerName": "TextEdit",
+            "kCGWindowName": "Untitled",
+            "kCGWindowLayer": 0,
+            "kCGWindowBounds": {"X": 100, "Y": 60, "Width": 480, "Height": 360},
+        },
+    ]
+    vault_overlay = {
+        "kCGWindowNumber": 8001,
+        "kCGWindowOwnerPID": 900,
+        "kCGWindowOwnerName": "1Password",
+        "kCGWindowName": "Vault",
+        "kCGWindowLayer": 0,
+        "kCGWindowBounds": {"X": 200, "Y": 500, "Width": 500, "Height": 300},
+    }
+    drag_lookups: list[int] = []
+
+    def _drag_src_swap_apps(pid: int) -> Any:
+        drag_lookups.append(pid)
+        if pid == 200:
+            drag_wins.insert(0, vault_overlay)
+        return pid_apps.get(pid)
+
+    drag_quartz = SimpleNamespace(
+        **{
+            **fake_quartz.__dict__,
+            "CGWindowListCopyWindowInfo": lambda _o, _n: list(drag_wins),
+        }
+    )
+    with (
+        patch.dict(sys.modules, {"Quartz": drag_quartz}),
+        patch.object(desktop_mod, "_macos_app_info_for_pid", _drag_src_swap_apps),
+    ):
+        out_ds, _rec_ds, det_ds = await _run_act(
+            DesktopAction(
+                kind=ActionKind.DRAG,
+                target=NormCoord(250, 667),
+                end_target=NormCoord(200, 200),
+            ),
+            "c-drag-src-swap",
+        )
+    assert out_ds is _DispatchOutcome.BLOCKED and "protected target window" in det_ds.lower()
+    assert drag_lookups == [500, 200]
+    assert warps == [] and posted == [] and rt.held_pointer is None
+
+    # DRAG_MOVE & RELEASE(target) where 1Password appears during foreground_window() recheck:
+    for act_kind in (ActionKind.DRAG_MOVE, ActionKind.RELEASE):
+        posted.clear()
+        warps.clear()
+        drag_wins[:] = [w for w in drag_wins if w["kCGWindowNumber"] != 8001]
+        swap_on_fg = [False]
+        orig_fg = rt.foreground_window
+
+        def _fg_with_swap(_orig: Any = orig_fg, _flag: list[bool] = swap_on_fg) -> WindowInfo:
+            if _flag[0]:
+                _flag[0] = False
+                drag_wins.insert(0, vault_overlay)
+            return _orig()
+
+        def _arm_fg_swap(pid: int, _flag: list[bool] = swap_on_fg) -> Any:
+            if pid == 500:
+                _flag[0] = True
+            return pid_apps.get(pid)
+
+        rt.foreground_window = _fg_with_swap  # type: ignore[method-assign]
+        try:
+            with (
+                patch.dict(sys.modules, {"Quartz": drag_quartz}),
+                patch.object(desktop_mod, "_macos_app_info_for_pid", _arm_fg_swap),
+            ):
+                cursor_px[0] = (80, 400)
+                ctrl.guard.record_dispatched_pointer((80, 400))
+                out_s, rec_s, _ = await _run_act(
+                    DesktopAction(kind=ActionKind.DRAG_START, target=NormCoord(200, 200)),
+                    f"c-fgwait-start-{act_kind.value}",
+                )
+                assert out_s is _DispatchOutcome.DISPATCHED and rec_s and rec_s.ok
+                posted.clear()
+                out_m, _rec_m, det_m = await _run_act(
+                    DesktopAction(kind=act_kind, target=NormCoord(250, 667)),
+                    f"c-fgwait-{act_kind.value}",
+                )
+        finally:
+            rt.foreground_window = orig_fg  # type: ignore[method-assign]
+        assert out_m is _DispatchOutcome.BLOCKED and "protected target window" in det_m.lower()
+        assert rt.held_pointer is None
+        assert posted == [("left_up", (288.0, 180.0), 0)], (act_kind, posted)
