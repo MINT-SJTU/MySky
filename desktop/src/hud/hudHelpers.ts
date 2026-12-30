@@ -295,6 +295,12 @@ export function isLiveActWhileSpeakingBargeIn(params: {
   );
 }
 
+export function isStatusActWhileSpeaking(
+  status: Pick<HudStatus, "streaming_init" | "act_while_speaking"> | null | undefined,
+): boolean {
+  return status?.streaming_init === true || status?.act_while_speaking !== false;
+}
+
 /**
  * Resolve the concise HUD hint copy for an active barge-in window:
  * draft/error holds, stop-preview freeze, or disabled/unsupported `act_while_speaking`
@@ -309,16 +315,13 @@ export function resolveBargeInVoiceHint(params: {
   voiceActive?: boolean;
 }): string {
   if (params.holdReason === "draft") return BARGE_IN_DRAFT_HINT;
-  if (params.holdReason === "error" || params.stopPreviewFrozen) return BARGE_IN_VOICE_HINT;
-  if (
-    params.actWhileSpeaking &&
-    params.statusActWhileSpeaking !== false &&
-    params.voiceAutoSend &&
-    params.voiceActive !== false
-  ) {
-    return LIVE_ACT_VOICE_HINT;
-  }
-  return BARGE_IN_VOICE_HINT;
+  return isLiveActWhileSpeakingBargeIn({
+    ...params,
+    statusActive: true,
+    bargeInActive: true,
+  })
+    ? LIVE_ACT_VOICE_HINT
+    : BARGE_IN_VOICE_HINT;
 }
 
 export type TextSubmitRoute = "start" | "steer" | "ignore";

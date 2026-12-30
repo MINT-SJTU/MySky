@@ -3795,3 +3795,367 @@ async def test_macos26_fullscreen_system_backdrops_hit_test_drag_and_reverse_toc
             assert lookup_pids == [73123, 736, 665, 55000, 64070]
             assert 88888 not in lookup_pids
             assert warps == [] and posted == [] and rt.held_pointer is None
+
+
+def test_bare_runtime_independent_click_blocks_protected_foreground_with_zero_ax_uia(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bare LocalDesktopRuntime().dispatch(CLICK) falls back to env protection guard before AX/UIA."""
+    ax_calls: list[dict[str, Any]] = []
+    uia_calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        desktop_mod,
+        "activate_macos_ax_at_point",
+        lambda **kw: (ax_calls.append(kw), AXActivationResult(ok=True))[1],
+    )
+    monkeypatch.setattr(
+        desktop_mod,
+        "activate_win32_uia_at_point",
+        lambda **kw: (uia_calls.append(kw), AXActivationResult(ok=True))[1],
+    )
+
+    mac_rt = LocalDesktopRuntime(independent_cursor=True)
+    mac_rt.system = "darwin"
+    mac_rt.screen_bounds = lambda: (0, 0, 1440, 900)  # type: ignore[method-assign]
+    mac_rt.foreground_window = lambda: WindowInfo(  # type: ignore[method-assign]
+        title="Appearance",
+        app_name="System Settings",
+        owner_name="System Settings",
+        window_id="cgwin:901:8010",
+        readable=True,
+        bounds=(100, 80, 900, 600),
+        bundle_id="com.apple.systempreferences",
+    )
+    mac_rec = mac_rt.dispatch(
+        DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500)), "bare-mac-prot"
+    )
+    assert mac_rec.ok is False and "protected foreground window" in mac_rec.detail.lower()
+    assert ax_calls == []
+
+    win_rt = LocalDesktopRuntime(independent_cursor=True)
+    win_rt.system = "windows"
+    win_rt.screen_bounds = lambda: (0, 0, 1920, 1080)  # type: ignore[method-assign]
+    win_rt.foreground_window = lambda: WindowInfo(  # type: ignore[method-assign]
+        title="1Password",
+        app_name="1Password.exe",
+        owner_name="1Password.exe",
+        window_id="win32:900:1234",
+        readable=True,
+        bounds=(100, 80, 900, 600),
+    )
+    win_rec = win_rt.dispatch(
+        DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500)), "bare-win-prot"
+    )
+    assert win_rec.ok is False and "protected foreground window" in win_rec.detail.lower()
+    assert uia_calls == []
+
+
+def test_macos_drag_post_press_settle_and_cancel_immediate_release(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """macOS DRAG / two-endpoint DRAG_START settle after MouseDown and release immediately on cancel."""
+    monkeypatch.delenv("MYSKY_MACOS_STRICT_INDEPENDENT_CURSOR", raising=False)
+    timeline: list[Any] = []
+    chrome_win = {
+        "kCGWindowNumber": 7002,
+        "kCGWindowOwnerPID": 500,
+        "kCGWindowLayer": 0,
+        "kCGWindowAlpha": 1.0,
+        "kCGWindowOwnerName": "Google Chrome",
+        "kCGWindowName": "Slider",
+        "kCGWindowBounds": {"X": 0.0, "Y": 0.0, "Width": 1440.0, "Height": 900.0},
+    }
+    fake_quartz = SimpleNamespace(
+        kCGWindowListOptionOnScreenOnly=1,
+        kCGNullWindowID=0,
+        kCGCursorWindowLevelKey=19,
+        kCGDockWindowLevelKey=7,
+        CGWindowLevelForKey=lambda k: 2147483630 if k == 19 else (20 if k == 7 else 0),
+        CGWindowListCopyWindowInfo=lambda _o, _n: [chrome_win],
+        kCGMouseButtonLeft=0,
+        kCGMouseButtonRight=1,
+        kCGMouseButtonCenter=2,
+        kCGHIDEventTap=0,
+        kCGEventMouseMoved="mouse_moved",
+        kCGEventLeftMouseDown="left_down",
+        kCGEventLeftMouseDragged="left_drag",
+        kCGEventLeftMouseUp="left_up",
+        CGEventCreateMouseEvent=lambda _s, typ, pt, b: (typ, pt, b),
+        CGEventPost=lambda _tap, ev: timeline.append(ev[0]),
+        CGWarpMouseCursorPosition=lambda _pt: 0,
+        CGAssociateMouseAndMouseCursorPosition=lambda _yes: 0,
+    )
+    monkeypatch.setattr(
+        desktop_mod,
+        "_macos_app_info_for_pid",
+        lambda pid: ("Google Chrome", "com.google.Chrome") if pid == 500 else None,
+    )
+
+    class _DragRt(LocalDesktopRuntime):
+        def __init__(self) -> None:
+            super().__init__(independent_cursor=True)
+            self.system = "darwin"
+
+        def screen_bounds(self) -> tuple[int, int, int, int]:
+            return (0, 0, 1440, 900)
+
+        def foreground_window(self) -> WindowInfo:
+            return WindowInfo(
+                title="Slider",
+                app_name="Google Chrome",
+                owner_name="Google Chrome",
+                window_id="cgwin:500:7002",
+                readable=True,
+                bounds=(0, 0, 1440, 900),
+                bundle_id="com.google.Chrome",
+            )
+
+    rt = _DragRt()
+    settle_result = [True]
+
+    def _fake_settle(duration_s: float, *, poll_s: float = 0.01) -> bool:
+        _ = poll_s
+        timeline.append(("settle", duration_s))
+        return settle_result[0]
+
+    monkeypatch.setattr(rt, "_sleep_dispatch_settle", _fake_settle)
+
+    with patch.dict(sys.modules, {"Quartz": fake_quartz}):
+        # 1. Normal single-turn DRAG settles after left_down and before left_drag.
+        rec_ok = rt.dispatch(
+            DesktopAction(
+                kind=ActionKind.DRAG,
+                target=NormCoord(200, 300),
+                end_target=NormCoord(600, 300),
+            ),
+            "drag-settle-ok",
+        )
+        assert rec_ok.ok is True and rt.held_pointer is None
+        down_idx = timeline.index("left_down")
+        settle_idx = timeline.index(("settle", desktop_mod._MACOS_DRAG_DOWN_SETTLE_S))
+        first_drag_idx = timeline.index("left_drag")
+        up_idx = timeline.index("left_up")
+        assert down_idx < settle_idx < first_drag_idx < up_idx
+
+        # 2. Cancellation during post-press settle aborts before any drag and immediately releases!
+        settle_result[0] = False
+        for kind in (ActionKind.DRAG, ActionKind.DRAG_START):
+            timeline.clear()
+            rec_cancel = rt.dispatch(
+                DesktopAction(
+                    kind=kind,
+                    target=NormCoord(200, 300),
+                    end_target=NormCoord(600, 300),
+                ),
+                f"drag-settle-cancel-{kind.value}",
+            )
+            assert rec_cancel.ok is False and "cancelled" in rec_cancel.detail.lower()
+            assert "left_drag" not in timeline
+            assert timeline.index("left_down") < timeline.index("left_up")
+            assert rt.held_pointer is None
+
+
+@pytest.mark.asyncio
+async def test_macos26_backdrop_tuple_wid_reuse_blocks_and_dedups_quartz_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Backdrop fast recheck enforces (wid, owner_pid, layer) tuple and avoids duplicate Quartz reads."""
+    monkeypatch.delenv("MYSKY_MACOS_STRICT_INDEPENDENT_CURSOR", raising=False)
+    monkeypatch.setenv("MYSKY_SHELL_PID", "777")
+
+    cursor_px = [(1600, 300)]
+    posted: list[Any] = []
+    warps: list[Any] = []
+    snapshot_calls = [0]
+
+    def _base_wins() -> list[dict[str, Any]]:
+        return [
+            {
+                "kCGWindowNumber": 22313,
+                "kCGWindowOwnerPID": 731,
+                "kCGWindowLayer": 24,
+                "kCGWindowAlpha": 1.0,
+                "kCGWindowOwnerName": "截屏",
+                "kCGWindowName": "",
+                "kCGWindowBounds": {"X": 0.0, "Y": 0.0, "Width": 2560.0, "Height": 1440.0},
+            },
+            {
+                "kCGWindowNumber": 25,
+                "kCGWindowOwnerPID": 736,
+                "kCGWindowLayer": 21,
+                "kCGWindowAlpha": 1.0,
+                "kCGWindowOwnerName": "通知中心",
+                "kCGWindowName": "Notification Center",
+                "kCGWindowBounds": {"X": 0.0, "Y": 0.0, "Width": 2560.0, "Height": 1440.0},
+            },
+            {
+                "kCGWindowNumber": 9,
+                "kCGWindowOwnerPID": 665,
+                "kCGWindowLayer": 20,
+                "kCGWindowAlpha": 1.0,
+                "kCGWindowOwnerName": "程序坞",
+                "kCGWindowName": "Dock",
+                "kCGWindowBounds": {"X": 0.0, "Y": 0.0, "Width": 2560.0, "Height": 1440.0},
+            },
+            {
+                "kCGWindowNumber": 7002,
+                "kCGWindowOwnerPID": 500,
+                "kCGWindowLayer": 0,
+                "kCGWindowAlpha": 1.0,
+                "kCGWindowOwnerName": "Google Chrome",
+                "kCGWindowName": "Tab",
+                "kCGWindowBounds": {"X": 1300.0, "Y": 55.0, "Width": 1150.0, "Height": 1120.0},
+            },
+        ]
+
+    windows_ref = _base_wins()
+    pid_apps = {
+        731: ("截屏", "com.apple.screencaptureui"),
+        736: ("通知中心", "com.apple.notificationcenterui"),
+        665: ("程序坞", "com.apple.dock"),
+        500: ("Google Chrome", "com.google.Chrome"),
+        905: ("SecurityAgent", "com.apple.SecurityAgent"),
+    }
+    lookup_hook: list[Callable[[int], None] | None] = [None]
+
+    def _lookup(pid: int) -> tuple[str, str] | None:
+        if lookup_hook[0] is not None:
+            lookup_hook[0](pid)
+        return pid_apps.get(pid)
+
+    monkeypatch.setattr(desktop_mod, "_macos_app_info_for_pid", _lookup)
+    monkeypatch.setattr(
+        desktop_mod,
+        "activate_macos_ax_at_point",
+        lambda **_kw: AXActivationResult(
+            ok=False, reason_code="window_unverified", detail="outside verified foreground window"
+        ),
+    )
+
+    def _copy_wins(_o: Any, _n: Any) -> list[dict[str, Any]]:
+        snapshot_calls[0] += 1
+        return list(windows_ref)
+
+    fake_quartz = SimpleNamespace(
+        kCGWindowListOptionOnScreenOnly=1,
+        kCGNullWindowID=0,
+        kCGCursorWindowLevelKey=19,
+        kCGDockWindowLevelKey=7,
+        CGWindowLevelForKey=lambda k: 2147483630 if k == 19 else (20 if k == 7 else 0),
+        CGWindowListCopyWindowInfo=_copy_wins,
+        kCGMouseButtonLeft=0,
+        kCGMouseButtonRight=1,
+        kCGMouseButtonCenter=2,
+        kCGHIDEventTap=0,
+        kCGEventMouseMoved="mouse_moved",
+        kCGEventLeftMouseDown="left_down",
+        kCGEventLeftMouseDragged="left_drag",
+        kCGEventLeftMouseUp="left_up",
+        kCGMouseEventClickState=1,
+        CGEventCreateMouseEvent=lambda _s, typ, pt, b: (typ, pt, b),
+        CGEventSetIntegerValueField=lambda _e, _f, _v: None,
+        CGEventPost=lambda _tap, ev: posted.append(ev),
+        CGWarpMouseCursorPosition=lambda pt: (
+            warps.append(pt),
+            cursor_px.__setitem__(0, (round(pt[0]), round(pt[1]))),
+            0,
+        )[2],
+        CGAssociateMouseAndMouseCursorPosition=lambda _yes: 0,
+    )
+    fg = WindowInfo(
+        title="Untitled",
+        app_name="TextEdit",
+        owner_name="TextEdit",
+        window_id="cgwin:200:1001",
+        readable=True,
+        bounds=(100, 80, 950, 650),
+        bundle_id="com.apple.TextEdit",
+    )
+
+    class _Rt(LocalDesktopRuntime):
+        def __init__(self) -> None:
+            super().__init__(independent_cursor=True)
+            self.system = "darwin"
+
+        def screen_bounds(self) -> tuple[int, int, int, int]:
+            return (0, 0, 2560, 1440)
+
+        def foreground_window(self) -> WindowInfo:
+            return fg
+
+        def pointer_position(self) -> tuple[int, int] | None:
+            return cursor_px[0]
+
+    rt = _Rt()
+    cfg = AppSettings(safety=SafetySettings(mode="autonomous", takeover_mouse_threshold_px=40))
+    ctrl = MySkyController(rt, cfg)
+    tok = _RunToken(1, asyncio.get_running_loop(), guard=ctrl.guard)
+    ctrl._active_token = tok
+
+    async def _run(act: DesktopAction, aid: str) -> tuple[_DispatchOutcome, Any, str]:
+        return await asyncio.to_thread(
+            ctrl._safe_dispatch_sync, act, aid, "Untitled", tok, expected_window=fg
+        )
+
+    def _mutate_wid_owner(pid: int) -> None:
+        if pid == 500:
+            windows_ref[0] = {
+                **windows_ref[0],
+                "kCGWindowOwnerPID": 905,
+                "kCGWindowOwnerName": "SecurityAgent",
+            }
+
+    def _mutate_dock_layer(pid: int) -> None:
+        if pid == 500:
+            windows_ref[2] = {**windows_ref[2], "kCGWindowLayer": 19}
+
+    def _mutate_dock_partial(pid: int) -> None:
+        if pid == 500:
+            windows_ref[2] = {
+                **windows_ref[2],
+                "kCGWindowBounds": {"X": 1450.0, "Y": 180.0, "Width": 480.0, "Height": 360.0},
+            }
+
+    with patch.dict(sys.modules, {"Quartz": fake_quartz}):
+        # 1. wid reuse with changed owner_pid, changed Dock layer, or resized Dock all fail closed.
+        for label, hook in (
+            ("switch_id", _mutate_wid_owner),
+            ("dock_layer_change", _mutate_dock_layer),
+            ("dock_partial", _mutate_dock_partial),
+        ):
+            for kind, action in (
+                ("click", DesktopAction(kind=ActionKind.CLICK, target=NormCoord(650, 230))),
+                (
+                    "drag",
+                    DesktopAction(
+                        kind=ActionKind.DRAG,
+                        target=NormCoord(600, 230),
+                        end_target=NormCoord(650, 230),
+                    ),
+                ),
+            ):
+                windows_ref[:] = _base_wins()
+                posted.clear()
+                warps.clear()
+                cursor_px[0] = (1600, 300)
+                ctrl.guard.record_dispatched_pointer((1600, 300))
+                lookup_hook[0] = hook
+                out, _rec, _det = await _run(action, f"tuple-{label}-{kind}")
+                assert out is _DispatchOutcome.BLOCKED, (label, kind, out, _det)
+                assert warps == [] and posted == [] and rt.held_pointer is None
+
+        # 2. _macos_gate_drag_targets skips redundant bind-time final snapshot (2 Quartz reads total),
+        #    while direct _macos_bind_safe_targets(..., verify_final=True) default keeps internal verify.
+        windows_ref[:] = _base_wins()
+        lookup_hook[0] = None
+        snapshot_calls[0] = 0
+        bound, ignored = rt._macos_gate_drag_targets([(1663, 331)], bounds=(0, 0, 2560, 1440))
+        assert bound and ignored == frozenset({(22313, 731, 24), (25, 736, 21), (9, 665, 20)})
+        assert snapshot_calls[0] == 2
+
+        snapshot_calls[0] = 0
+        err, bound2, ignored2 = rt._macos_bind_safe_targets(
+            [(1663, 331)], bounds=(0, 0, 2560, 1440), allow_foreground=True
+        )
+        assert err is None and bound2 and ignored2 == ignored
+        assert snapshot_calls[0] == 2

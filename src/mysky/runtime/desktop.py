@@ -194,6 +194,7 @@ _PLATFORM_TAGS: dict[str, str] = {"linux": "x11", "darwin": "macos", "windows": 
 _X11_MOUSE_BUTTONS: dict[MouseButton, str] = {"left": "1", "middle": "2", "right": "3"}
 _DRAG_INTERP_STEPS = 4
 _DRAG_INTERP_SLEEP_S = 0.004
+_MACOS_DRAG_DOWN_SETTLE_S = 0.03
 _ENV_PROTECTION_LOCK = threading.Lock()
 _ENV_PROTECTION_CACHE_KEY: tuple[str, str, str, str] | None = None
 _ENV_PROTECTION_GUARD: SafetyGuard | None = None
@@ -1270,7 +1271,7 @@ class LocalDesktopRuntime(DesktopRuntime):
             self._to_screen(action.end_target, bounds) if action.end_target is not None else None
         )
         bound_targets: list[tuple[int, int, _MacOSBoundTarget]] = []
-        ignored_backdrops: frozenset[int] = frozenset()
+        ignored_backdrops: frozenset[tuple[int, int, int]] = frozenset()
         if self.system == "darwin":
             pts = [(sx, sy)] if end_px is None or end_px == (sx, sy) else [(sx, sy), end_px]
             bound_targets, ignored_backdrops = self._macos_gate_drag_targets(pts, bounds=bounds)
@@ -1278,7 +1279,7 @@ class LocalDesktopRuntime(DesktopRuntime):
         self._recheck_before_input((sx, sy))
         if self.system == "darwin":
             self._macos_assert_bound_targets_unchanged(
-                bound_targets, bounds=bounds, ignored_backdrop_wids=ignored_backdrops
+                bound_targets, bounds=bounds, ignored_backdrops=ignored_backdrops
             )
             if self._is_dispatch_cancelled():
                 raise DispatchAborted("cancelled", "cancelled")
@@ -1294,6 +1295,10 @@ class LocalDesktopRuntime(DesktopRuntime):
             with self._release_pointer_on_error():
                 ex, ey = self._to_drag_screen(action.end_target, bounds)
                 if (ex, ey) != (sx, sy):
+                    if self.system == "darwin" and not self._sleep_dispatch_settle(
+                        _MACOS_DRAG_DOWN_SETTLE_S
+                    ):
+                        raise DispatchAborted("cancelled", "cancelled")
                     self._os_drag_move(btn, (sx, sy), (ex, ey))
                 self._pointer_lease.touch(cur_gen, action.end_target, (ex, ey))
             if release_after:
@@ -1438,17 +1443,6 @@ class LocalDesktopRuntime(DesktopRuntime):
         self._configured_protected_title = is_protected_title
         self._configured_protected_bundle_id = is_protected_bundle_id
 
-    def _pinned_protection_predicates(
-        self,
-    ) -> tuple[Callable[[str], bool] | None, Callable[[str], bool] | None]:
-        prep = self._get_pinned_prep() or {}
-        raw_title = prep.get("_is_protected_title")
-        raw_bid = prep.get("_is_protected_bundle_id")
-        return (
-            raw_title if callable(raw_title) else self._configured_protected_title,
-            raw_bid if callable(raw_bid) else self._configured_protected_bundle_id,
-        )
-
     @staticmethod
     def _is_window_protected(
         win: WindowInfo,
@@ -1472,9 +1466,15 @@ class LocalDesktopRuntime(DesktopRuntime):
         is_protected_title: Callable[[str], bool] | None = None,
         is_protected_bundle_id: Callable[[str], bool] | None = None,
     ) -> tuple[Callable[[str], bool], Callable[[str], bool]]:
-        pinned_title, pinned_bid = self._pinned_protection_predicates()
-        prot_title = is_protected_title or pinned_title
-        prot_bid = is_protected_bundle_id or pinned_bid
+        prep = self._get_pinned_prep() or {}
+        raw_title = prep.get("_is_protected_title")
+        raw_bid = prep.get("_is_protected_bundle_id")
+        prot_title: Callable[[str], bool] | None = is_protected_title or (
+            raw_title if callable(raw_title) else self._configured_protected_title
+        )
+        prot_bid: Callable[[str], bool] | None = is_protected_bundle_id or (
+            raw_bid if callable(raw_bid) else self._configured_protected_bundle_id
+        )
         if prot_title is None or prot_bid is None:
             env_guard = _env_protection_guard()
             prot_title = prot_title or env_guard.is_protected_window
@@ -2730,7 +2730,7 @@ class LocalDesktopRuntime(DesktopRuntime):
             )
 
         raw_win = (self._get_pinned_prep() or {}).get("_expected_window")
-        is_protected_title, is_protected_bundle_id = self._pinned_protection_predicates()
+        is_protected_title, is_protected_bundle_id = self._resolve_protection_predicates()
         expected_win = raw_win if isinstance(raw_win, WindowInfo) else self.foreground_window()
 
         if self._is_window_protected(expected_win, is_protected_title, is_protected_bundle_id):
@@ -3144,8 +3144,8 @@ class LocalDesktopRuntime(DesktopRuntime):
         allow_dock: bool = False,
         expected_dock_wid: int | None = None,
         resolve_pid: Callable[[int], tuple[str, str] | None] | None = None,
-        ignored_backdrop_wids: frozenset[int] = frozenset(),
-        ignored_out: set[int] | None = None,
+        ignored_backdrops: frozenset[tuple[int, int, int]] = frozenset(),
+        ignored_out: set[tuple[int, int, int]] | None = None,
     ) -> tuple[str, None] | tuple[None, _MacOSBoundTarget]:
         """Hit-test `(px, py)` in a Quartz window snapshot, looking through verified fullscreen backdrops."""
         raw_windows, cursor_level, dock_level, excluded_wids, own_pids = snapshot
@@ -3192,20 +3192,21 @@ class LocalDesktopRuntime(DesktopRuntime):
             target = _MacOSBoundTarget(wid, owner_pid, layer, owner_name, title)
 
             if layer > 0 and _is_fullscreen_bounds(win_bounds, bounds):
+                backdrop_key = (wid, owner_pid, layer)
                 if resolve_pid is not None:
                     app_info = resolve_pid(owner_pid)
                     bid = app_info[1].lower() if app_info and app_info[1] else ""
                     if bid in _MACOS_FULLSCREEN_PASS_THROUGH_BIDS:
                         if ignored_out is not None:
-                            ignored_out.add(wid)
+                            ignored_out.add(backdrop_key)
                         continue
                     if bid == _MACOS_DOCK_BUNDLE_ID and layer == dock_level:
                         if ignored_out is not None:
-                            ignored_out.add(wid)
+                            ignored_out.add(backdrop_key)
                         if dock_fallback is None:
                             dock_fallback = target
                         continue
-                elif wid in ignored_backdrop_wids:
+                elif backdrop_key in ignored_backdrops:
                     if (
                         allow_dock
                         and layer == dock_level
@@ -3231,11 +3232,16 @@ class LocalDesktopRuntime(DesktopRuntime):
         expected_cg_wid: int | None = None,
         is_protected_title: Callable[[str], bool] | None = None,
         is_protected_bundle_id: Callable[[str], bool] | None = None,
-    ) -> tuple[str | None, list[tuple[int, int, _MacOSBoundTarget]] | None, frozenset[int]]:
+        verify_final: bool = True,
+    ) -> tuple[
+        str | None,
+        list[tuple[int, int, _MacOSBoundTarget]] | None,
+        frozenset[tuple[int, int, int]],
+    ]:
         """Atomically bind and verify all `(px, py)` points against one initial Quartz snapshot.
 
-        Deduplicates PID lookups across backdrops and endpoints, then re-checks every bound point
-        with zero subprocesses via `_macos_assert_bound_targets_unchanged`.
+        Deduplicates PID lookups across backdrops and endpoints, then optionally re-checks every
+        bound point with zero subprocesses via `_macos_assert_bound_targets_unchanged`.
         """
         if self._is_dispatch_cancelled():
             raise DispatchAborted("cancelled", "cancelled")
@@ -3252,7 +3258,7 @@ class LocalDesktopRuntime(DesktopRuntime):
         dock_level = snapshot[2]
         allowed_layers = {0, dock_level} if allow_dock else {0}
         pid_cache: dict[int, tuple[str, str] | None] = {}
-        ignored_backdrops: set[int] = set()
+        ignored_backdrops: set[tuple[int, int, int]] = set()
         bound_targets: list[tuple[int, int, _MacOSBoundTarget]] = []
 
         def _resolve_pid(pid: int) -> tuple[str, str] | None:
@@ -3317,12 +3323,13 @@ class LocalDesktopRuntime(DesktopRuntime):
                     return ("", None, frozenset())
 
         ignored_frozen = frozenset(ignored_backdrops)
-        self._macos_assert_bound_targets_unchanged(
-            bound_targets,
-            bounds=bounds,
-            ignored_backdrop_wids=ignored_frozen,
-            is_protected_title=prot_title,
-        )
+        if verify_final:
+            self._macos_assert_bound_targets_unchanged(
+                bound_targets,
+                bounds=bounds,
+                ignored_backdrops=ignored_frozen,
+                is_protected_title=prot_title,
+            )
         return (None, bound_targets, ignored_frozen)
 
     def _macos_assert_bound_targets_unchanged(
@@ -3330,7 +3337,7 @@ class LocalDesktopRuntime(DesktopRuntime):
         targets: Sequence[tuple[int, int, _MacOSBoundTarget]],
         *,
         bounds: tuple[int, int, int, int],
-        ignored_backdrop_wids: frozenset[int] = frozenset(),
+        ignored_backdrops: frozenset[tuple[int, int, int]] = frozenset(),
         is_protected_title: Callable[[str], bool] | None = None,
     ) -> None:
         """Fast-path zero-subprocess check that every bound `(px, py)` hits the same window."""
@@ -3352,7 +3359,7 @@ class LocalDesktopRuntime(DesktopRuntime):
                 bounds=bounds,
                 allow_dock=is_dock,
                 expected_dock_wid=expected.window_id if is_dock else None,
-                ignored_backdrop_wids=ignored_backdrop_wids,
+                ignored_backdrops=ignored_backdrops,
             )
             if hit_err is not None:
                 raise DispatchAborted(
@@ -3370,19 +3377,21 @@ class LocalDesktopRuntime(DesktopRuntime):
 
     def _macos_gate_drag_targets(
         self, points: Sequence[tuple[int, int]], *, bounds: tuple[int, int, int, int]
-    ) -> tuple[list[tuple[int, int, _MacOSBoundTarget]], frozenset[int]]:
+    ) -> tuple[list[tuple[int, int, _MacOSBoundTarget]], frozenset[tuple[int, int, int]]]:
         """Bind macOS drag endpoints, run pre-input recheck, and verify zero z-order drift."""
         block, bound, ignored = self._macos_bind_safe_targets(
-            points, bounds=bounds, allow_foreground=True, allow_dock=False
+            points,
+            bounds=bounds,
+            allow_foreground=True,
+            allow_dock=False,
+            verify_final=False,
         )
         if block is not None or not bound:
             raise DispatchAborted(
                 "blocked", block or "blocked: unable to verify macOS drag target window"
             )
         self._recheck_before_input(None)
-        self._macos_assert_bound_targets_unchanged(
-            bound, bounds=bounds, ignored_backdrop_wids=ignored
-        )
+        self._macos_assert_bound_targets_unchanged(bound, bounds=bounds, ignored_backdrops=ignored)
         if self._is_dispatch_cancelled():
             raise DispatchAborted("cancelled", "cancelled")
         return bound, ignored
@@ -3444,7 +3453,7 @@ class LocalDesktopRuntime(DesktopRuntime):
         bounds = self._effective_screen_bounds()
         px, py = self._update_green_cursor(action.target, bounds)
         raw_win = (self._get_pinned_prep() or {}).get("_expected_window")
-        is_protected_title, is_protected_bundle_id = self._pinned_protection_predicates()
+        is_protected_title, is_protected_bundle_id = self._resolve_protection_predicates()
         if action.kind is ActionKind.MOVE:
             move_win = (
                 raw_win if isinstance(raw_win, WindowInfo) else self._last_macos_foreground_win
@@ -3519,6 +3528,7 @@ class LocalDesktopRuntime(DesktopRuntime):
                 expected_cg_wid=expected_cg_wid,
                 is_protected_title=is_protected_title,
                 is_protected_bundle_id=is_protected_bundle_id,
+                verify_final=False,
             )
             if fallback_block is None and bound_targets:
                 self._macos_physical_click_at(
@@ -3528,7 +3538,7 @@ class LocalDesktopRuntime(DesktopRuntime):
                     verify_target=lambda: self._macos_assert_bound_targets_unchanged(
                         bound_targets,
                         bounds=bounds,
-                        ignored_backdrop_wids=ignored_backdrops,
+                        ignored_backdrops=ignored_backdrops,
                         is_protected_title=is_protected_title,
                     ),
                 )

@@ -3335,15 +3335,37 @@ class MySkyController:
         self, ws: Any, state: _GoalLoopState
     ) -> ControllerRunSummary | None:
         """Execute bounded multi-step non-destructive live actions until silent, held, or preempted."""
-        item = state.token.pop_pending_partial()
-        if item is None:
-            return None
-        p_seq, expected_epoch, uid, p_text = item
-        base_intent_seq = p_seq
-        auto_steps = 0
-        unchanged_streak = 0
-        prev_step_visual: FrameVisual | None = None
         monitor = state.token.monitor or self.monitor
+        p_seq = expected_epoch = auto_steps = unchanged_streak = base_intent_seq = 0
+        uid = p_text = ""
+        prev_step_visual: FrameVisual | None = None
+
+        def _load_pending_partial() -> bool:
+            nonlocal p_seq, expected_epoch, uid, p_text
+            nonlocal base_intent_seq, auto_steps, unchanged_streak, prev_step_visual
+            nxt = state.token.pop_pending_partial()
+            if nxt is None:
+                return False
+            p_seq, expected_epoch, uid, p_text = nxt
+            base_intent_seq = p_seq
+            auto_steps = 0
+            unchanged_streak = 0
+            prev_step_visual = None
+            return True
+
+        async def _hold_partial(reason: str) -> ControllerRunSummary | None:
+            stuck = await self._ensure_pointer_released(state)
+            self._emit_trace({"kind": "step.partial_hold", "utterance_id": uid, "reason": reason})
+            if stuck:
+                await self._send_cancel_best_effort(
+                    ws, state.revision, send_lock=state.ws_send_lock
+                )
+                state.token.cancel()
+                return state.fail(state.steps_done, "pointer_release_failed")
+            return None
+
+        if not _load_pending_partial():
+            return None
 
         while True:
             if state.token.is_cancelled():
@@ -3370,21 +3392,7 @@ class MySkyController:
                 if prev_step_visual.changed(frame) is False:
                     unchanged_streak += 1
                     if unchanged_streak > self._LIVE_UNCHANGED_FRAME_LIMIT:
-                        stuck = await self._ensure_pointer_released(state)
-                        self._emit_trace(
-                            {
-                                "kind": "step.partial_hold",
-                                "utterance_id": uid,
-                                "reason": "unchanged_frame_limit",
-                            }
-                        )
-                        if stuck:
-                            await self._send_cancel_best_effort(
-                                ws, state.revision, send_lock=state.ws_send_lock
-                            )
-                            state.token.cancel()
-                            return state.fail(state.steps_done, "pointer_release_failed")
-                        return None
+                        return await _hold_partial("unchanged_frame_limit")
                 else:
                     unchanged_streak = 0
 
@@ -3404,13 +3412,7 @@ class MySkyController:
                 return None
 
             # Immediately pick up any newer partial utterance that arrived during this step.
-            next_item = state.token.pop_pending_partial()
-            if next_item is not None:
-                p_seq, expected_epoch, uid, p_text = next_item
-                base_intent_seq = p_seq
-                auto_steps = 0
-                unchanged_streak = 0
-                prev_step_visual = None
+            if _load_pending_partial():
                 continue
 
             is_release_noop = action.kind is ActionKind.RELEASE and receipt.detail.endswith(
@@ -3426,21 +3428,7 @@ class MySkyController:
             ):
                 return None
             if auto_steps + 1 >= self._LIVE_CONTINUATION_MAX_STEPS:
-                stuck = await self._ensure_pointer_released(state)
-                self._emit_trace(
-                    {
-                        "kind": "step.partial_hold",
-                        "utterance_id": uid,
-                        "reason": "continuation_limit",
-                    }
-                )
-                if stuck:
-                    await self._send_cancel_best_effort(
-                        ws, state.revision, send_lock=state.ws_send_lock
-                    )
-                    state.token.cancel()
-                    return state.fail(state.steps_done, "pointer_release_failed")
-                return None
+                return await _hold_partial("continuation_limit")
 
             settle_s = (
                 self._LIVE_POST_OPEN_APP_SETTLE_S
@@ -3461,27 +3449,15 @@ class MySkyController:
             if settle_status == "aborted":
                 return None
             if settle_status == "new_partial":
-                next_item = state.token.pop_pending_partial()
-                if next_item is None:
-                    return None
-                p_seq, expected_epoch, uid, p_text = next_item
-                base_intent_seq = p_seq
-                auto_steps = 0
-                unchanged_streak = 0
-                prev_step_visual = None
-                continue
+                if _load_pending_partial():
+                    continue
+                return None
 
             next_seq = state.token.next_partial_seq(
                 expected_epoch, expected_intent_seq=base_intent_seq
             )
             if next_seq <= 0:
-                next_item = state.token.pop_pending_partial()
-                if next_item is not None:
-                    p_seq, expected_epoch, uid, p_text = next_item
-                    base_intent_seq = p_seq
-                    auto_steps = 0
-                    unchanged_streak = 0
-                    prev_step_visual = None
+                if _load_pending_partial():
                     continue
                 return None
             p_seq = next_seq

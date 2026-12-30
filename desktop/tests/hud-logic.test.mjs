@@ -124,6 +124,7 @@ import {
   isLiveActWhileSpeakingBargeIn,
   isPointInHudRegions,
   isStaleEndedRunUtterance,
+  isStatusActWhileSpeaking,
   isUnpromotedStreamingInitStatus,
   joinUtteranceParts,
   mergeUtteranceChunk,
@@ -8672,8 +8673,36 @@ test("P0 real-audio boundary fixes: natural completion preserves in-flight follo
   );
   assert.match(
     voiceHookSrc,
-    /hasMatchingOpenUtterance\(payload\.utteranceId\) && statusRef\.current\?\.active[\s\S]{0,360}clientRef\.current\?\.bargeIn\(\)/,
+    /hasMatchingOpenUtterance\(payload\.utteranceId\) && statusRef\.current\?\.active[\s\S]{0,700}if \(!voiceMeta\.audioSessionId\)\s*\{\s*clientRef\.current\?\.bargeIn\(voiceMeta\);/,
   );
+  // Pre-PR polish: zero bare `bargeIn()` / `holdBargeIn(..., "draft")` calls, full voiceMeta
+  // propagation across draft, stopPreviewConflict, partial stop-preview freeze & error holds,
+  // and deduplicated `isStatusActWhileSpeaking` helper across HUD files.
+  assert.equal(voiceHookSrc.includes("clientRef.current?.bargeIn()"), false);
+  assert.equal(voiceHookSrc.includes('holdBargeIn(effectiveRunId, "draft")'), false);
+  assert.match(voiceHookSrc, /ensureBargeInActive\(voiceMeta\)/);
+  assert.match(voiceHookSrc, /clientRef\.current\?\.holdBargeIn\(effectiveRunId, "draft", voiceMeta\)/);
+  assert.match(voiceHookSrc, /ensureBargeInActive\(currentVoiceMeta\)/);
+  assert.match(voiceHookSrc, /preserveBargeInHoldOnError\(false, currentVoiceMeta\)/);
+  assert.match(
+    voiceHookSrc,
+    /clientRef\.current\?\.holdBargeIn\(effectiveRunId, "error", voiceMeta\)/,
+  );
+  assert.match(
+    voiceHookSrc,
+    /clientRef\.current\?\.bargeIn\(\{\s*stopEpoch:\s*uttStopEpoch,\s*utteranceId,\s*audioSessionId,\s*originRunId:\s*trackedPartialOriginRunId,\s*\}\)/,
+  );
+  assert.equal(isStatusActWhileSpeaking(null), true);
+  assert.equal(isStatusActWhileSpeaking(undefined), true);
+  assert.equal(isStatusActWhileSpeaking({ streaming_init: false, act_while_speaking: false }), false);
+  assert.equal(isStatusActWhileSpeaking({ streaming_init: true, act_while_speaking: false }), true);
+  assert.equal(isStatusActWhileSpeaking({ streaming_init: false, act_while_speaking: true }), true);
+  assert.match(voiceHookSrc, /isStatusActWhileSpeaking\(statusRef\.current\)/);
+  const hudAppSrcForCheck = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../src/hud/HudApp.tsx"),
+    "utf8",
+  );
+  assert.match(hudAppSrcForCheck, /isStatusActWhileSpeaking\(status\)/);
   const sharedTypesSrc = fs.readFileSync(
     path.resolve(import.meta.dirname, "../src/shared/types.ts"),
     "utf8",

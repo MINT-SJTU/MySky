@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import re
 from collections import deque
 from collections.abc import Awaitable, Callable
 from time import monotonic as _monotonic
@@ -21,7 +20,7 @@ from typing import Any, Literal
 
 from fastapi import WebSocketDisconnect
 
-from .asr import ASRBackend
+from .asr import ROLLING_CONTEXT_MAX_CHARS, ASRBackend, sanitize_rolling_context
 from .pipeline import (
     AudioEvent,
     is_asr_hallucination,
@@ -34,13 +33,7 @@ SendJsonFn = Callable[[dict[str, Any]], Awaitable[None]]
 UtteranceEnhancerFn = Callable[[bytes, int], bytes]
 _FinalQueueItem = tuple[AudioEvent, bool, int] | tuple[Literal["flush_ack"], int] | None
 _ROLLING_CONTEXT_MAX_UTTS = 2
-_ROLLING_CONTEXT_MAX_CHARS = 120
 _ROLLING_CONTEXT_TTL_S = 60.0
-_ROLLING_CONTEXT_WS_RE = re.compile(r"[\x00-\x1f\x7f\s]+")
-
-
-def _clean_rolling_context_text(text: str) -> str:
-    return _ROLLING_CONTEXT_WS_RE.sub(" ", text or "").strip()
 
 
 class AudioStreamSession:
@@ -87,9 +80,9 @@ class AudioStreamSession:
             self._clear_rolling_context()
             return ""
         joined = " ".join(self._rolling_context_chunks)
-        if len(joined) > _ROLLING_CONTEXT_MAX_CHARS:
-            tail = joined[-_ROLLING_CONTEXT_MAX_CHARS:]
-            lead_char = joined[-_ROLLING_CONTEXT_MAX_CHARS - 1]
+        if len(joined) > ROLLING_CONTEXT_MAX_CHARS:
+            tail = joined[-ROLLING_CONTEXT_MAX_CHARS:]
+            lead_char = joined[-ROLLING_CONTEXT_MAX_CHARS - 1]
             if lead_char.isascii() and lead_char.isalnum():
                 sep = tail.find(" ")
                 if 0 < sep < len(tail) - 1:
@@ -100,7 +93,7 @@ class AudioStreamSession:
     def _record_rolling_context(self, text: str) -> None:
         if not getattr(self._asr, "supports_rolling_context", False):
             return
-        clean = _clean_rolling_context_text(text)
+        clean = sanitize_rolling_context(text)
         if not clean or is_stop_phrase(clean):
             return
         now = _monotonic()
@@ -109,8 +102,6 @@ class AudioStreamSession:
             and (now - self._rolling_context_updated_at) > _ROLLING_CONTEXT_TTL_S
         ):
             self._rolling_context_chunks.clear()
-        if len(clean) > _ROLLING_CONTEXT_MAX_CHARS:
-            clean = clean[-_ROLLING_CONTEXT_MAX_CHARS:].lstrip()
         if self._rolling_context_chunks and self._rolling_context_chunks[-1] == clean:
             self._rolling_context_updated_at = now
             return

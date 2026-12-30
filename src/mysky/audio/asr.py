@@ -108,8 +108,16 @@ DEFAULT_QWEN3_ASR_HOTWORDS: tuple[str, ...] = (
     "Escape",
     "Confirm",
 )
-_ROLLING_CONTEXT_MAX_CHARS = 120
+ROLLING_CONTEXT_MAX_CHARS = 120
 _ROLLING_CONTEXT_WS_RE = re.compile(r"[\x00-\x1f\x7f\s]+")
+
+
+def sanitize_rolling_context(context: str) -> str:
+    clean = _ROLLING_CONTEXT_WS_RE.sub(" ", context or "").strip()
+    if len(clean) > ROLLING_CONTEXT_MAX_CHARS:
+        clean = clean[-ROLLING_CONTEXT_MAX_CHARS:].lstrip()
+    return clean
+
 
 _MISSING_SHERPA_ONNX_MSG = "未安装 sherpa-onnx（运行 pip install 'mysky[local-asr]'）"
 _MISSING_MLX_AUDIO_MSG = "未安装 mlx-audio（运行 pip install 'mysky[local-asr]'）"
@@ -1534,18 +1542,14 @@ class _LocalASRBackendBase(ASRBackend):
         raise NotImplementedError
 
     @abstractmethod
-    def _decode_samples_sync(self, rec: Any, samples: np.ndarray, sample_rate: int) -> str:
+    def _decode_samples_sync(
+        self, rec: Any, samples: np.ndarray, sample_rate: int, *, context: str = ""
+    ) -> str:
         raise NotImplementedError
 
-    def _decode_samples_with_context_sync(
-        self,
-        rec: Any,
-        samples: np.ndarray,
-        sample_rate: int,
-        context: str,
-    ) -> str:
-        _ = context
-        return self._decode_samples_sync(rec, samples, sample_rate)
+    @staticmethod
+    def _clean_decoded_text(raw_text: str) -> str:
+        return _CTC_SPECIAL_TOKEN_RE.sub("", strip_sensevoice_tags(raw_text)).strip()
 
     def _decode_sync(self, pcm16: bytes, sample_rate: int, context: str = "") -> str:
         if self._closed:
@@ -1569,11 +1573,7 @@ class _LocalASRBackendBase(ASRBackend):
             pad_samples = int(max(8000, int(sample_rate)) * self._leading_silence_pad_s)
             if pad_samples > 0:
                 samples = np.concatenate((np.zeros(pad_samples, dtype=np.float32), samples))
-        text = (
-            self._decode_samples_with_context_sync(rec, samples, sample_rate, context)
-            if context
-            else self._decode_samples_sync(rec, samples, sample_rate)
-        )
+        text = self._decode_samples_sync(rec, samples, sample_rate, context=context)
         if self._closed:
             return ""
         return text
@@ -1643,11 +1643,14 @@ class _LocalASRBackendBase(ASRBackend):
             raise
         await self._await_executor_future(fut, return_empty_on_close=False)
 
-    async def transcribe(self, pcm16: bytes, *, sample_rate: int = 16000) -> str:
+    async def transcribe(self, pcm16: bytes, *, sample_rate: int = 16000, context: str = "") -> str:
         if self._closed or not pcm16:
             return ""
+        clean_ctx = sanitize_rolling_context(context) if self.supports_rolling_context else ""
         try:
-            fut = self._executor.submit(self._decode_sync, pcm16, max(8000, int(sample_rate)))
+            fut = self._executor.submit(
+                self._decode_sync, pcm16, max(8000, int(sample_rate)), clean_ctx
+            )
         except RuntimeError:
             if self._closed:
                 return ""
@@ -1751,16 +1754,14 @@ class FireRedLocalASRBackend(_LocalASRBackendBase):
                 raise RuntimeError("Local ASR backend is closed")
             return self._recognizer
 
-    def _decode_samples_sync(self, rec: Any, samples: np.ndarray, sample_rate: int) -> str:
+    def _decode_samples_sync(
+        self, rec: Any, samples: np.ndarray, sample_rate: int, *, context: str = ""
+    ) -> str:
+        _ = context
         stream = rec.create_stream()
         stream.accept_waveform(sample_rate, samples)
         rec.decode_stream(stream)
-        return self._format_decode_result(stream.result)
-
-    def _format_decode_result(self, res: Any) -> str:
-        raw_text = str(getattr(res, "text", "") or "")
-        cleaned = _CTC_SPECIAL_TOKEN_RE.sub("", strip_sensevoice_tags(raw_text))
-        return cleaned.strip()
+        return self._clean_decoded_text(str(getattr(stream.result, "text", "") or ""))
 
 
 def _resample_to_16k(samples: np.ndarray, sample_rate: int) -> np.ndarray:
@@ -1785,13 +1786,6 @@ def _merge_qwen3_hotwords(extra_hotwords: tuple[str, ...] | list[str] | None) ->
         seen.add(key)
         merged.append(clean)
     return tuple(merged)
-
-
-def _sanitize_rolling_context(context: str) -> str:
-    clean = _ROLLING_CONTEXT_WS_RE.sub(" ", context or "").strip()
-    if len(clean) > _ROLLING_CONTEXT_MAX_CHARS:
-        clean = clean[-_ROLLING_CONTEXT_MAX_CHARS:].lstrip()
-    return clean
 
 
 class Qwen3MlxLocalASRBackend(_LocalASRBackendBase):
@@ -1907,36 +1901,6 @@ class Qwen3MlxLocalASRBackend(_LocalASRBackendBase):
             self._ready = True
             return self._recognizer
 
-    async def transcribe(
-        self,
-        pcm16: bytes,
-        *,
-        sample_rate: int = 16000,
-        context: str = "",
-    ) -> str:
-        if self._closed or not pcm16:
-            return ""
-        clean_ctx = _sanitize_rolling_context(context)
-        try:
-            fut = self._executor.submit(
-                self._decode_sync, pcm16, max(8000, int(sample_rate)), clean_ctx
-            )
-        except RuntimeError:
-            if self._closed:
-                return ""
-            raise
-        result = await self._await_executor_future(fut, return_empty_on_close=True)
-        return str(result)
-
-    def _decode_samples_with_context_sync(
-        self,
-        rec: Any,
-        samples: np.ndarray,
-        sample_rate: int,
-        context: str,
-    ) -> str:
-        return self._decode_samples_sync(rec, samples, sample_rate, context=context)
-
     def _decode_samples_sync(
         self,
         rec: Any,
@@ -1954,7 +1918,7 @@ class Qwen3MlxLocalASRBackend(_LocalASRBackendBase):
             "language": self.language,
             "hotwords": list(self.hotwords) if self.hotwords else None,
         }
-        clean_context = _sanitize_rolling_context(context) if self.supports_rolling_context else ""
+        clean_context = sanitize_rolling_context(context) if self.supports_rolling_context else ""
         if clean_context:
             gen_kwargs["system_prompt"] = clean_context
         try:
@@ -1990,8 +1954,7 @@ class Qwen3MlxLocalASRBackend(_LocalASRBackendBase):
             raw_text = str(res.get("text") or "")
         else:
             raw_text = str(getattr(res, "text", "") or "")
-        cleaned = _CTC_SPECIAL_TOKEN_RE.sub("", strip_sensevoice_tags(raw_text))
-        return cleaned.strip()
+        return self._clean_decoded_text(raw_text)
 
 
 class Qwen3OnnxLocalASRBackend(_LocalASRBackendBase):
@@ -2081,7 +2044,10 @@ class Qwen3OnnxLocalASRBackend(_LocalASRBackendBase):
             self._ready = True
             return self._recognizer
 
-    def _decode_samples_sync(self, rec: Any, samples: np.ndarray, sample_rate: int) -> str:
+    def _decode_samples_sync(
+        self, rec: Any, samples: np.ndarray, sample_rate: int, *, context: str = ""
+    ) -> str:
+        _ = context
         if self._closed:
             return ""
         stream = rec.create_stream()
@@ -2089,9 +2055,7 @@ class Qwen3OnnxLocalASRBackend(_LocalASRBackendBase):
         rec.decode_stream(stream)
         if self._closed:
             return ""
-        raw_text = str(getattr(stream.result, "text", "") or "")
-        cleaned = _CTC_SPECIAL_TOKEN_RE.sub("", strip_sensevoice_tags(raw_text))
-        return cleaned.strip()
+        return self._clean_decoded_text(str(getattr(stream.result, "text", "") or ""))
 
 
 class Qwen3TorchLocalASRBackend(_LocalASRBackendBase):
@@ -2232,15 +2196,18 @@ class Qwen3TorchLocalASRBackend(_LocalASRBackendBase):
             self._ready = True
             return self._recognizer
 
-    def _decode_samples_sync(self, rec: Any, samples: np.ndarray, sample_rate: int) -> str:
+    def _decode_samples_sync(
+        self, rec: Any, samples: np.ndarray, sample_rate: int, *, context: str = ""
+    ) -> str:
+        _ = context
         if self._closed:
             return ""
         wav16 = _resample_to_16k(samples, sample_rate)
-        context = ", ".join(self.hotwords) if self.hotwords else ""
+        hotwords_ctx = ", ".join(self.hotwords) if self.hotwords else ""
         res = rec.transcribe(
             audio=(wav16, 16000),
             language=self.language,
-            context=context,
+            context=hotwords_ctx,
         )
         if self._closed:
             return ""
@@ -2259,9 +2226,7 @@ class Qwen3TorchLocalASRBackend(_LocalASRBackendBase):
             ).strip()
             if txt:
                 parts.append(txt)
-        raw_text = " ".join(parts)
-        cleaned = _CTC_SPECIAL_TOKEN_RE.sub("", strip_sensevoice_tags(raw_text))
-        return cleaned.strip()
+        return self._clean_decoded_text(" ".join(parts))
 
 
 def build_local_asr_backend(audio_cfg: AudioSettings) -> _LocalASRBackendBase:

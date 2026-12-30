@@ -2485,25 +2485,26 @@ class UiControlHub:
         if sid:
             rec = self._audio_utterances.get((sid, uid))
             return ((sid, uid), rec) if rec is not None else None
-        for key in reversed(list(self._audio_utterances.keys())):
+        for key in reversed(self._audio_utterances):
             if key[1] == uid:
                 return key, self._audio_utterances[key]
         return None
 
-    def _is_utterance_record_stale(self, rec: _AudioUtteranceRecord) -> bool:
-        """Single source of truth for whether an utterance record is stale against hub state."""
-        if rec.stop_epoch != self._stop_epoch:
-            return True
-        active_rid = self.active_run_id()
-        if rec.origin_run_id is None:
+    def _is_origin_run_stale(self, origin_run_id: int | None) -> bool:
+        if origin_run_id is None:
             return False
-        if active_rid == rec.origin_run_id:
+        active_rid = self.active_run_id()
+        if active_rid == origin_run_id:
             return False
         return not (
             active_rid is None
             and self._last_completed_run_id is not None
-            and rec.origin_run_id == self._last_completed_run_id
+            and origin_run_id == self._last_completed_run_id
         )
+
+    def _is_utterance_record_stale(self, rec: _AudioUtteranceRecord) -> bool:
+        """Single source of truth for whether an utterance record is stale against hub state."""
+        return rec.stop_epoch != self._stop_epoch or self._is_origin_run_stale(rec.origin_run_id)
 
     def is_audio_utterance_stale(
         self,
@@ -2512,9 +2513,7 @@ class UiControlHub:
         audio_session_id: str | None = None,
     ) -> bool:
         found = self.lookup_audio_utterance(utt_id, audio_session_id=audio_session_id)
-        if found is None:
-            return False
-        return self._is_utterance_record_stale(found[1])
+        return found is not None and self._is_utterance_record_stale(found[1])
 
     def _is_voice_command_stale(
         self,
@@ -2527,22 +2526,10 @@ class UiControlHub:
         """Validate voice-originated start/steer/partial commands against authoritative hub state."""
         if expected_stop_epoch is not None and expected_stop_epoch != self._stop_epoch:
             return True
-        uid = (utterance_id or "").strip()[:64]
-        sid = (audio_session_id or "").strip()[:64]
-        if uid:
-            found = self.lookup_audio_utterance(uid, audio_session_id=sid or None)
-            if found is not None:
-                return self._is_utterance_record_stale(found[1])
-        if origin_run_id is not None:
-            active_rid = self.active_run_id()
-            if active_rid == origin_run_id:
-                return False
-            return not (
-                active_rid is None
-                and self._last_completed_run_id is not None
-                and origin_run_id == self._last_completed_run_id
-            )
-        return False
+        found = self.lookup_audio_utterance(utterance_id, audio_session_id=audio_session_id)
+        if found is not None:
+            return self._is_utterance_record_stale(found[1])
+        return self._is_origin_run_stale(origin_run_id)
 
     def has_open_audio_utterance(
         self,
@@ -2561,6 +2548,26 @@ class UiControlHub:
             if rec.is_open and rec.stop_epoch == target_epoch and rec.origin_run_id == target_run:
                 return True
         return False
+
+    def attach_audio_utterance_meta(
+        self,
+        payload: dict[str, Any],
+        *,
+        session_id: str,
+        drop_if_stale: bool = False,
+    ) -> bool:
+        """Attach authoritative origin/epoch to an audio event; return False to drop stale partials."""
+        found = self.lookup_audio_utterance(
+            payload.get("utterance_id"), audio_session_id=session_id
+        )
+        if found is None:
+            return True
+        _, rec = found
+        if drop_if_stale and self._is_utterance_record_stale(rec):
+            return False
+        payload["stop_epoch"] = rec.stop_epoch
+        payload["origin_run_id"] = rec.origin_run_id
+        return True
 
     def apply_audio_final_guard(self, payload: dict[str, Any], *, session_id: str) -> None:
         """Attach authoritative origin/epoch and suppress stale finals from ended/stopped runs."""
@@ -3644,9 +3651,6 @@ class UiControlHub:
         accepted = self._controller.partial_steer(clean, utterance_id=skey)
         if accepted:
             self._active_partial_keys.add((self._stop_epoch, skey, uid))
-            # Atomically bind ONLY this utterance to the newly spawned streaming_init run.
-            if rec is not None and self._run_id > 0:
-                rec.origin_run_id = self._run_id
         return accepted
 
     async def steer_goal(
@@ -4676,14 +4680,13 @@ async def _run_local_asr_loop(
 
         async def _send_locked(payload: dict[str, Any]) -> None:
             mtype = payload.get("type")
-            raw_uid = payload.get("utterance_id")
-            if mtype in {"speech_start", "barge_in"}:
-                found = ctx.hub.lookup_audio_utterance(raw_uid, audio_session_id=session_tag)
-                if found is not None:
-                    _, rec = found
-                    payload["origin_run_id"] = rec.origin_run_id
-                    payload["stop_epoch"] = rec.stop_epoch
+            if mtype in {"speech_start", "barge_in", "transcript.partial"}:
+                if not ctx.hub.attach_audio_utterance_meta(
+                    payload, session_id=session_tag, drop_if_stale=(mtype == "transcript.partial")
+                ):
+                    return
             elif mtype == "transcript.error":
+                raw_uid = payload.get("utterance_id")
                 uid_clean = str(raw_uid).strip() if raw_uid is not None else ""
                 stale_err = ctx.hub.is_audio_utterance_stale(raw_uid, audio_session_id=session_tag)
                 if uid_clean:
@@ -4694,14 +4697,6 @@ async def _run_local_asr_loop(
                         utterance_id=uid_clean or None,
                         audio_session_id=session_tag,
                     )
-            elif mtype == "transcript.partial":
-                found = ctx.hub.lookup_audio_utterance(raw_uid, audio_session_id=session_tag)
-                if found is not None:
-                    _, rec = found
-                    if ctx.hub._is_utterance_record_stale(rec):
-                        return
-                    payload["origin_run_id"] = rec.origin_run_id
-                    payload["stop_epoch"] = rec.stop_epoch
             elif mtype == "transcript.final":
                 ctx.hub.apply_audio_final_guard(payload, session_id=session_tag)
             await _send_audio_json(ws, send_lock, payload)

@@ -39,6 +39,7 @@ import {
   isConflictingStopPreviewFinal,
   isLiveActWhileSpeakingBargeIn,
   isStaleEndedRunUtterance,
+  isStatusActWhileSpeaking,
   isUnpromotedStreamingInitStatus,
   mergeUtteranceChunk,
   quantizeAudioLevel,
@@ -266,14 +267,26 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     () =>
       resolveBargeInVoiceHint({
         actWhileSpeaking: settingsRef.current?.act_while_speaking !== false,
-        statusActWhileSpeaking:
-          statusRef.current?.streaming_init === true ||
-          statusRef.current?.act_while_speaking !== false,
+        statusActWhileSpeaking: isStatusActWhileSpeaking(statusRef.current),
         voiceAutoSend: settingsRef.current?.voice_auto_send !== false,
         holdReason: bargeInHoldReasonRef.current,
         stopPreviewFrozen: stopPreviewFrozenKeysRef.current.size > 0,
       }),
     [settingsRef, statusRef],
+  );
+
+  const ensureBargeInActive = useCallback(
+    (voiceMeta?: VoiceCommandMeta): boolean => {
+      if (bargeInActiveRef.current) return true;
+      if (!clientRef.current?.bargeIn(voiceMeta)) return false;
+      const runId =
+        typeof statusRef.current?.run_id === "number" ? statusRef.current.run_id : null;
+      bargeInActiveRef.current = true;
+      bargeInRunIdRef.current = runId;
+      setBargeInActive(true);
+      return true;
+    },
+    [clientRef, statusRef],
   );
 
   const clearBargeInState = useCallback(() => {
@@ -366,27 +379,29 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
   );
 
   const preserveBargeInHoldOnError = useCallback(
-    (forceUnpromotedIdle = false): boolean => {
+    (forceUnpromotedIdle = false, voiceMeta?: VoiceCommandMeta): boolean => {
       if (forceUnpromotedIdle || isUnpromotedStreamingInit()) {
         discardUnpromotedStreamingInit();
         return false;
       }
-    const statusNowActive = Boolean(statusRef.current?.active);
-    const sameBargeInRun =
-      bargeInRunIdRef.current === null ||
-      statusRef.current?.run_id === undefined ||
-      bargeInRunIdRef.current === statusRef.current?.run_id;
-    const shouldHold = Boolean(statusNowActive && bargeInActiveRef.current && sameBargeInRun);
-    if (shouldHold) {
-      setHoldReason("error");
-      if (micOnRef.current) {
-        setVoiceHint(BARGE_IN_VOICE_HINT);
+      const statusNowActive = Boolean(statusRef.current?.active);
+      const sameBargeInRun =
+        bargeInRunIdRef.current === null ||
+        statusRef.current?.run_id === undefined ||
+        bargeInRunIdRef.current === statusRef.current?.run_id;
+      const shouldHold = Boolean(statusNowActive && bargeInActiveRef.current && sameBargeInRun);
+      if (shouldHold) {
+        setHoldReason("error");
+        if (micOnRef.current) {
+          setVoiceHint(BARGE_IN_VOICE_HINT);
+        }
+        const effectiveRunId = bargeInRunIdRef.current ?? statusRef.current?.run_id ?? null;
+        clientRef.current?.holdBargeIn(effectiveRunId, "error", voiceMeta);
       }
-      const effectiveRunId = bargeInRunIdRef.current ?? statusRef.current?.run_id ?? null;
-      clientRef.current?.holdBargeIn(effectiveRunId, "error");
-    }
-    return shouldHold;
-  }, [clientRef, discardUnpromotedStreamingInit, isUnpromotedStreamingInit, setHoldReason, statusRef]);
+      return shouldHold;
+    },
+    [clientRef, discardUnpromotedStreamingInit, isUnpromotedStreamingInit, setHoldReason, statusRef],
+  );
 
   const resumeBargeInIfIdleSpeech = useCallback((): boolean => {
     if (
@@ -849,27 +864,24 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       if (resolvedRoute === "ignore") {
         return;
       }
+      const voiceMeta: VoiceCommandMeta = opts?.voiceMeta ?? {
+        stopEpoch: payload.stopEpoch,
+        utteranceId: payload.utteranceId,
+        audioSessionId: payload.audioSessionId ?? audioStreamRef.current?.getSessionId(),
+        originRunId: effectiveOriginRunId,
+      };
       if (resolvedRoute === "draft") {
         if (isUnpromotedStreamingInit()) {
           discardUnpromotedStreamingInit();
-        } else if (statusRef.current?.active) {
-          if (!bargeInActiveRef.current && clientRef.current?.bargeIn()) {
-            const runId =
-              typeof statusRef.current?.run_id === "number" ? statusRef.current.run_id : null;
-            bargeInActiveRef.current = true;
-            bargeInRunIdRef.current = runId;
-            setBargeInActive(true);
-          }
-          if (bargeInActiveRef.current) {
-            const sameBargeInRun =
-              bargeInRunIdRef.current === null ||
-              statusRef.current?.run_id === undefined ||
-              bargeInRunIdRef.current === statusRef.current?.run_id;
-            if (sameBargeInRun) {
-              setHoldReason("draft");
-              const effectiveRunId = bargeInRunIdRef.current ?? statusRef.current?.run_id ?? null;
-              clientRef.current?.holdBargeIn(effectiveRunId, "draft");
-            }
+        } else if (statusRef.current?.active && ensureBargeInActive(voiceMeta)) {
+          const sameBargeInRun =
+            bargeInRunIdRef.current === null ||
+            statusRef.current?.run_id === undefined ||
+            bargeInRunIdRef.current === statusRef.current?.run_id;
+          if (sameBargeInRun) {
+            setHoldReason("draft");
+            const effectiveRunId = bargeInRunIdRef.current ?? statusRef.current?.run_id ?? null;
+            clientRef.current?.holdBargeIn(effectiveRunId, "draft", voiceMeta);
           }
         }
         setInput(clean);
@@ -880,12 +892,6 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         scheduleDomFocus(() => inputRef.current?.focus(), 60);
         return;
       }
-      const voiceMeta: VoiceCommandMeta = opts?.voiceMeta ?? {
-        stopEpoch: payload.stopEpoch,
-        utteranceId: payload.utteranceId,
-        audioSessionId: payload.audioSessionId ?? audioStreamRef.current?.getSessionId(),
-        originRunId: effectiveOriginRunId,
-      };
       if (resolvedRoute === "steer") {
         if (steerGoal(clean, { voiceMeta })) {
           showRecognized(clean, 3000);
@@ -897,7 +903,11 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
             bargeInRunIdRef.current = runId;
             setBargeInActive(true);
             setVoiceHint(getActiveBargeInHint());
-            clientRef.current?.bargeIn();
+            // Local `/ws/hud-audio` sessions atomically preserve backend barge-in inside
+            // `UiControlHub.steer_goal()`; only send fallback `bargeIn` when no session is bound.
+            if (!voiceMeta.audioSessionId) {
+              clientRef.current?.bargeIn(voiceMeta);
+            }
           }
         }
         return;
@@ -908,6 +918,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
     [
       clientRef,
       discardUnpromotedStreamingInit,
+      ensureBargeInActive,
       expandHud,
       getActiveBargeInHint,
       hasMatchingOpenUtterance,
@@ -1089,7 +1100,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         if (unpromotedIdle) {
           discardUnpromotedStreamingInit(stopPreviewKey);
         } else {
-          preserveBargeInHoldOnError();
+          preserveBargeInHoldOnError(false, currentVoiceMeta);
         }
         const effectiveStatusActive = unpromotedIdle ? false : statusNowActive;
         const effectiveBargeIn = unpromotedIdle ? false : bargeInActiveRef.current;
@@ -1134,14 +1145,8 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         }
         const statusNowActive = Boolean(statusRef.current?.active);
         if (statusNowActive) {
-          if (!bargeInActiveRef.current && clientRef.current?.bargeIn()) {
-            const runId =
-              typeof statusRef.current?.run_id === "number" ? statusRef.current.run_id : null;
-            bargeInActiveRef.current = true;
-            bargeInRunIdRef.current = runId;
-            setBargeInActive(true);
-          }
-          preserveBargeInHoldOnError();
+          ensureBargeInActive(currentVoiceMeta);
+          preserveBargeInHoldOnError(false, currentVoiceMeta);
           showToast(
             "识别到疑似停止词，任务已保持暂停，请确认停止或重说指令",
             3400,
@@ -1277,7 +1282,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
         clearDeferredVoiceAction();
         markUtteranceSettled(payload.utteranceId);
         setLivePartial("");
-        const preservedPause = preserveBargeInHoldOnError(unpromotedIdle);
+        const preservedPause = preserveBargeInHoldOnError(unpromotedIdle, currentVoiceMeta);
         const msg =
           merged.reason === "missing_chunk"
             ? preservedPause
@@ -1318,7 +1323,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
             }
           }
           setLivePartial("");
-          const preservedPause = preserveBargeInHoldOnError(wasIdleStreaming);
+          const preservedPause = preserveBargeInHoldOnError(wasIdleStreaming, currentVoiceMeta);
           const msg = preservedPause
             ? "长语音接收超时，任务已保持暂停，请重试、改用文字或手动继续"
             : "长语音接收超时，未执行，请重试";
@@ -1473,6 +1478,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
       clientRef,
       discardUnpromotedStreamingInit,
       dispatchResolvedVoiceText,
+      ensureBargeInActive,
       hasMatchingOpenUtterance,
       isUnpromotedStreamingInit,
       markUtteranceSettled,
@@ -1925,11 +1931,17 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
           isAmbiguousStop ||
             (statusNowActive && !isIdleStreamingRun && isShortActiveVoiceDraft(text)),
         );
+        const audioSessionId = handle?.getSessionId() ?? audioStreamRef.current?.getSessionId();
         if (isStopLikePartial && (statusNowActive || bargeInActiveRef.current)) {
           if (!stopPreviewFrozenKeysRef.current.has(previewKey)) {
             rememberBoundedId(stopPreviewFrozenKeysRef.current, previewKey);
             lastPartialSteerTextRef.current.delete(previewKey);
-            clientRef.current?.bargeIn();
+            clientRef.current?.bargeIn({
+              stopEpoch: uttStopEpoch,
+              utteranceId,
+              audioSessionId,
+              originRunId: trackedPartialOriginRunId,
+            });
           }
           setStopPreviewFrozen(true);
           setVoiceHint(BARGE_IN_VOICE_HINT);
@@ -1965,7 +1977,6 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
             }
             effectiveUid = activeAnonPartialUidRef.current;
           }
-          const audioSessionId = handle?.getSessionId() ?? audioStreamRef.current?.getSessionId();
           if (clientRef.current?.partialSteer(text, effectiveUid, uttStopEpoch, audioSessionId)) {
             rememberBoundedEntry(lastPartialSteerTextRef.current, previewKey, text);
             if (wasIdle) {
@@ -2242,9 +2253,7 @@ export function useHudVoice(opts: UseHudVoiceOptions) {
   const effectiveActWhileSpeaking =
     actWhileSpeaking ?? settingsRef.current?.act_while_speaking !== false;
   const effectiveStatusActWhileSpeaking =
-    statusActWhileSpeaking ??
-    (statusRef.current?.streaming_init === true ||
-      statusRef.current?.act_while_speaking !== false);
+    statusActWhileSpeaking ?? isStatusActWhileSpeaking(statusRef.current);
   const effectiveVoiceAutoSend =
     voiceAutoSend ?? settingsRef.current?.voice_auto_send !== false;
   const liveActWhileSpeaking = isLiveActWhileSpeakingBargeIn({

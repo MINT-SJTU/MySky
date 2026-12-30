@@ -37,6 +37,7 @@ import {
   isPointInHudRegions,
   normalizeReportedHudRects,
   rememberBoundedId,
+  isStatusActWhileSpeaking,
   resolveBargeInVoiceHint,
   sanitizeHudNoticeText,
   serializeHudInteractiveRects,
@@ -558,8 +559,7 @@ export function HudApp() {
   const statusBargeIn = Boolean(status?.barge_in);
   const statusRunId = status?.run_id;
   const statusStopEpoch = status?.stop_epoch;
-  const statusActWhileSpeaking =
-    status?.streaming_init === true || status?.act_while_speaking !== false;
+  const statusActWhileSpeaking = isStatusActWhileSpeaking(status);
   const actWhileSpeakingEnabled = settings?.act_while_speaking !== false;
   const voiceAutoSendEnabled = settings?.voice_auto_send !== false;
   const isRunning = Boolean(status?.active && status?.state === "running");
