@@ -306,7 +306,7 @@ class AudioSettings:
     pre_roll_frames: int = 12
     onset_frames_idle: int = 3
     onset_frames_active: int = 4
-    silence_release_frames: int = 22
+    silence_release_frames: int = 32
     max_utterance_ms: int = 15000
     partial_interval_ms: int = 0
     asr_suppress_prompts: tuple[str, ...] = ()
@@ -319,6 +319,7 @@ class AudioSettings:
     voice_sensitivity: VoiceSensitivity = field(default="balanced", kw_only=True)
     vad_model_path: str = field(default="", kw_only=True)
     denoiser_model_path: str = field(default="", kw_only=True)
+    partial_window_seconds: float = field(default=12.0, kw_only=True)
 
     @property
     def frame_samples(self) -> int:
@@ -326,6 +327,13 @@ class AudioSettings:
 
     @classmethod
     def from_env(cls) -> AudioSettings:
+        raw_partial_window_s = _env_float("MYSKY_AUDIO_PARTIAL_WINDOW_SECONDS", 12.0)
+        if not math.isfinite(raw_partial_window_s):
+            raise ValueError(
+                f"Invalid MYSKY_AUDIO_PARTIAL_WINDOW_SECONDS={raw_partial_window_s!r}; "
+                "must be finite"
+            )
+        partial_window_seconds = min(30.0, max(4.0, raw_partial_window_s))
         return cls(
             sample_rate=max(8000, _env_int("MYSKY_AUDIO_SAMPLE_RATE", 16000)),
             frame_ms=max(10, _env_int("MYSKY_AUDIO_FRAME_MS", 32)),
@@ -338,7 +346,7 @@ class AudioSettings:
             pre_roll_frames=max(0, _env_int("MYSKY_PRE_ROLL_FRAMES", 12)),
             onset_frames_idle=max(1, _env_int("MYSKY_ONSET_FRAMES_IDLE", 3)),
             onset_frames_active=max(1, _env_int("MYSKY_ONSET_FRAMES_ACTIVE", 4)),
-            silence_release_frames=max(2, _env_int("MYSKY_SILENCE_RELEASE_FRAMES", 22)),
+            silence_release_frames=max(2, _env_int("MYSKY_SILENCE_RELEASE_FRAMES", 32)),
             max_utterance_ms=max(1000, _env_int("MYSKY_MAX_UTTERANCE_MS", 15000)),
             partial_interval_ms=max(0, _env_int("MYSKY_AUDIO_PARTIAL_INTERVAL_MS", 0)),
             asr_suppress_prompts=tuple(
@@ -368,6 +376,7 @@ class AudioSettings:
             ),
             vad_model_path=_env_str("MYSKY_VAD_MODEL_PATH", ""),
             denoiser_model_path=_env_str("MYSKY_DENOISER_MODEL_PATH", ""),
+            partial_window_seconds=partial_window_seconds,
         )
 
 

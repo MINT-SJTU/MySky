@@ -68,7 +68,7 @@ def test_near_field_speech_triggers_barge_in_and_utterance_end() -> None:
     speech_events = pipe.push_pcm16(_sine_wave(440.0, 0.35, 0.18))
     assert any(ev.kind == "barge_in" for ev in speech_events)
 
-    silence = bytes(2 * 16000)  # 1.0s silence triggers release
+    silence = bytes(34 * 1024)  # 1.088s (34 frames >= default 32) triggers release
     end_events = pipe.push_pcm16(silence)
     assert any(ev.kind == "utterance_end" and len(ev.pcm16) > 0 for ev in end_events)
 
@@ -270,14 +270,14 @@ def test_pre_onset_ring_buffer_preserves_leading_audio_before_trigger() -> None:
 def test_natural_mid_sentence_pause_does_not_split_utterance() -> None:
     pipe = AudioGatePipeline(AudioSettings(), active=False)
     voiced = _sine_wave(440.0, 0.32, 0.16)
-    # 512 ms (16 frames < default 22 frames / 704 ms) pause must NOT close the utterance.
-    mid_pause = bytes(16 * 1024)
+    # 800 ms (25 frames < default 32 frames / 1024 ms) pause must NOT close the utterance.
+    mid_pause = bytes(25 * 1024)
     ev1 = pipe.push_pcm16(voiced) + pipe.push_pcm16(mid_pause) + pipe.push_pcm16(voiced)
     assert sum(1 for e in ev1 if e.kind == "speech_start") == 1
     assert not any(e.kind == "utterance_end" for e in ev1)
 
-    # 768 ms (24 frames >= 22) silence closes the single continuous utterance cleanly.
-    end_events = pipe.push_pcm16(bytes(24 * 1024))
+    # 1088 ms (34 frames >= 32) silence closes the single continuous utterance cleanly.
+    end_events = pipe.push_pcm16(bytes(34 * 1024))
     ends = [e for e in end_events if e.kind == "utterance_end"]
     assert len(ends) == 1
     assert ends[0].reason == "silence"
@@ -1547,7 +1547,7 @@ def test_fallback_energy_vad_handles_elevated_ambient_noise_floor() -> None:
     ev = pipe.push_pcm16(_pcm_from_float(speech))
     assert any(e.kind == "speech_start" for e in ev)
     # Steady ambient noise after speech releases utterance cleanly without re-triggering.
-    tail_noise = (rng.standard_normal(16000).astype(np.float32)) * 0.009
+    tail_noise = (rng.standard_normal(512 * 34).astype(np.float32)) * 0.009
     end_ev = pipe.push_pcm16(_pcm_from_float(tail_noise))
     assert any(e.kind == "utterance_end" and len(e.pcm16) > 0 for e in end_ev)
     assert not any(e.kind == "speech_start" for e in end_ev)
@@ -3672,3 +3672,386 @@ def test_qwen3_asr_cross_platform_sherpa_onnx_and_pytorch_cuda_backends(
     built_17 = build_local_asr_backend(AudioSettings(local_asr_model="qwen3_asr_17b"))
     assert isinstance(built_17, Qwen3TorchLocalASRBackend)
     asyncio.run(built_17.close())
+
+
+def test_p0_neural_vad_tail_continuity_release_window_and_partial_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mysky.audio import apply_voice_sensitivity
+
+    # 1. Defaults & env parsing for silence_release_frames (32) and partial_window_seconds (12.0).
+    defaults = AudioSettings()
+    assert defaults.silence_release_frames == 32
+    assert defaults.partial_window_seconds == 12.0
+    for sens in ("high", "balanced", "strict"):
+        eff = apply_voice_sensitivity(defaults, sens, is_neural_vad=True)
+        assert eff.silence_release_frames == 32
+
+    monkeypatch.setenv("MYSKY_SILENCE_RELEASE_FRAMES", "40")
+    monkeypatch.setenv("MYSKY_AUDIO_PARTIAL_WINDOW_SECONDS", "18.5")
+    env_cfg = AudioSettings.from_env()
+    assert env_cfg.silence_release_frames == 40
+    assert env_cfg.partial_window_seconds == 18.5
+
+    monkeypatch.setenv("MYSKY_AUDIO_PARTIAL_WINDOW_SECONDS", "1.0")
+    assert AudioSettings.from_env().partial_window_seconds == 4.0
+    monkeypatch.setenv("MYSKY_AUDIO_PARTIAL_WINDOW_SECONDS", "99.0")
+    assert AudioSettings.from_env().partial_window_seconds == 30.0
+    monkeypatch.setenv("MYSKY_AUDIO_PARTIAL_WINDOW_SECONDS", "nan")
+    with pytest.raises(ValueError, match="MYSKY_AUDIO_PARTIAL_WINDOW_SECONDS"):
+        AudioSettings.from_env()
+    monkeypatch.delenv("MYSKY_SILENCE_RELEASE_FRAMES", raising=False)
+    monkeypatch.delenv("MYSKY_AUDIO_PARTIAL_WINDOW_SECONDS", raising=False)
+
+    # 2. Neural VAD protects quiet word tails (rms=0.008, vad_prob=0.65) while in_speech and not TTS,
+    #    yet preserves strict rms_floor at onset and whenever tts_active=True.
+    class _FixedNeuralVad:
+        is_neural: bool = True
+
+        def __init__(self, prob: float = 0.65) -> None:
+            self.prob = prob
+
+        def probability(self, _frame_f32: np.ndarray) -> float:
+            return self.prob
+
+    quiet_tail = _sine_wave(440.0, 0.032, 0.0113)  # RMS ~0.008 (< 0.012 onset floor, > 0.006 tail)
+    normal_speech = _sine_wave(440.0, 0.032, 0.025)  # RMS ~0.0177 (> 0.012 onset floor)
+
+    vad = _FixedNeuralVad(0.65)
+    onset_pipe = AudioGatePipeline(AudioSettings(vad_threshold=0.50), vad=vad, active=False)
+    # Onset MUST reject rms=0.008 even with neural VAD prob=0.65.
+    assert onset_pipe.push_pcm16(quiet_tail * 6) == []
+    assert onset_pipe._in_speech is False
+
+    # After entering speech (even with elevated indoor noise floor 0.006), quiet tails stay voiced!
+    tail_pipe = AudioGatePipeline(AudioSettings(vad_threshold=0.50), vad=vad, active=True)
+    tail_pipe._noise_floor = 0.006
+    start_evs = tail_pipe.push_pcm16(normal_speech * 5)
+    assert any(ev.kind == "barge_in" for ev in start_evs)
+    assert tail_pipe._in_speech is True
+    # 40 frames (1.28s) of quiet tails MUST keep utterance alive without splitting or firing barge_in.
+    tail_evs = tail_pipe.push_pcm16(quiet_tail * 40)
+    assert not any(ev.kind in {"utterance_end", "barge_in"} for ev in tail_evs)
+    assert tail_pipe._silence_streak == 0
+
+    # A 0.8s (25-frame) true pause does NOT split; resuming speech does NOT re-trigger barge_in.
+    vad.prob = 0.05
+    pause_evs = tail_pipe.push_pcm16(bytes(25 * 1024))
+    assert not any(ev.kind == "utterance_end" for ev in pause_evs)
+    vad.prob = 0.65
+    resume_evs = tail_pipe.push_pcm16(normal_speech * 5)
+    assert not any(ev.kind == "barge_in" for ev in resume_evs)
+
+    # A >1.05s (34-frame) silence releases cleanly.
+    vad.prob = 0.05
+    rel_evs = tail_pipe.push_pcm16(bytes(34 * 1024))
+    assert [ev.kind for ev in rel_evs if ev.kind == "utterance_end"] == ["utterance_end"]
+
+    # When tts_active=True, soft tails (rms=0.008) MUST NOT bypass the echo guard!
+    vad.prob = 0.65
+    tts_pipe = AudioGatePipeline(
+        AudioSettings(vad_threshold=0.50), vad=vad, active=True, tts_active=True
+    )
+    strong_barge = _sine_wave(440.0, 0.032, 0.030)  # RMS ~0.0212 > 0.0162 TTS floor
+    assert any(ev.kind == "barge_in" for ev in tts_pipe.push_pcm16(strong_barge * 5))
+    tts_tail_evs = tts_pipe.push_pcm16(quiet_tail * 34)
+    assert any(ev.kind == "utterance_end" for ev in tts_tail_evs)
+
+    # 3. Continuous 8s speech partial keeps full audio (no 4s head truncation) and caps at partial_window_seconds.
+    pipe_12s = AudioGatePipeline(
+        AudioSettings(max_utterance_ms=15000, partial_interval_ms=500, pre_roll_frames=0),
+        active=False,
+    )
+    evs_8s = pipe_12s.push_pcm16(_sine_wave(440.0, 8.0, 0.18))
+    partials_8s = [ev for ev in evs_8s if ev.kind == "utterance_partial"]
+    assert partials_8s
+    assert len(partials_8s[-1].pcm16) >= int(16000 * 7.5 * 2)
+
+    # Pushing 6 more seconds (14s total < 15s max_utterance) bounds partial to 12s (384,000 B).
+    evs_14s = pipe_12s.push_pcm16(_sine_wave(440.0, 6.0, 0.18))
+    partials_14s = [ev for ev in evs_14s if ev.kind == "utterance_partial"]
+    assert partials_14s
+    assert len(partials_14s[-1].pcm16) == 16000 * 12 * 2
+
+    # Custom lower bound (4s) still caps partials cleanly at 128,000 B.
+    pipe_4s = AudioGatePipeline(
+        AudioSettings(
+            max_utterance_ms=15000,
+            partial_interval_ms=500,
+            pre_roll_frames=0,
+            partial_window_seconds=4.0,
+        ),
+        active=False,
+    )
+    partials_4s = [
+        ev
+        for ev in pipe_4s.push_pcm16(_sine_wave(440.0, 6.0, 0.18))
+        if ev.kind == "utterance_partial"
+    ]
+    assert partials_4s
+    assert len(partials_4s[-1].pcm16) == 16000 * 4 * 2
+
+
+def test_p0_qwen3_mlx_rolling_context_hotwords_ttl_reset_and_echo_guard(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import json
+    from types import SimpleNamespace
+
+    import mysky.audio.asr as asr_mod
+    import mysky.audio.session as session_mod
+    from mysky.audio import (
+        DEFAULT_QWEN3_ASR_HOTWORDS,
+        ASRBackend,
+        AudioEvent,
+        AudioStreamSession,
+        Qwen3MlxLocalASRBackend,
+        is_asr_hallucination,
+    )
+
+    # 1. Core dev/desktop hotwords present with zero duplicates.
+    for term in (
+        "issue",
+        "GitHub Issue",
+        "Pull Request",
+        "PR",
+        "repo",
+        "commit",
+        "branch",
+        "tab",
+        "URL",
+    ):
+        assert term in DEFAULT_QWEN3_ASR_HOTWORDS
+
+    # 2. Prepare minimal valid MLX model directory for injected model_loader.
+    monkeypatch.setattr(asr_mod, "is_apple_silicon", lambda: True)
+    qwen_dir = tmp_path / "mlx-community--Qwen3-ASR-0.6B-8bit"
+    qwen_dir.mkdir()
+    (qwen_dir / "config.json").write_text(
+        json.dumps({"model_type": "qwen3_asr", "quantization": {"bits": 8}}),
+        encoding="utf-8",
+    )
+
+    now_box = [1000.0]
+    monkeypatch.setattr(session_mod, "_monotonic", lambda: now_box[0])
+    voiced_pcm = _sine_wave(440.0, 0.25, 0.18)
+
+    async def _exercise() -> None:
+        gen_calls: list[dict[str, object]] = []
+        scripted = [
+            "帮我打开 GitHub 看看 MySky 开源项目",  # utt 1 final -> recorded
+            "然后提这个",  # utt 2 partial -> sees utt 1 context
+            "然后提这个 issue",  # utt 2 final -> sees utt 1 context, NOT hallucination
+            "嗯",  # utt 3 final (active=True filler) -> suppressed, NOT recorded
+            "停下",  # utt 4 final (stop phrase) -> NOT recorded
+            "帮我打开 GitHub 看看 MySky 开源项目 然后提这个 issue",  # utt 5 partial -> exact system_prompt echo -> suppressed
+            "帮我打开 GitHub 看看 MySky 开源项目 然后提这个 issue",  # utt 5 final -> exact system_prompt echo -> suppressed
+            "看一下最新的 Pull Request 和 commit",  # utt 6 final -> sees utt 1 + utt 2
+            "A" * 150,  # utt 7 final -> long utterance clipped <= 120 chars
+            "切换 branch 看看",  # utt 8 final -> sees <= 120 chars context
+            "过期后的新一句",  # utt 9 final (after 65s TTL) -> NO system_prompt
+            "重置后的新一句",  # utt 10 final (after on_reset) -> NO system_prompt
+        ]
+
+        class _FakeQwen3Gen:
+            def generate(self, _audio: np.ndarray, **kwargs: object) -> object:
+                gen_calls.append(dict(kwargs))
+                return SimpleNamespace(text=scripted.pop(0))
+
+        backend = Qwen3MlxLocalASRBackend(
+            model="qwen3_asr_06b",
+            model_dir=str(qwen_dir),
+            model_loader=lambda _p: _FakeQwen3Gen(),
+        )
+        assert backend.supports_rolling_context is True
+        sent: list[dict[str, object]] = []
+        flushed = asyncio.Event()
+
+        async def _send(msg: dict[str, object]) -> None:
+            sent.append(msg)
+            if msg.get("type") == "audio.flushed":
+                flushed.set()
+
+        session = AudioStreamSession(send_json=_send, asr=backend, sample_rate=16000)
+
+        async def _drain() -> None:
+            flushed.clear()
+            await session.emit_flushed()
+            await asyncio.wait_for(flushed.wait(), timeout=2.0)
+
+        try:
+            # Utterance 1: empty context -> NO system_prompt kwarg passed.
+            await session.emit(
+                AudioEvent(kind="utterance_end", pcm16=voiced_pcm, utterance_id=1),
+                active=False,
+            )
+            await _drain()
+            assert "system_prompt" not in gen_calls[0]
+            assert gen_calls[0]["language"] == "Chinese"
+            hw0 = gen_calls[0]["hotwords"]
+            assert isinstance(hw0, list) and "issue" in hw0
+
+            # Utterance 2 partial & final receive Utterance 1 as system_prompt; "然后提这个 issue" passes.
+            await session.emit(
+                AudioEvent(kind="utterance_partial", pcm16=voiced_pcm, utterance_id=2),
+                active=False,
+            )
+            for _ in range(50):
+                if session._partial_task is None or session._partial_task.done():
+                    break
+                await asyncio.sleep(0.01)
+            await session.emit(
+                AudioEvent(kind="utterance_end", pcm16=voiced_pcm, utterance_id=2),
+                active=False,
+            )
+            await _drain()
+            assert gen_calls[1].get("system_prompt") == "帮我打开 GitHub 看看 MySky 开源项目"
+            assert gen_calls[2].get("system_prompt") == "帮我打开 GitHub 看看 MySky 开源项目"
+            finals_so_far = [m for m in sent if m.get("type") == "transcript.final"]
+            assert finals_so_far[-1]["text"] == "然后提这个 issue"
+            assert finals_so_far[-1]["suppressed"] is False
+
+            # Utterance 3 (suppressed filler) and Utterance 4 (stop phrase) do NOT pollute context.
+            await session.emit(
+                AudioEvent(kind="utterance_end", pcm16=voiced_pcm, utterance_id=3),
+                active=True,
+            )
+            await session.emit(
+                AudioEvent(kind="utterance_end", pcm16=voiced_pcm, utterance_id=4),
+                active=True,
+            )
+            await _drain()
+
+            # Utterance 5 partial & final echo exact 2-sentence system_prompt -> suppressed!
+            expected_ctx_2 = "帮我打开 GitHub 看看 MySky 开源项目 然后提这个 issue"
+            partials_before = sum(1 for m in sent if m.get("type") == "transcript.partial")
+            await session.emit(
+                AudioEvent(kind="utterance_partial", pcm16=voiced_pcm, utterance_id=5),
+                active=False,
+            )
+            for _ in range(50):
+                if session._partial_task is None or session._partial_task.done():
+                    break
+                await asyncio.sleep(0.01)
+            await session.emit(
+                AudioEvent(kind="utterance_end", pcm16=voiced_pcm, utterance_id=5),
+                active=False,
+            )
+            await _drain()
+            assert gen_calls[5].get("system_prompt") == expected_ctx_2
+            assert gen_calls[6].get("system_prompt") == expected_ctx_2
+            assert sum(1 for m in sent if m.get("type") == "transcript.partial") == partials_before
+            finals_after_5 = [m for m in sent if m.get("type") == "transcript.final"]
+            assert finals_after_5[-1]["suppressed"] is True
+            assert finals_after_5[-1]["text"] == ""
+
+            # Utterance 6 still gets clean 2-sentence context (utt 3/4/5 skipped).
+            await session.emit(
+                AudioEvent(kind="utterance_end", pcm16=voiced_pcm, utterance_id=6),
+                active=False,
+            )
+            await _drain()
+            assert gen_calls[7].get("system_prompt") == expected_ctx_2
+
+            # Utterance 7 (150 chars) -> Utterance 8 sees <= 120 chars bounded context.
+            await session.emit(
+                AudioEvent(kind="utterance_end", pcm16=voiced_pcm, utterance_id=7),
+                active=False,
+            )
+            await session.emit(
+                AudioEvent(kind="utterance_end", pcm16=voiced_pcm, utterance_id=8),
+                active=False,
+            )
+            await _drain()
+            ctx_8 = str(gen_calls[9].get("system_prompt") or "")
+            assert 0 < len(ctx_8) <= 120
+
+            # TTL expiry (> 60s) clears context automatically.
+            now_box[0] += 61.0
+            await session.emit(
+                AudioEvent(kind="utterance_end", pcm16=voiced_pcm, utterance_id=9),
+                active=False,
+            )
+            await _drain()
+            assert "system_prompt" not in gen_calls[10]
+
+            # on_reset() clears context immediately.
+            session.on_reset()
+            await session.emit(
+                AudioEvent(kind="utterance_end", pcm16=voiced_pcm, utterance_id=10),
+                active=False,
+            )
+            await _drain()
+            assert "system_prompt" not in gen_calls[11]
+        finally:
+            await session.close()
+            assert session._active_rolling_context() == ""
+            await backend.close()
+
+        # 3. Direct hallucination guard checks: follow-ups, substrings, and short repeats pass;
+        #    full/repeated system_prompt echoes (>=12 norm chars) are blocked.
+        ctx = "帮我打开 GitHub 看一下 MySky 开源项目"
+        assert is_asr_hallucination("然后提这个 issue", rolling_context=ctx) is False
+        assert is_asr_hallucination("看一下 MySky 开源项目", rolling_context=ctx) is False
+        assert is_asr_hallucination("往下滚动", rolling_context="往下滚动") is False
+        assert is_asr_hallucination(f"{ctx}。", rolling_context=ctx) is True
+        assert is_asr_hallucination(f"{ctx}，{ctx}", rolling_context=ctx) is True
+
+        # 4. Legacy ASRBackend without supports_rolling_context NEVER receives context kwarg.
+        legacy_calls: list[int] = []
+
+        class _StrictLegacyAsr(ASRBackend):
+            async def transcribe(self, pcm16: bytes, *, sample_rate: int = 16000) -> str:
+                _ = sample_rate
+                legacy_calls.append(len(pcm16))
+                return "打开浏览器"
+
+        legacy_sess = AudioStreamSession(send_json=_send, asr=_StrictLegacyAsr(), sample_rate=16000)
+        try:
+            await legacy_sess.emit(
+                AudioEvent(kind="utterance_end", pcm16=voiced_pcm, utterance_id=1),
+                active=False,
+            )
+            await legacy_sess.emit(
+                AudioEvent(kind="utterance_end", pcm16=voiced_pcm, utterance_id=2),
+                active=False,
+            )
+            flushed.clear()
+            await legacy_sess.emit_flushed()
+            await asyncio.wait_for(flushed.wait(), timeout=2.0)
+        finally:
+            await legacy_sess.close()
+        assert len(legacy_calls) == 2
+
+        # 5. Qwen3MlxLocalASRBackend degrades cleanly when generate() does not accept system_prompt.
+        legacy_gen_calls: list[tuple[int, str]] = []
+
+        class _NoSystemPromptGen:
+            def generate(
+                self,
+                audio: np.ndarray,
+                *,
+                temperature: float = 0.0,
+                max_tokens: int = 256,
+                language: str = "Chinese",
+                hotwords: list[str] | None = None,
+            ) -> object:
+                _ = (temperature, max_tokens, hotwords)
+                legacy_gen_calls.append((int(audio.size), language))
+                return SimpleNamespace(text="打开 GitHub")
+
+        compat_backend = Qwen3MlxLocalASRBackend(
+            model="qwen3_asr_06b",
+            model_dir=str(qwen_dir),
+            model_loader=lambda _p: _NoSystemPromptGen(),
+        )
+        try:
+            res = await compat_backend.transcribe(voiced_pcm, sample_rate=16000, context="前文提示")
+            assert res == "打开 GitHub"
+            assert len(legacy_gen_calls) == 1
+        finally:
+            await compat_backend.close()
+
+    asyncio.run(_exercise())

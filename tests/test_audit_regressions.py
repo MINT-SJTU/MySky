@@ -1711,6 +1711,7 @@ async def test_mid_utterance_audio_reset_marks_tail_incomplete_until_silence() -
     silence = np.zeros(512, dtype=np.int16).tobytes()
 
     cfg = AppSettings()
+    release_frames = cfg.audio.silence_release_frames + 4
 
     async def _run_sequence(
         asr_texts: list[str], steps: list[tuple[str, Any]]
@@ -1752,9 +1753,9 @@ async def test_mid_utterance_audio_reset_marks_tail_incomplete_until_silence() -
         [("pcm", tone)] * 12
         + [("reset", True)]
         + [("pcm", tone)] * 12
-        + [("pcm", silence)] * 30
+        + [("pcm", silence)] * release_frames
         + [("pcm", tone)] * 12
-        + [("pcm", silence)] * 30,
+        + [("pcm", silence)] * release_frames,
     )
     final_events = [e for e in events if e.get("type") == "transcript.final"]
     assert len(final_events) == 2
@@ -1769,7 +1770,7 @@ async def test_mid_utterance_audio_reset_marks_tail_incomplete_until_silence() -
         [("pcm", silence)] * 10
         + [("reset", False)]
         + [("pcm", tone)] * 12
-        + [("pcm", silence)] * 30,
+        + [("pcm", silence)] * release_frames,
     )
     final_ev = next(e for e in events2 if e.get("type") == "transcript.final")
     assert final_ev["text"] == "clean after silence"

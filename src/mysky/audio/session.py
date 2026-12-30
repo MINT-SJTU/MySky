@@ -13,7 +13,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import re
+from collections import deque
 from collections.abc import Awaitable, Callable
+from time import monotonic as _monotonic
 from typing import Any, Literal
 
 from fastapi import WebSocketDisconnect
@@ -24,6 +27,14 @@ from .pipeline import AudioEvent, is_asr_hallucination, is_stop_phrase, should_s
 SendJsonFn = Callable[[dict[str, Any]], Awaitable[None]]
 UtteranceEnhancerFn = Callable[[bytes, int], bytes]
 _FinalQueueItem = tuple[AudioEvent, bool, int] | tuple[Literal["flush_ack"], int] | None
+_ROLLING_CONTEXT_MAX_UTTS = 2
+_ROLLING_CONTEXT_MAX_CHARS = 120
+_ROLLING_CONTEXT_TTL_S = 60.0
+_ROLLING_CONTEXT_WS_RE = re.compile(r"[\x00-\x1f\x7f\s]+")
+
+
+def _clean_rolling_context_text(text: str) -> str:
+    return _ROLLING_CONTEXT_WS_RE.sub(" ", text or "").strip()
 
 
 class AudioStreamSession:
@@ -54,6 +65,61 @@ class AudioStreamSession:
         self._pending_finals: int = 0
         self._final_worker: asyncio.Task[None] | None = None
         self._retired_tasks: set[asyncio.Task[None]] = set()
+        self._rolling_context_chunks: deque[str] = deque(maxlen=_ROLLING_CONTEXT_MAX_UTTS)
+        self._rolling_context_updated_at: float = 0.0
+
+    def _clear_rolling_context(self) -> None:
+        self._rolling_context_chunks.clear()
+        self._rolling_context_updated_at = 0.0
+
+    def _active_rolling_context(self) -> str:
+        if not getattr(self._asr, "supports_rolling_context", False):
+            return ""
+        if not self._rolling_context_chunks:
+            return ""
+        if (_monotonic() - self._rolling_context_updated_at) > _ROLLING_CONTEXT_TTL_S:
+            self._clear_rolling_context()
+            return ""
+        joined = " ".join(self._rolling_context_chunks)
+        if len(joined) > _ROLLING_CONTEXT_MAX_CHARS:
+            tail = joined[-_ROLLING_CONTEXT_MAX_CHARS:]
+            lead_char = joined[-_ROLLING_CONTEXT_MAX_CHARS - 1]
+            if lead_char.isascii() and lead_char.isalnum():
+                sep = tail.find(" ")
+                if 0 < sep < len(tail) - 1:
+                    tail = tail[sep + 1 :]
+            joined = tail.lstrip()
+        return joined
+
+    def _record_rolling_context(self, text: str) -> None:
+        if not getattr(self._asr, "supports_rolling_context", False):
+            return
+        clean = _clean_rolling_context_text(text)
+        if not clean or is_stop_phrase(clean):
+            return
+        now = _monotonic()
+        if (
+            self._rolling_context_chunks
+            and (now - self._rolling_context_updated_at) > _ROLLING_CONTEXT_TTL_S
+        ):
+            self._rolling_context_chunks.clear()
+        if len(clean) > _ROLLING_CONTEXT_MAX_CHARS:
+            clean = clean[-_ROLLING_CONTEXT_MAX_CHARS:].lstrip()
+        if self._rolling_context_chunks and self._rolling_context_chunks[-1] == clean:
+            self._rolling_context_updated_at = now
+            return
+        self._rolling_context_chunks.append(clean)
+        self._rolling_context_updated_at = now
+
+    async def _transcribe(self, pcm16: bytes, *, context: str = "") -> str:
+        asr = self._asr
+        assert asr is not None
+        if context and getattr(asr, "supports_rolling_context", False):
+            asr_any: Any = asr
+            return str(
+                await asr_any.transcribe(pcm16, sample_rate=self._sample_rate, context=context)
+            )
+        return await asr.transcribe(pcm16, sample_rate=self._sample_rate)
 
     def _is_finalized(self, utterance_id: int, chunk_index: int) -> bool:
         return (utterance_id, chunk_index) in self._finalized_chunks or (
@@ -108,6 +174,7 @@ class AudioStreamSession:
         """Invalidate in-flight and queued partials and finals when the audio pipeline resets."""
         self._generation += 1
         self._pending_partial = None
+        self._clear_rolling_context()
         self._retire_partial_task()
         while True:
             try:
@@ -215,16 +282,19 @@ class AudioStreamSession:
                         and current_gen == self._generation
                         and not self._is_finalized(*key)
                     ):
+                        rolling_ctx = self._active_rolling_context()
                         try:
-                            partial_text = await self._asr.transcribe(
-                                current_ev.pcm16, sample_rate=self._sample_rate
+                            partial_text = await self._transcribe(
+                                current_ev.pcm16, context=rolling_ctx
                             )
                         except Exception:
                             # Interim partial errors degrade silently without disrupting finals
                             # or blocking subsequent pending partials from draining.
                             partial_text = ""
                         if partial_text and is_asr_hallucination(
-                            partial_text, prompt_hints=self._prompt_hints
+                            partial_text,
+                            prompt_hints=self._prompt_hints,
+                            rolling_context=rolling_ctx,
                         ):
                             partial_text = ""
                         if (
@@ -305,9 +375,11 @@ class AudioStreamSession:
                 pcm_for_asr = ev.pcm16
             if self._closed or gen != self._generation:
                 return
+        rolling_ctx = ""
         if self._asr is not None and pcm_for_asr:
+            rolling_ctx = self._active_rolling_context()
             try:
-                transcript = await self._asr.transcribe(pcm_for_asr, sample_rate=self._sample_rate)
+                transcript = await self._transcribe(pcm_for_asr, context=rolling_ctx)
             except WebSocketDisconnect:
                 self._closed = True
                 raise
@@ -329,7 +401,12 @@ class AudioStreamSession:
         if self._closed or gen != self._generation:
             return
         hallucinated = bool(
-            transcript and is_asr_hallucination(transcript, prompt_hints=self._prompt_hints)
+            transcript
+            and is_asr_hallucination(
+                transcript,
+                prompt_hints=self._prompt_hints,
+                rolling_context=rolling_ctx,
+            )
         )
         suppressed = bool(
             hallucinated
@@ -338,12 +415,17 @@ class AudioStreamSession:
                 and ev.chunk_index == 0
                 and not ev.truncated
                 and should_suppress_transcript(
-                    transcript, active=active, prompt_hints=self._prompt_hints
+                    transcript,
+                    active=active,
+                    prompt_hints=self._prompt_hints,
+                    rolling_context=rolling_ctx,
                 )
             )
         )
         if suppressed:
             transcript = ""
+        elif transcript:
+            self._record_rolling_context(transcript)
         try:
             await self._send_json(
                 {
@@ -368,6 +450,7 @@ class AudioStreamSession:
         self._closed = True
         self._pending_partial = None
         self._pending_finals = 0
+        self._clear_rolling_context()
         while True:
             try:
                 self._final_queue.get_nowait()

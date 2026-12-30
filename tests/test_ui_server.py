@@ -2330,7 +2330,7 @@ def test_audio_ws_flush_ack_in_local_mode(tmp_path: pathlib.Path) -> None:
         UiSettingsPatch(expected_revision=cur.revision, voice_channel="local")
     )
     pcm_300ms = (np.sin(2 * np.pi * 440 * np.arange(4800) / 16000) * 6500).astype("<i2").tobytes()
-    silence_800ms = bytes(26 * 1024)
+    silence_release = bytes((cfg.audio.silence_release_frames + 4) * 1024)
 
     with TestClient(app_local) as client:
         tk = client.post(
@@ -2351,7 +2351,7 @@ def test_audio_ws_flush_ack_in_local_mode(tmp_path: pathlib.Path) -> None:
             assert ws.receive_json() == {"type": "audio.flushed"}
 
             # 2. Multi-utterance followed by flush(ack=True) emits finals then audio.flushed last.
-            ws.send_bytes(pcm_300ms + silence_800ms + pcm_300ms)
+            ws.send_bytes(pcm_300ms + silence_release + pcm_300ms)
             ws.send_json({"type": "flush", "ack": True})
             ev_list: list[dict[str, Any]] = []
             while True:

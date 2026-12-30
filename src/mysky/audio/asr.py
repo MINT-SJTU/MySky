@@ -89,6 +89,15 @@ DEFAULT_QWEN3_ASR_HOTWORDS: tuple[str, ...] = (
     "Finder",
     "TextEdit",
     "GitHub",
+    "issue",
+    "GitHub Issue",
+    "Pull Request",
+    "PR",
+    "repo",
+    "commit",
+    "branch",
+    "tab",
+    "URL",
     "WeChat",
     "微信",
     "飞书",
@@ -99,6 +108,8 @@ DEFAULT_QWEN3_ASR_HOTWORDS: tuple[str, ...] = (
     "Escape",
     "Confirm",
 )
+_ROLLING_CONTEXT_MAX_CHARS = 120
+_ROLLING_CONTEXT_WS_RE = re.compile(r"[\x00-\x1f\x7f\s]+")
 
 _MISSING_SHERPA_ONNX_MSG = "未安装 sherpa-onnx（运行 pip install 'mysky[local-asr]'）"
 _MISSING_MLX_AUDIO_MSG = "未安装 mlx-audio（运行 pip install 'mysky[local-asr]'）"
@@ -1491,6 +1502,8 @@ class MockASRBackend(ASRBackend):
 class _LocalASRBackendBase(ASRBackend):
     """Shared single-thread executor and safe-close lifecycle for on-device ASR backends."""
 
+    supports_rolling_context: bool = False
+
     def __init__(
         self,
         *,
@@ -1524,7 +1537,17 @@ class _LocalASRBackendBase(ASRBackend):
     def _decode_samples_sync(self, rec: Any, samples: np.ndarray, sample_rate: int) -> str:
         raise NotImplementedError
 
-    def _decode_sync(self, pcm16: bytes, sample_rate: int) -> str:
+    def _decode_samples_with_context_sync(
+        self,
+        rec: Any,
+        samples: np.ndarray,
+        sample_rate: int,
+        context: str,
+    ) -> str:
+        _ = context
+        return self._decode_samples_sync(rec, samples, sample_rate)
+
+    def _decode_sync(self, pcm16: bytes, sample_rate: int, context: str = "") -> str:
         if self._closed:
             return ""
         usable = len(pcm16) - (len(pcm16) % 2)
@@ -1546,7 +1569,11 @@ class _LocalASRBackendBase(ASRBackend):
             pad_samples = int(max(8000, int(sample_rate)) * self._leading_silence_pad_s)
             if pad_samples > 0:
                 samples = np.concatenate((np.zeros(pad_samples, dtype=np.float32), samples))
-        text = self._decode_samples_sync(rec, samples, sample_rate)
+        text = (
+            self._decode_samples_with_context_sync(rec, samples, sample_rate, context)
+            if context
+            else self._decode_samples_sync(rec, samples, sample_rate)
+        )
         if self._closed:
             return ""
         return text
@@ -1760,8 +1787,17 @@ def _merge_qwen3_hotwords(extra_hotwords: tuple[str, ...] | list[str] | None) ->
     return tuple(merged)
 
 
+def _sanitize_rolling_context(context: str) -> str:
+    clean = _ROLLING_CONTEXT_WS_RE.sub(" ", context or "").strip()
+    if len(clean) > _ROLLING_CONTEXT_MAX_CHARS:
+        clean = clean[-_ROLLING_CONTEXT_MAX_CHARS:].lstrip()
+    return clean
+
+
 class Qwen3MlxLocalASRBackend(_LocalASRBackendBase):
     """On-device Qwen3-ASR (0.6B-8bit / 1.7B-4bit) Apple Silicon MLX recognizer via `mlx-audio`."""
+
+    supports_rolling_context: bool = True
 
     def __init__(
         self,
@@ -1870,17 +1906,63 @@ class Qwen3MlxLocalASRBackend(_LocalASRBackendBase):
             self._ready = True
             return self._recognizer
 
-    def _decode_samples_sync(self, rec: Any, samples: np.ndarray, sample_rate: int) -> str:
+    async def transcribe(
+        self,
+        pcm16: bytes,
+        *,
+        sample_rate: int = 16000,
+        context: str = "",
+    ) -> str:
+        if self._closed or not pcm16:
+            return ""
+        clean_ctx = _sanitize_rolling_context(context)
+        try:
+            fut = self._executor.submit(
+                self._decode_sync, pcm16, max(8000, int(sample_rate)), clean_ctx
+            )
+        except RuntimeError:
+            if self._closed:
+                return ""
+            raise
+        result = await self._await_executor_future(fut, return_empty_on_close=True)
+        return str(result)
+
+    def _decode_samples_with_context_sync(
+        self,
+        rec: Any,
+        samples: np.ndarray,
+        sample_rate: int,
+        context: str,
+    ) -> str:
+        return self._decode_samples_sync(rec, samples, sample_rate, context=context)
+
+    def _decode_samples_sync(
+        self,
+        rec: Any,
+        samples: np.ndarray,
+        sample_rate: int,
+        *,
+        context: str = "",
+    ) -> str:
         if self._closed:
             return ""
         wav16 = _resample_to_16k(samples, sample_rate)
-        res = rec.generate(
-            wav16,
-            temperature=0.0,
-            max_tokens=self.max_tokens,
-            language=self.language,
-            hotwords=list(self.hotwords) if self.hotwords else None,
-        )
+        gen_kwargs: dict[str, Any] = {
+            "temperature": 0.0,
+            "max_tokens": self.max_tokens,
+            "language": self.language,
+            "hotwords": list(self.hotwords) if self.hotwords else None,
+        }
+        clean_context = _sanitize_rolling_context(context)
+        if clean_context:
+            gen_kwargs["system_prompt"] = clean_context
+        try:
+            res = rec.generate(wav16, **gen_kwargs)
+        except TypeError as exc:
+            if "system_prompt" not in gen_kwargs or "system_prompt" not in str(exc):
+                raise
+            gen_kwargs.pop("system_prompt")
+            res = rec.generate(wav16, **gen_kwargs)
         if self._closed:
             return ""
         if self._model_loader is None:

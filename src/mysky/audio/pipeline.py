@@ -281,11 +281,23 @@ def _is_pure_hotword_item(item: str) -> bool:
     return not (len(item) > 2 and any(item.startswith(verb) for verb in _VERB_OBJECT_PREFIXES))
 
 
-def is_asr_hallucination(text: str, *, prompt_hints: tuple[str, ...] = ()) -> bool:
-    """Detect Whisper `initial_prompt` echoes and comma-separated hotword-list hallucinations."""
+def is_asr_hallucination(
+    text: str,
+    *,
+    prompt_hints: tuple[str, ...] = (),
+    rolling_context: str = "",
+) -> bool:
+    """Detect Whisper `initial_prompt` echoes, rolling `system_prompt` echoes, and hotword-list hallucinations."""
     raw_norm = normalize_phrase(text)
     if not raw_norm or raw_norm in _EMERGENCY_STOP_GUARD_PHRASES:
         return False
+
+    # 0. Exact/repeated verbatim echo of a non-trivial rolling `system_prompt` (never substring
+    #    match, so legitimate follow-ups reusing earlier terms like "然后提这个 issue" pass).
+    if rolling_context:
+        ctx_norm = normalize_phrase(rolling_context)
+        if len(ctx_norm) >= 12 and (raw_norm == ctx_norm or raw_norm.replace(ctx_norm, "") == ""):
+            return True
 
     # 1. Explicit match or high token overlap against operator-configured ASR prompt hints.
     text_items = _split_enum_items(text)
@@ -344,6 +356,7 @@ def should_suppress_transcript(
     *,
     active: bool,
     prompt_hints: tuple[str, ...] = (),
+    rolling_context: str = "",
 ) -> bool:
     """Suppress empty, prompt-echo/hotword hallucinations, or active filler-noise transcripts."""
     norm = normalize_phrase(text)
@@ -351,7 +364,7 @@ def should_suppress_transcript(
         return True
     if is_stop_phrase(norm):
         return False
-    if is_asr_hallucination(text, prompt_hints=prompt_hints):
+    if is_asr_hallucination(text, prompt_hints=prompt_hints, rolling_context=rolling_context):
         return True
     if not active:
         return False
@@ -674,8 +687,10 @@ class AudioGatePipeline:
                 self._chunk_index += 1
         if partial_bytes > 0 and self._raw_buffer and self._bytes_since_partial >= partial_bytes:
             self._bytes_since_partial = 0
-            # Bound partial ASR upload to the latest 4s window so interim traffic stays O(1).
-            partial_window = max(2, int(self.settings.sample_rate * 4) * 2)
+            # Bound partial ASR upload to the latest configured window so interim traffic stays O(1).
+            raw_win_s = self.settings.partial_window_seconds
+            win_s = min(30.0, max(4.0, raw_win_s)) if math.isfinite(raw_win_s) else 12.0
+            partial_window = max(2, int(self.settings.sample_rate * win_s) * 2)
             partial_pcm = (
                 bytes(self._raw_buffer[-partial_window:])
                 if len(self._raw_buffer) > partial_window
@@ -797,8 +812,14 @@ class AudioGatePipeline:
         )
         snr_ratio = rms / max(self._noise_floor, 1e-4)
         is_neural_vad = bool(getattr(self.vad, "is_neural", False))
+        effective_rms_floor = rms_floor
         if is_neural_vad:
-            effective_min_snr = min(self.settings.min_snr_ratio, 1.35)
+            if self._in_speech and not self.tts_active:
+                # Preserve quiet word tails already confirmed by neural VAD without relaxing onset or TTS echo guard.
+                effective_rms_floor = min(rms_floor, max(0.004, rms_floor * 0.5))
+                effective_min_snr = min(self.settings.min_snr_ratio, 1.05)
+            else:
+                effective_min_snr = min(self.settings.min_snr_ratio, 1.35)
             noise_excess_ok = True
         else:
             base_floor = 0.004
@@ -819,7 +840,7 @@ class AudioGatePipeline:
                 noise_excess_ok = rms >= (self._noise_floor + min_excess)
         is_voiced = (
             vad_prob >= self.settings.vad_threshold
-            and rms >= rms_floor
+            and rms >= effective_rms_floor
             and snr_ratio >= effective_min_snr
             and noise_excess_ok
         )
