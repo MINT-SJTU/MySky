@@ -1098,11 +1098,20 @@ async def test_vllm_mysky_zero_secret_body_and_thought_leak(
         )
         with pytest.raises(PlannerError) as err:
             await planner.plan(TurnContext(f"s-leak-{label}", 1, 1, "Work", frame))
+        import pickle
+
+        from fastapi.encoders import jsonable_encoder
+
         msg = str(err.value)
         assert canary not in msg, label
         assert thought not in msg, label
         assert canary not in repr(err.value), label
         assert thought not in repr(err.value), label
+        assert vars(err.value) == {}, label
+        encoded = str(jsonable_encoder(err.value))
+        pickled = pickle.dumps(err.value)
+        assert canary not in encoded and thought not in encoded, label
+        assert canary.encode() not in pickled and thought.encode() not in pickled, label
         assert err.value.__cause__ is None, label
         if label in {"http_503", "sse_error", "transport_err"}:
             assert err.value.parse_detail is None, label
@@ -1115,12 +1124,17 @@ async def test_vllm_mysky_zero_secret_body_and_thought_leak(
 async def test_vllm_mysky_parse_error_offline_diagnostics_without_str_leak(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Attach non-serialized parse_detail & 120-char raw_text_snippet while str(err) stays redacted."""
-    # 1) Direct PlannerError compatibility & 120-char truncation without leaking into str/repr
+    """Attach non-serialized parse_detail & 120-char raw_text_snippet while str/vars/pickle stay redacted."""
+    import pickle
+
+    from fastapi.encoders import jsonable_encoder
+
+    # 1) Direct PlannerError compatibility & 120-char truncation without leaking into str/repr/vars/pickle
     plain = PlannerError("plain failure")
     assert str(plain) == "plain failure"
     assert plain.parse_detail is None
     assert plain.raw_text_snippet is None
+    assert vars(plain) == {}
 
     long_raw = "BAD_TOKEN_" + ("Z" * 180)
     detailed = PlannerError(
@@ -1130,6 +1144,10 @@ async def test_vllm_mysky_parse_error_offline_diagnostics_without_str_leak(
     )
     assert str(detailed) == "Duplex model emitted invalid Skydive-17 action"
     assert repr(detailed) == "PlannerError('Duplex model emitted invalid Skydive-17 action')"
+    assert vars(detailed) == {}
+    assert "BAD_TOKEN_" not in str(jsonable_encoder(detailed))
+    assert b"BAD_TOKEN_" not in pickle.dumps(detailed)
+    assert b"Unknown Skydive verb" not in pickle.dumps(detailed)
     assert detailed.parse_detail == "Unknown Skydive verb 'tap'"
     assert detailed.raw_text_snippet == long_raw[:120]
     assert len(detailed.raw_text_snippet) == 120
@@ -1205,6 +1223,9 @@ async def test_vllm_mysky_parse_error_offline_diagnostics_without_str_leak(
         assert str(exc) == expected_msg, label
         assert detail_needle not in str(exc), label
         assert detail_needle not in repr(exc), label
+        assert vars(exc) == {}, label
+        assert detail_needle not in str(jsonable_encoder(exc)), label
+        assert detail_needle.encode() not in pickle.dumps(exc), label
         assert exc.__cause__ is None, label
         assert exc.parse_detail is not None and detail_needle in exc.parse_detail, label
         assert exc.raw_text_snippet == expected_snippet, label

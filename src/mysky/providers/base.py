@@ -2,19 +2,25 @@
 
 from __future__ import annotations
 
+import weakref
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any
 
 from ..protocol import DesktopAction, FrameRecord, NormCoord
 
+_PLANNER_ERROR_DIAGNOSTICS: weakref.WeakKeyDictionary[
+    PlannerError, tuple[str | None, str | None]
+] = weakref.WeakKeyDictionary()
+
 
 class PlannerError(RuntimeError):
     """Raised when the backing model fails or returns an invalid action.
 
     `str(err)` remains wire-safe and redacted (forwarded to HTTP/WebSocket clients and HUD).
-    Optional `parse_detail` and `raw_text_snippet` attributes are strictly in-process diagnostics
-    for offline evaluation scripts and are never included in `args` or `str(err)`.
+    Optional `parse_detail` and `raw_text_snippet` properties are strictly in-process
+    diagnostics stored off-instance so `vars(err)`, `jsonable_encoder(err)`, and
+    `pickle.dumps(err)` never serialize raw model output or `<think>` text.
     """
 
     def __init__(
@@ -24,10 +30,21 @@ class PlannerError(RuntimeError):
         raw_text_snippet: str | None = None,
     ) -> None:
         super().__init__(*args)
-        self.parse_detail: str | None = parse_detail
-        self.raw_text_snippet: str | None = (
-            raw_text_snippet[:120] if raw_text_snippet is not None else None
-        )
+        if parse_detail is not None or raw_text_snippet is not None:
+            _PLANNER_ERROR_DIAGNOSTICS[self] = (
+                parse_detail,
+                raw_text_snippet[:120] if raw_text_snippet is not None else None,
+            )
+
+    @property
+    def parse_detail(self) -> str | None:
+        entry = _PLANNER_ERROR_DIAGNOSTICS.get(self)
+        return entry[0] if entry is not None else None
+
+    @property
+    def raw_text_snippet(self) -> str | None:
+        entry = _PLANNER_ERROR_DIAGNOSTICS.get(self)
+        return entry[1] if entry is not None else None
 
 
 @dataclass(frozen=True)

@@ -1696,3 +1696,194 @@ async def test_rev3_ui_hub_stop_surfaces_stuck_retries_release_and_blocks_raced_
         finally:
             server.should_exit = True
             await srv_task
+
+
+@pytest.mark.asyncio
+async def test_stage2_immediate_release_under_ws_close_stall_reject_contract_and_live_steps() -> (
+    None
+):
+    """Rev 2 regression: release before WS send/close stall, exact _reject_action wire contract, and live_release steps."""
+    import time
+
+    from mysky.client.controller import _GoalLoopState, _RunToken
+
+    # 1. Cancel under stalled WS close handshake must release pointer immediately (not wait for WS close).
+    class _TimedUpRuntime(VirtualDesktopRuntime):
+        def __init__(self) -> None:
+            super().__init__()
+            self._pointer_lease._retry_delay_s = 0.0
+            self.up_mono: list[float] = []
+
+        def _virtual_mouse_up(self, button: Any, px: tuple[int, int]) -> None:
+            self.up_mono.append(time.monotonic())
+            super()._virtual_mouse_up(button, px)
+
+    dev_cancel = _TimedUpRuntime()
+    cfg_cancel = AppSettings(
+        duplex=_V32_SETTINGS, safety=SafetySettings(mode="autonomous", max_steps=6)
+    )
+    step2_waiting = asyncio.Event()
+    calls_cancel = [0]
+
+    async def _slow_step2(_req: httpx.Request) -> httpx.Response:
+        calls_cancel[0] += 1
+        if calls_cancel[0] == 1:
+            return _sse("<|respond|>move 500,320\ndrag", rid="c1")
+        step2_waiting.set()
+        await asyncio.sleep(5.0)
+        return _sse("<|respond|>stop", rid="c2")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_slow_step2)) as hc:
+        app = create_gateway_app(cfg_cancel, planner=VllmDuplexPlanner(_V32_SETTINGS, client=hc))
+        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error"))
+        srv_task = asyncio.create_task(server.serve())
+        while not server.started:
+            await asyncio.sleep(0.01)
+        gw_port = server.servers[0].sockets[0].getsockname()[1]
+
+        pause_down = asyncio.Event()
+        resume_down = asyncio.Event()
+
+        async def _relay(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            rr, ww = await asyncio.open_connection("127.0.0.1", gw_port)
+
+            async def _pipe(
+                src: asyncio.StreamReader, dst: asyncio.StreamWriter, downstream: bool
+            ) -> None:
+                try:
+                    while True:
+                        data = await src.read(65536)
+                        if downstream and pause_down.is_set():
+                            await resume_down.wait()
+                        if not data:
+                            break
+                        dst.write(data)
+                        await dst.drain()
+                except ConnectionError:
+                    pass
+                finally:
+                    dst.close()
+
+            await asyncio.gather(_pipe(reader, ww, False), _pipe(rr, writer, True))
+
+        proxy = await asyncio.start_server(_relay, "127.0.0.1", 0)
+        try:
+            proxy_port = proxy.sockets[0].getsockname()[1]
+            ctl = MySkyController(dev_cancel, cfg_cancel)
+            run_task = asyncio.create_task(
+                ctl.run_goal("Drag", gateway_url=f"ws://127.0.0.1:{proxy_port}/ws/session")
+            )
+            await asyncio.wait_for(step2_waiting.wait(), 3.0)
+            assert dev_cancel.held_pointer is not None
+            pause_down.set()
+            t_cancel = time.monotonic()
+            ctl.cancel()
+            # Must release well before the 0.45s WS close stall lifts!
+            await asyncio.sleep(0.25)
+            assert dev_cancel.held_pointer is None
+            assert len(dev_cancel.up_mono) == 1
+            assert (dev_cancel.up_mono[0] - t_cancel) < 0.20
+            assert not run_task.done()
+            resume_down.set()
+            summary = await asyncio.wait_for(run_task, 3.0)
+            assert summary.completed is False and summary.reason == "cancelled"
+        finally:
+            resume_down.set()
+            proxy.close()
+            await proxy.wait_closed()
+            server.should_exit = True
+            await srv_task
+
+    # 2. _reject_action releases BEFORE wire receipt and preserves stuck detail across wire/receipt/trace.
+    class _FailToggleRuntime(VirtualDesktopRuntime):
+        def __init__(self, fail_up: bool) -> None:
+            super().__init__()
+            self._pointer_lease._retry_delay_s = 0.0
+            self.fail_up = fail_up
+            self.up_attempts = 0
+
+        def _virtual_mouse_up(self, button: Any, px: tuple[int, int]) -> None:
+            self.up_attempts += 1
+            if self.fail_up:
+                raise OSError("hardware up fault")
+            super()._virtual_mouse_up(button, px)
+
+    for fail_up in (False, True):
+        rt_rej = _FailToggleRuntime(fail_up=fail_up)
+        rt_rej.dispatch(DesktopAction(ActionKind.DRAG_START, target=NormCoord(500, 320)), "r0")
+        traces: list[dict[str, Any]] = []
+        sent_wire: list[dict[str, Any]] = []
+
+        class _CaptureWs:
+            async def send(self, raw: str, sink: list[dict[str, Any]] = sent_wire) -> None:
+                sink.append(json.loads(raw))
+
+        ctl_rej = MySkyController(rt_rej, cfg_cancel, on_trace=traces.append)
+        tok_rej = _RunToken(
+            1, asyncio.get_running_loop(), guard=ctl_rej.guard, monitor=ctl_rej.monitor
+        )
+        st_rej = _GoalLoopState(
+            goal="drag", token=tok_rej, guard=ctl_rej.guard, platform_os="linux"
+        )
+        rej_sum = await ctl_rej._reject_action(
+            _CaptureWs(),
+            st_rej,
+            step=2,
+            action_id="a-rej",
+            reason="Human pointer takeover detected; yielding control",
+        )
+        assert len(sent_wire) == 1
+        assert len(rej_sum.receipts) == 1
+        assert traces and traces[-1]["kind"] == "step.result"
+        if not fail_up:
+            assert rt_rej.held_pointer is None and rt_rej.up_attempts == 1
+            assert sent_wire[0]["held_pointer"] is None
+            assert sent_wire[0]["detail"] == "blocked:human_takeover"
+            assert rej_sum.reason == "Human pointer takeover detected; yielding control"
+            assert rej_sum.receipts[-1].detail == rej_sum.reason
+            assert traces[-1]["detail"] == rej_sum.reason
+        else:
+            assert rt_rej.pointer_stuck is True and rt_rej.up_attempts == 3
+            assert sent_wire[0]["detail"] == "pointer_release_failed"
+            assert rej_sum.reason == (
+                "pointer_release_failed:Human pointer takeover detected; yielding control"
+            )
+            assert rej_sum.receipts[-1].detail == rej_sum.reason
+            assert traces[-1]["detail"] == rej_sum.reason
+
+    # 3. Speculative live `release` failing 3x must report summary.steps == 1 (matching 1 completed receipt).
+    dev_live = _FailToggleRuntime(fail_up=True)
+    started_live = asyncio.Event()
+
+    async def _live_rel_handler(req: httpx.Request) -> httpx.Response:
+        txt = _prompt_text(json.loads(req.content))
+        if "Mode: live" in txt:
+            return _sse("<|respond|>release", rid="lr-2")
+        return _sse("<|respond|>move 500,320\ndrag", rid="lr-1")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_live_rel_handler)) as hc:
+        app = create_gateway_app(cfg_cancel, planner=VllmDuplexPlanner(_V32_SETTINGS, client=hc))
+        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error"))
+        srv_task = asyncio.create_task(server.serve())
+        try:
+            while not server.started:
+                await asyncio.sleep(0.01)
+            port = server.servers[0].sockets[0].getsockname()[1]
+            ctl_live = MySkyController(
+                dev_live,
+                cfg_cancel,
+                on_step=lambda i, _a, _r: started_live.set() if i == 1 else None,
+            )
+            run_live = asyncio.create_task(
+                ctl_live.run_goal("Drag", gateway_url=f"ws://127.0.0.1:{port}/ws/session")
+            )
+            await asyncio.wait_for(started_live.wait(), 3.0)
+            assert ctl_live.barge_in()
+            assert ctl_live.partial_steer("松手", utterance_id="u-live-stuck")
+            sum_live = await asyncio.wait_for(run_live, 4.0)
+        finally:
+            server.should_exit = True
+            await srv_task
+    assert sum_live.completed is False and sum_live.reason == "pointer_release_failed"
+    assert sum_live.steps == 1 and len(sum_live.receipts) == 1
+    assert dev_live.up_attempts == 3 and dev_live.pointer_stuck is True

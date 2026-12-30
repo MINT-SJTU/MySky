@@ -1266,8 +1266,9 @@ class MySkyController:
         return self.runtime.resolve_held_action(action)
 
     async def _cancel_run(self, ws: Any, state: _GoalLoopState, steps: int) -> ControllerRunSummary:
+        stuck = await self._ensure_pointer_released(state)
         await self._send_cancel_best_effort(ws, state.revision, send_lock=state.ws_send_lock)
-        return state.fail(steps, "cancelled")
+        return state.fail(steps, "pointer_release_failed" if stuck else "cancelled")
 
     @staticmethod
     def _wire_rejection_code(reason: str, *, blocked: bool, denied: bool) -> str:
@@ -1357,18 +1358,24 @@ class MySkyController:
         denied: bool = False,
         card_id: str = "",
     ) -> ControllerRunSummary:
+        stuck = await self._ensure_pointer_released(state)
+        final_reason = self._format_stuck_reason(reason) if stuck else reason
         await self._emit_rejected_receipt(
             ws,
             state,
             step=step,
             action_id=action_id,
-            reason=reason,
-            wire_detail=self._wire_rejection_code(reason, blocked=blocked, denied=denied),
+            reason=final_reason,
+            wire_detail=(
+                "pointer_release_failed"
+                if stuck
+                else self._wire_rejection_code(reason, blocked=blocked, denied=denied)
+            ),
             blocked=blocked,
             denied=denied,
             card_id=card_id,
         )
-        return state.fail(step, reason)
+        return state.fail(step, final_reason)
 
     @staticmethod
     def _expect_wire(
@@ -2844,9 +2851,12 @@ class MySkyController:
         action_id, action, confirm_card = proposal
         ctrl = v32_control(action)
         if ctrl == "hangup":
+            stuck = await self._ensure_pointer_released(state)
             await self._send_cancel_best_effort(ws, state.revision, send_lock=state.ws_send_lock)
             state.token.cancel()
-            return state.fail(state.steps_done, "skydive_hangup")
+            return state.fail(
+                state.steps_done, "pointer_release_failed" if stuck else "skydive_hangup"
+            )
         if ctrl in {"confirm", "confirm_cancel"}:
             if ctrl == "confirm":
                 await self._release_held_pointer()
@@ -2898,6 +2908,7 @@ class MySkyController:
         require_wid = self.runtime.requires_stable_window_id()
         live_err = self._validate_live_window(state.guard, live_fg, require_window_id=require_wid)
         if live_err is None and state.guard.detect_human_takeover(live_ptr):
+            await self._ensure_pointer_released(state)
             return state.fail(state.steps_done, "Human pointer takeover detected; yielding control")
         if live_err is None and not self._matches_captured_window(live_fg, frame):
             live_err = "blocked: foreground window changed since screenshot capture"
@@ -4473,6 +4484,7 @@ class MySkyController:
             ws_reader_task: asyncio.Task[None] | None = None
             video_pump_task: asyncio.Task[None] | None = None
             step = 0
+            stuck_steps = 0
             try:
                 ws_reader_task = asyncio.create_task(
                     self._ws_reader_loop(ws, state),
@@ -4490,6 +4502,7 @@ class MySkyController:
                 step = 1
                 while step <= self.settings.safety.max_steps:
                     state.steps_done = max(state.steps_done, step - 1)
+                    stuck_steps = state.steps_done
                     if token.is_cancelled():
                         return await self._cancel_run(ws, state, step - 1)
                     if token.has_live_interrupt():
@@ -4535,6 +4548,7 @@ class MySkyController:
                         assert proposal is not None
                         action_id, action, confirm_card, has_pending_speech = proposal
 
+                    stuck_steps = step
                     action = self._resolve_effective_action(action)
                     dispatched = await self._evaluate_and_dispatch_action(
                         ws, state, step, frame, action_id, action, confirm_card
@@ -4576,6 +4590,7 @@ class MySkyController:
                             step += 1
                             continue
                         if abort_done:
+                            await self._ensure_pointer_released(state)
                             await self._send_cancel_best_effort(
                                 ws, state.revision, send_lock=state.ws_send_lock
                             )
@@ -4612,6 +4627,7 @@ class MySkyController:
                         if token.has_barge_in_or_steer() and step < self.settings.safety.max_steps:
                             step += 1
                             continue
+                        await self._ensure_pointer_released(state)
                         if state.prefetched_proposal is not None:
                             _, pf_aid, pf_action, _ = state.prefetched_proposal
                             state.prefetched_proposal = None
@@ -4636,7 +4652,7 @@ class MySkyController:
                     step += 1
             except PointerStuck:
                 return state.fail(
-                    min(self.settings.safety.max_steps, max(state.steps_done, step)),
+                    min(self.settings.safety.max_steps, max(state.steps_done, stuck_steps)),
                     "pointer_release_failed",
                 )
             except BaseException:
@@ -4644,6 +4660,8 @@ class MySkyController:
                 token.cancel()
                 raise
             finally:
+                with contextlib.suppress(Exception):
+                    await self._ensure_pointer_released(state)
                 with self._lock:
                     if self._active_state is state:
                         self._active_ws = None
