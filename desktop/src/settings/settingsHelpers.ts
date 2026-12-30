@@ -68,24 +68,17 @@ export const SAFETY_KEYS: ReadonlySet<DraftKey> = new Set([
   "protected_titles",
 ]);
 
-/**
- * Normalize a gateway URL into a scheme+host+port origin key matching the backend policy
- * (http/ws share non-TLS level, https/wss share TLS level; downgrades or host changes differ).
- */
 export function normalizeGatewayOrigin(rawUrl: string): string {
   const trimmed = (rawUrl || "").trim();
   if (!trimmed) return "";
   try {
     const parsed = new URL(trimmed);
     const scheme = parsed.protocol.toLowerCase();
-    if (scheme !== "ws:" && scheme !== "wss:" && scheme !== "http:" && scheme !== "https:") {
-      return "";
-    }
-    const tls = scheme === "wss:" || scheme === "https:";
+    if (scheme !== "ws:" && scheme !== "wss:" && scheme !== "http:" && scheme !== "https:") return "";
     const host = parsed.hostname.toLowerCase();
     if (!host) return "";
-    const port = parsed.port || (tls ? "443" : "80");
-    return `${tls ? "wss" : "ws"}://${host}:${port}`;
+    const tls = scheme === "wss:" || scheme === "https:";
+    return `${tls ? "wss" : "ws"}://${host}:${parsed.port || (tls ? "443" : "80")}`;
   } catch {
     return "";
   }
@@ -93,19 +86,13 @@ export function normalizeGatewayOrigin(rawUrl: string): string {
 
 export function normalizeUpdateIntervalHours(raw: unknown): UpdateIntervalHours {
   const num = typeof raw === "number" ? raw : Number(raw);
-  if (num === 0 || num === 6 || num === 12 || num === 24) {
-    return num;
-  }
-  return 24;
+  return num === 0 || num === 6 || num === 12 || num === 24 ? num : 24;
 }
 
-export function normalizeUpdateChannel(raw: unknown): UpdateChannel {
-  return raw === "main" ? "main" : "release";
-}
-
-export function normalizeVoiceChannel(raw: unknown): VoiceChannel {
-  return raw === "off" ? "off" : "local";
-}
+export const normalizeUpdateChannel = (raw: unknown): UpdateChannel => (raw === "main" ? "main" : "release");
+export const normalizeVoiceChannel = (raw: unknown): VoiceChannel => (raw === "off" ? "off" : "local");
+export const normalizeVoiceModelSource = (raw: unknown): VoiceModelDownloadSource =>
+  raw === "modelscope" ? "modelscope" : "huggingface";
 
 export function toDraft(s: UiSettings, platform = ""): SettingsDraft {
   return {
@@ -113,8 +100,7 @@ export function toDraft(s: UiSettings, platform = ""): SettingsDraft {
     voice_channel: normalizeVoiceChannel(s.voice_channel),
     local_asr_model: normalizeLocalAsrModel(s.local_asr_model),
     voice_hotkey_enabled: s.voice_hotkey_enabled !== false,
-    voice_hotkey:
-      typeof s.voice_hotkey === "string" ? s.voice_hotkey : getDefaultVoiceHotkey(platform),
+    voice_hotkey: typeof s.voice_hotkey === "string" ? s.voice_hotkey : getDefaultVoiceHotkey(platform),
     voice_denoise_mode: s.voice_denoise_mode ?? "balanced",
     voice_sensitivity: s.voice_sensitivity ?? "balanced",
     voice_auto_send: s.voice_auto_send,
@@ -138,262 +124,149 @@ export function toDraft(s: UiSettings, platform = ""): SettingsDraft {
   };
 }
 
-/**
- * Accept a remote settings snapshot only if its revision is at least as fresh as
- * the latest revision already accepted by the editor (prevents out-of-order focus
- * GET responses from overwriting a newer PUT save or 409 conflict sync).
- */
 export function shouldApplyRemoteSnapshot(incomingRev: number, latestRev: number): boolean {
   if (!Number.isFinite(incomingRev)) return false;
-  if (!Number.isFinite(latestRev) || latestRev <= 0) return true;
-  return incomingRev >= latestRev;
+  return !Number.isFinite(latestRev) || latestRev <= 0 || incomingRev >= latestRev;
 }
 
-/**
- * Rebase local edits onto a fresher server snapshot without clobbering untouched fields,
- * silently reverting remotely updated safety controls, or carrying an unsaved gateway token
- * across a gateway origin/TLS change.
- */
 export function rebaseDraftOnRemote(
   currentDraft: SettingsDraft,
   prevBase: SettingsDraft,
   dirtyKeys: ReadonlySet<DraftKey>,
   remote: UiSettings,
   platform = "",
-): {
-  nextDraft: SettingsDraft;
-  nextBase: SettingsDraft;
-  nextDirty: Set<DraftKey>;
-  safetyConflict: boolean;
-  originTokenDropped: boolean;
-  otherConflict: boolean;
-} {
+) {
   const freshBase = toDraft(remote, platform);
   const nextDraft: SettingsDraft = { ...freshBase };
   const nextDirty = new Set<DraftKey>();
   let safetyConflict = false;
   let originTokenDropped = false;
   let otherConflict = false;
-
-  const remoteOriginChanged =
-    normalizeGatewayOrigin(freshBase.gateway_url) !== normalizeGatewayOrigin(prevBase.gateway_url);
+  const originChanged = normalizeGatewayOrigin(freshBase.gateway_url) !== normalizeGatewayOrigin(prevBase.gateway_url);
 
   for (const key of dirtyKeys) {
     const remoteChanged = freshBase[key] !== prevBase[key];
     if (SAFETY_KEYS.has(key) && remoteChanged) {
-      // Never allow stale safety drafts to silently revert newly strengthened protections.
       safetyConflict = true;
       continue;
     }
-    if (key === "gateway_auth_token" || key === "clear_auth_token") {
-      // Never carry an unsaved credential draft onto a different remote gateway origin.
-      if (remoteOriginChanged) {
-        originTokenDropped = true;
-        continue;
-      }
+    if ((key === "gateway_auth_token" || key === "clear_auth_token") && originChanged) {
+      originTokenDropped = true;
+      continue;
     }
-    if (remoteChanged) {
-      otherConflict = true;
-    }
+    if (remoteChanged) otherConflict = true;
     (nextDraft as unknown as Record<string, unknown>)[key] = currentDraft[key];
     nextDirty.add(key);
   }
-  return {
-    nextDraft,
-    nextBase: freshBase,
-    nextDirty,
-    safetyConflict,
-    originTokenDropped,
-    otherConflict,
-  };
+  return { nextDraft, nextBase: freshBase, nextDirty, safetyConflict, originTokenDropped, otherConflict };
 }
 
-/**
- * Build a sparse patch containing ONLY fields explicitly modified by the user.
- */
+const DIRECT_PATCH_KEYS: readonly (keyof SettingsDraft & keyof UiSettingsPatch)[] = [
+  "work_mode", "voice_channel", "local_asr_model", "voice_hotkey_enabled", "voice_hotkey",
+  "voice_denoise_mode", "voice_sensitivity", "voice_auto_send", "act_while_speaking",
+  "voice_tts", "safety_mode", "protect_sensitive_windows", "protect_system_settings",
+  "takeover_guard", "use_ax_tree", "record_session", "auto_update_enabled",
+];
+
 export function buildSparsePatch(
   draft: SettingsDraft,
   saved: UiSettings,
   dirtyKeys: ReadonlySet<DraftKey>,
 ): UiSettingsPatch {
   const patch: UiSettingsPatch = { expected_revision: saved.revision };
-  if (dirtyKeys.has("work_mode")) patch.work_mode = draft.work_mode;
-  if (dirtyKeys.has("voice_channel")) patch.voice_channel = draft.voice_channel;
-  if (dirtyKeys.has("local_asr_model")) patch.local_asr_model = draft.local_asr_model;
-  if (dirtyKeys.has("voice_hotkey_enabled")) {
-    patch.voice_hotkey_enabled = draft.voice_hotkey_enabled;
+  const out = patch as unknown as Record<string, unknown>;
+  for (const key of DIRECT_PATCH_KEYS) {
+    if (dirtyKeys.has(key)) out[key] = draft[key];
   }
-  if (dirtyKeys.has("voice_hotkey")) {
-    patch.voice_hotkey = draft.voice_hotkey;
-  }
-  if (dirtyKeys.has("voice_denoise_mode")) patch.voice_denoise_mode = draft.voice_denoise_mode;
-  if (dirtyKeys.has("voice_sensitivity")) patch.voice_sensitivity = draft.voice_sensitivity;
-  if (dirtyKeys.has("voice_auto_send")) patch.voice_auto_send = draft.voice_auto_send;
-  if (dirtyKeys.has("act_while_speaking")) patch.act_while_speaking = draft.act_while_speaking;
-  if (dirtyKeys.has("voice_tts")) patch.voice_tts = draft.voice_tts;
-  if (dirtyKeys.has("safety_mode")) patch.safety_mode = draft.safety_mode;
-  if (dirtyKeys.has("protect_sensitive_windows")) {
-    patch.protect_sensitive_windows = draft.protect_sensitive_windows;
-  }
-  if (dirtyKeys.has("protect_system_settings")) {
-    patch.protect_system_settings = draft.protect_system_settings;
-  }
-  if (dirtyKeys.has("takeover_guard")) patch.takeover_guard = draft.takeover_guard;
-  if (dirtyKeys.has("use_ax_tree")) patch.use_ax_tree = draft.use_ax_tree;
-  if (dirtyKeys.has("record_session")) patch.record_session = draft.record_session;
-  if (dirtyKeys.has("gateway_url")) {
-    const trimmed = draft.gateway_url.trim();
-    if (trimmed) patch.gateway_url = trimmed;
-  }
+  if (dirtyKeys.has("gateway_url") && draft.gateway_url.trim()) patch.gateway_url = draft.gateway_url.trim();
   if (dirtyKeys.has("clear_auth_token") && draft.clear_auth_token) {
     patch.clear_auth_token = true;
   } else if (dirtyKeys.has("gateway_auth_token") && draft.gateway_auth_token.trim()) {
     patch.gateway_auth_token = draft.gateway_auth_token.trim();
     patch.expected_gateway_url = (patch.gateway_url || saved.gateway_url).trim();
   }
-  if (dirtyKeys.has("max_fps")) {
-    patch.max_fps = Math.min(15, Math.max(0.5, Number(draft.max_fps) || saved.max_fps));
-  }
-  if (dirtyKeys.has("max_steps")) {
-    patch.max_steps = Math.min(
-      100,
-      Math.max(1, Math.round(Number(draft.max_steps) || saved.max_steps)),
-    );
-  }
+  if (dirtyKeys.has("max_fps")) patch.max_fps = Math.min(15, Math.max(0.5, Number(draft.max_fps) || saved.max_fps));
+  if (dirtyKeys.has("max_steps")) patch.max_steps = Math.min(100, Math.max(1, Math.round(Number(draft.max_steps) || saved.max_steps)));
   if (dirtyKeys.has("protected_titles")) {
-    patch.protected_titles = draft.protected_titles
-      .split(",")
-      .map((t) => t.trim().toLowerCase())
-      .filter(Boolean);
+    patch.protected_titles = draft.protected_titles.split(",").map((t) => t.trim().toLowerCase()).filter(Boolean);
   }
-  if (dirtyKeys.has("auto_update_enabled")) {
-    patch.auto_update_enabled = draft.auto_update_enabled;
-  }
-  if (dirtyKeys.has("auto_update_interval_hours")) {
-    patch.auto_update_interval_hours = normalizeUpdateIntervalHours(
-      draft.auto_update_interval_hours,
-    );
-  }
-  if (dirtyKeys.has("auto_update_channel")) {
-    patch.auto_update_channel = normalizeUpdateChannel(draft.auto_update_channel);
-  }
+  if (dirtyKeys.has("auto_update_interval_hours")) patch.auto_update_interval_hours = normalizeUpdateIntervalHours(draft.auto_update_interval_hours);
+  if (dirtyKeys.has("auto_update_channel")) patch.auto_update_channel = normalizeUpdateChannel(draft.auto_update_channel);
   return patch;
 }
 
-export function describeLocalAsrModel(model: LocalAsrModel): string {
-  if (model === "qwen3_asr_17b") {
-    return "高精档（Apple Silicon 走 MLX 4bit；Windows / Linux 装 local-asr-torch 后可走 NVIDIA CUDA / PyTorch），强噪与中英混说准确率最高";
-  }
-  if (model === "firered_asr2") {
-    return "小红书开源 CPU 离线备选（sherpa-onnx INT8，跨平台可用）；仅在选择本项后按需下载（mysky setup-voice --asr-model firered_asr2）";
-  }
-  return "默认 · 跨平台推荐（Apple Silicon 走 MLX 8bit，Windows / Linux 走零 PyTorch 依赖的 sherpa-onnx INT8），中英专有名词与口音表现大幅领先";
-}
+const ASR_DESC: Record<LocalAsrModel, string> = {
+  qwen3_asr_06b: "默认 · 跨平台推荐（Apple Silicon 走 MLX 8bit，Windows / Linux 走 sherpa-onnx INT8），中英专有名词与口音表现大幅领先",
+  qwen3_asr_17b: "高精档（Apple Silicon 走 MLX 4bit；Windows / Linux 装 local-asr-torch 后可走 CUDA / PyTorch），强噪与中英混说准确率最高",
+  firered_asr2: "CPU 离线备选（sherpa-onnx INT8）；运行 mysky setup-voice --asr-model firered_asr2 可按需安装",
+};
+const DENOISE_DESC: Record<VoiceDenoiseMode, string> = {
+  off: "关闭浏览器与后端降噪，仅保留 80 Hz 低频滤除，适合安静房间或已开启系统语音突显",
+  balanced: "默认 · 启用轻量频谱降噪与浏览器抑噪，兼顾空调/键盘底噪抑制与自然人声清晰度",
+  neural: "启用 GTCRN 轻量神经降噪并同步增强识别音频，适合风扇、空调、开放办公等持续噪声环境",
+};
+const SENSITIVITY_DESC: Record<VoiceSensitivity, string> = {
+  high: "更易捕获轻声或较远距离口述，适合安静环境",
+  balanced: "默认 · 平衡近场正常音量触发率与环境底噪抗干扰能力",
+  strict: "提高起音与能量门槛，减少嘈杂环境旁人说话或键盘声误触发",
+};
 
-export function describeVoiceDenoiseMode(mode: VoiceDenoiseMode): string {
-  if (mode === "off") {
-    return "关闭浏览器与后端降噪，仅保留 80 Hz 低频滤除，适合安静房间或已开启系统语音突显";
-  }
-  if (mode === "neural") {
-    return "启用 GTCRN 轻量神经降噪并同步增强识别音频，适合风扇、空调、开放办公等持续噪声环境";
-  }
-  return "默认 · 启用轻量频谱降噪与浏览器抑噪，兼顾空调/键盘底噪抑制与自然人声清晰度";
-}
-
-export function describeVoiceSensitivity(sensitivity: VoiceSensitivity): string {
-  if (sensitivity === "high") {
-    return "更易捕获轻声或较远距离口述，适合安静环境";
-  }
-  if (sensitivity === "strict") {
-    return "提高起音与能量门槛，减少嘈杂环境旁人说话或键盘声误触发";
-  }
-  return "默认 · 平衡近场正常音量触发率与环境底噪抗干扰能力";
-}
+export const describeLocalAsrModel = (model: LocalAsrModel): string => ASR_DESC[model] ?? ASR_DESC.qwen3_asr_06b;
+export const describeVoiceDenoiseMode = (mode: VoiceDenoiseMode): string => DENOISE_DESC[mode] ?? DENOISE_DESC.balanced;
+export const describeVoiceSensitivity = (s: VoiceSensitivity): string => SENSITIVITY_DESC[s] ?? SENSITIVITY_DESC.balanced;
 
 export function describeLocalAudioCapabilities(
   caps: AudioCapabilities | null,
   denoiseMode: VoiceDenoiseMode,
   selectedAsrModel?: LocalAsrModel,
-): {
-  vadLabel: string;
-  vadReady: boolean;
-  denoiserWarning: string;
-  asrHint: string;
-} {
-  if (!caps) {
-    return {
-      vadLabel: "检测中",
-      vadReady: true,
-      denoiserWarning: "",
-      asrHint: "",
-    };
-  }
+) {
+  if (!caps) return { vadLabel: "检测中", vadReady: true, denoiserWarning: "", asrHint: "" };
   const vadLabel =
-    caps.vad_backend === "silero"
-      ? "Silero 神经 VAD"
-      : caps.vad_backend === "fire_red"
-        ? "FireRedVAD 神经检测"
-        : "能量频谱 VAD 回退";
-  const vadReady = caps.vad_backend !== "energy";
+    caps.vad_backend === "silero" ? "Silero 神经 VAD" : caps.vad_backend === "fire_red" ? "FireRedVAD 神经检测" : "能量频谱 VAD 回退";
   const denoiserWarning =
     denoiseMode === "neural" && !caps.gtcrn_denoiser_ready
-      ? caps.gtcrn_denoiser_hint ||
-        "未检测到 gtcrn_simple.onnx，当前将自动回退到标准降噪；运行 mysky setup-voice 可一键下载"
+      ? caps.gtcrn_denoiser_hint || "未检测到 gtcrn_simple.onnx，当前将自动回退到标准降噪；运行 mysky setup-voice 可一键下载"
       : "";
   const effectiveModel = selectedAsrModel ?? normalizeLocalAsrModel(caps.local_asr_model);
-  const draftModelDiffers =
-    Boolean(selectedAsrModel) &&
-    Boolean(caps.local_asr_model) &&
-    selectedAsrModel !== caps.local_asr_model;
-  const fallbackAsrHint =
-    effectiveModel === "firered_asr2"
-      ? "按需下载小红书备选模型：运行 mysky setup-voice --asr-model firered_asr2"
-      : effectiveModel === "qwen3_asr_17b"
-        ? "运行 mysky setup-voice --asr-model qwen3_asr_17b 可一键下载 Qwen3-ASR-1.7B + VAD + GTCRN"
+  const draftDiffers = Boolean(selectedAsrModel && caps.local_asr_model && selectedAsrModel !== caps.local_asr_model);
+  const fallbackHint =
+    effectiveModel === "qwen3_asr_17b"
+      ? "运行 mysky setup-voice --asr-model qwen3_asr_17b 可一键下载 Qwen3-ASR-1.7B + VAD + GTCRN"
+      : effectiveModel === "firered_asr2"
+        ? "运行 mysky setup-voice --asr-model firered_asr2 可下载备选模型"
         : "运行 mysky setup-voice 可一键下载默认 Qwen3-ASR-0.6B + VAD + GTCRN 本地模型包";
-  const asrHint = draftModelDiffers
+  const asrHint = draftDiffers
     ? "本地语音模型已更改，点击底部「保存」后将自动检测并切换"
     : !caps.local_asr_ready
-      ? caps.local_asr_hint || fallbackAsrHint
+      ? caps.local_asr_hint || fallbackHint
       : "";
-  return { vadLabel, vadReady, denoiserWarning, asrHint };
+  return { vadLabel, vadReady: caps.vad_backend !== "energy", denoiserWarning, asrHint };
 }
 
 export function formatUpdateTimestamp(raw: string | null | undefined): string {
   const clean = typeof raw === "string" ? raw.trim() : "";
   if (!clean) return "未知";
-  const date = new Date(clean);
-  if (Number.isNaN(date.getTime())) return "未知";
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(
-    date.getHours(),
-  )}:${pad(date.getMinutes())}`;
+  const d = new Date(clean);
+  if (Number.isNaN(d.getTime())) return "未知";
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
 export function formatUpdateVersion(raw: string | null | undefined): string {
   const clean = typeof raw === "string" ? raw.trim() : "";
   if (!clean) return "未知版本";
-  if (/^v/i.test(clean)) return `v${clean.slice(1)}`;
-  return /^\d/.test(clean) ? `v${clean}` : clean;
+  return /^v/i.test(clean) ? `v${clean.slice(1)}` : /^\d/.test(clean) ? `v${clean}` : clean;
 }
 
-export function formatShortCommit(raw: string | null | undefined): string {
-  const clean = typeof raw === "string" ? raw.trim() : "";
-  if (!clean) return "";
-  return clean.slice(0, 8);
-}
+export const formatShortCommit = (raw: string | null | undefined): string =>
+  typeof raw === "string" ? raw.trim().slice(0, 8) : "";
 
 export function isSafeExternalHttpsUrl(raw: string | null | undefined): boolean {
   const clean = typeof raw === "string" ? raw.trim() : "";
   if (!clean || /[\u0000-\u001f\u007f]/.test(clean)) return false;
   try {
-    const parsed = new URL(clean);
-    return (
-      parsed.protocol === "https:" &&
-      Boolean(parsed.hostname) &&
-      !parsed.username &&
-      !parsed.password
-    );
+    const u = new URL(clean);
+    return u.protocol === "https:" && Boolean(u.hostname) && !u.username && !u.password;
   } catch {
     return false;
   }
@@ -406,87 +279,29 @@ export function describeUpdateState(status: UpdateStatusSnapshot | null | undefi
   badgeTone: UpdateBadgeTone;
   summary: string;
 } {
-  if (!status) {
-    return {
-      badgeText: "读取中",
-      badgeTone: "info",
-      summary: "正在读取本地版本与更新状态",
-    };
-  }
-  if (status.state === "updating") {
-    return {
-      badgeText: "更新中",
-      badgeTone: "info",
-      summary: status.message || "正在同步并安装新版本，请稍候",
-    };
-  }
-  if (status.state === "checking") {
-    return {
-      badgeText: "检查中",
-      badgeTone: "info",
-      summary: status.message || "正在检查远程最新版本",
-    };
-  }
-  if (status.state === "restart_required") {
-    return {
-      badgeText: "待重启生效",
-      badgeTone: "ok",
-      summary: status.message || "新版本已安装完成，重启 MySky 后生效",
-    };
-  }
-  if (status.state === "error") {
-    return {
-      badgeText: "更新异常",
-      badgeTone: "error",
-      summary: status.message || status.error || "检查或更新失败，请稍后重试",
-    };
-  }
-  if (status.restart_required) {
-    return {
-      badgeText: "待重启生效",
-      badgeTone: "ok",
-      summary: status.message || "新版本已安装完成，重启 MySky 后生效",
-    };
+  if (!status) return { badgeText: "读取中", badgeTone: "info", summary: "正在读取本地版本与更新状态" };
+  if (status.state === "updating") return { badgeText: "更新中", badgeTone: "info", summary: status.message || "正在同步并安装新版本，请稍候" };
+  if (status.state === "checking") return { badgeText: "检查中", badgeTone: "info", summary: status.message || "正在检查远程最新版本" };
+  if (status.state === "error") return { badgeText: "更新异常", badgeTone: "error", summary: status.message || status.error || "检查或更新失败，请稍后重试" };
+  if (status.state === "restart_required" || status.restart_required) {
+    return { badgeText: "待重启生效", badgeTone: "ok", summary: status.message || "新版本已安装完成，重启 MySky 后生效" };
   }
   if (status.state === "update_available" || status.update_available) {
     return {
       badgeText: "发现新版本",
       badgeTone: "info",
-      summary:
-        status.message ||
-        (status.busy_deferred
-          ? "发现新版本，当前有任务正在执行，请等待任务结束后再点击立即更新"
-          : "发现新版本，可点击立即更新"),
+      summary: status.message || (status.busy_deferred ? "发现新版本，当前有任务正在执行，请等待任务结束后再点击立即更新" : "发现新版本，可点击立即更新"),
     };
   }
-  if (status.state === "up_to_date") {
-    return {
-      badgeText: "已是最新",
-      badgeTone: "ok",
-      summary: status.message || "当前已是最新版本",
-    };
-  }
-  return {
-    badgeText: "待检查",
-    badgeTone: "info",
-    summary: status.message || "尚未检查更新",
-  };
+  if (status.state === "up_to_date") return { badgeText: "已是最新", badgeTone: "ok", summary: status.message || "当前已是最新版本" };
+  return { badgeText: "待检查", badgeTone: "info", summary: status.message || "尚未检查更新" };
 }
 
-export function normalizeVoiceModelSource(raw: unknown): VoiceModelDownloadSource {
-  return raw === "modelscope" ? "modelscope" : "huggingface";
-}
-
-export function getVoiceModelDisplayName(model: LocalAsrModel): string {
-  if (model === "qwen3_asr_17b") return "Qwen3-ASR-1.7B";
-  if (model === "firered_asr2") return "FireRedASR2-CTC";
-  return "Qwen3-ASR-0.6B";
-}
+export const getVoiceModelDisplayName = (model: LocalAsrModel): string =>
+  model === "qwen3_asr_17b" ? "Qwen3-ASR-1.7B" : model === "firered_asr2" ? "FireRedASR2-CTC" : "Qwen3-ASR-0.6B";
 
 export function formatBytes(rawBytes: number | null | undefined): string {
-  if (typeof rawBytes !== "number" || !Number.isFinite(rawBytes) || rawBytes <= 0) {
-    return "0 B";
-  }
+  if (typeof rawBytes !== "number" || !Number.isFinite(rawBytes) || rawBytes <= 0) return "0 B";
   const KB = 1024;
   const MB = KB * 1024;
   const GB = MB * 1024;
@@ -495,30 +310,14 @@ export function formatBytes(rawBytes: number | null | undefined): string {
     const val = rawBytes / KB;
     return val >= 100 ? `${Math.round(val)} KB` : `${val.toFixed(1)} KB`;
   }
-  if (rawBytes < GB) {
-    return `${(rawBytes / MB).toFixed(1)} MB`;
-  }
-  return `${(rawBytes / GB).toFixed(2)} GB`;
+  return rawBytes < GB ? `${(rawBytes / MB).toFixed(1)} MB` : `${(rawBytes / GB).toFixed(2)} GB`;
 }
 
-export function formatSpeedBps(rawBps: number | null | undefined): string {
-  if (typeof rawBps !== "number" || !Number.isFinite(rawBps) || rawBps <= 0) {
-    return "";
-  }
-  return `${formatBytes(rawBps)}/s`;
-}
+export const formatSpeedBps = (rawBps: number | null | undefined): string =>
+  typeof rawBps === "number" && Number.isFinite(rawBps) && rawBps > 0 ? `${formatBytes(rawBps)}/s` : "";
 
-export function isVoiceModelDownloadActive(
-  dl: VoiceModelDownloadSnapshot | null | undefined,
-): boolean {
-  if (!dl) return false;
-  return (
-    dl.state === "downloading" ||
-    dl.state === "extracting" ||
-    dl.state === "verifying" ||
-    dl.state === "cancelling"
-  );
-}
+export const isVoiceModelDownloadActive = (dl: VoiceModelDownloadSnapshot | null | undefined): boolean =>
+  Boolean(dl && (dl.state === "downloading" || dl.state === "extracting" || dl.state === "verifying" || dl.state === "cancelling"));
 
 export interface VoiceModelCardState {
   statusLabel: string;
@@ -535,51 +334,17 @@ export function describeVoiceModelCardState(
   overview: VoiceModelsOverview | null | undefined,
 ): VoiceModelCardState {
   if (!modelInfo || !overview) {
-    return {
-      statusLabel: "读取中",
-      statusTone: "info",
-      needsSharedComponents: false,
-      needsDownload: false,
-      canDelete: false,
-      downloadButtonLabel: "下载模型",
-      installHint: "",
-    };
+    return { statusLabel: "读取中", statusTone: "info", needsSharedComponents: false, needsDownload: false, canDelete: false, downloadButtonLabel: "下载模型", installHint: "" };
   }
-  const needsSharedComponents = !overview.silero_vad_ready || !overview.gtcrn_denoiser_ready;
+  const needsShared = !overview.silero_vad_ready || !overview.gtcrn_denoiser_ready;
   if (!modelInfo.installable) {
-    return {
-      statusLabel: "当前平台暂不支持",
-      statusTone: "error",
-      needsSharedComponents,
-      needsDownload: false,
-      canDelete: modelInfo.bytes_on_disk > 0,
-      downloadButtonLabel: "下载模型",
-      installHint: modelInfo.install_hint || "当前平台暂不支持下载该语音模型",
-    };
+    return { statusLabel: "当前平台暂不支持", statusTone: "error", needsSharedComponents: needsShared, needsDownload: false, canDelete: modelInfo.bytes_on_disk > 0, downloadButtonLabel: "下载模型", installHint: modelInfo.install_hint || "当前平台暂不支持下载该语音模型" };
   }
   if (modelInfo.installed) {
-    const sizeText = modelInfo.bytes_on_disk > 0 ? ` · ${formatBytes(modelInfo.bytes_on_disk)}` : "";
-    return {
-      statusLabel: `已下载${sizeText}`,
-      statusTone: "ok",
-      needsSharedComponents,
-      needsDownload: needsSharedComponents,
-      canDelete: true,
-      downloadButtonLabel: "补全语音组件",
-      installHint: needsSharedComponents
-        ? "模型已就绪，但缺少 VAD 或 GTCRN 降噪组件，可点击补全。"
-        : "",
-    };
+    const size = modelInfo.bytes_on_disk > 0 ? ` · ${formatBytes(modelInfo.bytes_on_disk)}` : "";
+    return { statusLabel: `已下载${size}`, statusTone: "ok", needsSharedComponents: needsShared, needsDownload: needsShared, canDelete: true, downloadButtonLabel: "补全语音组件", installHint: needsShared ? "模型已就绪，但缺少 VAD 或 GTCRN 降噪组件，可点击补全。" : "" };
   }
-  return {
-    statusLabel: "尚未下载到本地",
-    statusTone: "warn",
-    needsSharedComponents,
-    needsDownload: true,
-    canDelete: modelInfo.bytes_on_disk > 0,
-    downloadButtonLabel: "下载模型",
-    installHint: modelInfo.install_hint || "",
-  };
+  return { statusLabel: "尚未下载到本地", statusTone: "warn", needsSharedComponents: needsShared, needsDownload: true, canDelete: modelInfo.bytes_on_disk > 0, downloadButtonLabel: "下载模型", installHint: modelInfo.install_hint || "" };
 }
 
 export interface VoiceModelProgressView {
@@ -598,161 +363,61 @@ export interface VoiceModelProgressView {
   detailLine: string;
 }
 
+const HIDDEN_PROGRESS: VoiceModelProgressView = {
+  visible: false, active: false, tone: "info", phaseLabel: "", indeterminate: false,
+  barPercent: 0, ariaPercent: 0, percentText: "", bytesText: "", speedText: "", fileText: "", summaryLine: "", detailLine: "",
+};
+
+const PHASE_META: Record<string, [string, UpdateBadgeTone]> = {
+  cancelling: ["正在取消", "warn"], extracting: ["解压中", "info"], verifying: ["校验中", "info"],
+  completed: ["已完成", "ok"], cancelled: ["已取消", "warn"], error: ["下载失败", "error"],
+};
+
 export function describeVoiceModelProgress(
   dl: VoiceModelDownloadSnapshot | null | undefined,
   selectedModel?: LocalAsrModel,
 ): VoiceModelProgressView {
-  if (!dl || dl.state === "idle") {
-    return {
-      visible: false,
-      active: false,
-      tone: "info",
-      phaseLabel: "",
-      indeterminate: false,
-      barPercent: 0,
-      ariaPercent: 0,
-      percentText: "",
-      bytesText: "",
-      speedText: "",
-      fileText: "",
-      summaryLine: "",
-      detailLine: "",
-    };
-  }
+  if (!dl || dl.state === "idle") return HIDDEN_PROGRESS;
   const active = isVoiceModelDownloadActive(dl);
-  const visible = active || !selectedModel || !dl.asr_model || dl.asr_model === selectedModel;
-  if (!visible) {
-    return {
-      visible: false,
-      active: false,
-      tone: "info",
-      phaseLabel: "",
-      indeterminate: false,
-      barPercent: 0,
-      ariaPercent: 0,
-      percentText: "",
-      bytesText: "",
-      speedText: "",
-      fileText: "",
-      summaryLine: "",
-      detailLine: "",
-    };
-  }
-
-  let phaseLabel = "下载中";
-  let tone: UpdateBadgeTone = "info";
-  if (dl.state === "cancelling") {
-    phaseLabel = "正在取消";
-    tone = "warn";
-  } else if (dl.state === "extracting") {
-    phaseLabel = "解压中";
-  } else if (dl.state === "verifying") {
-    phaseLabel = "校验中";
-  } else if (dl.state === "completed") {
-    phaseLabel = "已完成";
-    tone = "ok";
-  } else if (dl.state === "cancelled") {
-    phaseLabel = "已取消";
-    tone = "warn";
-  } else if (dl.state === "error") {
-    phaseLabel = "下载失败";
-    tone = "error";
-  }
-
-  const hasPercent =
-    typeof dl.percent === "number" && Number.isFinite(dl.percent) && !dl.indeterminate;
-  const indeterminate =
-    active && (dl.state === "cancelling" || dl.indeterminate || !hasPercent);
-  const barPercent =
-    dl.state === "completed"
-      ? 100
-      : hasPercent
-        ? Math.max(0, Math.min(100, Number(dl.percent)))
-        : 0;
-  const ariaPercent =
-    dl.state === "completed"
-      ? 100
-      : hasPercent && !indeterminate
-        ? Math.min(99, Math.round(barPercent))
-        : 0;
-  const percentText =
-    dl.state === "completed"
-      ? "100%"
-      : hasPercent && !indeterminate
-        ? `${ariaPercent}%`
-        : "";
-
-  const hasTotal =
-    typeof dl.total_bytes === "number" && Number.isFinite(dl.total_bytes) && dl.total_bytes > 0;
-  const hasDownloaded =
-    typeof dl.downloaded_bytes === "number" &&
-    Number.isFinite(dl.downloaded_bytes) &&
-    dl.downloaded_bytes > 0;
-  const bytesText =
-    hasTotal && !dl.indeterminate
-      ? `${formatBytes(dl.downloaded_bytes)} / ${formatBytes(dl.total_bytes)}`
-      : hasDownloaded
-        ? `已下载 ${formatBytes(dl.downloaded_bytes)}`
-        : "";
+  if (!active && selectedModel && dl.asr_model && dl.asr_model !== selectedModel) return HIDDEN_PROGRESS;
+  const [phaseLabel, tone] = PHASE_META[dl.state] ?? ["下载中", "info"];
+  const hasPct = typeof dl.percent === "number" && Number.isFinite(dl.percent) && !dl.indeterminate;
+  const indeterminate = active && (dl.state === "cancelling" || dl.indeterminate || !hasPct);
+  const barPercent = dl.state === "completed" ? 100 : hasPct ? Math.max(0, Math.min(100, Number(dl.percent))) : 0;
+  const ariaPercent = dl.state === "completed" ? 100 : hasPct && !indeterminate ? Math.min(99, Math.round(barPercent)) : 0;
+  const percentText = dl.state === "completed" ? "100%" : hasPct && !indeterminate ? `${ariaPercent}%` : "";
+  const hasTotal = typeof dl.total_bytes === "number" && Number.isFinite(dl.total_bytes) && dl.total_bytes > 0;
+  const hasDl = typeof dl.downloaded_bytes === "number" && Number.isFinite(dl.downloaded_bytes) && dl.downloaded_bytes > 0;
+  const bytesText = hasTotal && !dl.indeterminate ? `${formatBytes(dl.downloaded_bytes)} / ${formatBytes(dl.total_bytes)}` : hasDl ? `已下载 ${formatBytes(dl.downloaded_bytes)}` : "";
   const speedText = dl.state === "downloading" ? formatSpeedBps(dl.speed_bps) : "";
-  const isMultiStep = dl.file_count > 1 && dl.file_index > 0;
-  const fileText = isMultiStep ? `步骤 ${dl.file_index}/${dl.file_count}` : "";
+  const multi = dl.file_count > 1 && dl.file_index > 0;
+  const fileText = multi ? `步骤 ${dl.file_index}/${dl.file_count}` : "";
 
   const parts: string[] = [];
   if (dl.state === "downloading") {
-    if (isMultiStep) {
-      if (percentText) {
-        parts.push(`总进度 ${percentText}`);
-      } else {
-        parts.push(phaseLabel);
-      }
-      if (bytesText) parts.push(`当前文件 ${bytesText}`);
-      if (speedText) parts.push(speedText);
-      parts.push(fileText);
-    } else {
-      parts.push(phaseLabel);
-      if (percentText) parts.push(percentText);
-      if (bytesText) parts.push(bytesText);
-      if (speedText) parts.push(speedText);
-    }
-  } else if (dl.state === "extracting") {
-    parts.push(phaseLabel);
-    if (percentText) parts.push(percentText);
-    if (bytesText) parts.push(bytesText);
+    parts.push(multi && percentText ? `总进度 ${percentText}` : phaseLabel);
+    if (!multi && percentText) parts.push(percentText);
+    if (bytesText) parts.push(multi ? `当前文件 ${bytesText}` : bytesText);
+    if (speedText) parts.push(speedText);
     if (fileText) parts.push(fileText);
-  } else if (dl.state === "verifying") {
+  } else if (dl.state === "extracting" || dl.state === "verifying") {
     parts.push(phaseLabel);
     if (percentText) parts.push(percentText);
+    if (dl.state === "extracting" && bytesText) parts.push(bytesText);
     if (fileText) parts.push(fileText);
   } else {
     parts.push(phaseLabel);
   }
 
   const summaryLine =
-    dl.state === "error"
-      ? dl.error || dl.message || "模型下载失败，请稍后重试。"
-      : dl.state === "cancelled"
-        ? dl.message || "已取消下载并清理临时文件"
-        : dl.state === "completed"
-          ? dl.message || "模型下载并校验完成"
-          : parts.join(" · ");
-
-  const detailLine = active && dl.current_file ? dl.current_file : "";
+    dl.state === "error" ? dl.error || dl.message || "模型下载失败，请稍后重试。"
+    : dl.state === "cancelled" ? dl.message || "已取消下载并清理临时文件"
+    : dl.state === "completed" ? dl.message || "模型下载并校验完成"
+    : parts.join(" · ");
 
   return {
-    visible: true,
-    active,
-    tone,
-    phaseLabel,
-    indeterminate,
-    barPercent,
-    ariaPercent,
-    percentText,
-    bytesText,
-    speedText,
-    fileText,
-    summaryLine,
-    detailLine,
+    visible: true, active, tone, phaseLabel, indeterminate, barPercent, ariaPercent,
+    percentText, bytesText, speedText, fileText, summaryLine, detailLine: active && dl.current_file ? dl.current_file : "",
   };
 }
 
@@ -766,11 +431,7 @@ export function nextDeleteConfirmState(
   current: LocalAsrModel | null,
   action: DeleteConfirmAction,
 ): LocalAsrModel | null {
-  if (action.type === "arm") {
-    return action.model;
-  }
-  if (action.type === "model_changed") {
-    return current === action.model ? current : null;
-  }
+  if (action.type === "arm") return action.model;
+  if (action.type === "model_changed") return current === action.model ? current : null;
   return null;
 }
