@@ -3882,7 +3882,7 @@ def test_macos_drag_post_press_settle_and_cancel_immediate_release(
         kCGEventLeftMouseUp="left_up",
         CGEventCreateMouseEvent=lambda _s, typ, pt, b: (typ, pt, b),
         CGEventPost=lambda _tap, ev: timeline.append(ev[0]),
-        CGWarpMouseCursorPosition=lambda _pt: 0,
+        CGWarpMouseCursorPosition=lambda _pt: (timeline.append("warp"), 0)[1],
         CGAssociateMouseAndMouseCursorPosition=lambda _yes: 0,
     )
     monkeypatch.setattr(
@@ -3911,17 +3911,17 @@ def test_macos_drag_post_press_settle_and_cancel_immediate_release(
             )
 
     rt = _DragRt()
-    settle_result = [True]
+    cancel_on_duration: list[float | None] = [None]
 
     def _fake_settle(duration_s: float, *, poll_s: float = 0.01) -> bool:
         _ = poll_s
         timeline.append(("settle", duration_s))
-        return settle_result[0]
+        return cancel_on_duration[0] != duration_s
 
     monkeypatch.setattr(rt, "_sleep_dispatch_settle", _fake_settle)
 
     with patch.dict(sys.modules, {"Quartz": fake_quartz}):
-        # 1. Normal single-turn DRAG settles after left_down and before left_drag.
+        # 1. Normal single-turn DRAG warps before MouseMoved, then settles hover, down, and up.
         rec_ok = rt.dispatch(
             DesktopAction(
                 kind=ActionKind.DRAG,
@@ -3931,14 +3931,59 @@ def test_macos_drag_post_press_settle_and_cancel_immediate_release(
             "drag-settle-ok",
         )
         assert rec_ok.ok is True and rt.held_pointer is None
+        warp_idx = timeline.index("warp")
+        move_idx = timeline.index("mouse_moved")
+        hover_idx = timeline.index(("settle", desktop_mod._MACOS_DRAG_HOVER_SETTLE_S))
         down_idx = timeline.index("left_down")
         settle_idx = timeline.index(("settle", desktop_mod._MACOS_DRAG_DOWN_SETTLE_S))
         first_drag_idx = timeline.index("left_drag")
+        last_drag_idx = len(timeline) - 1 - timeline[::-1].index("left_drag")
+        up_settle_idx = timeline.index(("settle", desktop_mod._MACOS_DRAG_UP_SETTLE_S))
         up_idx = timeline.index("left_up")
-        assert down_idx < settle_idx < first_drag_idx < up_idx
+        assert (
+            warp_idx
+            < move_idx
+            < hover_idx
+            < down_idx
+            < settle_idx
+            < first_drag_idx
+            <= last_drag_idx
+            < up_settle_idx
+            < up_idx
+        )
 
-        # 2. Cancellation during post-press settle aborts before any drag and immediately releases!
-        settle_result[0] = False
+        # 2. Cross-turn DRAG_START skips the single-turn up-settle.
+        timeline.clear()
+        rec_open = rt.dispatch(
+            DesktopAction(
+                kind=ActionKind.DRAG_START,
+                target=NormCoord(200, 300),
+                end_target=NormCoord(600, 300),
+            ),
+            "drag-start-no-up-settle",
+        )
+        assert rec_open.ok is True and rt.held_pointer is not None
+        assert ("settle", desktop_mod._MACOS_DRAG_UP_SETTLE_S) not in timeline
+        rt.release_held_pointer()
+
+        # 3. Cancellation during pre-down hover settle aborts BEFORE pressing the mouse button.
+        cancel_on_duration[0] = desktop_mod._MACOS_DRAG_HOVER_SETTLE_S
+        for kind in (ActionKind.DRAG, ActionKind.DRAG_START):
+            timeline.clear()
+            rec_hover_cancel = rt.dispatch(
+                DesktopAction(
+                    kind=kind,
+                    target=NormCoord(200, 300),
+                    end_target=NormCoord(600, 300),
+                ),
+                f"drag-hover-cancel-{kind.value}",
+            )
+            assert rec_hover_cancel.ok is False and "cancelled" in rec_hover_cancel.detail.lower()
+            assert "left_down" not in timeline and "left_drag" not in timeline
+            assert "left_up" not in timeline and rt.held_pointer is None
+
+        # 4. Cancellation during post-press settle aborts before any drag and immediately releases!
+        cancel_on_duration[0] = desktop_mod._MACOS_DRAG_DOWN_SETTLE_S
         for kind in (ActionKind.DRAG, ActionKind.DRAG_START):
             timeline.clear()
             rec_cancel = rt.dispatch(
@@ -3953,6 +3998,22 @@ def test_macos_drag_post_press_settle_and_cancel_immediate_release(
             assert "left_drag" not in timeline
             assert timeline.index("left_down") < timeline.index("left_up")
             assert rt.held_pointer is None
+
+        # 5. Cancellation during pre-release up-settle safely releases at endpoint (zero stuck key).
+        cancel_on_duration[0] = desktop_mod._MACOS_DRAG_UP_SETTLE_S
+        timeline.clear()
+        rec_up_cancel = rt.dispatch(
+            DesktopAction(
+                kind=ActionKind.DRAG,
+                target=NormCoord(200, 300),
+                end_target=NormCoord(600, 300),
+            ),
+            "drag-up-settle-cancel",
+        )
+        assert rec_up_cancel.ok is False and "cancelled" in rec_up_cancel.detail.lower()
+        assert "left_drag" in timeline and "left_up" in timeline
+        assert timeline.index("left_down") < timeline.index("left_drag") < timeline.index("left_up")
+        assert rt.held_pointer is None and rt.pointer_stuck is False
 
 
 @pytest.mark.asyncio
@@ -4256,10 +4317,11 @@ async def test_macos_drag_post_press_settle_rechecks_targets_focus_and_pointer_t
     ctrl._active_token = tok
 
     settle_hook: list[Callable[[], None] | None] = [None]
+    settle_target_s: list[float] = [desktop_mod._MACOS_DRAG_DOWN_SETTLE_S]
 
     def _settle_with_hook(duration_s: float, *, poll_s: float = 0.01) -> bool:
-        _ = (duration_s, poll_s)
-        if settle_hook[0] is not None:
+        _ = poll_s
+        if settle_hook[0] is not None and duration_s == settle_target_s[0]:
             settle_hook[0]()
         return not rt._is_dispatch_cancelled()
 
@@ -4339,7 +4401,33 @@ async def test_macos_drag_post_press_settle_rechecks_targets_focus_and_pointer_t
                 assert len(downs) == 1 and len(ups) == 1 and ups[0][1] == downs[0][1]
                 assert rt.held_pointer is None and rt.pointer_stuck is False
 
+        # Hover-settle mutation (before MouseDown) blocks with ZERO left_down/left_drag/left_up.
+        settle_target_s[0] = desktop_mod._MACOS_DRAG_HOVER_SETTLE_S
+        for label, hook, expected_substr in (
+            ("hover_vault", _mut_vault, "protected target window"),
+            ("hover_takeover", _mut_pointer_72px, "takeover"),
+        ):
+            windows_ref[:] = _base_wins()
+            fg_ref[0] = fg_base
+            posted.clear()
+            cursor_px[0] = (110, 115)
+            ctrl.guard.record_dispatched_pointer((110, 115))
+            settle_hook[0] = hook
+            out_h, _rec_h, det_h = await asyncio.to_thread(
+                ctrl._safe_dispatch_sync,
+                DesktopAction(kind=ActionKind.DRAG, target=start_c, end_target=end_c),
+                f"settle-{label}",
+                "Untitled",
+                tok,
+                expected_window=fg_base,
+            )
+            assert out_h is _DispatchOutcome.BLOCKED, (label, out_h, det_h)
+            assert expected_substr in det_h.lower(), (label, det_h)
+            assert not any(ev[0] in {"left_down", "left_drag", "left_up"} for ev in posted), posted
+            assert rt.held_pointer is None and rt.pointer_stuck is False
+
         # Stable control passes cleanly with drag events landing at end target.
+        settle_target_s[0] = desktop_mod._MACOS_DRAG_DOWN_SETTLE_S
         windows_ref[:] = _base_wins()
         fg_ref[0] = fg_base
         posted.clear()
@@ -4357,3 +4445,190 @@ async def test_macos_drag_post_press_settle_rechecks_targets_focus_and_pointer_t
         assert out_ok is _DispatchOutcome.DISPATCHED and rec_ok is not None and rec_ok.ok
         assert det_ok == "" and any(ev[0] == "left_drag" for ev in posted)
         assert rt.held_pointer is None and rt.pointer_stuck is False
+
+
+def test_macos_move_cursor_warps_before_mouse_moved() -> None:
+    """_macos_move_cursor warps WindowServer cursor first, then posts MouseMoved (none on warp error)."""
+    calls: list[tuple[str, Any]] = []
+    warp_rc = [0]
+
+    fake_quartz = SimpleNamespace(
+        kCGMouseButtonLeft=0,
+        kCGHIDEventTap=0,
+        kCGEventMouseMoved="mouse_moved",
+        CGWarpMouseCursorPosition=lambda pt: (calls.append(("warp", pt)), warp_rc[0])[1],
+        CGAssociateMouseAndMouseCursorPosition=lambda yes: (calls.append(("assoc", yes)), 0)[1],
+        CGEventCreateMouseEvent=lambda _s, typ, pt, b: (typ, pt, b),
+        CGEventPost=lambda _tap, ev: calls.append(("post", ev)),
+    )
+
+    LocalDesktopRuntime._macos_move_cursor(fake_quartz, (320.0, 240.0))
+    assert calls == [
+        ("warp", (320.0, 240.0)),
+        ("assoc", True),
+        ("post", ("mouse_moved", (320.0, 240.0), 0)),
+    ]
+
+    calls.clear()
+    warp_rc[0] = 1000
+    with pytest.raises(DispatchAborted, match="CGError=1000"):
+        LocalDesktopRuntime._macos_move_cursor(fake_quartz, (320.0, 240.0))
+    assert calls == [("warp", (320.0, 240.0))]
+
+
+def test_macos_open_app_waits_for_readable_focus_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_macos_dispatch_open_app waits through unreadable handoff, fast-returns if active, cancels, and caps."""
+    notes_win = WindowInfo(
+        title="Note",
+        app_name="Notes",
+        owner_name="Notes",
+        window_id="cgwin:100:1",
+        readable=True,
+        bundle_id="com.apple.Notes",
+    )
+    half_calc = WindowInfo(
+        title="",
+        app_name="Calculator",
+        owner_name="",
+        window_id="",
+        readable=False,
+        bundle_id="com.apple.calculator",
+    )
+    ready_calc = WindowInfo(
+        title="Calculator",
+        app_name="Calculator",
+        owner_name="Calculator",
+        window_id="cgwin:400:77",
+        readable=True,
+        bundle_id="com.apple.calculator",
+    )
+
+    fg_seq: list[WindowInfo] = []
+    fg_calls = [0]
+    sleeps: list[float] = []
+    cancelled = [False]
+    cancel_on_sleep = [False]
+
+    class _OpenFocusRt(LocalDesktopRuntime):
+        def __init__(self) -> None:
+            super().__init__()
+            self.system = "darwin"
+
+        def foreground_window(self) -> WindowInfo:
+            idx = fg_calls[0]
+            fg_calls[0] += 1
+            return fg_seq[min(idx, len(fg_seq) - 1)]
+
+    rt = _OpenFocusRt()
+    monkeypatch.setattr(
+        desktop_mod.subprocess,
+        "run",
+        lambda *_a, **_kw: SimpleNamespace(returncode=0, stdout=""),
+    )
+    monkeypatch.setattr(
+        rt,
+        "_resolve_macos_open_cmd",
+        lambda text: (
+            ["open", "/System/Applications/Calculator.app"]
+            if text in {"Calculator", "计算器"}
+            else ["open", "-a", text]
+        ),
+    )
+
+    def _fake_sleep(duration_s: float, *, poll_s: float = 0.01) -> bool:
+        _ = poll_s
+        sleeps.append(duration_s)
+        if cancel_on_sleep[0]:
+            cancelled[0] = True
+            return False
+        return not cancelled[0]
+
+    monkeypatch.setattr(rt, "_sleep_dispatch_settle", _fake_sleep)
+
+    # 1. Cold start: still on old Notes once, then 2x readable=False/window_id="", then ready -> returns!
+    fg_seq[:] = [notes_win, half_calc, half_calc, ready_calc]
+    fg_calls[0] = 0
+    sleeps.clear()
+    with rt.pin_action_prep({"_expected_window": notes_win, "_is_cancelled": lambda: cancelled[0]}):
+        rec = rt.dispatch(DesktopAction(kind=ActionKind.OPEN_APP, text="Calculator"), "oa-cold")
+    assert rec.ok is True and fg_calls[0] == 4 and len(sleeps) == 3
+
+    # 1b. Cold start with no cached pre_fg: 2x readable=False/window_id="", ready on 3rd poll -> returns!
+    fg_seq[:] = [half_calc, half_calc, ready_calc]
+    fg_calls[0] = 0
+    sleeps.clear()
+    rec_nocache = rt.dispatch(
+        DesktopAction(kind=ActionKind.OPEN_APP, text="Calculator"), "oa-cold-nocache"
+    )
+    assert rec_nocache.ok is True and fg_calls[0] == 3 and len(sleeps) == 2
+
+    # 2. Target already in foreground (English or localized query -> Calculator.app): 0ms wait (0 sleeps).
+    for target_name in ("Calculator", "计算器"):
+        fg_seq[:] = [ready_calc]
+        fg_calls[0] = 0
+        sleeps.clear()
+        with rt.pin_action_prep(
+            {"_expected_window": ready_calc, "_is_cancelled": lambda: cancelled[0]}
+        ):
+            rec_fg = rt.dispatch(
+                DesktopAction(kind=ActionKind.OPEN_APP, text=target_name), f"oa-fg-{target_name}"
+            )
+        assert rec_fg.ok is True and fg_calls[0] == 1 and sleeps == []
+
+    # 2b. Finder Desktop with background Chrome in owner_name does NOT falsely match OPEN_APP("Chrome").
+    finder_bg_chrome = WindowInfo(
+        title="",
+        app_name="访达",
+        owner_name="Google Chrome",
+        window_id="cgdesktop:659",
+        readable=True,
+        bundle_id="com.apple.finder",
+    )
+    ready_chrome = WindowInfo(
+        title="Home",
+        app_name="Google Chrome",
+        owner_name="Google Chrome",
+        window_id="cgwin:500:7002",
+        readable=True,
+        bundle_id="com.google.Chrome",
+    )
+    fg_seq[:] = [finder_bg_chrome, ready_chrome]
+    fg_calls[0] = 0
+    sleeps.clear()
+    with rt.pin_action_prep(
+        {"_expected_window": finder_bg_chrome, "_is_cancelled": lambda: cancelled[0]}
+    ):
+        rec_bg = rt.dispatch(DesktopAction(kind=ActionKind.OPEN_APP, text="Chrome"), "oa-bg-chrome")
+    assert rec_bg.ok is True and fg_calls[0] == 2 and len(sleeps) == 1
+
+    # 3. Cancelled while waiting -> immediately raises DispatchAborted("cancelled", "cancelled").
+    fg_seq[:] = [half_calc]
+    fg_calls[0] = 0
+    sleeps.clear()
+    cancelled[0] = False
+    cancel_on_sleep[0] = True
+    with (
+        rt.pin_action_prep({"_expected_window": notes_win, "_is_cancelled": lambda: cancelled[0]}),
+        pytest.raises(DispatchAborted) as exc_info,
+    ):
+        rt.dispatch(DesktopAction(kind=ActionKind.OPEN_APP, text="Calculator"), "oa-cancel")
+    assert exc_info.value.kind == "cancelled" and exc_info.value.reason == "cancelled"
+    assert len(sleeps) == 1
+
+    # 4. Target window never becomes ready -> exits cleanly at timeout cap without hanging.
+    cancelled[0] = False
+    cancel_on_sleep[0] = False
+    fg_seq[:] = [half_calc]
+    fg_calls[0] = 0
+    sleeps.clear()
+    monkeypatch.setattr(desktop_mod, "_MACOS_OPEN_APP_FOCUS_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(desktop_mod, "_MACOS_OPEN_APP_FOCUS_POLL_S", 0.015)
+    monkeypatch.setattr(
+        rt,
+        "_sleep_dispatch_settle",
+        LocalDesktopRuntime._sleep_dispatch_settle.__get__(rt, _OpenFocusRt),
+    )
+    rec_cap = rt.dispatch(DesktopAction(kind=ActionKind.OPEN_APP, text="Calculator"), "oa-cap")
+    assert rec_cap.ok is True and fg_calls[0] >= 2

@@ -194,7 +194,11 @@ _PLATFORM_TAGS: dict[str, str] = {"linux": "x11", "darwin": "macos", "windows": 
 _X11_MOUSE_BUTTONS: dict[MouseButton, str] = {"left": "1", "middle": "2", "right": "3"}
 _DRAG_INTERP_STEPS = 4
 _DRAG_INTERP_SLEEP_S = 0.004
+_MACOS_DRAG_HOVER_SETTLE_S = 0.015
 _MACOS_DRAG_DOWN_SETTLE_S = 0.03
+_MACOS_DRAG_UP_SETTLE_S = 0.02
+_MACOS_OPEN_APP_FOCUS_TIMEOUT_S = 0.5
+_MACOS_OPEN_APP_FOCUS_POLL_S = 0.025
 _ENV_PROTECTION_LOCK = threading.Lock()
 _ENV_PROTECTION_CACHE_KEY: tuple[str, str, str, str] | None = None
 _ENV_PROTECTION_GUARD: SafetyGuard | None = None
@@ -1276,6 +1280,8 @@ class LocalDesktopRuntime(DesktopRuntime):
             pts = [(sx, sy)] if end_px is None or end_px == (sx, sy) else [(sx, sy), end_px]
             bound_targets, ignored_backdrops = self._macos_gate_drag_targets(pts, bounds=bounds)
         self._os_move_for_drag_start((sx, sy))
+        if self.system == "darwin" and not self._sleep_dispatch_settle(_MACOS_DRAG_HOVER_SETTLE_S):
+            raise DispatchAborted("cancelled", "cancelled")
         self._recheck_before_input((sx, sy))
         if self.system == "darwin":
             self._macos_assert_bound_targets_unchanged(
@@ -1305,6 +1311,12 @@ class LocalDesktopRuntime(DesktopRuntime):
                         if self._is_dispatch_cancelled():
                             raise DispatchAborted("cancelled", "cancelled")
                     self._os_drag_move(btn, (sx, sy), (ex, ey))
+                    if (
+                        self.system == "darwin"
+                        and release_after
+                        and not self._sleep_dispatch_settle(_MACOS_DRAG_UP_SETTLE_S)
+                    ):
+                        raise DispatchAborted("cancelled", "cancelled")
                 self._pointer_lease.touch(cur_gen, action.end_target, (ex, ey))
             if release_after:
                 self._pointer_lease.release_all(target_px=(ex, ey), suppress_stuck=False)
@@ -3083,7 +3095,8 @@ class LocalDesktopRuntime(DesktopRuntime):
 
     @classmethod
     def _macos_move_cursor(cls, quartz: Any, pt: tuple[float, float]) -> None:
-        """Synchronize macOS WindowServer cursor location and emit MouseMoved for Cocoa tracking."""
+        """Warp macOS WindowServer cursor to `pt` first, then emit MouseMoved for Cocoa tracking."""
+        cls._macos_warp_cursor(quartz, pt, label="macOS cursor")
         move_ev_type = getattr(quartz, "kCGEventMouseMoved", None)
         if move_ev_type is not None:
             mv = quartz.CGEventCreateMouseEvent(
@@ -3093,7 +3106,6 @@ class LocalDesktopRuntime(DesktopRuntime):
                 quartz.kCGMouseButtonLeft,
             )
             quartz.CGEventPost(quartz.kCGHIDEventTap, mv)
-        cls._macos_warp_cursor(quartz, pt, label="macOS cursor")
 
     @staticmethod
     def _macos_post_key(
@@ -3640,6 +3652,72 @@ class LocalDesktopRuntime(DesktopRuntime):
         verb = "replace" if action.replace else "type"
         return f"macos {verb} {len(action.text)} chars"
 
+    @classmethod
+    def _macos_window_matches_open_target(
+        cls, fg: WindowInfo, raw_target: str, cmd: Sequence[str]
+    ) -> bool:
+        cleaned = (raw_target or "").strip()
+        names_src = (
+            (fg.app_name, fg.bundle_id)
+            if fg.window_id.startswith("cgdesktop:")
+            else (fg.app_name, fg.owner_name, fg.bundle_id)
+        )
+        win_names = {v.strip() for v in names_src if v.strip()}
+        if not cleaned or "://" in cleaned or not win_names:
+            return False
+        cands = [cleaned[:-4].strip() if cleaned.lower().endswith(".app") else cleaned]
+        if len(cmd) >= 2 and (app_arg := cmd[1].rstrip("/")).lower().endswith(".app"):
+            cands.append(os.path.basename(app_arg)[:-4].strip())
+        win_cf = {n.casefold() for n in win_names}
+        return any(
+            c.casefold() in win_cf
+            or (
+                bool(toks := [t.casefold() for t in _APP_TOKEN_RE.findall(c)])
+                and cls._bundle_names_match_tokens(win_names, toks)
+            )
+            for c in cands
+            if c
+        )
+
+    def _macos_wait_open_app_focus(
+        self, raw_target: str, cmd: Sequence[str], pre_fg: WindowInfo | None
+    ) -> None:
+        if not self._has_custom_foreground_window():
+            if sys.platform != "darwin":
+                return
+            try:
+                import Quartz
+            except Exception:
+                return
+            if not callable(getattr(Quartz, "CGWindowListCopyWindowInfo", None)):
+                return
+        deadline = time.monotonic() + _MACOS_OPEN_APP_FOCUS_TIMEOUT_S
+        pre_wid = pre_fg.window_id if pre_fg is not None and pre_fg.readable else ""
+        while True:
+            if self._is_dispatch_cancelled():
+                raise DispatchAborted("cancelled", "cancelled")
+            try:
+                fg = self.foreground_window()
+            except Exception:
+                fg = WindowInfo(readable=False)
+            if self._is_dispatch_cancelled():
+                raise DispatchAborted("cancelled", "cancelled")
+            if (
+                fg.readable
+                and fg.window_id
+                and (
+                    not pre_wid
+                    or fg.window_id != pre_wid
+                    or self._macos_window_matches_open_target(fg, raw_target, cmd)
+                )
+            ):
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return
+            if not self._sleep_dispatch_settle(min(_MACOS_OPEN_APP_FOCUS_POLL_S, remaining)):
+                raise DispatchAborted("cancelled", "cancelled")
+
     def _macos_dispatch_open_app(self, action: DesktopAction) -> str:
         prep = self._get_pinned_prep() or {}
         if prep.get("macos_open_not_found"):
@@ -3655,9 +3733,12 @@ class LocalDesktopRuntime(DesktopRuntime):
             cmd = self._resolve_macos_open_cmd(action.text)
         if cmd is None:
             raise _OpenAppNotFoundError("invalid or empty macOS open_app target")
+        raw_win = prep.get("_expected_window")
+        pre_fg = raw_win if isinstance(raw_win, WindowInfo) else self._last_macos_foreground_win
         if self._is_dispatch_cancelled():
             raise DispatchAborted("cancelled", "cancelled")
         subprocess.run(cmd, check=True, timeout=5)
+        self._macos_wait_open_app_focus(action.text, cmd, pre_fg)
         return f"macos open {action.text}"
 
     def _dispatch_macos(self, action: DesktopAction) -> str:
