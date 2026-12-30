@@ -3399,3 +3399,399 @@ async def test_macos_cross_window_click_safety_gate_dock_and_default_drag(
         assert out_m is _DispatchOutcome.BLOCKED and "protected target window" in det_m.lower()
         assert rt.held_pointer is None
         assert posted == [("left_up", (288.0, 180.0), 0)], (act_kind, posted)
+
+
+@pytest.mark.asyncio
+async def test_macos26_fullscreen_system_backdrops_hit_test_drag_and_reverse_toctou(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real macOS 26 Quartz snapshot with localized fullscreen system backdrops passes Chrome/Dock & blocks SecurityAgent/Settings/reverse-TOCTOU."""
+    monkeypatch.delenv("MYSKY_MACOS_STRICT_INDEPENDENT_CURSOR", raising=False)
+    monkeypatch.setenv("MYSKY_SHELL_PID", "777")
+
+    cursor_px = [(1600, 300)]
+    posted: list[tuple[str, tuple[float, float], int]] = []
+    warps: list[tuple[float, float]] = []
+
+    def _base_macos26_windows() -> list[dict[str, Any]]:
+        return [
+            {
+                "kCGWindowNumber": 24897,
+                "kCGWindowOwnerPID": 409,
+                "kCGWindowLayer": 24,
+                "kCGWindowAlpha": 1.0,
+                "kCGWindowOwnerName": "Window Server",
+                "kCGWindowName": "Menubar",
+                "kCGWindowBounds": {"X": 0.0, "Y": 0.0, "Width": 2560.0, "Height": 30.0},
+            },
+            {
+                "kCGWindowNumber": 22313,
+                "kCGWindowOwnerPID": 73123,
+                "kCGWindowLayer": 24,
+                "kCGWindowAlpha": 1.0,
+                "kCGWindowOwnerName": "截屏",
+                "kCGWindowName": "",
+                "kCGWindowBounds": {"X": 0.0, "Y": 0.0, "Width": 2560.0, "Height": 1440.0},
+            },
+            {
+                "kCGWindowNumber": 25,
+                "kCGWindowOwnerPID": 736,
+                "kCGWindowLayer": 21,
+                "kCGWindowAlpha": 1.0,
+                "kCGWindowOwnerName": "通知中心",
+                "kCGWindowName": "Notification Center",
+                "kCGWindowBounds": {"X": 0.0, "Y": 0.0, "Width": 2560.0, "Height": 1440.0},
+            },
+            {
+                "kCGWindowNumber": 9,
+                "kCGWindowOwnerPID": 665,
+                "kCGWindowLayer": 20,
+                "kCGWindowAlpha": 1.0,
+                "kCGWindowOwnerName": "程序坞",
+                "kCGWindowName": "Dock",
+                "kCGWindowBounds": {"X": 0.0, "Y": 0.0, "Width": 2560.0, "Height": 1440.0},
+            },
+            {
+                "kCGWindowNumber": 29231,
+                "kCGWindowOwnerPID": 73970,
+                "kCGWindowLayer": 0,
+                "kCGWindowAlpha": 1.0,
+                "kCGWindowOwnerName": "系统设置",
+                "kCGWindowName": "登录项与扩展",
+                "kCGWindowBounds": {"X": 278.0, "Y": 463.0, "Width": 723.0, "Height": 625.0},
+            },
+            {
+                "kCGWindowNumber": 31830,
+                "kCGWindowOwnerPID": 64070,
+                "kCGWindowLayer": 0,
+                "kCGWindowAlpha": 1.0,
+                "kCGWindowOwnerName": "Google Chrome",
+                "kCGWindowName": "新标签页",
+                "kCGWindowBounds": {"X": 88.0, "Y": 52.0, "Width": 1200.0, "Height": 1276.0},
+            },
+            {
+                "kCGWindowNumber": 40001,
+                "kCGWindowOwnerPID": 55000,
+                "kCGWindowLayer": 0,
+                "kCGWindowAlpha": 1.0,
+                "kCGWindowOwnerName": "TextEdit",
+                "kCGWindowName": "Notes.txt",
+                "kCGWindowBounds": {"X": 1400.0, "Y": 100.0, "Width": 800.0, "Height": 600.0},
+            },
+        ]
+
+    windows_ref = _base_macos26_windows()
+    pid_apps: dict[int, tuple[str, str] | None] = {
+        73123: ("截屏", "com.apple.screencaptureui"),
+        736: ("通知中心", "com.apple.notificationcenterui"),
+        665: ("程序坞", "com.apple.dock"),
+        73970: ("系统设置", "com.apple.systempreferences"),
+        64070: ("Google Chrome", "com.google.Chrome"),
+        55000: ("TextEdit", "com.apple.TextEdit"),
+        9100: ("SecurityAgent", "com.apple.SecurityAgent"),
+        88888: ("Mail", "com.apple.mail"),
+        99000: ("1Password", "com.1password.1password"),
+    }
+    lookup_pids: list[int] = []
+    lookup_hook: list[Callable[[int], None] | None] = [None]
+
+    def _lookup_app(pid: int) -> tuple[str, str] | None:
+        lookup_pids.append(pid)
+        if lookup_hook[0] is not None:
+            lookup_hook[0](pid)
+        return pid_apps.get(pid)
+
+    monkeypatch.setattr(desktop_mod, "_macos_app_info_for_pid", _lookup_app)
+
+    def _warp(pt: tuple[float, float]) -> int:
+        warps.append(pt)
+        cursor_px[0] = (round(pt[0]), round(pt[1]))
+        return 0
+
+    fake_quartz = SimpleNamespace(
+        kCGWindowListOptionOnScreenOnly=1,
+        kCGNullWindowID=0,
+        kCGCursorWindowLevelKey=19,
+        kCGDockWindowLevelKey=7,
+        CGWindowLevelForKey=lambda k: 2147483630 if k == 19 else (20 if k == 7 else 0),
+        CGWindowListCopyWindowInfo=lambda _o, _n: list(windows_ref),
+        kCGMouseButtonLeft=0,
+        kCGMouseButtonRight=1,
+        kCGMouseButtonCenter=2,
+        kCGHIDEventTap=0,
+        kCGEventMouseMoved="mouse_moved",
+        kCGEventLeftMouseDown="left_down",
+        kCGEventLeftMouseDragged="left_drag",
+        kCGEventLeftMouseUp="left_up",
+        kCGMouseEventClickState=1,
+        CGEventCreateMouseEvent=lambda _s, typ, pt, b: (typ, pt, b),
+        CGEventSetIntegerValueField=lambda _e, _f, _v: None,
+        CGEventPost=lambda _tap, ev: posted.append(ev),
+        CGWarpMouseCursorPosition=_warp,
+        CGAssociateMouseAndMouseCursorPosition=lambda _yes: 0,
+    )
+
+    fg_win = WindowInfo(
+        title="Notes.txt",
+        app_name="TextEdit",
+        owner_name="TextEdit",
+        window_id="cgwin:55000:40001",
+        readable=True,
+        bounds=(1400, 100, 800, 600),
+        bundle_id="com.apple.TextEdit",
+    )
+
+    class _Mac26Rt(LocalDesktopRuntime):
+        def __init__(self) -> None:
+            super().__init__()
+            self.system = "darwin"
+
+        def screen_bounds(self) -> tuple[int, int, int, int]:
+            return (0, 0, 2560, 1440)
+
+        def foreground_window(self) -> WindowInfo:
+            return fg_win
+
+        def pointer_position(self) -> tuple[int, int] | None:
+            return cursor_px[0]
+
+    monkeypatch.setattr(
+        desktop_mod,
+        "activate_macos_ax_at_point",
+        lambda **_kw: AXActivationResult(
+            ok=False,
+            reason_code="window_unverified",
+            detail=(
+                "blocked: macOS independent activation unavailable "
+                "(target outside verified foreground window)"
+            ),
+        ),
+    )
+
+    rt = _Mac26Rt()
+    cfg = AppSettings(safety=SafetySettings(mode="autonomous", takeover_mouse_threshold_px=40))
+    ctrl = MySkyController(rt, cfg)
+    tok = _RunToken(1, asyncio.get_running_loop(), guard=ctrl.guard)
+    ctrl._active_token = tok
+
+    def _reset_run(wins: list[dict[str, Any]] | None = None) -> None:
+        if wins is not None:
+            windows_ref[:] = wins
+        posted.clear()
+        warps.clear()
+        lookup_pids.clear()
+        lookup_hook[0] = None
+        cursor_px[0] = (1600, 300)
+        ctrl.guard.record_dispatched_pointer((1600, 300))
+
+    async def _run(act: DesktopAction, aid: str) -> tuple[_DispatchOutcome, Any, str]:
+        return await asyncio.to_thread(
+            ctrl._safe_dispatch_sync, act, aid, "Notes.txt", tok, expected_window=fg_win
+        )
+
+    chrome_pt = NormCoord(450, 200)  # ~(1152, 288): inside Chrome, outside Settings/Menubar
+    chrome_start = NormCoord(420, 200)  # ~(1075, 288)
+    chrome_end = NormCoord(480, 200)  # ~(1228, 288)
+    dock_pt = NormCoord(500, 965)  # ~(1280, 1389): below Chrome/Settings/TextEdit, on Dock
+    settings_pt = NormCoord(250, 500)  # ~(640, 720): inside 系统设置 above Chrome
+    textedit_pt = NormCoord(600, 200)  # ~(1535, 288): inside TextEdit
+    menubar_pt = NormCoord(200, 5)  # ~(512, 7): inside Menubar
+
+    with patch.dict(sys.modules, {"Quartz": fake_quartz}):
+        # 1. Cross-window click on Google Chrome underneath 3 fullscreen backdrops -> PASS.
+        _reset_run(_base_macos26_windows())
+        out, rec, det = await _run(DesktopAction(kind=ActionKind.CLICK, target=chrome_pt), "m26-1")
+        assert out is _DispatchOutcome.DISPATCHED and rec is not None and rec.ok and det == ""
+        assert any(ev[0] == "left_down" for ev in posted) and any(
+            ev[0] == "left_up" for ev in posted
+        )
+        assert lookup_pids == [73123, 736, 665, 64070]
+
+        # 2. Cross-window click on bottom Dock area (outside all layer=0 windows) -> PASS,
+        #    reusing Dock PID from backdrop lookup; TOCTOU 1Password popup during Dock lookup blocks.
+        _reset_run(_base_macos26_windows())
+        out, rec, det = await _run(DesktopAction(kind=ActionKind.CLICK, target=dock_pt), "m26-2")
+        assert out is _DispatchOutcome.DISPATCHED and rec is not None and rec.ok and det == ""
+        assert any(ev[0] == "left_down" for ev in posted)
+        assert lookup_pids == [73123, 736, 665]
+
+        _reset_run(_base_macos26_windows())
+        dock_vault = {
+            "kCGWindowNumber": 99001,
+            "kCGWindowOwnerPID": 99000,
+            "kCGWindowLayer": 0,
+            "kCGWindowAlpha": 1.0,
+            "kCGWindowOwnerName": "1Password",
+            "kCGWindowName": "Vault",
+            "kCGWindowBounds": {"X": 1000.0, "Y": 1200.0, "Width": 500.0, "Height": 240.0},
+        }
+        lookup_hook[0] = lambda pid: windows_ref.append(dock_vault) if pid == 665 else None
+        out, _rec, det = await _run(DesktopAction(kind=ActionKind.CLICK, target=dock_pt), "m26-2b")
+        assert out is _DispatchOutcome.BLOCKED and "protected target window" in det.lower()
+        assert warps == [] and posted == []
+
+        # 3. Cross-window click on 系统设置 underneath 3 fullscreen backdrops -> protected target window
+        #    (both localized owner/title and opaque owner matched purely by bundle_id).
+        for idx, opaque in enumerate((False, True)):
+            wins = _base_macos26_windows()
+            if opaque:
+                wins[4]["kCGWindowOwnerName"] = "SettingsHost"
+                wins[4]["kCGWindowName"] = ""
+            _reset_run(wins)
+            out, _rec, det = await _run(
+                DesktopAction(kind=ActionKind.CLICK, target=settings_pt), f"m26-3-{idx}"
+            )
+            assert out is _DispatchOutcome.BLOCKED and "protected target window" in det.lower()
+            assert (
+                MySkyController._wire_rejection_code(det, blocked=True, denied=False)
+                == "blocked:protected_foreground"
+            )
+            assert warps == [] and posted == []
+
+        # 4. Fullscreen SecurityAgent (layer=24), non-fullscreen Notification Center banner, and
+        #    Menubar all fail closed on both click and drag.
+        sec_agent = {
+            "kCGWindowNumber": 99100,
+            "kCGWindowOwnerPID": 9100,
+            "kCGWindowLayer": 24,
+            "kCGWindowAlpha": 1.0,
+            "kCGWindowOwnerName": "SecurityAgent",
+            "kCGWindowName": "",
+            "kCGWindowBounds": {"X": 0.0, "Y": 0.0, "Width": 2560.0, "Height": 1440.0},
+        }
+        _reset_run([sec_agent, *_base_macos26_windows()])
+        out_sc, _r, _d = await _run(
+            DesktopAction(kind=ActionKind.CLICK, target=chrome_pt), "m26-4-click"
+        )
+        assert out_sc is _DispatchOutcome.BLOCKED and warps == [] and posted == []
+        out_sd, _r, _d = await _run(
+            DesktopAction(kind=ActionKind.DRAG, target=chrome_start, end_target=chrome_end),
+            "m26-4-drag",
+        )
+        assert out_sd is _DispatchOutcome.BLOCKED and warps == [] and posted == []
+
+        banner = {
+            "kCGWindowNumber": 99101,
+            "kCGWindowOwnerPID": 736,
+            "kCGWindowLayer": 21,
+            "kCGWindowAlpha": 1.0,
+            "kCGWindowOwnerName": "通知中心",
+            "kCGWindowName": "Banner",
+            "kCGWindowBounds": {"X": 1000.0, "Y": 200.0, "Width": 400.0, "Height": 160.0},
+        }
+        _reset_run([banner, *_base_macos26_windows()])
+        out_bn, _r, _d = await _run(
+            DesktopAction(kind=ActionKind.CLICK, target=chrome_pt), "m26-4-banner"
+        )
+        assert out_bn is _DispatchOutcome.BLOCKED and warps == [] and posted == []
+
+        _reset_run(_base_macos26_windows())
+        out_mb, _r, _d = await _run(
+            DesktopAction(kind=ActionKind.CLICK, target=menubar_pt), "m26-4-menubar"
+        )
+        assert out_mb is _DispatchOutcome.BLOCKED and lookup_pids == [] and warps == []
+
+        # 5. Default drag inside Chrome over 3 fullscreen backdrops: single-turn DRAG and
+        #    cross-turn DRAG_START -> DRAG_MOVE -> RELEASE both PASS with minimal lsappinfo calls.
+        _reset_run(_base_macos26_windows())
+        out, rec, det = await _run(
+            DesktopAction(kind=ActionKind.DRAG, target=chrome_start, end_target=chrome_end),
+            "m26-5-drag",
+        )
+        assert out is _DispatchOutcome.DISPATCHED and rec is not None and rec.ok and det == ""
+        assert any(ev[0] == "left_down" for ev in posted)
+        assert any(ev[0] == "left_drag" for ev in posted)
+        assert any(ev[0] == "left_up" for ev in posted)
+        assert rt.held_pointer is None
+        assert lookup_pids == [73123, 736, 665, 64070]
+
+        _reset_run(_base_macos26_windows())
+        out_s, rec_s, _ = await _run(
+            DesktopAction(kind=ActionKind.DRAG_START, target=chrome_start), "m26-5-ds"
+        )
+        assert out_s is _DispatchOutcome.DISPATCHED and rec_s and rec_s.ok
+        assert rt.held_pointer is not None and lookup_pids == [73123, 736, 665, 64070]
+
+        lookup_pids.clear()
+        out_m, rec_m, _ = await _run(
+            DesktopAction(kind=ActionKind.DRAG_MOVE, target=chrome_pt), "m26-5-dm"
+        )
+        assert out_m is _DispatchOutcome.DISPATCHED and rec_m and rec_m.ok
+        assert rt.held_pointer is not None and lookup_pids == [73123, 736, 665, 64070]
+
+        lookup_pids.clear()
+        out_r, rec_r, _ = await _run(
+            DesktopAction(kind=ActionKind.RELEASE, target=chrome_end), "m26-5-rel"
+        )
+        assert out_r is _DispatchOutcome.DISPATCHED and rec_r and rec_r.ok
+        assert rt.held_pointer is None and lookup_pids == [73123, 736, 665, 64070]
+
+        # Two-endpoint DRAG_START inside Chrome also deduplicates to 4 unique PID lookups.
+        _reset_run(_base_macos26_windows())
+        out_s2, rec_s2, _ = await _run(
+            DesktopAction(kind=ActionKind.DRAG_START, target=chrome_start, end_target=chrome_end),
+            "m26-5-ds2",
+        )
+        assert out_s2 is _DispatchOutcome.DISPATCHED and rec_s2 and rec_s2.ok
+        assert lookup_pids == [73123, 736, 665, 64070]
+        assert rt.release_held_pointer() is True
+
+        # 6. Default drag landing in 系统设置 or Dock -> BLOCKED, zero events.
+        _reset_run(_base_macos26_windows())
+        out_ds, _r, det_ds = await _run(
+            DesktopAction(kind=ActionKind.DRAG, target=chrome_start, end_target=settings_pt),
+            "m26-6-settings",
+        )
+        assert out_ds is _DispatchOutcome.BLOCKED and "protected target window" in det_ds.lower()
+        assert warps == [] and posted == [] and rt.held_pointer is None
+
+        _reset_run(_base_macos26_windows())
+        out_dd, _r, det_dd = await _run(
+            DesktopAction(kind=ActionKind.DRAG, target=chrome_start, end_target=dock_pt),
+            "m26-6-dock",
+        )
+        assert out_dd is _DispatchOutcome.BLOCKED and "unable to verify" in det_dd.lower()
+        assert warps == [] and posted == [] and rt.held_pointer is None
+
+        # 7. Reverse TOCTOU: during START PID lookup, END switches from Chrome to Mail -> BLOCKED.
+        mail_over_chrome = {
+            "kCGWindowNumber": 99200,
+            "kCGWindowOwnerPID": 88888,
+            "kCGWindowLayer": 0,
+            "kCGWindowAlpha": 1.0,
+            "kCGWindowOwnerName": "Mail",
+            "kCGWindowName": "Inbox",
+            "kCGWindowBounds": {"X": 1180.0, "Y": 52.0, "Width": 300.0, "Height": 600.0},
+        }
+        # 7a. Same-window Chrome drag: Mail pops over chrome_end during Chrome PID lookup.
+        _reset_run(_base_macos26_windows())
+        lookup_hook[0] = lambda pid: (
+            windows_ref.insert(4, mail_over_chrome) if pid == 64070 else None
+        )
+        out_r1, _r, det_r1 = await _run(
+            DesktopAction(kind=ActionKind.DRAG, target=chrome_start, end_target=chrome_end),
+            "m26-7-same",
+        )
+        assert out_r1 is _DispatchOutcome.BLOCKED and "target window changed" in det_r1.lower()
+        assert lookup_pids == [73123, 736, 665, 64070]
+        assert warps == [] and posted == [] and rt.held_pointer is None
+
+        # 7b. Cross-window DRAG & DRAG_START(TextEdit -> Chrome): Mail replaces Chrome during
+        #     TextEdit start PID lookup; single initial snapshot catches drift without looking up Mail.
+        for kind in (ActionKind.DRAG, ActionKind.DRAG_START):
+            _reset_run(_base_macos26_windows())
+            mail_full = {
+                **mail_over_chrome,
+                "kCGWindowBounds": {"X": 88.0, "Y": 52.0, "Width": 1200.0, "Height": 1276.0},
+            }
+            lookup_hook[0] = lambda pid, _m=mail_full: (
+                windows_ref.insert(4, _m) if pid == 55000 else None
+            )
+            out_r2, _r, det_r2 = await _run(
+                DesktopAction(kind=kind, target=textedit_pt, end_target=chrome_pt),
+                f"m26-7-cross-{kind.value}",
+            )
+            assert out_r2 is _DispatchOutcome.BLOCKED and "target window changed" in det_r2.lower()
+            assert lookup_pids == [73123, 736, 665, 55000, 64070]
+            assert 88888 not in lookup_pids
+            assert warps == [] and posted == [] and rt.held_pointer is None
