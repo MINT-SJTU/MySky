@@ -420,11 +420,15 @@ export function isStaleEndedRunUtterance(params: {
   lastCompletedRunId?: number | null;
   staleAfterStop?: boolean;
   staleFromStopEpoch?: boolean;
+  awaitingStartedRunStatus?: boolean;
 }): boolean {
   if (params.staleAfterStop || params.staleFromStopEpoch) {
     return true;
   }
   if (typeof params.originRunId !== "number") {
+    return false;
+  }
+  if (params.awaitingStartedRunStatus) {
     return false;
   }
   if (
@@ -471,6 +475,7 @@ export function decideVoiceFinalRoute(params: {
   originRunId?: number | null;
   lastCompletedRunId?: number | null;
   staleAfterStop?: boolean;
+  awaitingStartedRunStatus?: boolean;
   stopPreviewConflict?: boolean;
   holdAsDraft?: boolean;
 }): VoiceFinalRoute {
@@ -486,6 +491,7 @@ export function decideVoiceFinalRoute(params: {
     originRunId: params.originRunId,
     lastCompletedRunId: params.lastCompletedRunId,
     staleAfterStop: params.staleAfterStop,
+    awaitingStartedRunStatus: params.awaitingStartedRunStatus,
   });
   if (staleFromEndedRun) {
     return "ignore";
@@ -517,7 +523,7 @@ export function decideVoiceFinalRoute(params: {
   if (!params.voiceAutoSend || params.holdAsDraft) {
     return "draft";
   }
-  return params.statusActive ? "steer" : "start";
+  return params.statusActive || params.awaitingStartedRunStatus ? "steer" : "start";
 }
 
 /**

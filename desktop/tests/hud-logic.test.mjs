@@ -8442,22 +8442,194 @@ test("P0 real-audio boundary fixes: natural completion preserves in-flight follo
     "stop",
   );
 
-  // 3. Source wiring verification in useHudVoice.ts & shared/types.ts:
+  // 3. Single-source wire protocol checks: AudioStreamHandle preserves authoritative
+  //    origin_run_id (int | null | omitted) + stop_epoch + audioSessionId, and MySkyHudClient
+  //    forwards voice metadata on task.start / task.steer without affecting manual text submits.
+  const origWs = globalThis.WebSocket;
+  const origWin = globalThis.window;
+  let lastSocket = null;
+  class MockWs {
+    static OPEN = 1;
+    static CLOSED = 3;
+    constructor(url) {
+      this.url = url;
+      this.readyState = MockWs.OPEN;
+      this.sent = [];
+      lastSocket = this;
+    }
+    send(data) {
+      this.sent.push(JSON.parse(data));
+    }
+    close() {
+      this.readyState = MockWs.CLOSED;
+    }
+  }
+  globalThis.WebSocket = MockWs;
+  globalThis.window = {
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    setInterval: () => 1,
+    clearInterval: () => {},
+  };
+  try {
+    const speechMetas = [];
+    const partialMetas = [];
+    const finalPayloads = [];
+    const handle = new AudioStreamHandle("http://127.0.0.1:8000", "ws://127.0.0.1:8000/ws/hud-audio", {
+      onReady() {},
+      onSpeechStart(_barge, _uid, meta) {
+        speechMetas.push(meta);
+      },
+      onPartial(_txt, _uid, _inc, _ms, meta) {
+        partialMetas.push(meta);
+      },
+      onFinal(payload) {
+        finalPayloads.push(payload);
+      },
+      onUnavailable() {},
+      onClose() {},
+    });
+    const audioSock = lastSocket;
+    audioSock.onmessage?.({
+      data: JSON.stringify({ type: "audio.ready", audio_session_id: "as-auth-1", flush_ack: true }),
+    });
+    audioSock.onmessage?.({
+      data: JSON.stringify({ type: "barge_in", utterance_id: 2, origin_run_id: 1, stop_epoch: 0 }),
+    });
+    audioSock.onmessage?.({
+      data: JSON.stringify({
+        type: "transcript.partial",
+        utterance_id: 2,
+        text: "再打开浏览器",
+        origin_run_id: 2,
+        stop_epoch: 0,
+      }),
+    });
+    audioSock.onmessage?.({
+      data: JSON.stringify({
+        type: "transcript.final",
+        utterance_id: 2,
+        text: "再打开浏览器搜索示例",
+        origin_run_id: null,
+        stop_epoch: 0,
+      }),
+    });
+    assert.deepEqual(speechMetas, [{ originRunId: 1, stopEpoch: 0 }]);
+    assert.deepEqual(partialMetas, [{ originRunId: 2, stopEpoch: 0 }]);
+    assert.equal(finalPayloads[0].originRunId, null);
+    assert.equal(finalPayloads[0].stopEpoch, 0);
+    assert.equal(finalPayloads[0].audioSessionId, "as-auth-1");
+    handle.closeImmediate();
+
+    const hudClient = new MySkyHudClient("http://127.0.0.1:8000", "ws://127.0.0.1:8000/ws/hud", {
+      onConnectionChange() {},
+      onSnapshot() {},
+      onStatus() {},
+      onSettings() {},
+      onConfirmRequest() {},
+      onConfirmResolved() {},
+      onNotice() {},
+    });
+    hudClient.connect();
+    const hudSock = lastSocket;
+    assert.equal(hudClient.startGoal("手动任务"), true);
+    assert.equal(
+      hudClient.startGoal("语音任务", undefined, {
+        stopEpoch: 0,
+        utteranceId: "2",
+        audioSessionId: "as-auth-1",
+      }),
+      true,
+    );
+    assert.equal(hudClient.steerGoal("手动改口"), true);
+    assert.equal(
+      hudClient.steerGoal("语音改口", {
+        stopEpoch: 0,
+        utteranceId: "2",
+        audioSessionId: "as-auth-1",
+        originRunId: 2,
+      }),
+      true,
+    );
+    assert.deepEqual(hudSock.sent, [
+      { type: "task.start", goal: "手动任务" },
+      {
+        type: "task.start",
+        goal: "语音任务",
+        stop_epoch: 0,
+        utterance_id: "2",
+        audio_session_id: "as-auth-1",
+      },
+      { type: "task.steer", text: "手动改口" },
+      {
+        type: "task.steer",
+        text: "语音改口",
+        stop_epoch: 0,
+        utterance_id: "2",
+        audio_session_id: "as-auth-1",
+        origin_run_id: 2,
+      },
+    ]);
+    hudClient.disconnect();
+  } finally {
+    globalThis.WebSocket = origWs;
+    globalThis.window = origWin;
+  }
+
+  // 4. Cross-WS lag (Neon P1-1(b)): awaitingStartedRunStatus preserves a self-started streaming_init
+  //    final when /ws/hud-audio beats /ws/hud status(run_id=2), while still blocking stop_epoch/staleAfterStop.
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "再打开浏览器搜索示例",
+      statusActive: false,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: false,
+      originRunId: 2,
+      currentRunId: 1,
+      lastCompletedRunId: 1,
+      awaitingStartedRunStatus: true,
+    }),
+    "steer",
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: "再打开浏览器搜索示例",
+      statusActive: false,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: false,
+      originRunId: 2,
+      currentRunId: 1,
+      lastCompletedRunId: 1,
+      staleAfterStop: true,
+      awaitingStartedRunStatus: true,
+    }),
+    "ignore",
+  );
+
+  // 5. Source wiring verification in useHudVoice.ts & shared/types.ts:
   //    - overlapping `steerGoal` keeps barge-in alive when `openUtteranceIdsRef.current.size > 0`,
-  //    - both `onPartial` and `handleFinalVoiceText` share `isStaleEndedRunUtterance` + `last_completed_run_id`.
+  //    - authoritative `syncAuthoritativeUtteranceMeta` + `voiceMeta` propagation wired end-to-end,
+  //    - premature origin-run deletion on partial (`trackedPartialOriginRunId === lastCompletedNow`) is GONE.
   const voiceHookSrc = fs.readFileSync(
     path.resolve(import.meta.dirname, "../src/hud/useHudVoice.ts"),
     "utf8",
   );
   assert.match(voiceHookSrc, /isStaleEndedRunUtterance\(/);
+  assert.match(voiceHookSrc, /syncAuthoritativeUtteranceMeta\(/);
   assert.match(voiceHookSrc, /last_completed_run_id/);
+  assert.match(voiceHookSrc, /submitGoal\(clean, voiceMeta\)/);
+  assert.match(voiceHookSrc, /steerGoal\(clean, \{ voiceMeta \}\)/);
+  assert.equal(voiceHookSrc.includes("trackedPartialOriginRunId === lastCompletedNow"), false);
   assert.match(
     voiceHookSrc,
-    /openUtteranceIdsRef\.current\.size > 0 && statusRef\.current\?\.active[\s\S]{0,360}clientRef\.current\?\.bargeIn\(\)/,
+    /hasMatchingOpenUtterance\(payload\.utteranceId\) && statusRef\.current\?\.active[\s\S]{0,360}clientRef\.current\?\.bargeIn\(\)/,
   );
   const sharedTypesSrc = fs.readFileSync(
     path.resolve(import.meta.dirname, "../src/shared/types.ts"),
     "utf8",
   );
   assert.match(sharedTypesSrc, /last_completed_run_id\?:\s*number\s*\|\s*null/);
+  assert.match(sharedTypesSrc, /stop_epoch\?:\s*number/);
 });

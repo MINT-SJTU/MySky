@@ -114,6 +114,18 @@ export interface HudClientCallbacks {
   onTraceCleared?: () => void;
 }
 
+export interface AudioUtteranceMeta {
+  originRunId?: number | null;
+  stopEpoch?: number;
+}
+
+export interface VoiceCommandMeta {
+  stopEpoch?: number;
+  utteranceId?: string;
+  audioSessionId?: string;
+  originRunId?: number | null;
+}
+
 export interface AudioFinalPayload {
   text: string;
   isStop: boolean;
@@ -125,7 +137,9 @@ export interface AudioFinalPayload {
   chunkIndex?: number;
   utteranceId?: string;
   audioIncomplete?: boolean;
-  originRunId?: number;
+  originRunId?: number | null;
+  stopEpoch?: number;
+  audioSessionId?: string;
   staleAfterStop?: boolean;
   error?: string;
 }
@@ -144,12 +158,13 @@ export interface AudioStreamOpenOptions {
 
 export interface AudioStreamCallbacks {
   onReady: () => void;
-  onSpeechStart: (isBargeIn: boolean, utteranceId?: string) => void;
+  onSpeechStart: (isBargeIn: boolean, utteranceId?: string, meta?: AudioUtteranceMeta) => void;
   onPartial: (
     text: string,
     utteranceId?: string,
     audioIncomplete?: boolean,
     voicedMs?: number,
+    meta?: AudioUtteranceMeta,
   ) => void;
   onFinal: (payload: AudioFinalPayload) => void;
   onFlushed?: (info: { hadUnfinalizedSpeech: boolean }) => void;
@@ -243,6 +258,22 @@ export class AudioStreamHandle {
         typeof rawUttId === "number" || typeof rawUttId === "string"
           ? String(rawUttId).trim() || undefined
           : undefined;
+      const hasOriginRunId = Object.prototype.hasOwnProperty.call(msg, "origin_run_id");
+      const parsedOriginRunId: number | null | undefined = hasOriginRunId
+        ? typeof msg.origin_run_id === "number" && Number.isInteger(msg.origin_run_id)
+          ? msg.origin_run_id
+          : null
+        : undefined;
+      const parsedStopEpoch =
+        typeof msg.stop_epoch === "number" &&
+        Number.isInteger(msg.stop_epoch) &&
+        msg.stop_epoch >= 0
+          ? msg.stop_epoch
+          : undefined;
+      const uttMeta: AudioUtteranceMeta | undefined =
+        hasOriginRunId || parsedStopEpoch !== undefined
+          ? { originRunId: parsedOriginRunId, stopEpoch: parsedStopEpoch }
+          : undefined;
       if (mtype === "audio.ready") {
         this.supportsFlushAck = msg.flush_ack === true || msg.asr_mode === "local";
         if (typeof msg.audio_session_id === "string" && msg.audio_session_id.trim()) {
@@ -261,10 +292,10 @@ export class AudioStreamHandle {
         }
       } else if (mtype === "speech_start") {
         if (utteranceId) this.openUtteranceIds.add(utteranceId);
-        this.cb.onSpeechStart(false, utteranceId);
+        this.cb.onSpeechStart(false, utteranceId, uttMeta);
       } else if (mtype === "barge_in") {
         if (utteranceId) this.openUtteranceIds.add(utteranceId);
-        this.cb.onSpeechStart(true, utteranceId);
+        this.cb.onSpeechStart(true, utteranceId, uttMeta);
       } else if (mtype === "transcript.partial") {
         if (utteranceId) this.openUtteranceIds.add(utteranceId);
         const text = String(msg.text || "").trim();
@@ -272,7 +303,9 @@ export class AudioStreamHandle {
           typeof msg.voiced_ms === "number" && Number.isFinite(msg.voiced_ms) && msg.voiced_ms >= 0
             ? msg.voiced_ms
             : undefined;
-        if (text) this.cb.onPartial(text, utteranceId, Boolean(msg.audio_incomplete), voicedMs);
+        if (text) {
+          this.cb.onPartial(text, utteranceId, Boolean(msg.audio_incomplete), voicedMs, uttMeta);
+        }
       } else if (mtype === "transcript.final") {
         const finalMsg = msg as Partial<AudioTranscriptEvent>;
         const chunkTruncated = Boolean(finalMsg.chunk_truncated);
@@ -303,10 +336,9 @@ export class AudioStreamHandle {
               typeof finalMsg.chunk_index === "number" ? finalMsg.chunk_index : undefined,
             utteranceId,
             audioIncomplete: Boolean(finalMsg.audio_incomplete),
-            originRunId:
-              typeof finalMsg.origin_run_id === "number" && Number.isInteger(finalMsg.origin_run_id)
-                ? finalMsg.origin_run_id
-                : undefined,
+            originRunId: parsedOriginRunId,
+            stopEpoch: parsedStopEpoch,
+            audioSessionId: this.audioSessionId,
             staleAfterStop: Boolean(finalMsg.stale_after_stop),
             error:
               typeof finalMsg.error === "string" && finalMsg.error.trim()
@@ -684,18 +716,42 @@ export class MySkyHudClient {
     return Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
   }
 
-  startGoal(goal: string, clientReqId?: string): boolean {
+  private attachVoiceMeta(
+    payload: Record<string, unknown>,
+    voiceMeta?: VoiceCommandMeta,
+  ): void {
+    if (!voiceMeta) return;
+    if (
+      typeof voiceMeta.stopEpoch === "number" &&
+      Number.isInteger(voiceMeta.stopEpoch) &&
+      voiceMeta.stopEpoch >= 0
+    ) {
+      payload.stop_epoch = voiceMeta.stopEpoch;
+    }
+    const uid = (voiceMeta.utteranceId || "").trim().slice(0, 64);
+    if (uid) payload.utterance_id = uid;
+    const sid = (voiceMeta.audioSessionId || "").trim().slice(0, 64);
+    if (sid) payload.audio_session_id = sid;
+    if (typeof voiceMeta.originRunId === "number" && Number.isInteger(voiceMeta.originRunId)) {
+      payload.origin_run_id = voiceMeta.originRunId;
+    }
+  }
+
+  startGoal(goal: string, clientReqId?: string, voiceMeta?: VoiceCommandMeta): boolean {
     const clean = goal.trim();
     if (!clean) return false;
     const payload: Record<string, unknown> = { type: "task.start", goal: clean };
     if (clientReqId) payload.client_req_id = clientReqId;
+    this.attachVoiceMeta(payload, voiceMeta);
     return this.sendJson(payload);
   }
 
-  steerGoal(text: string): boolean {
+  steerGoal(text: string, voiceMeta?: VoiceCommandMeta): boolean {
     const clean = text.trim();
     if (!clean) return false;
-    return this.sendJson({ type: "task.steer", text: clean });
+    const payload: Record<string, unknown> = { type: "task.steer", text: clean };
+    this.attachVoiceMeta(payload, voiceMeta);
+    return this.sendJson(payload);
   }
 
   partialSteer(

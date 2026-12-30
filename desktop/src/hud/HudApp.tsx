@@ -1,6 +1,11 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { cancelSpeech, speakText } from "../shared/audio";
-import { buildUiAuthHeaders, MySkyHudClient, resolveBrowserDaemonConfig } from "../shared/client";
+import {
+  buildUiAuthHeaders,
+  MySkyHudClient,
+  resolveBrowserDaemonConfig,
+  type VoiceCommandMeta,
+} from "../shared/client";
 import {
   humanizeNoticeText,
   STEER_SENT_TOAST,
@@ -443,7 +448,10 @@ export function HudApp() {
   }, []);
 
   const submitSteer = useCallback(
-    (text: string, steerOpts?: { isManualText?: boolean }): boolean => {
+    (
+      text: string,
+      steerOpts?: { isManualText?: boolean; voiceMeta?: VoiceCommandMeta },
+    ): boolean => {
       const clean = text.trim();
       if (!clean || !clientRef.current) return false;
       const isManualText = Boolean(steerOpts?.isManualText);
@@ -460,7 +468,7 @@ export function HudApp() {
       // Always yield Electron app focus synchronously (including when triggered by voice while
       // collapsed, in case Trace or Settings currently holds macOS focus) before steering.
       collapseHud(0);
-      const sent = clientRef.current.steerGoal(clean);
+      const sent = clientRef.current.steerGoal(clean, steerOpts?.voiceMeta);
       if (!sent) {
         expandHud({ focus: true });
         setDispatchError("连接已断开，指令未发送。");
@@ -477,7 +485,7 @@ export function HudApp() {
   );
 
   const submitGoal = useCallback(
-    (rawText?: string) => {
+    (rawText?: string, voiceMeta?: VoiceCommandMeta) => {
       const text = (rawText ?? inputRef.current?.value ?? "").trim();
       const isManualText = rawText === undefined;
       const route = decideTextSubmitRoute({
@@ -486,7 +494,7 @@ export function HudApp() {
       });
       if (route === "ignore" || !clientRef.current) return;
       if (route === "steer") {
-        submitSteer(text, { isManualText });
+        submitSteer(text, { isManualText, voiceMeta });
         return;
       }
       stopSpeech();
@@ -505,7 +513,7 @@ export function HudApp() {
       const reqId = isManualText
         ? `${clientInstanceIdRef.current}-${++nextReqSeqRef.current}`
         : undefined;
-      const sent = clientRef.current.startGoal(text, reqId);
+      const sent = clientRef.current.startGoal(text, reqId, voiceMeta);
       if (!sent) {
         expandHud({ focus: true });
         setDispatchError("连接已断开，指令未发送。");

@@ -232,7 +232,8 @@ export interface AudioTranscriptEvent {
   chunk_truncated?: boolean;
   utterance_id?: string | number;
   audio_incomplete?: boolean;
-  origin_run_id?: number;
+  origin_run_id?: number | null;
+  stop_epoch?: number;
   stale_after_stop?: boolean;
   error?: string;
 }
