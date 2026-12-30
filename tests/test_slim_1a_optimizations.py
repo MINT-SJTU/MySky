@@ -212,17 +212,19 @@ def test_macos_hotkey_uses_native_quartz_and_falls_back_for_unmapped(
 
 
 @pytest.mark.asyncio
-async def test_macos_type_text_fast_quartz_recheck_cuts_lsappinfo_over_90_percent(
+async def test_macos_type_text_blocks_floating_security_agent_zero_leak(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Layer=1000 SecurityAgent stealing focus mid-typing must abort immediately with 0 leaked chars."""
+    desktop_mod._clear_macos_lsappinfo_caches()
     monkeypatch.delenv("MYSKY_MACOS_FRONTMOST_BACKEND", raising=False)
     monkeypatch.setattr(desktop_mod.sys, "platform", "darwin")
     monkeypatch.setattr(desktop_mod.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(desktop_mod.platform, "mac_ver", lambda: ("26.6", ("", "", ""), "arm64"))
     monkeypatch.setattr(desktop_mod, "_lsappinfo_available", lambda: True)
+    monkeypatch.setattr(desktop_mod, "_macos_pid_cache_enabled", lambda: True)
 
-    ls_calls = [0]
-    win = {
+    chrome_win = {
         "kCGWindowLayer": 0,
         "kCGWindowAlpha": 1.0,
         "kCGWindowOwnerPID": 300,
@@ -231,21 +233,54 @@ async def test_macos_type_text_fast_quartz_recheck_cuts_lsappinfo_over_90_percen
         "kCGWindowNumber": 7001,
         "kCGWindowBounds": {"X": 0.0, "Y": 25.0, "Width": 1440.0, "Height": 875.0},
     }
-
-    def _counting_ls() -> tuple[int, str, str]:
-        ls_calls[0] += 1
-        return (300, "Google Chrome", "com.google.Chrome")
-
-    monkeypatch.setattr(desktop_mod, "_macos_frontmost_info_via_lsappinfo", _counting_ls)
+    sec_panel = {
+        "kCGWindowLayer": 1000,
+        "kCGWindowAlpha": 1.0,
+        "kCGWindowOwnerPID": 905,
+        "kCGWindowOwnerName": "SecurityAgent",
+        "kCGWindowName": "SecurityAgent",
+        "kCGWindowNumber": 9905,
+        "kCGWindowBounds": {"X": 400.0, "Y": 200.0, "Width": 480.0, "Height": 260.0},
+    }
 
     posted: list[str] = []
+    ls_cmds: list[list[str]] = []
+
+    def _fake_run(args: list[str], **_kw: Any) -> SimpleNamespace:
+        ls_cmds.append(list(args))
+        stolen = bool(posted)
+        if args[-1] == "front":
+            return SimpleNamespace(
+                returncode=0,
+                stdout="ASN:0x0-0x905:\n" if stolen else "ASN:0x0-0x300:\n",
+            )
+        if args[-1] == "ASN:0x0-0x905:":
+            return SimpleNamespace(
+                returncode=0,
+                stdout=(
+                    '"pid"=905\n"LSDisplayName"="SecurityAgent"\n'
+                    '"CFBundleIdentifier"="com.apple.SecurityAgent"\n'
+                ),
+            )
+        return SimpleNamespace(
+            returncode=0,
+            stdout=(
+                '"pid"=300\n"LSDisplayName"="Google Chrome"\n'
+                '"CFBundleIdentifier"="com.google.Chrome"\n'
+            ),
+        )
+
+    monkeypatch.setattr(desktop_mod.subprocess, "run", _fake_run)
+
     fake_quartz = SimpleNamespace(
         kCGHIDEventTap=0,
         kCGEventFlagMaskCommand=0x100000,
         kCGWindowListOptionOnScreenOnly=1,
         kCGWindowListExcludeDesktopElements=16,
         kCGNullWindowID=0,
-        CGWindowListCopyWindowInfo=lambda _o, _n: [win],
+        CGWindowListCopyWindowInfo=lambda _o, _n: (
+            [sec_panel, chrome_win] if posted else [chrome_win]
+        ),
         CGEventCreate=lambda _s: object(),
         CGEventGetLocation=lambda _e: SimpleNamespace(x=200.0, y=200.0),
         CGEventCreateKeyboardEvent=lambda _s, kc, down: {"kc": kc, "down": down, "flags": 0},
@@ -270,20 +305,102 @@ async def test_macos_type_text_fast_quartz_recheck_cuts_lsappinfo_over_90_percen
         readable=True,
         bundle_id="com.google.Chrome",
     )
-    text_50 = "a" * 50
-    with patch.dict(sys.modules, {"Quartz": fake_quartz, "AppKit": None}):
-        outcome, _rec, _det = await asyncio.to_thread(
-            ctrl._safe_dispatch_sync,
-            DesktopAction(kind=ActionKind.TYPE_TEXT, text=text_50),
-            "act-fast-type",
-            "Search Page",
-            tok,
-            expected_window=expected_win,
+    try:
+        with patch.dict(sys.modules, {"Quartz": fake_quartz, "AppKit": None}):
+            outcome, _rec, detail = await asyncio.to_thread(
+                ctrl._safe_dispatch_sync,
+                DesktopAction(kind=ActionKind.TYPE_TEXT, text="ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+                "act-sec-panel",
+                "Search Page",
+                tok,
+                expected_window=expected_win,
+            )
+        assert outcome is _DispatchOutcome.BLOCKED
+        assert detail in {
+            "blocked: protected foreground window",
+            "blocked: unable to verify foreground window",
+        }
+        assert "".join(posted) == "A"
+        # ASN cache avoids repeating `lsappinfo info` for the same ASN.
+        assert sum(1 for c in ls_cmds if "ASN:0x0-0x300:" in c) == 1
+    finally:
+        desktop_mod._clear_macos_lsappinfo_caches()
+
+
+def test_macos_pid_cache_window_generation_and_bundle_transient_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PID reuse with a new CGWindowNumber invalidates cache; bundle OSError is never cached."""
+    desktop_mod._clear_macos_lsappinfo_caches()
+    reused = [False]
+    protected_bid = "com.apple.systempreferences"
+
+    def _fake_lookup(pid: int, abort_check: Any = None) -> tuple[str, str] | None:
+        _ = abort_check
+        if pid == 4242:
+            return ("Work", protected_bid if reused[0] else "org.fixture.work")
+        return None
+
+    monkeypatch.setattr(desktop_mod, "_should_avoid_macos_appkit", lambda: True)
+    monkeypatch.setattr(desktop_mod, "_macos_pid_cache_enabled", lambda: True)
+    monkeypatch.setattr(desktop_mod, "_macos_app_info_via_lsappinfo", _fake_lookup)
+
+    rt = LocalDesktopRuntime()
+    target = {
+        "kCGWindowNumber": 22,
+        "kCGWindowLayer": 0,
+        "kCGWindowOwnerPID": 4242,
+        "kCGWindowOwnerName": "Work",
+        "kCGWindowName": "Project",
+        "kCGWindowBounds": {"X": 10, "Y": 20, "Width": 400, "Height": 400},
+    }
+    monkeypatch.setattr(
+        rt, "_macos_query_window_snapshot", lambda: ([target], 1000, 20, frozenset(), set())
+    )
+
+    try:
+        err1, bound1, _ = rt._macos_bind_safe_targets(
+            [(60, 80)],
+            bounds=(0, 0, 1280, 720),
+            allow_foreground=True,
+            is_protected_title=lambda _t: False,
+            is_protected_bundle_id=lambda b: b == protected_bid,
         )
-    assert outcome is _DispatchOutcome.DISPATCHED
-    assert "".join(posted) == text_50
-    # Previously: 100 calls (2 pre + 49*2 loop). With 16-char fast Quartz path: <= 10 calls (>90% cut).
-    assert ls_calls[0] <= 10
+        assert err1 is None and bound1 is not None
+
+        # PID 4242 reused by protected app with new kCGWindowNumber=23 before TTL/ASN refresh.
+        reused[0] = True
+        target["kCGWindowNumber"] = 23
+        err2, bound2, _ = rt._macos_bind_safe_targets(
+            [(60, 80)],
+            bounds=(0, 0, 1280, 720),
+            allow_foreground=True,
+            is_protected_title=lambda _t: False,
+            is_protected_bundle_id=lambda b: b == protected_bid,
+        )
+        assert err2 is not None and "protected" in err2.lower()
+        assert bound2 is None
+    finally:
+        desktop_mod._clear_macos_lsappinfo_caches()
+
+    # Transient PermissionError reading Info.plist must NOT poison _MACOS_BUNDLE_INFO_CACHE.
+    app_dir = tmp_path / "Transient.app"
+    plist_path = app_dir / "Contents" / "Info.plist"
+    plist_path.parent.mkdir(parents=True)
+    plist_path.write_bytes(
+        plistlib.dumps(
+            {
+                "CFBundleIdentifier": "org.fixture.transient",
+                "CFBundleDisplayName": "TransientApp",
+            }
+        )
+    )
+    with patch("builtins.open", side_effect=PermissionError("temporary")):
+        bid_err, _names_err = desktop_mod._read_macos_bundle_info(str(app_dir))
+    assert bid_err == ""
+    bid_ok, names_ok = desktop_mod._read_macos_bundle_info(str(app_dir))
+    assert bid_ok == "org.fixture.transient"
+    assert "TransientApp" in names_ok
 
 
 def test_linux_and_windows_drag_unified_into_pointer_lease_releases_on_error(

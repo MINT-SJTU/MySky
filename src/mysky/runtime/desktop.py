@@ -490,14 +490,11 @@ def _parse_lsappinfo_record(output: str) -> tuple[int, str, str] | None:
 _MACOS_LSAPPINFO_CACHE_TTL_S = 20.0
 _MACOS_LSAPPINFO_CACHE_MAX = 256
 _MACOS_LSAPPINFO_CACHE_LOCK = threading.Lock()
-_MACOS_PID_INFO_CACHE: dict[int, tuple[float, tuple[str, str]]] = {}
+_MACOS_PID_INFO_CACHE: dict[int | tuple[int, int], tuple[float, tuple[str, str]]] = {}
 _MACOS_ASN_INFO_CACHE: dict[str, tuple[float, tuple[int, str, str]]] = {}
 _MACOS_BUNDLE_INFO_CACHE_MAX = 512
 _MACOS_BUNDLE_INFO_LOCK = threading.Lock()
 _MACOS_BUNDLE_INFO_CACHE: dict[str, tuple[tuple[Any, ...], tuple[str, frozenset[str]]]] = {}
-_MACOS_TYPE_RECHECK_TLS = threading.local()
-_MACOS_TYPE_FAST_RECHECK_MAX_CHARS = 16
-_MACOS_TYPE_FAST_RECHECK_INTERVAL_S = 0.05
 
 
 def _macos_pid_cache_enabled() -> bool:
@@ -567,9 +564,16 @@ def _macos_frontmost_info_via_lsappinfo() -> tuple[int, str, str] | None:
             return None
         if cache_on and rec[2]:
             exp = time.monotonic() + _MACOS_LSAPPINFO_CACHE_TTL_S
+            pid_info = (rec[1], rec[2])
             with _MACOS_LSAPPINFO_CACHE_LOCK:
                 _ttl_cache_put_locked(_MACOS_ASN_INFO_CACHE, asn, rec, exp)
-                _ttl_cache_put_locked(_MACOS_PID_INFO_CACHE, rec[0], (rec[1], rec[2]), exp)
+                for k in [
+                    k
+                    for k, v in _MACOS_PID_INFO_CACHE.items()
+                    if isinstance(k, tuple) and k[0] == rec[0] and v[1] != pid_info
+                ]:
+                    _MACOS_PID_INFO_CACHE.pop(k, None)
+                _ttl_cache_put_locked(_MACOS_PID_INFO_CACHE, rec[0], pid_info, exp)
         return rec
     except Exception:
         return None
@@ -644,7 +648,10 @@ def _macos_app_info_via_lsappinfo(
 
 
 def _macos_app_info_for_pid(
-    pid: int, *, abort_check: Callable[[], bool] | None = None
+    pid: int,
+    *,
+    abort_check: Callable[[], bool] | None = None,
+    cache_token: int | None = None,
 ) -> tuple[str, str] | None:
     """Resolve `(app_name, bundle_id)` for a macOS PID; returns None if unverifiable."""
     eff_abort: Callable[[], bool] | None = (
@@ -654,8 +661,12 @@ def _macos_app_info_for_pid(
         raise DispatchAborted("cancelled", "cancelled")
     if pid <= 0:
         return None
+    eff_token: int | None = (
+        cache_token if cache_token is not None else getattr(_MACOS_LOOKUP_ABORT_TLS, "wid", None)
+    )
+    cache_key: int | tuple[int, int] = (pid, eff_token) if eff_token is not None else pid
     cache_on = _macos_pid_cache_enabled()
-    if cache_on and (cached := _ttl_cache_get(_MACOS_PID_INFO_CACHE, pid)) is not None:
+    if cache_on and (cached := _ttl_cache_get(_MACOS_PID_INFO_CACHE, cache_key)) is not None:
         return cached
     result: tuple[str, str] | None = None
     if not _should_avoid_macos_appkit():
@@ -689,7 +700,7 @@ def _macos_app_info_for_pid(
     if cache_on and result is not None and result[0] and result[1]:
         exp = time.monotonic() + _MACOS_LSAPPINFO_CACHE_TTL_S
         with _MACOS_LSAPPINFO_CACHE_LOCK:
-            _ttl_cache_put_locked(_MACOS_PID_INFO_CACHE, pid, result, exp)
+            _ttl_cache_put_locked(_MACOS_PID_INFO_CACHE, cache_key, result, exp)
     return result
 
 
@@ -776,13 +787,13 @@ def _is_same_pid_transient_child(
     return cw <= 440 and ch <= 280 and child_area * 100 < main_area * 15
 
 
-def _read_strings_bundle_names(path: str) -> set[str]:
+def _read_strings_bundle_names(path: str) -> set[str] | None:
     names: set[str] = set()
     try:
         with open(path, "rb") as fh:
             raw = fh.read(256 * 1024)
     except OSError:
-        return names
+        return None
     if not raw:
         return names
     try:
@@ -845,6 +856,7 @@ def _read_macos_bundle_info(app_path: str) -> tuple[str, frozenset[str]]:
         if stem:
             names.add(stem)
     bundle_id = ""
+    read_ok = True
     if info_sig is not None:
         try:
             with open(info_plist, "rb") as fh:
@@ -857,15 +869,22 @@ def _read_macos_bundle_info(app_path: str) -> tuple[str, frozenset[str]]:
                     val = plist.get(key)
                     if isinstance(val, str) and val.strip():
                         names.add(val.strip())
+        except OSError:
+            read_ok = False
         except Exception:
             pass
     for sp in strings_paths:
-        names.update(_read_strings_bundle_names(sp))
+        sp_names = _read_strings_bundle_names(sp)
+        if sp_names is None:
+            read_ok = False
+        else:
+            names.update(sp_names)
     result = (bundle_id, frozenset(names))
-    with _MACOS_BUNDLE_INFO_LOCK:
-        if len(_MACOS_BUNDLE_INFO_CACHE) >= _MACOS_BUNDLE_INFO_CACHE_MAX:
-            _MACOS_BUNDLE_INFO_CACHE.pop(next(iter(_MACOS_BUNDLE_INFO_CACHE)), None)
-        _MACOS_BUNDLE_INFO_CACHE[app_path] = (cache_sig, result)
+    if read_ok:
+        with _MACOS_BUNDLE_INFO_LOCK:
+            if len(_MACOS_BUNDLE_INFO_CACHE) >= _MACOS_BUNDLE_INFO_CACHE_MAX:
+                _MACOS_BUNDLE_INFO_CACHE.pop(next(iter(_MACOS_BUNDLE_INFO_CACHE)), None)
+            _MACOS_BUNDLE_INFO_CACHE[app_path] = (cache_sig, result)
     return result
 
 
@@ -2496,23 +2515,7 @@ class LocalDesktopRuntime(DesktopRuntime):
             getattr(Quartz, "kCGWindowListExcludeDesktopElements", 16)
         )
         null_wid = int(getattr(Quartz, "kCGNullWindowID", 0))
-        fast_state = getattr(_MACOS_TYPE_RECHECK_TLS, "state", None) if use_lsappinfo else None
         try:
-            if (
-                fast_state is not None
-                and fast_state["chars"] < _MACOS_TYPE_FAST_RECHECK_MAX_CHARS
-                and (time.monotonic() - fast_state["last_ls_mono"])
-                < _MACOS_TYPE_FAST_RECHECK_INTERVAL_S
-            ):
-                windows = copy_fn(opts, null_wid) or []
-                visible_l0 = cls._visible_layer0_windows(windows)
-                top = visible_l0[0] if visible_l0 else None
-                owner_pid = _parse_positive_int(top.get("kCGWindowOwnerPID")) if top else None
-                cached_front: _MacFrontmostApp = fast_state["front"]
-                if owner_pid is not None and owner_pid == cached_front.pid:
-                    fast_state["chars"] += 1
-                    return cls._macos_resolve_foreground_windows(visible_l0, cached_front)
-
             front = _read_front(0.0)
             if front.pid is None or not front.app_name:
                 return WindowInfo(readable=False, bundle_id=front.bundle_id)
@@ -2566,12 +2569,7 @@ class LocalDesktopRuntime(DesktopRuntime):
                     if refreshed.pid != front.pid or refreshed.app_name != front.app_name:
                         front = refreshed
                         continue
-                resolved = cls._macos_resolve_foreground_windows(visible_l0, front)
-                if fast_state is not None:
-                    fast_state["chars"] = 0
-                    fast_state["last_ls_mono"] = time.monotonic()
-                    fast_state["front"] = front
-                return resolved
+                return cls._macos_resolve_foreground_windows(visible_l0, front)
             return WindowInfo(
                 title="",
                 app_name=front.app_name,
@@ -3297,7 +3295,7 @@ class LocalDesktopRuntime(DesktopRuntime):
         bounds: tuple[int, int, int, int],
         allow_dock: bool = False,
         expected_dock_wid: int | None = None,
-        resolve_pid: Callable[[int], tuple[str, str] | None] | None = None,
+        resolve_pid: Callable[[int, int], tuple[str, str] | None] | None = None,
         ignored_backdrops: frozenset[tuple[int, int, int]] = frozenset(),
         ignored_out: set[tuple[int, int, int]] | None = None,
     ) -> tuple[str, None] | tuple[None, _MacOSBoundTarget]:
@@ -3348,7 +3346,7 @@ class LocalDesktopRuntime(DesktopRuntime):
             if layer > 0 and _is_fullscreen_bounds(win_bounds, bounds):
                 backdrop_key = (wid, owner_pid, layer)
                 if resolve_pid is not None:
-                    app_info = resolve_pid(owner_pid)
+                    app_info = resolve_pid(owner_pid, wid)
                     bid = app_info[1].lower() if app_info and app_info[1] else ""
                     if bid in _MACOS_FULLSCREEN_PASS_THROUGH_BIDS:
                         if ignored_out is not None:
@@ -3411,19 +3409,25 @@ class LocalDesktopRuntime(DesktopRuntime):
             return ("", None, frozenset())
         dock_level = snapshot[2]
         allowed_layers = {0, dock_level} if allow_dock else {0}
-        pid_cache: dict[int, tuple[str, str] | None] = {}
+        pid_cache: dict[tuple[int, int], tuple[str, str] | None] = {}
         ignored_backdrops: set[tuple[int, int, int]] = set()
         bound_targets: list[tuple[int, int, _MacOSBoundTarget]] = []
 
-        def _resolve_pid(pid: int) -> tuple[str, str] | None:
-            if pid in pid_cache:
-                return pid_cache[pid]
+        def _resolve_pid(pid: int, wid: int) -> tuple[str, str] | None:
+            cache_key = (pid, wid)
+            if cache_key in pid_cache:
+                return pid_cache[cache_key]
             if self._is_dispatch_cancelled():
                 raise DispatchAborted("cancelled", "cancelled")
-            info = _macos_app_info_for_pid(pid)
+            prev_wid = getattr(_MACOS_LOOKUP_ABORT_TLS, "wid", None)
+            _MACOS_LOOKUP_ABORT_TLS.wid = wid
+            try:
+                info = _macos_app_info_for_pid(pid)
+            finally:
+                _MACOS_LOOKUP_ABORT_TLS.wid = prev_wid
             if self._is_dispatch_cancelled():
                 raise DispatchAborted("cancelled", "cancelled")
-            pid_cache[pid] = info
+            pid_cache[cache_key] = info
             return info
 
         def _info_protected(info: tuple[str, str] | None) -> bool:
@@ -3457,14 +3461,14 @@ class LocalDesktopRuntime(DesktopRuntime):
                     return ("", None, frozenset())
                 if any(cand and prot_title(cand) for cand in (hit.owner_name, hit.title)):
                     return ("blocked: protected target window", None, frozenset())
-                if _info_protected(pid_cache.get(hit.owner_pid)):
+                if _info_protected(pid_cache.get((hit.owner_pid, hit.window_id))):
                     return ("blocked: protected target window", None, frozenset())
                 if hit.layer not in allowed_layers:
                     return ("", None, frozenset())
                 bound_targets.append((px, py, hit))
 
             for _, _, hit in bound_targets:
-                app_info = _resolve_pid(hit.owner_pid)
+                app_info = _resolve_pid(hit.owner_pid, hit.window_id)
                 if app_info is None or not app_info[1]:
                     return ("", None, frozenset())
                 if _info_protected(app_info):
@@ -3727,32 +3731,6 @@ class LocalDesktopRuntime(DesktopRuntime):
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
         return f"macos scroll dx={dx} dy={dy}"
 
-    @contextlib.contextmanager
-    def _macos_type_recheck_scope(self) -> Iterator[None]:
-        """Allow live Quartz per-char recheck to skip redundant `lsappinfo` when top PID holds."""
-        prev = getattr(_MACOS_TYPE_RECHECK_TLS, "state", None)
-        win = self._last_macos_foreground_win
-        state: dict[str, Any] | None = None
-        if (
-            win is not None
-            and win.readable
-            and win.app_name
-            and win.window_id.startswith("cgwin:")
-            and (time.monotonic() - self._last_macos_foreground_mono) < 0.25
-        ):
-            ident = parse_macos_window_identity(win.window_id)
-            if ident is not None:
-                state = {
-                    "front": _MacFrontmostApp(ident[0], win.app_name, False, win.bundle_id),
-                    "chars": 0,
-                    "last_ls_mono": self._last_macos_foreground_mono,
-                }
-        _MACOS_TYPE_RECHECK_TLS.state = state
-        try:
-            yield
-        finally:
-            _MACOS_TYPE_RECHECK_TLS.state = prev
-
     def _macos_dispatch_type_text(self, action: DesktopAction) -> str:
         self._validate_type_text(action.text)
         try:
@@ -3774,13 +3752,12 @@ class LocalDesktopRuntime(DesktopRuntime):
             if not self._sleep_dispatch_settle(self._MACOS_REPLACE_DELETE_SETTLE_S):
                 raise DispatchAborted("cancelled", "cancelled")
             self._recheck_before_input(None)
-        with self._macos_type_recheck_scope():
-            for idx, ch in enumerate(action.text):
-                if self._is_dispatch_cancelled():
-                    raise DispatchAborted("cancelled", "cancelled")
-                if idx > 0:
-                    self._recheck_before_input(None)
-                self._macos_post_key(Quartz, 0, flags=0, text=ch)
+        for idx, ch in enumerate(action.text):
+            if self._is_dispatch_cancelled():
+                raise DispatchAborted("cancelled", "cancelled")
+            if idx > 0:
+                self._recheck_before_input(None)
+            self._macos_post_key(Quartz, 0, flags=0, text=ch)
         verb = "replace" if action.replace else "type"
         return f"macos {verb} {len(action.text)} chars"
 
