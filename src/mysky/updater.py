@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import io
 import json
 import os
 import pathlib
@@ -12,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 from collections.abc import Callable
@@ -414,9 +416,13 @@ class UpdateManager:
         self._repo_root = (repo_root or pathlib.Path(__file__).resolve().parents[2]).resolve()
         with _REPO_LOCKS_MU:
             self._repo_lock = _REPO_LOCKS.setdefault(str(self._repo_root), _RepoLock())
+        git_dir = self._repo_root / ".git"
         repo_h = hashlib.sha256(str(self._repo_root).encode("utf-8")).hexdigest()[:16]
-        tmp_lock = pathlib.Path(tempfile.gettempdir()) / f"mysky_repo_{repo_h}.lock"
-        self._repo_lock_path = (state_dir / ".repo.lock") if state_dir is not None else tmp_lock
+        self._repo_lock_path = (
+            (git_dir / "mysky.updater.lock")
+            if git_dir.is_dir()
+            else (pathlib.Path(tempfile.gettempdir()) / f"mysky_repo_{repo_h}.lock")
+        )
         self._is_busy_cb = is_busy or (lambda: False)
         self._now_fn = now_fn or (lambda: datetime.now(timezone.utc))
         self._build_info = build_info or resolve_build_info(self._repo_root)
@@ -794,32 +800,104 @@ class UpdateManager:
             raise _UpdateError("git_head_unreadable", "无法读取 HEAD。", can_apply=False)
         return prev_head
 
-    def _sync_desktop_dist(self, prev_head: str) -> None:
+    def _stage_desktop_dist(self, fetched: str) -> tuple[pathlib.Path, pathlib.Path]:
+        try:
+            stage_root = pathlib.Path(
+                tempfile.mkdtemp(prefix=".mysky_dist_", dir=str(self._repo_root.parent))
+            )
+        except OSError:
+            stage_root = pathlib.Path(tempfile.mkdtemp(prefix="mysky_dist_"))
+        try:
+            arc_cmd = [
+                "git",
+                "-C",
+                str(self._repo_root),
+                "archive",
+                "--format=tar",
+                fetched,
+                "--",
+                "desktop",
+            ]
+            arc = subprocess.run(
+                arc_cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=60.0,
+                env=_clean_env(),
+                check=False,
+            )
+            if arc.returncode != 0 or not arc.stdout:
+                raise RuntimeError(f"git archive failed ({arc.returncode})")
+            base = stage_root.resolve()
+            with tarfile.open(fileobj=io.BytesIO(arc.stdout), mode="r:") as tf:
+                for m in tf.getmembers():
+                    parts = pathlib.PurePosixPath(m.name).parts
+                    bad = (
+                        not parts
+                        or m.name.startswith("/")
+                        or ".." in parts
+                        or ":" in parts[0]
+                        or m.issym()
+                        or m.islnk()
+                        or m.isdev()
+                    )
+                    if bad:
+                        raise RuntimeError(f"unsafe archive entry: {m.name}")
+                    dst = (stage_root / pathlib.Path(*parts)).resolve()
+                    if not dst.is_relative_to(base):
+                        raise RuntimeError(f"archive escape: {m.name}")
+                    if m.isdir():
+                        dst.mkdir(parents=True, exist_ok=True)
+                    elif m.isfile():
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        if (src := tf.extractfile(m)) is not None:
+                            dst.write_bytes(src.read())
+            stage_desktop = stage_root / "desktop"
+            if not stage_desktop.is_dir():
+                raise RuntimeError("desktop directory missing from archive")
+            src_nm = self._repo_root / "desktop" / "node_modules"
+            dst_nm = stage_desktop / "node_modules"
+            if src_nm.exists() and not dst_nm.exists():
+                try:
+                    dst_nm.symlink_to(src_nm.resolve(), target_is_directory=True)
+                except OSError:
+                    shutil.copytree(src_nm, dst_nm)
+            stage_dist = stage_desktop / ".dist.out"
+            npm = shutil.which("npm") or ("npm.cmd" if sys.platform == "win32" else "npm")
+            proc = _run_cmd(
+                [npm, "run", "build:web", "--", "--outDir", stage_dist.name],
+                cwd=stage_desktop,
+                timeout=180.0,
+            )
+            if proc.returncode != 0 or not (stage_dist / "settings.html").is_file():
+                raise RuntimeError(f"npm build failed ({proc.returncode})")
+            return stage_root, stage_dist
+        except BaseException as exc:
+            shutil.rmtree(stage_root, ignore_errors=True)
+            raise _UpdateError("desktop_build_failed", "前端构建失败，未修改本地代码。") from exc
+
+    def _install_staged_dist(self, stage_dist: pathlib.Path) -> None:
         desktop = self._repo_root / "desktop"
         dist = desktop / "dist"
         suf = f"{os.getpid()}.{threading.get_ident()}"
-        stage, bak = desktop / f".dist.staging.{suf}", desktop / f".dist.bak.{suf}"
-        for d in (stage, bak):
+        bak, tmp_in = desktop / f".dist.bak.{suf}", desktop / f".dist.in.{suf}"
+        for d in (bak, tmp_in):
             shutil.rmtree(d, ignore_errors=True)
         try:
-            npm = shutil.which("npm") or ("npm.cmd" if sys.platform == "win32" else "npm")
-            cmd = [npm, "run", "build:web", "--", "--outDir", stage.name]
-            proc = _run_cmd(cmd, cwd=desktop, timeout=180.0)
-            if proc.returncode != 0 or not (stage / "settings.html").is_file():
-                raise RuntimeError(f"npm build failed ({proc.returncode})")
             dist.rename(bak)
-            stage.rename(dist)
+            try:
+                stage_dist.rename(dist)
+            except OSError:
+                shutil.copytree(stage_dist, tmp_in)
+                tmp_in.rename(dist)
             shutil.rmtree(bak, ignore_errors=True)
         except BaseException as exc:
-            shutil.rmtree(stage, ignore_errors=True)
+            shutil.rmtree(tmp_in, ignore_errors=True)
             if not dist.exists() and bak.exists():
                 with contextlib.suppress(OSError):
                     bak.rename(dist)
             shutil.rmtree(bak, ignore_errors=True)
-            _git(self._repo_root, "reset", "--hard", prev_head, timeout=15.0)
-            raise _UpdateError(
-                "desktop_build_failed", "前端构建失败，已回滚至更新前版本。"
-            ) from exc
+            raise _UpdateError("desktop_build_failed", "前端产物切换失败。") from exc
 
     def _check_channel_unmodified(self) -> None:
         with self._lock:
@@ -845,10 +923,6 @@ class UpdateManager:
         fwd = _git(self._repo_root, "merge-base", "--is-ancestor", prev_head, fetched, timeout=5.0)
         if fwd is None or fwd[0] != 0:
             raise _UpdateError("fast_forward_failed", "无法快进合并，请手动同步。")
-        if self._is_busy():
-            raise UpdateBusyError(self.snapshot())
-        self._validate_clean_main_repo()
-        self._check_channel_unmodified()
         diff_out = ""
         if (self._repo_root / "desktop" / "dist").is_dir():
             span = f"{prev_head}..{fetched}"
@@ -859,14 +933,27 @@ class UpdateManager:
         cnt = _git_out(self._repo_root, "rev-list", "--count", fetched)
         raw_dt = _git_out(self._repo_root, "show", "-s", "--format=%cI", fetched)
         rel = format_iso_utc(parse_iso_utc(raw_dt))
-        merge = _git(self._repo_root, "merge", "--ff-only", fetched, timeout=15.0)
-        if merge is None or merge[0] != 0:
-            raise _UpdateError("fast_forward_failed", "无法快进合并，请手动同步。")
-        new_head = _read_git_head(self._repo_root)
-        if not new_head or new_head == prev_head:
-            return None
-        if needs_dist:
-            self._sync_desktop_dist(prev_head)
+        stage_root: pathlib.Path | None = None
+        stage_dist: pathlib.Path | None = None
+        try:
+            if needs_dist:
+                stage_root, stage_dist = self._stage_desktop_dist(fetched)
+            if self._is_busy():
+                raise UpdateBusyError(self.snapshot())
+            if self._validate_clean_main_repo() != prev_head:
+                raise _UpdateError("fast_forward_failed", "更新期间本地提交已变化，已取消合并。")
+            self._check_channel_unmodified()
+            merge = _git(self._repo_root, "merge", "--ff-only", fetched, timeout=15.0)
+            if merge is None or merge[0] != 0:
+                raise _UpdateError("fast_forward_failed", "无法快进合并，请手动同步。")
+            new_head = _read_git_head(self._repo_root)
+            if not new_head or new_head == prev_head:
+                return None
+            if stage_dist is not None:
+                self._install_staged_dist(stage_dist)
+        finally:
+            if stage_root is not None:
+                shutil.rmtree(stage_root, ignore_errors=True)
         if cnt and cnt.isdigit():
             return BuildInfo(f"0.1.{int(cnt)}", new_head[:8].lower(), rel, "git")
         return resolve_build_info(self._repo_root)
@@ -882,9 +969,9 @@ class UpdateManager:
             checked, cur = self._target, self._snapshot
         if checked and checked[0] == cur.channel:
             return checked[1], checked[2]
-        if cur.channel == "release" or self._api_url != DEFAULT_UPDATE_API_URL:
-            old_t = (cur.latest_tag, cur.latest_version, cur.latest_commit)
-            shown = old_t if cur.state == "update_available" and any(old_t) else None
+        old_t = (cur.latest_tag, cur.latest_version, cur.latest_commit)
+        shown = old_t if cur.state == "update_available" and any(old_t) else None
+        if cur.channel == "release" or self._api_url != DEFAULT_UPDATE_API_URL or shown is not None:
             fresh = await self._check_once()
             with self._lock:
                 checked = self._target
@@ -925,8 +1012,17 @@ class UpdateManager:
         raise UpdateBusyError(snap)
 
     def _run_apply_worker(
-        self, cur: UpdateStatusSnapshot, fetch_ref: str, exp: str | None
+        self,
+        cur: UpdateStatusSnapshot,
+        fetch_ref: str,
+        exp: str | None,
+        worker_state: list[bool] | None = None,
     ) -> tuple[str, UpdateStatusSnapshot]:
+        if worker_state is not None:
+            with self._lock:
+                if worker_state[1]:
+                    return "snap", self._snapshot
+                worker_state[0] = True
         prev_head = _read_git_head(self._repo_root)
         try:
             new_info = self._execute_git_ff_sync(fetch_ref, exp)
@@ -1025,8 +1121,27 @@ class UpdateManager:
                 return self._fail(
                     "update_in_progress", "另一任务或进程正在使用当前仓库，请稍后再试。"
                 )
-            # Worker thread owns lock release in its finally even if this coroutine is cancelled.
-            kind, snap = await asyncio.to_thread(self._run_apply_worker, cur, fetch_ref, exp)
+            # Worker thread owns lock release once started; if cancelled while still queued
+            # before worker starts, release locks & restore snapshot atomically here.
+            worker_state = [False, False]
+            try:
+                kind, snap = await asyncio.to_thread(
+                    self._run_apply_worker, cur, fetch_ref, exp, worker_state
+                )
+            except BaseException:
+                with self._lock:
+                    worker_state[1] = True
+                    if not worker_state[0]:
+                        self._applying, self._apply_ctx = False, None
+                        self._repo_lock.release(exclusive=True)
+                        if self._snapshot.state == "updating":
+                            self._snapshot = replace(
+                                self._snapshot,
+                                state=cur.state,
+                                message=cur.message,
+                                error=cur.error,
+                            )
+                raise
             if kind == "busy":
                 raise UpdateBusyError(snap)
             return snap

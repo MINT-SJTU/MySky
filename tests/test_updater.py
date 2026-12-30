@@ -793,3 +793,218 @@ async def test_desktop_dist_atomic_rebuild_and_fail_closed_rollback(
     assert (dist / "settings.html").read_text(encoding="utf-8") == "NEW-HTML"
     assert not list((local / "desktop").glob(".dist.*"))
     assert sha1 != sha_new
+
+
+async def test_rev3_isolated_build_preserves_user_work_lock_path_queue_cancel_and_aba(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    import httpx
+
+    local, remote, sha1 = _init_repo_with_origin(tmp_path)
+    (local / ".gitignore").write_text("desktop/dist/\n", encoding="utf-8")
+    (local / "notes.md").write_text("original", encoding="utf-8")
+    _git(local, "add", ".gitignore", "notes.md")
+    _git(local, "commit", "-m", "add notes")
+    _git(local, "push", "origin", "main")
+    base_head = _git(local, "rev-parse", "HEAD")
+
+    dist = local / "desktop" / "dist"
+    dist.mkdir(parents=True)
+    (dist / "settings.html").write_text("v1", encoding="utf-8")
+    sha2 = _push_remote_commit(
+        tmp_path,
+        remote,
+        filename="desktop/src/item.ts",
+        content="export const x = 2;\n",
+        tag="v99.0.0",
+    )
+
+    # 1. Pre-merge isolated build failure NEVER runs git reset --hard: user draft & commit survive.
+    orig_run = subprocess.run
+    build_mode = {"ok": False, "action": "draft"}
+
+    def _build_with_user_edit(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(cmd, list) and "build:web" in cmd:
+            if build_mode["action"] == "draft":
+                (local / "notes.md").write_text("user draft during build", encoding="utf-8")
+            elif build_mode["action"] == "commit":
+                (local / "notes.md").write_text("user commit during build", encoding="utf-8")
+                _git(local, "add", "notes.md")
+                _git(local, "commit", "-m", "concurrent user commit")
+            elif build_mode["action"] == "lock":
+                (local / ".git" / "index.lock").touch()
+            if not build_mode["ok"]:
+                return subprocess.CompletedProcess(cmd, 1, "", "fail")
+            out_dir = pathlib.Path(kwargs["cwd"]) / cmd[cmd.index("--outDir") + 1]
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "settings.html").write_text("v2", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "ok", "")
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _build_with_user_edit)
+    mgr = UpdateManager(UpdateSettings(channel="main"), state_dir=tmp_path / "s1", repo_root=local)
+
+    snap_draft = await mgr.apply_update()
+    assert snap_draft.error == "desktop_build_failed"
+    assert (local / "notes.md").read_text(encoding="utf-8") == "user draft during build"
+    assert _git(local, "rev-parse", "HEAD") == base_head
+    assert (dist / "settings.html").read_text(encoding="utf-8") == "v1"
+    (local / "notes.md").write_text("original", encoding="utf-8")
+
+    # Even if build succeeds while .git/index.lock exists, merge fails cleanly and keeps v1 dist.
+    build_mode.update(ok=True, action="lock")
+    snap_lock = await mgr.apply_update()
+    (local / ".git" / "index.lock").unlink(missing_ok=True)
+    assert snap_lock.error == "fast_forward_failed"
+    assert _git(local, "rev-parse", "HEAD") == base_head
+    assert (dist / "settings.html").read_text(encoding="utf-8") == "v1"
+
+    # Even if build succeeds while user commits concurrently, user commit is preserved!
+    build_mode.update(ok=True, action="commit")
+    snap_cm = await mgr.apply_update()
+    assert snap_cm.error == "fast_forward_failed"
+    assert (local / "notes.md").read_text(encoding="utf-8") == "user commit during build"
+    assert _git(local, "rev-parse", "HEAD") not in {base_head, sha2}
+    assert (dist / "settings.html").read_text(encoding="utf-8") == "v1"
+    monkeypatch.setattr(subprocess, "run", orig_run)
+
+    # 2. Cross-process lock path is anchored to repo_root (.git/mysky.updater.lock), ignoring state_dir.
+    lock_dir = tmp_path / "lockcase"
+    lock_dir.mkdir()
+    l2, r2, s2_1 = _init_repo_with_origin(lock_dir)
+    _push_remote_commit(lock_dir, r2, content="v2\n", tag="v99.0.0")
+    holder = (
+        "import pathlib, sys; "
+        "from mysky.config import UpdateSettings; "
+        "from mysky.updater import UpdateManager; "
+        "m = UpdateManager(UpdateSettings(channel='main'), "
+        "repo_root=pathlib.Path(sys.argv[1]), state_dir=None); "
+        "print(m.acquire_task_lock(), flush=True); input(); m.release_task_lock()"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", holder, str(l2)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "PYTHONPATH": str(pathlib.Path(__file__).resolve().parents[1] / "src")},
+    )
+    try:
+        assert proc.stdout is not None and proc.stdout.readline().strip() == "True"
+        m_diff_state = UpdateManager(
+            UpdateSettings(channel="main"), state_dir=tmp_path / "other_state", repo_root=l2
+        )
+        assert (await m_diff_state.apply_update()).error == "update_in_progress"
+        assert _git(l2, "rev-parse", "HEAD") == s2_1
+    finally:
+        proc.communicate("\n", timeout=5)
+
+    # 3. main-reload binds shown commit (no silent v3 install) & release-meta ABA aborts cleanly.
+    tgt_dir = tmp_path / "tgt"
+    tgt_dir.mkdir()
+    l3, r3, s3_1 = _init_repo_with_origin(tgt_dir)
+    s3_2 = _push_remote_commit(tgt_dir, r3, content="v2\n", tag="v99.0.0")
+    cur_remote = {"sha": s3_2, "tag": "v99.0.0"}
+
+    def _stub(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/releases/latest"):
+            return httpx.Response(
+                200, json={"tag_name": cur_remote["tag"], "target_commitish": cur_remote["sha"]}
+            )
+        c = {"sha": cur_remote["sha"], "commit": {"committer": {"date": "2090-01-01T00:00:00Z"}}}
+        return httpx.Response(200, json={"commit": c} if "/branches/" in req.url.path else c)
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda *a, **kw: real_client(*a, transport=httpx.MockTransport(_stub), **kw),
+    )
+    st3 = tmp_path / "st3"
+    m_main1 = UpdateManager(UpdateSettings(channel="main"), state_dir=st3, repo_root=l3)
+    assert (await m_main1.check_for_updates()).latest_commit == s3_2[:8]
+    s3_3 = _push_remote_commit(tgt_dir, r3, content="v3\n", tag="v100.0.0")
+    cur_remote.update(sha=s3_3, tag="v100.0.0")
+    m_main2 = UpdateManager(UpdateSettings(channel="main"), state_dir=st3, repo_root=l3)
+    reconfirm = await m_main2.apply_update()
+    assert reconfirm.state == "update_available"
+    assert reconfirm.latest_commit == s3_3[:8]
+    assert _git(l3, "rev-parse", "HEAD") == s3_1
+
+    # release-meta-aba: switch release -> main -> release during git show --format=%cI aborts.
+    m_rel = UpdateManager(
+        UpdateSettings(channel="release"), state_dir=tmp_path / "st4", repo_root=l3
+    )
+    assert (await m_rel.check_for_updates()).latest_tag == "v100.0.0"
+    gate, rel_ev = threading.Event(), threading.Event()
+
+    def _pause_meta(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(cmd, list) and "show" in cmd and "--format=%cI" in cmd:
+            gate.set()
+            assert rel_ev.wait(5.0)
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _pause_meta)
+    t_aba = asyncio.create_task(m_rel.apply_update())
+    assert await asyncio.to_thread(gate.wait, 5.0)
+    m_rel.configure(enabled=True, interval_hours=24, channel="main")
+    m_rel.configure(enabled=True, interval_hours=24, channel="release")
+    rel_ev.set()
+    aborted = await t_aba
+    assert (aborted.state, aborted.error, aborted.restart_required) == (
+        "error",
+        "channel_changed",
+        False,
+    )
+    assert _git(l3, "rev-parse", "HEAD") == s3_1
+    monkeypatch.setattr(subprocess, "run", orig_run)
+
+    # 4. Queued cancel before worker thread starts releases lock & resets state="idle".
+    loop = asyncio.get_running_loop()
+    pool = ThreadPoolExecutor(max_workers=1)
+    loop.set_default_executor(pool)
+    inside, resume, start_busy, leave_busy = (
+        threading.Event(),
+        threading.Event(),
+        threading.Event(),
+        threading.Event(),
+    )
+
+    def _preflight_pause(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(cmd, list) and "status" in cmd and not inside.is_set():
+            inside.set()
+            assert resume.wait(5.0)
+        return orig_run(cmd, *args, **kwargs)
+
+    m_q = UpdateManager(UpdateSettings(channel="main"), state_dir=tmp_path / "sq", repo_root=l2)
+    monkeypatch.setattr(subprocess, "run", _preflight_pause)
+    t_q = asyncio.create_task(m_q.apply_update())
+    try:
+        for _ in range(500):
+            if inside.is_set():
+                break
+            await asyncio.sleep(0.004)
+        assert inside.is_set()
+        comp = loop.run_in_executor(None, lambda: (start_busy.set(), leave_busy.wait(5.0)))
+        resume.set()
+        for _ in range(500):
+            if m_q.is_updating() and start_busy.is_set():
+                break
+            await asyncio.sleep(0.004)
+        assert m_q.is_updating() and start_busy.is_set()
+        t_q.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t_q
+    finally:
+        resume.set()
+        leave_busy.set()
+    await comp
+    monkeypatch.setattr(subprocess, "run", orig_run)
+    pool.shutdown(wait=True)
+    assert m_q.snapshot().state == "idle"
+    assert m_q.is_updating() is False
+    assert m_q.acquire_task_lock() is True
+    m_q.release_task_lock()
+    assert _git(l2, "rev-parse", "HEAD") == s2_1
+    assert sha1 != sha2
