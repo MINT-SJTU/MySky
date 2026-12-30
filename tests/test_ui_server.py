@@ -6117,3 +6117,213 @@ async def test_p0_overlapping_utt_steer_keeps_barge_in_and_natural_completion_pr
         assert blocked_finals[0]["stale_from_ended_run"] is True, blocked_mode
         assert blocked_finals[0]["origin_run_id"] == expected_origin, blocked_mode
         assert blocked_finals[0]["stop_epoch"] == 0, blocked_mode
+
+
+@pytest.mark.asyncio
+async def test_ui_server_v32_confirm_hud_notice_and_supervised_confirm_click_gate(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Supervised v32_confirm emits instant HUD notice and blocks subsequent click until approved/denied."""
+    import websockets
+
+    from mysky.config import DuplexSettings, SafetySettings
+    from mysky.duplex import VllmDuplexPlanner
+
+    v32_cfg = DuplexSettings(prompt_protocol="v32_stream")
+    scripted = [
+        # Run 1 (approve): confirm card -> click -> stop
+        ("<|respond|>confirm 30000 500,500 : 确认删除文件？", 248046),
+        ("<|respond|>move 500,500\nclick", 248046),
+        ("<|respond|>stop", 248046),
+        # Run 2 (deny): confirm card -> click (denied, never executes)
+        ("<|respond|>confirm 30000 500,500 : 确认删除文件？", 248046),
+        ("<|respond|>move 500,500\nclick", 248046),
+    ]
+
+    def _sse_reply(_req: httpx.Request) -> httpx.Response:
+        content, stop = scripted.pop(0) if scripted else ("<|respond|>stop", 248046)
+        payload = json.dumps(
+            {
+                "id": f"req-{len(scripted)}",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"content": content},
+                        "finish_reason": "stop",
+                        "stop_reason": stop,
+                    }
+                ],
+            }
+        )
+        return httpx.Response(200, content=f"data: {payload}\n\ndata: [DONE]\n\n".encode())
+
+    gw_cfg = AppSettings(
+        duplex=v32_cfg,
+        safety=SafetySettings(mode="supervised", max_steps=10),
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_sse_reply)) as mock_hc:
+        gw_app = create_gateway_app(gw_cfg, planner=VllmDuplexPlanner(v32_cfg, client=mock_hc))
+        gw_server = uvicorn.Server(
+            uvicorn.Config(gw_app, host="127.0.0.1", port=0, log_level="error")
+        )
+        gw_task = asyncio.create_task(gw_server.serve())
+        while not gw_server.started:
+            await asyncio.sleep(0.01)
+        gw_port = gw_server.servers[0].sockets[0].getsockname()[1]
+
+        runtime = VirtualDesktopRuntime()
+        ui_cfg = replace(
+            AppSettings(),
+            gateway_url=f"ws://127.0.0.1:{gw_port}/ws/session",
+            safety=SafetySettings(mode="supervised", max_steps=10),
+        )
+        ui_app = create_ui_app(
+            ui_cfg,
+            virtual_runtime=True,
+            runtime_factory=lambda: runtime,
+            state_dir=tmp_path / "v32_confirm_state",
+            local_asr=MockASRBackend(["不对。", "不对，先别搜那个，改成打开计算器"]),
+        )
+        ui_server = uvicorn.Server(
+            uvicorn.Config(ui_app, host="127.0.0.1", port=0, log_level="error")
+        )
+        ui_task = asyncio.create_task(ui_server.serve())
+        while not ui_server.started:
+            await asyncio.sleep(0.01)
+        ui_port = ui_server.servers[0].sockets[0].getsockname()[1]
+        token = ui_app.state.mysky_ui_token
+
+        try:
+            async with httpx.AsyncClient(
+                base_url=f"http://127.0.0.1:{ui_port}",
+                headers={UI_TOKEN_HEADER: token},
+                trust_env=False,
+            ) as api_client:
+                t_hud = (await api_client.post("/api/ws-ticket", json={"scope": "hud"})).json()[
+                    "ticket"
+                ]
+                t_aud = (await api_client.post("/api/ws-ticket", json={"scope": "audio"})).json()[
+                    "ticket"
+                ]
+
+            ws_url = f"ws://127.0.0.1:{ui_port}/ws/hud"
+            async with websockets.connect(
+                ws_url,
+                subprotocols=[
+                    websockets.Subprotocol(WS_SUBPROTOCOL),
+                    websockets.Subprotocol(f"{WS_TICKET_PREFIX}{t_hud}"),
+                ],
+            ) as ws:
+                snap = json.loads(await ws.recv())
+                assert snap["type"] == "snapshot"
+
+                # Run 1: v32_confirm emits instant HUD notice -> click triggers confirm.request & blocks until approved.
+                await ws.send(json.dumps({"type": "task.start", "goal": "删除临时文件"}))
+                saw_confirm_notice = False
+                saw_confirm_req = False
+                saw_done = False
+                for _ in range(40):
+                    ev = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
+                    if (
+                        ev.get("type") == "notice"
+                        and ev.get("kind") == "ask"
+                        and "等待确认：确认删除文件？" in str(ev.get("text") or "")
+                    ):
+                        saw_confirm_notice = True
+                    elif ev.get("type") == "confirm.request":
+                        saw_confirm_req = True
+                        assert saw_confirm_notice is True
+                        assert "确认删除文件？" in str(ev.get("reason") or "")
+                        # Click MUST remain blocked until user replies.
+                        await asyncio.sleep(0.05)
+                        assert runtime.buttons[0].clicked_count == 0
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "confirm.reply",
+                                    "request_id": ev["request_id"],
+                                    "approved": True,
+                                }
+                            )
+                        )
+                    elif ev.get("type") == "notice" and ev.get("kind") == "done":
+                        saw_done = True
+                        break
+                assert saw_confirm_notice is True
+                assert saw_confirm_req is True
+                assert saw_done is True
+                assert runtime.buttons[0].clicked_count == 1
+
+                # Run 2: deny confirmation -> click never executes.
+                await ws.send(json.dumps({"type": "task.start", "goal": "再次删除临时文件"}))
+                saw_notice_2 = False
+                saw_req_2 = False
+                saw_err_2 = False
+                for _ in range(40):
+                    ev = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
+                    if (
+                        ev.get("type") == "notice"
+                        and ev.get("kind") == "ask"
+                        and "等待确认：确认删除文件？" in str(ev.get("text") or "")
+                    ):
+                        saw_notice_2 = True
+                    elif ev.get("type") == "confirm.request":
+                        saw_req_2 = True
+                        assert runtime.buttons[0].clicked_count == 1
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "confirm.reply",
+                                    "request_id": ev["request_id"],
+                                    "approved": False,
+                                }
+                            )
+                        )
+                    elif ev.get("type") == "notice" and ev.get("kind") == "error":
+                        saw_err_2 = True
+                        break
+                assert saw_notice_2 is True
+                assert saw_req_2 is True
+                assert saw_err_2 is True
+                assert runtime.buttons[0].clicked_count == 1
+
+            # Also verify local audio WS partial '不对' -> final correction does NOT set is_stop or stale_after_stop.
+            audio_url = f"ws://127.0.0.1:{ui_port}/ws/hud-audio"
+            async with websockets.connect(
+                audio_url,
+                subprotocols=[
+                    websockets.Subprotocol(WS_SUBPROTOCOL),
+                    websockets.Subprotocol(f"{WS_TICKET_PREFIX}{t_aud}"),
+                ],
+            ) as aws:
+                ready = json.loads(await asyncio.wait_for(aws.recv(), timeout=3.0))
+                assert ready["type"] == "audio.ready"
+                await aws.send(
+                    json.dumps({"type": "state", "active": True, "partial_interval_ms": 250})
+                )
+                pcm = (
+                    (np.sin(2 * np.pi * 440 * np.arange(8000) / 16000) * 6500)
+                    .astype("<i2")
+                    .tobytes()
+                )
+                await aws.send(pcm)
+                await asyncio.sleep(0.05)
+                await aws.send(json.dumps({"type": "flush", "ack": True}))
+                aud_msgs: list[dict[str, Any]] = []
+                for _ in range(12):
+                    ev = json.loads(await asyncio.wait_for(aws.recv(), timeout=3.0))
+                    aud_msgs.append(ev)
+                    if ev.get("type") == "audio.flushed":
+                        break
+                partials = [m for m in aud_msgs if m.get("type") == "transcript.partial"]
+                finals = [m for m in aud_msgs if m.get("type") == "transcript.final"]
+                assert partials and partials[0]["text"] == "不对。"
+                assert partials[0]["is_stop"] is False
+                assert finals and finals[0]["text"] == "不对，先别搜那个，改成打开计算器"
+                assert finals[0]["is_stop"] is False
+                assert finals[0].get("stale_after_stop") is not True
+        finally:
+            ui_server.should_exit = True
+            await ui_task
+            gw_server.should_exit = True
+            await gw_task

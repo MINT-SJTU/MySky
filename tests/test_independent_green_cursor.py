@@ -1359,7 +1359,7 @@ async def test_independent_click_cancel_window_switch_and_takeover_detection(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("action", "ax_result", "expected_sub"),
+    ("action", "ax_result", "expected_sub", "strict_env"),
     [
         (
             DesktopAction(kind=ActionKind.CLICK, target=NormCoord(780, 460)),
@@ -1372,6 +1372,7 @@ async def test_independent_click_cancel_window_switch_and_takeover_detection(
                 ),
             ),
             "accessibility permission",
+            False,
         ),
         (
             DesktopAction(kind=ActionKind.CLICK, target=NormCoord(780, 460)),
@@ -1384,6 +1385,7 @@ async def test_independent_click_cancel_window_switch_and_takeover_detection(
                 ),
             ),
             "no clickable accessibility control",
+            False,
         ),
         (
             DesktopAction(kind=ActionKind.CLICK, target=NormCoord(780, 460)),
@@ -1395,6 +1397,7 @@ async def test_independent_click_cancel_window_switch_and_takeover_detection(
                 ),
             ),
             "disabled",
+            False,
         ),
         (
             DesktopAction(kind=ActionKind.CLICK, target=NormCoord(780, 460)),
@@ -1408,16 +1411,19 @@ async def test_independent_click_cancel_window_switch_and_takeover_detection(
                 ax_error=-25200,
             ),
             "axpress failed",
+            False,
         ),
         (
             DesktopAction(kind=ActionKind.DOUBLE_CLICK, target=NormCoord(780, 460)),
             None,
             "double_click requires moving the macos pointer",
+            False,
         ),
         (
             DesktopAction(kind=ActionKind.RIGHT_CLICK, target=NormCoord(780, 460)),
             None,
             "right_click requires moving the macos pointer",
+            False,
         ),
         (
             DesktopAction(
@@ -1427,6 +1433,7 @@ async def test_independent_click_cancel_window_switch_and_takeover_detection(
             ),
             None,
             "drag requires moving the macos pointer",
+            True,
         ),
     ],
 )
@@ -1435,9 +1442,15 @@ async def test_unavailable_independent_activation_pauses_and_never_moves_system_
     action: DesktopAction,
     ax_result: AXActivationResult | None,
     expected_sub: str,
+    strict_env: bool,
 ) -> None:
     """When independent activation is unavailable, pause with clear reason and ZERO Quartz moves."""
     from PIL import Image
+
+    if strict_env:
+        monkeypatch.setenv("MYSKY_MACOS_STRICT_INDEPENDENT_CURSOR", "1")
+    else:
+        monkeypatch.delenv("MYSKY_MACOS_STRICT_INDEPENDENT_CURSOR", raising=False)
 
     quartz_touched: list[str] = []
 
@@ -2851,3 +2864,332 @@ async def test_astra_neon_p2_1_custom_protection_blocks_warmup_across_env_and_co
     finally:
         srv.should_exit = True
         await task
+
+
+@pytest.mark.asyncio
+async def test_macos_cross_window_click_safety_gate_dock_and_default_drag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """macOS default independent_cursor allows verified background/Dock clicks & drag while blocking protected/HUD targets."""
+    monkeypatch.delenv("MYSKY_MACOS_STRICT_INDEPENDENT_CURSOR", raising=False)
+    monkeypatch.setenv("MYSKY_SHELL_PID", "777")
+
+    cursor_px = [(80, 400)]
+    posted: list[tuple[str, tuple[float, float], int]] = []
+    warps: list[tuple[float, float]] = []
+
+    windows_ref: list[dict[str, Any]] = [
+        # WindowServer cursor sprite (must be skipped)
+        {
+            "kCGWindowNumber": 6,
+            "kCGWindowOwnerPID": 1,
+            "kCGWindowOwnerName": "Window Server",
+            "kCGWindowLayer": 2147483630,
+            "kCGWindowBounds": {"X": 0.0, "Y": 0.0, "Width": 1440.0, "Height": 900.0},
+        },
+        # MySky full-screen click-through overlay (must be looked through)
+        {
+            "kCGWindowNumber": 9002,
+            "kCGWindowOwnerPID": 777,
+            "kCGWindowOwnerName": "MySky",
+            "kCGWindowName": "",
+            "kCGWindowLayer": 1000,
+            "kCGWindowBounds": {"X": 0.0, "Y": 0.0, "Width": 1440.0, "Height": 900.0},
+        },
+        # MySky HUD capsule at bottom-right (must be HARD BLOCKED)
+        {
+            "kCGWindowNumber": 9001,
+            "kCGWindowOwnerPID": 777,
+            "kCGWindowOwnerName": "MySky",
+            "kCGWindowName": "MySky HUD",
+            "kCGWindowLayer": 1001,
+            "kCGWindowBounds": {"X": 1040.0, "Y": 520.0, "Width": 380.0, "Height": 320.0},
+        },
+        # macOS Dock bar at bottom (layer 20, com.apple.dock -> ALLOWED)
+        {
+            "kCGWindowNumber": 88,
+            "kCGWindowOwnerPID": 150,
+            "kCGWindowOwnerName": "Dock",
+            "kCGWindowName": "Dock",
+            "kCGWindowLayer": 20,
+            "kCGWindowBounds": {"X": 200.0, "Y": 840.0, "Width": 1040.0, "Height": 60.0},
+        },
+        # Unknown floating modal above Chrome (layer 8 -> MUST fail closed)
+        {
+            "kCGWindowNumber": 5555,
+            "kCGWindowOwnerPID": 555,
+            "kCGWindowOwnerName": "HelperModal",
+            "kCGWindowName": "Prompt",
+            "kCGWindowLayer": 8,
+            "kCGWindowBounds": {"X": 40.0, "Y": 600.0, "Width": 160.0, "Height": 120.0},
+        },
+        # Foreground TextEdit window (top-left)
+        {
+            "kCGWindowNumber": 1001,
+            "kCGWindowOwnerPID": 200,
+            "kCGWindowOwnerName": "TextEdit",
+            "kCGWindowName": "Untitled",
+            "kCGWindowLayer": 0,
+            "kCGWindowBounds": {"X": 100.0, "Y": 60.0, "Width": 480.0, "Height": 360.0},
+        },
+        # Visible background Google Chrome window (bottom-left -> ALLOWED)
+        {
+            "kCGWindowNumber": 7002,
+            "kCGWindowOwnerPID": 500,
+            "kCGWindowOwnerName": "Google Chrome",
+            "kCGWindowName": "GitHub",
+            "kCGWindowLayer": 0,
+            "kCGWindowBounds": {"X": 200.0, "Y": 460.0, "Width": 520.0, "Height": 360.0},
+        },
+        # Protected background 1Password window (top-right -> HARD BLOCKED)
+        {
+            "kCGWindowNumber": 8001,
+            "kCGWindowOwnerPID": 900,
+            "kCGWindowOwnerName": "1Password",
+            "kCGWindowName": "Personal Vault",
+            "kCGWindowLayer": 0,
+            "kCGWindowBounds": {"X": 800.0, "Y": 60.0, "Width": 420.0, "Height": 300.0},
+        },
+        # Localized System Settings with empty title (blocked by bundle_id!)
+        {
+            "kCGWindowNumber": 8002,
+            "kCGWindowOwnerPID": 901,
+            "kCGWindowOwnerName": "SettingsHost",
+            "kCGWindowName": "",
+            "kCGWindowLayer": 0,
+            "kCGWindowBounds": {"X": 740.0, "Y": 400.0, "Width": 260.0, "Height": 200.0},
+        },
+        # Unverifiable background process (lsappinfo returns None -> MUST fail closed)
+        {
+            "kCGWindowNumber": 8003,
+            "kCGWindowOwnerPID": 902,
+            "kCGWindowOwnerName": "MysteryBin",
+            "kCGWindowName": "Window",
+            "kCGWindowLayer": 0,
+            "kCGWindowBounds": {"X": 20.0, "Y": 460.0, "Width": 150.0, "Height": 120.0},
+        },
+    ]
+
+    pid_apps: dict[int, tuple[str, str] | None] = {
+        150: ("Dock", "com.apple.dock"),
+        200: ("TextEdit", "com.apple.TextEdit"),
+        500: ("Google Chrome", "com.google.Chrome"),
+        555: ("HelperModal", "com.example.modal"),
+        900: ("1Password", "com.1password.1password"),
+        901: ("系统设置", "com.apple.systempreferences"),
+        902: None,
+    }
+    monkeypatch.setattr(desktop_mod, "_macos_app_info_for_pid", lambda pid: pid_apps.get(pid))
+
+    def _warp(pt: tuple[float, float]) -> int:
+        warps.append(pt)
+        cursor_px[0] = (round(pt[0]), round(pt[1]))
+        return 0
+
+    fake_quartz = SimpleNamespace(
+        kCGWindowListOptionOnScreenOnly=1,
+        kCGNullWindowID=0,
+        kCGCursorWindowLevelKey=19,
+        kCGDockWindowLevelKey=7,
+        CGWindowLevelForKey=lambda k: 2147483630 if k == 19 else (20 if k == 7 else 0),
+        CGWindowListCopyWindowInfo=lambda _o, _n: list(windows_ref),
+        kCGMouseButtonLeft=0,
+        kCGMouseButtonRight=1,
+        kCGMouseButtonCenter=2,
+        kCGHIDEventTap=0,
+        kCGEventMouseMoved="mouse_moved",
+        kCGEventLeftMouseDown="left_down",
+        kCGEventLeftMouseDragged="left_drag",
+        kCGEventLeftMouseUp="left_up",
+        kCGMouseEventClickState=1,
+        CGEventCreateMouseEvent=lambda _s, typ, pt, b: (typ, pt, b),
+        CGEventSetIntegerValueField=lambda _e, _f, _v: None,
+        CGEventPost=lambda _tap, ev: posted.append(ev),
+        CGWarpMouseCursorPosition=_warp,
+        CGAssociateMouseAndMouseCursorPosition=lambda _yes: 0,
+    )
+
+    fg_win = WindowInfo(
+        title="Untitled",
+        app_name="TextEdit",
+        owner_name="TextEdit",
+        window_id="cgwin:200:1001",
+        readable=True,
+        bounds=(100, 60, 480, 360),
+        bundle_id="com.apple.TextEdit",
+    )
+
+    class _MacCrossRt(LocalDesktopRuntime):
+        def __init__(self) -> None:
+            super().__init__()
+            self.system = "darwin"
+
+        def screen_bounds(self) -> tuple[int, int, int, int]:
+            return (0, 0, 1440, 900)
+
+        def foreground_window(self) -> WindowInfo:
+            return fg_win
+
+        def pointer_position(self) -> tuple[int, int] | None:
+            return cursor_px[0]
+
+    ax_err_box = [
+        AXActivationResult(
+            ok=False,
+            reason_code="window_unverified",
+            detail=(
+                "blocked: macOS independent activation unavailable "
+                "(target outside verified foreground window)"
+            ),
+        )
+    ]
+    monkeypatch.setattr(desktop_mod, "activate_macos_ax_at_point", lambda **_kw: ax_err_box[0])
+
+    rt = _MacCrossRt()
+    cfg = AppSettings(safety=SafetySettings(mode="autonomous", takeover_mouse_threshold_px=40))
+    ctrl = MySkyController(rt, cfg)
+    tok = _RunToken(1, asyncio.get_running_loop(), guard=ctrl.guard)
+    ctrl._active_token = tok
+    ctrl.guard.record_dispatched_pointer((80, 400))
+
+    async def _run_act(act: DesktopAction, aid: str) -> tuple[_DispatchOutcome, Any, str]:
+        return await asyncio.to_thread(
+            ctrl._safe_dispatch_sync, act, aid, "Untitled", tok, expected_window=fg_win
+        )
+
+    with patch.dict(sys.modules, {"Quartz": fake_quartz}):
+        # 1. Background Chrome click (px=360, py=600 -> NormCoord(250, 667)) succeeds cleanly w/o false takeover.
+        out_ch, rec_ch, det_ch = await _run_act(
+            DesktopAction(kind=ActionKind.CLICK, target=NormCoord(250, 667)), "c-chrome"
+        )
+        assert out_ch is _DispatchOutcome.DISPATCHED and rec_ch is not None and rec_ch.ok
+        assert det_ch == ""
+        assert any(ev[0] == "left_down" for ev in posted) and any(
+            ev[0] == "left_up" for ev in posted
+        )
+
+        # 2. Dock click (px=620, py=870 -> NormCoord(431, 968)) succeeds via both window_unverified & nonzero ax_error!
+        posted.clear()
+        ax_err_box[0] = AXActivationResult(
+            ok=False,
+            reason_code="no_pressable_target",
+            detail="blocked: macOS independent activation unavailable (no accessibility element at target)",
+            ax_error=-25212,
+        )
+        out_dock, rec_dock, det_dock = await _run_act(
+            DesktopAction(kind=ActionKind.CLICK, target=NormCoord(431, 968)), "c-dock"
+        )
+        assert out_dock is _DispatchOutcome.DISPATCHED and rec_dock is not None and rec_dock.ok
+        assert det_dock == ""
+        assert any(ev[0] == "left_down" for ev in posted)
+
+        # Reset ax_err_box to window_unverified for all hard-block checks.
+        ax_err_box[0] = AXActivationResult(
+            ok=False,
+            reason_code="window_unverified",
+            detail=(
+                "blocked: macOS independent activation unavailable "
+                "(target outside verified foreground window)"
+            ),
+        )
+
+        # 3. Protected 1Password background window -> HARD BLOCK, zero Quartz moves.
+        posted.clear()
+        warps.clear()
+        out_1p, _r, det_1p = await _run_act(
+            DesktopAction(kind=ActionKind.CLICK, target=NormCoord(650, 200)), "c-1p"
+        )
+        assert out_1p is _DispatchOutcome.BLOCKED and "protected" in det_1p.lower()
+        assert (
+            MySkyController._wire_rejection_code(det_1p, blocked=True, denied=False)
+            == "blocked:protected_foreground"
+        )
+        assert posted == [] and warps == []
+
+        # 4. Protected System Settings (matched via bundle_id despite empty title) -> HARD BLOCK.
+        out_sys, _r, det_sys = await _run_act(
+            DesktopAction(kind=ActionKind.CLICK, target=NormCoord(580, 520)), "c-sys"
+        )
+        assert out_sys is _DispatchOutcome.BLOCKED and "protected" in det_sys.lower()
+        assert posted == [] and warps == []
+
+        # 5. MySky HUD capsule (own shell PID, non-fullscreen) -> HARD BLOCK.
+        out_hud, _r, det_hud = await _run_act(
+            DesktopAction(kind=ActionKind.CLICK, target=NormCoord(820, 720)), "c-hud"
+        )
+        assert out_hud is _DispatchOutcome.BLOCKED and "excluded mysky window" in det_hud.lower()
+        assert posted == [] and warps == []
+
+        # 6. Unknown floating layer (layer 8 modal) -> fail closed.
+        out_mod, _r, _det_mod = await _run_act(
+            DesktopAction(kind=ActionKind.CLICK, target=NormCoord(70, 720)), "c-modal"
+        )
+        assert out_mod is _DispatchOutcome.BLOCKED and posted == [] and warps == []
+
+        # 7. Unverifiable bundle_id -> fail closed.
+        out_unk, _r, _det_unk = await _run_act(
+            DesktopAction(kind=ActionKind.CLICK, target=NormCoord(50, 560)), "c-unk"
+        )
+        assert out_unk is _DispatchOutcome.BLOCKED and posted == [] and warps == []
+
+        # 8. Click still hitting current foreground TextEdit (wid 1001) -> fail closed (no AX bypass).
+        out_fg, _r, _det_fg = await _run_act(
+            DesktopAction(kind=ActionKind.CLICK, target=NormCoord(200, 200)), "c-fg"
+        )
+        assert out_fg is _DispatchOutcome.BLOCKED and posted == [] and warps == []
+
+        # 9. Default independent_cursor=True allows physical DRAG and computes expected_pointer_after!
+        drag_act = DesktopAction(
+            kind=ActionKind.DRAG, target=NormCoord(200, 200), end_target=NormCoord(350, 300)
+        )
+        assert rt.uses_independent_cursor(drag_act) is False
+        assert rt.expected_pointer_after(drag_act) is not None
+        out_drag, rec_drag, det_drag = await _run_act(drag_act, "c-drag")
+        assert out_drag is _DispatchOutcome.DISPATCHED and rec_drag is not None and rec_drag.ok
+        assert det_drag == ""
+        assert any(ev[0] == "left_drag" for ev in posted)
+
+        # 10. Opt-in strict env var blocks BOTH cross-window click and drag with zero Quartz moves.
+        posted.clear()
+        warps.clear()
+        monkeypatch.setenv("MYSKY_MACOS_STRICT_INDEPENDENT_CURSOR", "1")
+        assert rt.uses_independent_cursor(drag_act) is True
+        out_sc, _r, det_sc = await _run_act(
+            DesktopAction(kind=ActionKind.CLICK, target=NormCoord(250, 667)), "c-strict-click"
+        )
+        assert out_sc is _DispatchOutcome.BLOCKED and "outside verified" in det_sc.lower()
+        out_sd, _r, det_sd = await _run_act(drag_act, "c-strict-drag")
+        assert out_sd is _DispatchOutcome.BLOCKED and "drag requires moving" in det_sd.lower()
+        assert posted == [] and warps == []
+
+    # 11. Unit test _macos_app_info_via_lsappinfo direct PID lookup, find fallback, and PID mismatch rejection.
+    monkeypatch.setattr(desktop_mod, "_lsappinfo_available", lambda: True)
+    ls_calls: list[list[str]] = []
+
+    def _fake_ls_direct(cmd: list[str], **_kw: Any) -> Any:
+        ls_calls.append(list(cmd))
+        if cmd[1] == "info" and cmd[-1] == "500":
+            return SimpleNamespace(
+                returncode=0,
+                stdout='"Google Chrome" ASN:0x0-0x2:\n    "pid"=500\n    "CFBundleIdentifier"="com.google.Chrome"\n',
+            )
+        if cmd[1] == "info" and cmd[-1] == "150":
+            return SimpleNamespace(returncode=1, stdout="")
+        if cmd[1] == "find" and cmd[-1] == "pid=150":
+            return SimpleNamespace(returncode=0, stdout="ASN:0x0-0x99:\n")
+        if cmd[1] == "info" and cmd[-1] == "ASN:0x0-0x99:":
+            return SimpleNamespace(
+                returncode=0,
+                stdout='"Dock" ASN:0x0-0x99:\n    "pid"=150\n    "CFBundleIdentifier"="com.apple.dock"\n',
+            )
+        if cmd[1] == "info" and cmd[-1] == "600":
+            return SimpleNamespace(
+                returncode=0,
+                stdout='"Wrong" ASN:0x0-0x3:\n    "pid"=999\n    "CFBundleIdentifier"="com.other.app"\n',
+            )
+        return SimpleNamespace(returncode=1, stdout="")
+
+    monkeypatch.setattr(desktop_mod.subprocess, "run", _fake_ls_direct)
+    assert desktop_mod._macos_app_info_via_lsappinfo(500) == ("Google Chrome", "com.google.Chrome")
+    assert desktop_mod._macos_app_info_via_lsappinfo(150) == ("Dock", "com.apple.dock")
+    assert desktop_mod._macos_app_info_via_lsappinfo(600) is None

@@ -120,6 +120,8 @@ _MACOS_MODERN_MAJOR_VERSION = 15
 _MACOS_MSS_SLOW_FALLBACK_S = 2.0
 _MACOS_SCREENCAPTURE_TIMEOUT_S = 5
 _MACOS_FLOATING_OVERLAY_MIN_LAYER = 1000
+_MACOS_DOCK_WINDOW_LEVEL = 20
+_MACOS_DOCK_BUNDLE_ID = "com.apple.dock"
 _MACOS_CURSOR_WINDOW_MIN_LAYER = 2147483630
 _CG_BITMAP_BYTE_ORDER_MASK = 0x7000
 _CG_BITMAP_BYTE_ORDER_DEFAULT = 0x0000
@@ -406,6 +408,20 @@ def _macos_cursor_window_level(quartz_mod: Any) -> int:
     return _MACOS_CURSOR_WINDOW_MIN_LAYER
 
 
+def _macos_dock_window_level(quartz_mod: Any) -> int:
+    """Return macOS Dock window layer (`kCGDockWindowLevelKey`, fallback `20`)."""
+    level_fn = getattr(quartz_mod, "CGWindowLevelForKey", None)
+    dock_key = getattr(quartz_mod, "kCGDockWindowLevelKey", None)
+    if callable(level_fn) and dock_key is not None and not isinstance(dock_key, bool):
+        try:
+            level = level_fn(dock_key)
+        except Exception:
+            return _MACOS_DOCK_WINDOW_LEVEL
+        if not isinstance(level, bool) and isinstance(level, int) and level > 0:
+            return level
+    return _MACOS_DOCK_WINDOW_LEVEL
+
+
 def _should_avoid_macos_appkit() -> bool:
     """Avoid `AppKit.NSWorkspace` on macOS 15+ unless explicitly opted in via env var."""
     if sys.platform != "darwin":
@@ -484,6 +500,108 @@ def _macos_frontmost_info_via_lsappinfo() -> tuple[int, str, str] | None:
         return (pid, app_name, bundle_id)
     except Exception:
         return None
+
+
+def _macos_app_info_via_lsappinfo(pid: int) -> tuple[str, str] | None:
+    """Query LaunchServices `(app_name, bundle_id)` for a macOS PID without AppKit."""
+    if pid <= 0 or not _lsappinfo_available():
+        return None
+
+    def _parse(output: str) -> tuple[str, str] | None:
+        m_pid = _LSAPPINFO_PID_RE.search(output)
+        if m_pid is None or _parse_positive_int(m_pid.group(1)) != pid:
+            return None
+        m_bid = _LSAPPINFO_BUNDLE_ID_RE.search(output)
+        bundle_id = _unescape_quoted_string(m_bid.group(1)) if m_bid else ""
+        if not bundle_id:
+            return None
+        return (_parse_lsappinfo_name(output), bundle_id)
+
+    try:
+        proc = subprocess.run(
+            [
+                _LSAPPINFO_PATH,
+                "info",
+                "-only",
+                "pid",
+                "-only",
+                "name",
+                "-only",
+                "bundleid",
+                str(pid),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+        )
+        if proc.returncode == 0:
+            parsed = _parse(proc.stdout or "")
+            if parsed is not None:
+                return parsed
+        proc_find = subprocess.run(
+            [_LSAPPINFO_PATH, "find", f"pid={pid}"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+        )
+        if proc_find.returncode != 0:
+            return None
+        asn = (proc_find.stdout or "").strip()
+        if not asn or not asn.startswith("ASN:") or len(asn.split()) != 1:
+            return None
+        proc_info = subprocess.run(
+            [
+                _LSAPPINFO_PATH,
+                "info",
+                "-only",
+                "pid",
+                "-only",
+                "name",
+                "-only",
+                "bundleid",
+                asn,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+        )
+        if proc_info.returncode != 0:
+            return None
+        return _parse(proc_info.stdout or "")
+    except Exception:
+        return None
+
+
+def _macos_app_info_for_pid(pid: int) -> tuple[str, str] | None:
+    """Resolve `(app_name, bundle_id)` for a macOS PID; returns None if unverifiable."""
+    if pid <= 0:
+        return None
+    if not _should_avoid_macos_appkit():
+        try:
+            with _objc_autorelease_pool():
+                import AppKit
+
+                ra_cls = getattr(AppKit, "NSRunningApplication", None)
+                lookup = (
+                    getattr(ra_cls, "runningApplicationWithProcessIdentifier_", None)
+                    if ra_cls is not None
+                    else None
+                )
+                if callable(lookup):
+                    app = lookup(int(pid))
+                    if app is not None:
+                        bid_fn = getattr(app, "bundleIdentifier", None)
+                        name_fn = getattr(app, "localizedName", None)
+                        bundle_id = str(bid_fn() or "").strip() if callable(bid_fn) else ""
+                        app_name = str(name_fn() or "").strip() if callable(name_fn) else ""
+                        if bundle_id:
+                            return (app_name, bundle_id)
+        except Exception:
+            pass
+    return _macos_app_info_via_lsappinfo(pid)
 
 
 def _is_macos_finder_app(app_name: str, bundle_id: str = "") -> bool:
@@ -1220,6 +1338,12 @@ class LocalDesktopRuntime(DesktopRuntime):
         )
         return raw.strip().lower() not in {"0", "false", "no", "off"}
 
+    def _macos_strict_independent_cursor(self) -> bool:
+        """Opt-in strict mode forbidding physical pointer fallback for macOS cross-window clicks/drags."""
+        return self.system == "darwin" and os.environ.get(
+            "MYSKY_MACOS_STRICT_INDEPENDENT_CURSOR", ""
+        ).strip().lower() in {"1", "true", "yes", "on"}
+
     def uses_independent_cursor(self, action: DesktopAction | None = None) -> bool:
         if not self._independent_cursor_enabled():
             return False
@@ -1227,7 +1351,9 @@ class LocalDesktopRuntime(DesktopRuntime):
             return True
         if self.system == "windows":
             return action.kind in _WINDOWS_INDEPENDENT_POINTER_ACTIONS
-        return action.kind in _INDEPENDENT_POINTER_ACTIONS
+        if self._macos_strict_independent_cursor():
+            return action.kind in _INDEPENDENT_POINTER_ACTIONS
+        return action.kind in _POINTER_ACTIONS
 
     def green_cursor_position(self) -> tuple[int, int] | None:
         """Return the independent green cursor's logical screen `(x, y)` position, if set."""
@@ -2936,6 +3062,164 @@ class LocalDesktopRuntime(DesktopRuntime):
                 quartz.CGEventKeyboardSetUnicodeString(ev, u16_len, text)
             quartz.CGEventPost(quartz.kCGHIDEventTap, ev)
 
+    def _macos_verify_cross_window_click_target(
+        self,
+        px: int,
+        py: int,
+        *,
+        bounds: tuple[int, int, int, int],
+        expected_pid: int,
+        expected_cg_wid: int | None,
+        is_protected_title: Callable[[str], bool] | None = None,
+        is_protected_bundle_id: Callable[[str], bool] | None = None,
+    ) -> str | None:
+        """Verify a macOS cross-window click target at `(px, py)` via Quartz z-order hit-testing.
+
+        Returns `None` iff `(px, py)` hits a verified non-protected Layer-0 background window or
+        macOS Dock (`com.apple.dock`), a non-empty `"blocked: ..."` reason on hard security
+        refusals (protected target or MySky HUD/excluded window), or `""` when unverifiable.
+        """
+        try:
+            with _objc_autorelease_pool():
+                import Quartz
+
+                copy_fn = getattr(Quartz, "CGWindowListCopyWindowInfo", None)
+                if not callable(copy_fn):
+                    return ""
+                opt_on_screen = getattr(Quartz, "kCGWindowListOptionOnScreenOnly", None)
+                null_wid = getattr(Quartz, "kCGNullWindowID", None)
+                if opt_on_screen is None or null_wid is None:
+                    return ""
+                raw_windows = copy_fn(int(opt_on_screen), int(null_wid)) or []
+                cursor_level = _macos_cursor_window_level(Quartz)
+                dock_level = _macos_dock_window_level(Quartz)
+        except Exception:
+            return ""
+
+        if not raw_windows:
+            return ""
+
+        excluded_wids, excluded_pids = self._active_macos_capture_exclusions()
+        own_pids: set[int] = {os.getpid(), *excluded_pids}
+        if self._env_shell_pid is not None:
+            own_pids.add(self._env_shell_pid)
+        ox, oy, sw, sh = bounds
+
+        hit_entry: Any | None = None
+        hit_wid: int | None = None
+        hit_pid: int | None = None
+        hit_layer = 0
+        for entry in raw_windows:
+            if not hasattr(entry, "get"):
+                continue
+            wid = _parse_positive_int(entry.get("kCGWindowNumber"))
+            if wid is None:
+                continue
+            layer = entry.get("kCGWindowLayer", 0)
+            if isinstance(layer, bool) or not isinstance(layer, int):
+                continue
+            if layer < 0 or layer >= cursor_level:
+                continue
+            alpha = entry.get("kCGWindowAlpha", 1.0)
+            if isinstance(alpha, int | float) and not isinstance(alpha, bool) and alpha <= 0:
+                continue
+            win_bounds = _parse_cg_window_bounds(entry.get("kCGWindowBounds"))
+            if win_bounds is None or win_bounds[2] <= 1 or win_bounds[3] <= 1:
+                continue
+            wx, wy, ww, wh = win_bounds
+            if not (wx <= px < wx + ww and wy <= py < wy + wh):
+                continue
+
+            owner_pid = _parse_positive_int(entry.get("kCGWindowOwnerPID"))
+            is_own_or_excluded = wid in excluded_wids or (
+                owner_pid is not None and owner_pid in own_pids
+            )
+            if is_own_or_excluded:
+                is_fullscreen_overlay = (
+                    layer >= _MACOS_FLOATING_OVERLAY_MIN_LAYER
+                    and wx <= ox + 2
+                    and wy <= oy + 2
+                    and (wx + ww) >= (ox + sw - 2)
+                    and (wy + wh) >= (oy + sh - 2)
+                )
+                if is_fullscreen_overlay:
+                    continue
+                return (
+                    "blocked: macOS independent activation unavailable "
+                    "(target is excluded MySky window)"
+                )
+
+            hit_entry = entry
+            hit_wid = wid
+            hit_pid = owner_pid
+            hit_layer = layer
+            break
+
+        if hit_entry is None or hit_wid is None or hit_pid is None:
+            return ""
+        if expected_cg_wid is not None and hit_wid == expected_cg_wid:
+            return ""
+        if expected_cg_wid is None and hit_pid == expected_pid and hit_layer == 0:
+            return ""
+
+        prot_title, prot_bid = self._resolve_protection_predicates(
+            is_protected_title=is_protected_title,
+            is_protected_bundle_id=is_protected_bundle_id,
+        )
+        owner_name = str(hit_entry.get("kCGWindowOwnerName") or "").strip()
+        title = str(hit_entry.get("kCGWindowName") or "").strip()
+        if any(cand and prot_title(cand) for cand in (owner_name, title)):
+            return "blocked: protected target window"
+
+        if hit_layer not in {0, dock_level}:
+            return ""
+
+        app_info = _macos_app_info_for_pid(hit_pid)
+        if app_info is None:
+            return ""
+        app_name, bundle_id = app_info
+        if not bundle_id:
+            return ""
+        if prot_bid(bundle_id) or any(
+            cand and prot_title(cand) for cand in (app_name, owner_name, title)
+        ):
+            return "blocked: protected target window"
+        if hit_layer == dock_level and bundle_id.lower() != _MACOS_DOCK_BUNDLE_ID:
+            return ""
+        return None
+
+    def _macos_physical_click_at(
+        self, px: int, py: int, *, clicks: int = 1, right: bool = False
+    ) -> None:
+        if self._is_dispatch_cancelled():
+            raise DispatchAborted("cancelled", "cancelled")
+        import Quartz
+
+        pt = (float(px), float(py))
+        self._macos_move_cursor(Quartz, pt)
+        self._recheck_before_input((px, py))
+        if self._is_dispatch_cancelled():
+            raise DispatchAborted("cancelled", "cancelled")
+        if right:
+            self._cg_click(
+                Quartz,
+                pt,
+                Quartz.kCGEventRightMouseDown,
+                Quartz.kCGEventRightMouseUp,
+                Quartz.kCGMouseButtonRight,
+                1,
+            )
+            return
+        self._cg_click(
+            Quartz,
+            pt,
+            Quartz.kCGEventLeftMouseDown,
+            Quartz.kCGEventLeftMouseUp,
+            Quartz.kCGMouseButtonLeft,
+            clicks,
+            recheck=lambda: self._recheck_before_input((px, py)),
+        )
+
     def _macos_dispatch_independent_pointer(self, action: DesktopAction) -> str:
         """Move or activate via macOS Accessibility without moving the macOS system pointer."""
         assert action.target is not None
@@ -3021,6 +3305,24 @@ class LocalDesktopRuntime(DesktopRuntime):
             return f"macos click ({px}, {py})"
         if res.reason_code == "cancelled":
             raise DispatchAborted("cancelled", "cancelled")
+        if not self._macos_strict_independent_cursor() and (
+            res.reason_code == "window_unverified"
+            or (res.reason_code == "no_pressable_target" and res.ax_error != 0)
+        ):
+            fallback_block = self._macos_verify_cross_window_click_target(
+                px,
+                py,
+                bounds=bounds,
+                expected_pid=pid,
+                expected_cg_wid=expected_cg_wid,
+                is_protected_title=is_protected_title,
+                is_protected_bundle_id=is_protected_bundle_id,
+            )
+            if fallback_block is None:
+                self._macos_physical_click_at(px, py, clicks=1)
+                return f"macos click ({px}, {py})"
+            if fallback_block:
+                raise DispatchAborted("blocked", fallback_block)
         raise DispatchAborted(
             "blocked",
             res.detail or "blocked: macOS independent activation unavailable",
@@ -3030,33 +3332,17 @@ class LocalDesktopRuntime(DesktopRuntime):
         if self.uses_independent_cursor(action):
             return self._macos_dispatch_independent_pointer(action)
 
-        import Quartz
-
         assert action.target is not None
         px, py = self._update_green_cursor(action.target)
-        pt = (float(px), float(py))
-        self._macos_move_cursor(Quartz, pt)
-        if action.kind is ActionKind.RIGHT_CLICK:
-            self._recheck_before_input((px, py))
-            self._cg_click(
-                Quartz,
-                pt,
-                Quartz.kCGEventRightMouseDown,
-                Quartz.kCGEventRightMouseUp,
-                Quartz.kCGMouseButtonRight,
-                1,
-            )
+        if action.kind is ActionKind.MOVE:
+            import Quartz
+
+            self._macos_move_cursor(Quartz, (float(px), float(py)))
+        elif action.kind is ActionKind.RIGHT_CLICK:
+            self._macos_physical_click_at(px, py, right=True)
         elif action.kind in {ActionKind.CLICK, ActionKind.DOUBLE_CLICK}:
-            self._recheck_before_input((px, py))
-            clicks = 2 if action.kind is ActionKind.DOUBLE_CLICK else 1
-            self._cg_click(
-                Quartz,
-                pt,
-                Quartz.kCGEventLeftMouseDown,
-                Quartz.kCGEventLeftMouseUp,
-                Quartz.kCGMouseButtonLeft,
-                clicks,
-                recheck=lambda: self._recheck_before_input((px, py)),
+            self._macos_physical_click_at(
+                px, py, clicks=2 if action.kind is ActionKind.DOUBLE_CLICK else 1
             )
         return f"macos {action.kind.value} ({px}, {py})"
 

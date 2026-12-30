@@ -699,7 +699,7 @@ async function bootstrapDaemon() {
   }
   const isWin = process.platform === "win32";
   if (
-    isWin &&
+    (isWin || process.platform === "darwin") &&
     Number.isSafeInteger(process.pid) &&
     process.pid > 0 &&
     process.pid <= 0x7fffffff

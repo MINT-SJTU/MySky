@@ -71,6 +71,9 @@ from .models import (
     setup_local_voice_models,
 )
 from .pipeline import (
+    FINAL_ONLY_STOP_PHRASES,
+    IMMEDIATE_STOP_PHRASES,
+    STOP_PHRASES,
     AudioEvent,
     AudioGatePipeline,
     DenoiserHook,
@@ -78,6 +81,7 @@ from .pipeline import (
     HighPassFilter,
     VadHook,
     is_asr_hallucination,
+    is_immediate_stop_phrase,
     is_stop_phrase,
     should_suppress_transcript,
 )
@@ -85,10 +89,12 @@ from .session import AudioStreamSession
 
 __all__ = [
     "DEFAULT_QWEN3_ASR_HOTWORDS",
+    "FINAL_ONLY_STOP_PHRASES",
     "FIRERED_ASR2_DIR_NAME",
     "FIRERED_ASR2_URL",
     "GTCRN_DENOISER_FILENAME",
     "GTCRN_DENOISER_URL",
+    "IMMEDIATE_STOP_PHRASES",
     "QWEN3_ASR_06B_DIR_NAME",
     "QWEN3_ASR_06B_ONNX_DIR_NAME",
     "QWEN3_ASR_06B_ONNX_URL",
@@ -101,6 +107,7 @@ __all__ = [
     "QWEN3_ASR_17B_TORCH_REPO_ID",
     "SILERO_VAD_FILENAME",
     "SILERO_VAD_URL",
+    "STOP_PHRASES",
     "ASRBackend",
     "AudioEvent",
     "AudioGatePipeline",
@@ -139,6 +146,7 @@ __all__ = [
     "is_apple_silicon",
     "is_asr_hallucination",
     "is_cuda_available",
+    "is_immediate_stop_phrase",
     "is_qwen3_torch_available",
     "is_stop_phrase",
     "local_asr_model_fingerprint",

@@ -8681,3 +8681,67 @@ test("P0 real-audio boundary fixes: natural completion preserves in-flight follo
   assert.match(sharedTypesSrc, /last_completed_run_id\?:\s*number\s*\|\s*null/);
   assert.match(sharedTypesSrc, /stop_epoch\?:\s*number/);
 });
+
+test("P1/P0 alignment: correction openers never immediate-stop mid-speech and protected target copy humanizes cleanly", () => {
+  // 1. Steering/correction openers ("不对"/"哦不对"/"等等") never trigger immediate partial stop,
+  //    while standalone finalized utterances still stop cleanly.
+  for (const opener of ["不对", "不对。", "哦不对。", "哦，不对。", "等等", "等等！"]) {
+    assert.equal(isEmergencyStopUtterance(opener, { partial: true }), false, opener);
+    assert.equal(isEmergencyStopUtterance(opener), true, opener);
+  }
+
+  // 2. Real-world correction stream: 74ms partial "不对。" -> full correction steers cleanly,
+  //    never stopping or swallowing the second clause.
+  const fullCorrection = "不对，先别搜那个，改成打开计算器";
+  assert.equal(isEmergencyStopUtterance(fullCorrection, { partial: true }), false);
+  assert.equal(isEmergencyStopUtterance(fullCorrection), false);
+  assert.equal(isEmergencyStopUtterance("哦不对，改成打开计算器"), false);
+  assert.equal(isEmergencyStopUtterance("等等，先别搜那个，改成打开计算器"), false);
+
+  const preview74 = updateUtteranceStopPreview(undefined, "不对。", isEmergencyStopUtterance, {
+    voicedMs: 74,
+  });
+  assert.ok(preview74 && preview74.sawNonStopContinuation === false);
+  const previewCont = updateUtteranceStopPreview(
+    preview74,
+    fullCorrection,
+    isEmergencyStopUtterance,
+    { voicedMs: 1100 },
+  );
+  assert.ok(previewCont && previewCont.sawNonStopContinuation === true);
+  assert.equal(isAmbiguousStopDraft(fullCorrection, { sawStopPreview: true }), false);
+  assert.equal(
+    isConflictingStopPreviewFinal(previewCont, fullCorrection, isEmergencyStopUtterance, {
+      voicedMs: 1200,
+    }),
+    false,
+  );
+  assert.equal(
+    decideVoiceFinalRoute({
+      text: fullCorrection,
+      statusActive: true,
+      bargeInActive: true,
+      voiceAutoSend: true,
+      isStop: false,
+      staleAfterStop: false,
+    }),
+    "steer",
+  );
+
+  // 3. Standalone short hard stops ("停" / "别动") remain responsive.
+  assert.equal(isEmergencyStopUtterance("别动", { partial: true }), true);
+  assert.equal(isEmergencyStopUtterance("别动"), true);
+  assert.equal(isEmergencyStopUtterance("停"), true);
+
+  // 4. Cross-window protected target & drag_start strict-mode copy humanization.
+  assert.equal(
+    humanizeNoticeText("blocked: protected target window"),
+    "目标窗口受保护，已暂停操作。",
+  );
+  assert.equal(
+    humanizeNoticeText(
+      "blocked: macOS independent activation unavailable (drag_start requires moving the macOS pointer)",
+    ),
+    "拖拽暂不支持独立绿光标激活，已暂停（未移动系统鼠标）。",
+  );
+});

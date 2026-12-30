@@ -3148,7 +3148,23 @@ class UiControlHub:
             if run_id != self._run_id:
                 return
             self._step = step
-            if action.kind is ActionKind.ASK and v32_control(action) != "confirm":
+            if v32_control(action) == "confirm":
+                detail = (action.reason or "").strip()
+                confirm_text = f"等待确认：{detail}" if detail else "等待确认：下一步高风险操作"
+                asyncio.run_coroutine_threadsafe(
+                    self.broadcast(
+                        {
+                            "type": "notice",
+                            "kind": "ask",
+                            "step": step,
+                            "text": confirm_text,
+                            "ok": True,
+                        }
+                    ),
+                    loop,
+                )
+                return
+            if action.kind is ActionKind.ASK:
                 last_ask.append(action.reason or "需要你补充信息或确认下一步")
             if action.kind in {ActionKind.DONE, ActionKind.ASK, ActionKind.NOOP}:
                 return

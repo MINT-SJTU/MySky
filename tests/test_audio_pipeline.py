@@ -4244,3 +4244,132 @@ def test_p0_short_onset_rolling_context_echo_guard_and_session_voiced_ms(
             await backend.close()
 
     asyncio.run(_exercise())
+
+
+def test_immediate_vs_final_stop_phrases_and_correction_opener_streaming() -> None:
+    """Correction openers ('不对'/'哦不对'/'等等'/'wait') never fire immediate partial stops."""
+    import asyncio
+
+    from mysky.audio import AudioStreamSession, MockASRBackend, is_immediate_stop_phrase
+    from mysky.audio.pipeline import AudioEvent
+
+    # 1. Hard immediate stops match both partial=True and partial=False.
+    for hard in (
+        "stop",
+        "STOP!",
+        "cancel",
+        "halt",
+        "abort",
+        "停",
+        "停下！",
+        "停止",
+        "取消",
+        "别动",
+        "停下来",
+    ):
+        assert is_immediate_stop_phrase(hard) is True, hard
+        assert is_stop_phrase(hard, partial=True) is True, hard
+        assert is_stop_phrase(hard) is True, hard
+
+    # 2. Correction/steering openers match ONLY finalized standalone utterances, never partials.
+    for opener in ("不对", "不对。", "哦，不对。", "等等", "等等！", "wait", "Wait."):
+        assert is_immediate_stop_phrase(opener) is False, opener
+        assert is_stop_phrase(opener, partial=True) is False, opener
+        assert is_stop_phrase(opener) is True, opener
+
+    # 3. Full correction sentence is never a stop phrase.
+    correction = "不对，先别搜那个，改成打开计算器"
+    assert is_immediate_stop_phrase(correction) is False
+    assert is_stop_phrase(correction, partial=True) is False
+    assert is_stop_phrase(correction) is False
+
+    # 4. Streaming AudioStreamSession: 74ms partial '不对' -> truncated '不对' -> full correction
+    #    never flags is_stop=True, while '停' and '别动' still flag immediate stop.
+    async def _stream() -> None:
+        sent: list[dict[str, object]] = []
+        flushed = asyncio.Event()
+
+        async def _send(payload: dict[str, object]) -> None:
+            sent.append(payload)
+            if payload.get("type") == "audio.flushed":
+                flushed.set()
+
+        asr = MockASRBackend(
+            [
+                "不对。",  # partial 1 (74ms)
+                "不对。",  # truncated chunk 0
+                correction,  # full final
+                "别动",  # immediate partial stop
+                "停",  # immediate final stop
+                "不对。",  # standalone complete final
+            ]
+        )
+        sess = AudioStreamSession(send_json=_send, asr=asr, sample_rate=16000)
+        pcm = _sine_wave(440.0, 0.2, 0.12)
+
+        async def _drain() -> None:
+            flushed.clear()
+            await sess.emit_flushed()
+            await asyncio.wait_for(flushed.wait(), timeout=2.0)
+
+        try:
+            await sess.emit(
+                AudioEvent(kind="utterance_partial", pcm16=pcm, utterance_id=1, voiced_ms=74),
+                active=True,
+            )
+            await asyncio.sleep(0.02)
+            await sess.emit(
+                AudioEvent(
+                    kind="utterance_end",
+                    pcm16=pcm,
+                    utterance_id=1,
+                    chunk_index=0,
+                    truncated=True,
+                    voiced_ms=120,
+                ),
+                active=True,
+            )
+            await sess.emit(
+                AudioEvent(
+                    kind="utterance_end",
+                    pcm16=pcm,
+                    utterance_id=1,
+                    chunk_index=1,
+                    truncated=False,
+                    voiced_ms=1400,
+                ),
+                active=True,
+            )
+            await _drain()
+
+            await sess.emit(
+                AudioEvent(kind="utterance_partial", pcm16=pcm, utterance_id=2, voiced_ms=120),
+                active=True,
+            )
+            await asyncio.sleep(0.02)
+            await sess.emit(
+                AudioEvent(kind="utterance_end", pcm16=pcm, utterance_id=2, voiced_ms=260),
+                active=True,
+            )
+            await sess.emit(
+                AudioEvent(kind="utterance_end", pcm16=pcm, utterance_id=3, voiced_ms=320),
+                active=True,
+            )
+            await _drain()
+        finally:
+            await sess.close()
+
+        partials = [m for m in sent if m.get("type") == "transcript.partial"]
+        finals = [m for m in sent if m.get("type") == "transcript.final"]
+        assert [(m["text"], m["is_stop"]) for m in partials] == [
+            ("不对。", False),
+            ("别动", True),
+        ]
+        assert [(m["text"], m["is_stop"], m["suppressed"]) for m in finals] == [
+            ("不对。", False, False),
+            (correction, False, False),
+            ("停", True, False),
+            ("不对。", True, False),
+        ]
+
+    asyncio.run(_stream())

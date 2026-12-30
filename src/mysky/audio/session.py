@@ -22,7 +22,13 @@ from typing import Any, Literal
 from fastapi import WebSocketDisconnect
 
 from .asr import ASRBackend
-from .pipeline import AudioEvent, is_asr_hallucination, is_stop_phrase, should_suppress_transcript
+from .pipeline import (
+    AudioEvent,
+    is_asr_hallucination,
+    is_immediate_stop_phrase,
+    is_stop_phrase,
+    should_suppress_transcript,
+)
 
 SendJsonFn = Callable[[dict[str, Any]], Awaitable[None]]
 UtteranceEnhancerFn = Callable[[bytes, int], bytes]
@@ -310,6 +316,7 @@ class AudioStreamSession:
                             payload = {
                                 "type": "transcript.partial",
                                 "text": partial_text,
+                                "is_stop": is_immediate_stop_phrase(partial_text),
                                 "bytes": len(current_ev.pcm16),
                                 "voiced_ms": current_ev.voiced_ms,
                                 "chunk_index": current_ev.chunk_index,
@@ -440,7 +447,15 @@ class AudioStreamSession:
                 {
                     "type": "transcript.final",
                     "text": transcript,
-                    "is_stop": False if suppressed else is_stop_phrase(transcript),
+                    "is_stop": (
+                        False
+                        if suppressed
+                        else (
+                            is_immediate_stop_phrase(transcript)
+                            if ev.truncated
+                            else is_stop_phrase(transcript)
+                        )
+                    ),
                     "suppressed": suppressed,
                     "bytes": len(ev.pcm16),
                     "voiced_ms": ev.voiced_ms,

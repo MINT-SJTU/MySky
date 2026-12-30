@@ -52,6 +52,7 @@ const ZH_FINAL_STOP_UNITS = [
   "算了",
   "哦不对",
   "不对",
+  "等等",
 ];
 
 const EN_IMMEDIATE_STOP_SET = new Set(["stop now", "stop it", "abort", "halt", "please stop"]);
@@ -146,6 +147,9 @@ export function isEmergencyStopUtterance(raw: string, opts?: { partial?: boolean
     const collected: string[] = [];
     let allMatched = true;
     for (const clause of zhClauses) {
+      if (PURE_VOICE_FILLERS.has(clause)) {
+        continue;
+      }
       const units = decomposeZhStopClause(clause);
       if (!units) {
         allMatched = false;
@@ -223,7 +227,14 @@ const PURE_VOICE_FILLERS = new Set([
 ]);
 
 const ZH_EMBEDDED_STOP_UNITS = ZH_FINAL_STOP_UNITS.filter(
-  (u) => u.length >= 2 && u !== "取消" && u !== "不对" && u !== "别点" && u !== "不要点",
+  (u) =>
+    u.length >= 2 &&
+    u !== "取消" &&
+    u !== "不对" &&
+    u !== "哦不对" &&
+    u !== "等等" &&
+    u !== "别点" &&
+    u !== "不要点",
 );
 const ZH_REMAINDER_STRIP_UNITS = ZH_FINAL_STOP_UNITS.filter(
   (u) => u.length >= 2 && u !== "别点" && u !== "不要点" && u !== "停止运行" && u !== "暂停运行",
@@ -480,6 +491,9 @@ export function humanizeNoticeText(
   if (/^blocked:\s*protected foreground window\b/i.test(text)) {
     return "当前前台窗口受保护，已暂停操作。";
   }
+  if (/^blocked:\s*protected target window\b/i.test(text)) {
+    return "目标窗口受保护，已暂停操作。";
+  }
   if (/^blocked:\s*unable to verify foreground window\b/i.test(text)) {
     return "无法确认当前前台窗口，请先切回目标应用后重试。";
   }
@@ -561,7 +575,7 @@ export function humanizeNoticeText(
     return "目标控件不支持独立激活（UIA 激活失败），已暂停。";
   }
   const indepActionMatch = text.match(
-    /^blocked:\s*(?:macOS|Windows) independent activation unavailable\s*\((double_click|right_click|drag)\s+requires moving the (?:macOS|Windows) pointer\)/i,
+    /^blocked:\s*(?:macOS|Windows) independent activation unavailable\s*\((double_click|right_click|drag(?:_start|_move)?)\s+requires moving the (?:macOS|Windows) pointer\)/i,
   );
   if (indepActionMatch) {
     const kind = indepActionMatch[1].toLowerCase();

@@ -13,22 +13,52 @@ import numpy as np
 
 from ..config import AudioSettings
 
-STOP_PHRASES: frozenset[str] = frozenset(
+# Unconditional immediate hard-stop phrases safe to trigger even on mid-speech partials
+# or truncated chunks (never includes steering openers like "不对" / "哦不对" / "等等").
+IMMEDIATE_STOP_PHRASES: frozenset[str] = frozenset(
     {
         "stop",
+        "stopnow",
+        "stopit",
+        "pleasestop",
         "cancel",
         "halt",
         "abort",
-        "wait",
         "停",
         "停下",
+        "停下来",
         "停止",
+        "停止执行",
+        "停止操作",
+        "停止任务",
+        "全部停止",
+        "停手",
+        "停停",
+        "停停停",
         "取消",
+        "别动",
+        "不要动",
+        "别点",
+        "别点了",
+        "不要点",
+        "不要点了",
+        "别操作",
+        "别操作了",
+        "不要操作",
+        "不要操作了",
+    }
+)
+# Steering / correction openers: only treated as stop commands when finalized standalone,
+# never as immediate mid-speech partial stops (e.g. "不对, 先别搜那个, 改成打开计算器").
+FINAL_ONLY_STOP_PHRASES: frozenset[str] = frozenset(
+    {
+        "wait",
         "不对",
         "哦不对",
         "等等",
     }
 )
+STOP_PHRASES: frozenset[str] = IMMEDIATE_STOP_PHRASES | FINAL_ONLY_STOP_PHRASES
 FILLER_NOISE_PHRASES: frozenset[str] = frozenset(
     {
         "啊",
@@ -129,16 +159,8 @@ _HOTWORD_UI_ACTIONS: frozenset[str] = frozenset(
 _ASR_HOTWORD_LEXICON: frozenset[str] = _HOTWORD_BROWSERS | _HOTWORD_SITES_APPS | _HOTWORD_UI_ACTIONS
 _EMERGENCY_STOP_GUARD_PHRASES: frozenset[str] = STOP_PHRASES | frozenset(
     {
-        "停止执行",
-        "停止操作",
-        "停止任务",
-        "全部停止",
         "停一下",
-        "停下来",
-        "停手",
         "停住",
-        "停停停",
-        "停停",
         "暂停执行",
         "暂停操作",
         "暂停任务",
@@ -148,19 +170,6 @@ _EMERGENCY_STOP_GUARD_PHRASES: frozenset[str] = STOP_PHRASES | frozenset(
         "取消操作",
         "取消任务",
         "算了",
-        "别点",
-        "不要点",
-        "别点了",
-        "不要点了",
-        "别动",
-        "不要动",
-        "别操作",
-        "别操作了",
-        "不要操作",
-        "不要操作了",
-        "stopnow",
-        "stopit",
-        "pleasestop",
         "pause",
         "cancelit",
         "cancelthat",
@@ -351,11 +360,20 @@ def is_asr_hallucination(
     return categories_hit >= 2 and len(token_set) >= 5
 
 
-def is_stop_phrase(text: str) -> bool:
+def is_immediate_stop_phrase(text: str) -> bool:
+    """Return True only for unconditional immediate hard-stop phrases (never steering openers)."""
     norm = normalize_phrase(text)
     if not norm:
         return False
-    return norm in STOP_PHRASES
+    return norm in IMMEDIATE_STOP_PHRASES
+
+
+def is_stop_phrase(text: str, *, partial: bool = False) -> bool:
+    """Return True for standalone stop phrases; with `partial=True`, only immediate hard stops."""
+    norm = normalize_phrase(text)
+    if not norm:
+        return False
+    return norm in (IMMEDIATE_STOP_PHRASES if partial else STOP_PHRASES)
 
 
 def should_suppress_transcript(

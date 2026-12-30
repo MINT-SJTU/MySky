@@ -1887,3 +1887,57 @@ async def test_stage2_immediate_release_under_ws_close_stall_reject_contract_and
     assert sum_live.completed is False and sum_live.reason == "pointer_release_failed"
     assert sum_live.steps == 1 and len(sum_live.receipts) == 1
     assert dev_live.up_attempts == 3 and dev_live.pointer_stuck is True
+
+
+def test_macos_default_independent_cursor_allows_cross_turn_drag_and_strict_env_blocks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """macOS default independent_cursor=True permits controlled cross-turn drag; strict env blocks."""
+    monkeypatch.delenv("MYSKY_MACOS_STRICT_INDEPENDENT_CURSOR", raising=False)
+    posted: list[tuple[str, tuple[float, float], int]] = []
+    quartz = SimpleNamespace(
+        kCGMouseButtonLeft=0,
+        kCGMouseButtonRight=1,
+        kCGMouseButtonCenter=2,
+        kCGHIDEventTap=0,
+        kCGEventMouseMoved="mouse_moved",
+        kCGEventLeftMouseDown="left_down",
+        kCGEventLeftMouseDragged="left_drag",
+        kCGEventLeftMouseUp="left_up",
+        CGEventCreateMouseEvent=lambda _s, typ, pt, b: (typ, pt, b),
+        CGEventPost=lambda _tap, ev: posted.append(ev),
+        CGWarpMouseCursorPosition=lambda _pt: 0,
+        CGAssociateMouseAndMouseCursorPosition=lambda _yes: 0,
+    )
+
+    rt = LocalDesktopRuntime(independent_cursor=True)
+    rt.system = "darwin"
+    rt.screen_bounds = lambda: (0, 0, 1001, 1001)  # type: ignore[method-assign]
+
+    click_act = DesktopAction(kind=ActionKind.CLICK, target=NormCoord(100, 100))
+    start_act = DesktopAction(kind=ActionKind.DRAG_START, target=NormCoord(100, 200))
+    move_act = DesktopAction(kind=ActionKind.DRAG_MOVE, target=NormCoord(300, 250))
+    assert rt.uses_independent_cursor(click_act) is True
+    assert rt.uses_independent_cursor(start_act) is False
+    assert rt.uses_independent_cursor(move_act) is False
+
+    with patch.dict(sys.modules, {"Quartz": quartz}):
+        r_start = rt.dispatch(start_act, "ind-1")
+        assert r_start.ok and rt.held_pointer == HeldPointer("left", 100, 200)
+        r_move = rt.dispatch(
+            DesktopAction(kind=ActionKind.MOVE, target=NormCoord(300, 250)), "ind-2"
+        )
+        assert r_move.ok and rt.held_pointer == HeldPointer("left", 300, 250)
+        r_rel = rt.dispatch(DesktopAction(kind=ActionKind.RELEASE), "ind-3")
+        assert r_rel.ok and rt.held_pointer is None
+        assert ("left_down", (100.0, 200.0), 0) in posted
+        assert ("left_up", (300.0, 250.0), 0) in posted
+
+        # Opt-in strict env var blocks DRAG_START with zero Quartz calls.
+        posted.clear()
+        monkeypatch.setenv("MYSKY_MACOS_STRICT_INDEPENDENT_CURSOR", "1")
+        assert rt.uses_independent_cursor(start_act) is True
+        r_blk = rt.dispatch(start_act, "ind-strict")
+        assert r_blk.ok is False and r_blk.blocked is True
+        assert "drag_start requires moving the macos pointer" in r_blk.detail.lower()
+        assert posted == [] and rt.held_pointer is None
