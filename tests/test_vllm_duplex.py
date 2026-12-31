@@ -26,12 +26,10 @@ from mysky.config import (
     validate_http_base_url,
 )
 from mysky.duplex import (
-    RealtimeDuplexPlanner,
     VllmDuplexPlanner,
     is_silent_output,
     strip_duplex_control_tags,
 )
-from mysky.duplex.bench import run_duplex_bench
 from mysky.gateway import create_gateway_app
 from mysky.protocol import ActionKind, FrameRecord
 from mysky.providers import PlannerError, TurnContext
@@ -185,12 +183,6 @@ def test_vllm_mysky_config_env_cli_and_url_fail_closed(monkeypatch: pytest.Monke
         DuplexSettings.from_env()
     monkeypatch.delenv("MYSKY_DUPLEX_SILENT_TOKEN_ID")
 
-    # Profile mismatch fail-fast
-    with pytest.raises(ValueError, match="vllm_mysky"):
-        RealtimeDuplexPlanner(DuplexSettings(profile="vllm_mysky"))
-    with pytest.raises(ValueError, match="vllm_mysky"):
-        VllmDuplexPlanner(DuplexSettings(profile="aura_silent"))
-
     # Endpoint resolution & URL fail-closed validation (strictly base_url; never hijacked by ws_url)
     p_default = VllmDuplexPlanner(DuplexSettings())
     assert p_default.endpoint == "http://127.0.0.1:8000/v1/chat/completions"
@@ -243,9 +235,6 @@ def test_vllm_mysky_config_env_cli_and_url_fail_closed(monkeypatch: pytest.Monke
     )
     assert gw_args.duplex_profile == "vllm_mysky"
     assert gw_args.duplex_base_url == "http://127.0.0.1:8000/v1"
-
-    bench_defaults = parser.parse_args(["duplex-bench"])
-    assert bench_defaults.profile == "vllm_mysky"
 
     assert main(["gateway", "--duplex-base-url", "ws://127.0.0.1:8000/v1"]) == 2
     assert (
@@ -670,17 +659,6 @@ def test_vllm_mysky_sync_hooks_without_loop_lru_cap_and_push_video_dedup() -> No
     assert "lru-0" not in planner._sessions
     assert f"lru-{_MAX_SESSIONS + 4}" in planner._sessions
 
-    # push_video_frame deduplicates digests without creating session turns
-    f1 = _mk_frame(1, payload=b"img-a")
-    f2 = _mk_frame(2, payload=b"img-b")
-    f_empty = _mk_frame(3, payload=b"")
-    assert asyncio.run(planner.push_video_frame("stateless", f1)) is False
-    assert asyncio.run(planner.push_video_frame("s-vid", f_empty)) is False
-    assert asyncio.run(planner.push_video_frame("s-vid", f1)) is True
-    assert asyncio.run(planner.push_video_frame("s-vid", f1)) is False
-    assert asyncio.run(planner.push_video_frame("s-vid", f2)) is True
-    assert "s-vid" not in planner._sessions
-
 
 @pytest.mark.asyncio
 async def test_vllm_mysky_fail_closed_errors_never_mutate_history() -> None:
@@ -873,26 +851,9 @@ async def test_vllm_mysky_streaming_partial_isolation_and_parse_retry_safety() -
     await client.aclose()
 
 
-def test_vllm_mysky_cli_duplex_bench_exit_zero() -> None:
-    assert main(["duplex-bench", "--profile", "vllm_mysky", "--action-format", "skydive_17"]) == 0
-    assert main(["duplex-bench", "--profile", "vllm_mysky", "--action-format", "json"]) == 0
-
-
 @pytest.mark.asyncio
-async def test_vllm_mysky_gateway_e2e_and_offline_bench() -> None:
-    # 1) Offline duplex-bench for both skydive_17 and json
-    for fmt in ("skydive_17", "json"):
-        report = await run_duplex_bench(profile="vllm_mysky", action_format=fmt)
-        assert report["profile"] == "vllm_mysky"
-        assert report["action_format"] == fmt
-        assert report["silent_gate_noop"] is True
-        assert report["step1_action"] == "click"
-        assert report["step2_action"] == "done"
-        assert report["confirm_clicks"] == 1
-        assert report["http_requests"] == 3
-        assert report["ws_connections"] == 0
-
-    # 2) Gateway /healthz default check
+async def test_vllm_mysky_gateway_e2e() -> None:
+    # 1) Gateway /healthz default check
     with TestClient(create_gateway_app(AppSettings())) as tc:
         health = tc.get("/healthz").json()
         assert health["ok"] is True
@@ -1071,13 +1032,13 @@ async def test_vllm_mysky_zero_secret_body_and_thought_leak(
         (
             "thought_skydive",
             "skydive_17",
-            httpx.Response(200, content=_single_chunk_sse(f"<think>{thought}</think>\nstop")),
+            httpx.Response(200, content=_single_chunk_sse(f"<think>{thought}\nstop")),
         ),
         (
             "thought_json",
             "json",
             httpx.Response(
-                200, content=_single_chunk_sse(f'<think>{thought}</think>\n{{"action":"done"}}')
+                200, content=_single_chunk_sse(f'<think>{thought}\n{{"action":"done"}}')
             ),
         ),
         ("transport_err", "skydive_17", httpx.ConnectError(f"failed with Bearer {canary}")),
@@ -1098,11 +1059,177 @@ async def test_vllm_mysky_zero_secret_body_and_thought_leak(
         )
         with pytest.raises(PlannerError) as err:
             await planner.plan(TurnContext(f"s-leak-{label}", 1, 1, "Work", frame))
+        import pickle
+
+        from fastapi.encoders import jsonable_encoder
+
         msg = str(err.value)
         assert canary not in msg, label
         assert thought not in msg, label
+        assert canary not in repr(err.value), label
+        assert thought not in repr(err.value), label
+        assert vars(err.value) == {}, label
+        encoded = str(jsonable_encoder(err.value))
+        pickled = pickle.dumps(err.value)
+        assert canary not in encoded and thought not in encoded, label
+        assert canary.encode() not in pickled and thought.encode() not in pickled, label
+        assert err.value.__cause__ is None, label
+        if label in {"http_503", "sse_error", "transport_err"}:
+            assert err.value.parse_detail is None, label
+            assert err.value.raw_text_snippet is None, label
         await planner.close()
         await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_vllm_mysky_parse_error_offline_diagnostics_without_str_leak(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Attach non-serialized parse_detail & 120-char raw_text_snippet while str/vars/pickle stay redacted."""
+    import pickle
+
+    from fastapi.encoders import jsonable_encoder
+
+    # 1) Direct PlannerError compatibility & 120-char truncation without leaking into str/repr/vars/pickle
+    plain = PlannerError("plain failure")
+    assert str(plain) == "plain failure"
+    assert plain.parse_detail is None
+    assert plain.raw_text_snippet is None
+    assert vars(plain) == {}
+
+    long_raw = "BAD_TOKEN_" + ("Z" * 180)
+    detailed = PlannerError(
+        "Duplex model emitted invalid Skydive-17 action",
+        parse_detail="Unknown Skydive verb 'tap'",
+        raw_text_snippet=long_raw,
+    )
+    assert str(detailed) == "Duplex model emitted invalid Skydive-17 action"
+    assert repr(detailed) == "PlannerError('Duplex model emitted invalid Skydive-17 action')"
+    assert vars(detailed) == {}
+    assert "BAD_TOKEN_" not in str(jsonable_encoder(detailed))
+    assert b"BAD_TOKEN_" not in pickle.dumps(detailed)
+    assert b"Unknown Skydive verb" not in pickle.dumps(detailed)
+    assert detailed.parse_detail == "Unknown Skydive verb 'tap'"
+    assert detailed.raw_text_snippet == long_raw[:120]
+    assert len(detailed.raw_text_snippet) == 120
+
+    # 2) Offline diagnostics across skydive_17, v32_stream (with retry keeping last attempt), and json
+    frame = _mk_frame(1)
+    long_bad_v32 = "<|respond|>bogus_verb " + ("x" * 150)
+    cases: list[tuple[str, DuplexSettings, list[str], str, str, str]] = [
+        (
+            "skydive_17",
+            DuplexSettings(profile="vllm_mysky", action_format="skydive_17", max_parse_retries=0),
+            ["<|respond|>tap 100,200"],
+            "Duplex model emitted invalid Skydive-17 action",
+            "tap",
+            "<|respond|>tap 100,200",
+        ),
+        (
+            "v32_retry_last_attempt",
+            DuplexSettings(
+                profile="vllm_mysky",
+                prompt_protocol="v32_stream",
+                max_parse_retries=1,
+            ),
+            ["missing_respond_prefix", long_bad_v32],
+            "Duplex model emitted invalid Skydive-17 action",
+            "bogus_verb",
+            long_bad_v32[:120],
+        ),
+        (
+            "json",
+            DuplexSettings(profile="vllm_mysky", action_format="json", max_parse_retries=0),
+            ['<|respond|>{"action":"not_a_real_kind"}'],
+            "Duplex model emitted invalid action JSON",
+            "not_a_real_kind",
+            '<|respond|>{"action":"not_a_real_kind"}',
+        ),
+    ]
+
+    def _v32_sse(content: str) -> bytes:
+        chunk = {
+            "id": "req-diag",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"content": content},
+                    "finish_reason": "stop",
+                    "stop_reason": 248046,
+                }
+            ],
+        }
+        return f"data: {json.dumps(chunk, ensure_ascii=False)}\n\ndata: [DONE]\n\n".encode()
+
+    for label, cfg, outputs, expected_msg, detail_needle, expected_snippet in cases:
+        queue = list(outputs)
+        use_v32_sse = cfg.prompt_protocol == "v32_stream"
+
+        def _handler(
+            request: httpx.Request,
+            q: list[str] = queue,
+            v32_wire: bool = use_v32_sse,
+        ) -> httpx.Response:
+            _ = request
+            raw = _v32_sse(q.pop(0)) if v32_wire else _single_chunk_sse(q.pop(0))
+            return httpx.Response(200, content=raw)
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+        planner = VllmDuplexPlanner(cfg, client=client)
+        with pytest.raises(PlannerError) as err_info:
+            await planner.plan(
+                TurnContext(f"s-diag-{label}", 1, 1, "Work", frame, platform_os="darwin")
+            )
+        exc = err_info.value
+        assert str(exc) == expected_msg, label
+        assert detail_needle not in str(exc), label
+        assert detail_needle not in repr(exc), label
+        assert vars(exc) == {}, label
+        assert detail_needle not in str(jsonable_encoder(exc)), label
+        assert detail_needle.encode() not in pickle.dumps(exc), label
+        assert exc.__cause__ is None, label
+        assert exc.parse_detail is not None and detail_needle in exc.parse_detail, label
+        assert exc.raw_text_snippet == expected_snippet, label
+        assert len(exc.raw_text_snippet) <= 120, label
+        await planner.close()
+        await client.aclose()
+
+    # 3) Reserved tokens are pre-cached in VllmDuplexPlanner.__init__ (not re-derived per step)
+    import mysky.duplex.v32_stream as v32_mod
+    import mysky.duplex.vllm_duplex as vllm_mod
+
+    derive_calls = 0
+    orig_derive = v32_mod.derive_reserved_tokens
+
+    def _counting_derive(tokenizer: Any | None = None) -> tuple[str, ...]:
+        nonlocal derive_calls
+        derive_calls += 1
+        return orig_derive(tokenizer)
+
+    monkeypatch.setattr(vllm_mod, "derive_reserved_tokens", _counting_derive)
+    monkeypatch.setattr(v32_mod, "derive_reserved_tokens", _counting_derive)
+
+    client_cache = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(200, content=_v32_sse("<|respond|>stop"))
+        )
+    )
+    planner_cache = VllmDuplexPlanner(
+        DuplexSettings(
+            profile="vllm_mysky",
+            prompt_protocol="v32_stream",
+        ),
+        client=client_cache,
+    )
+    assert derive_calls == 1
+    for step in (1, 2):
+        res = await planner_cache.plan(
+            TurnContext("s-cache", 1, step, "Finish", frame, platform_os="darwin")
+        )
+        assert res.action.kind is ActionKind.DONE
+    assert derive_calls == 1
+    await planner_cache.close()
+    await client_cache.aclose()
 
 
 @pytest.mark.asyncio
@@ -1359,6 +1486,8 @@ async def test_vllm_mysky_compact1f_text_only_history_ax_liveness_and_cli_flags(
             "vllm_mysky",
             "--duplex-max-image-rounds",
             "1",
+            "--duplex-evict-text-turns",
+            "4",
         ]
     )
     assert rc == 0
@@ -1366,6 +1495,7 @@ async def test_vllm_mysky_compact1f_text_only_history_ax_liveness_and_cli_flags(
     planner_cfg = captured_app[0].state.mysky.settings.duplex
     assert planner_cfg.max_image_rounds == 1
     assert planner_cfg.evict_image_rounds == 1
+    assert planner_cfg.evict_text_turns == 4
 
     assert main(["gateway", "--duplex-max-image-rounds", "0"]) == 2
     assert main(["gateway", "--duplex-max-image-rounds", "17"]) == 2

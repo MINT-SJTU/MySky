@@ -345,7 +345,7 @@ def test_settings_persistence_permissions_origin_token_isolation_and_cross_insta
         recovered = UiSettingsStore(bad_dir, UiSettings()).get()
         assert recovered.work_mode == "step"
         assert recovered.max_fps == 4.0
-        assert recovered.max_steps == 20
+        assert recovered.max_steps == 40
         assert recovered.gateway_auth_token == ""
     finally:
         os.umask(old_umask)
@@ -1064,10 +1064,8 @@ def test_legacy_confirm_destructive_ignored_and_supervised_confirm_enforced(
 async def test_ui_direct_duplex_probe_no_mode_exposure_and_e2e_run(
     tmp_path: pathlib.Path,
 ) -> None:
-    import websockets as ws_lib
-
     from mysky.config import DuplexSettings, ModelSettings, SafetySettings
-    from mysky.duplex import RealtimeDuplexPlanner
+    from mysky.duplex import VllmDuplexPlanner
 
     # 1. Local UI settings/status/WS snapshot never expose duplex_mode or grounding_model,
     #    and legacy disk files containing stale duplex_mode keys load cleanly.
@@ -1095,91 +1093,85 @@ async def test_ui_direct_duplex_probe_no_mode_exposure_and_e2e_run(
     assert rec.work_mode == "step"
     assert not hasattr(rec, "duplex_mode")
 
-    # 2. Live gateway probe + E2E full-duplex AURA Skydive-17 run via UiControlHub.
-    async def _aura_handler(ws: Any) -> None:
-        user_text = ""
-        async for raw in ws:
-            msg = json.loads(raw)
-            mtype = msg.get("type")
-            if mtype == "session.update":
-                eb = msg["session"]["extra_body"]
-                user_text = str(eb.get("aura_user_text") or "")
-                await ws.send(json.dumps({"type": "session.updated", "session": msg["session"]}))
-            elif mtype == "input_audio_buffer.commit":
-                delta = (
-                    "<|respond|>move 500,500\nclick"
-                    if "Step: 1" in user_text
-                    else "<|respond|>stop"
-                )
-                await ws.send(
-                    json.dumps({"type": "response.output_audio_transcript.delta", "delta": delta})
-                )
-                await ws.send(
-                    json.dumps({"type": "response.done", "response": {"status": "completed"}})
-                )
+    # 2. Live gateway probe + E2E full-duplex vllm_mysky Skydive-17 run via UiControlHub.
+    call_n = 0
 
-    async with ws_lib.serve(_aura_handler, "127.0.0.1", 0) as aura_srv:
-        aura_port = aura_srv.sockets[0].getsockname()[1]
-        duplex_cfg = DuplexSettings(
-            ws_url=f"ws://127.0.0.1:{aura_port}/v1/realtime?duplex=1",
-            model="AURA_2",
-            profile="aura_silent",
+    def _vllm_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_n
+        call_n += 1
+        out = (
+            "<|respond|>move 500,500\nclick<|im_end|>"
+            if call_n == 1
+            else "<|respond|>stop<|im_end|>"
         )
-        gw_cfg = AppSettings(
-            model=ModelSettings(provider="duplex"),
-            duplex=duplex_cfg,
+        sse = (
+            f"data: {json.dumps({'choices': [{'index': 0, 'delta': {'content': out}, 'finish_reason': 'stop', 'stop_reason': 248046}]})}\n\n"
+            "data: [DONE]\n\n"
+        ).encode()
+        return httpx.Response(200, content=sse)
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(_vllm_handler))
+    duplex_cfg = DuplexSettings(
+        base_url="http://127.0.0.1:8001/v1",
+        model="MySky-9B-test",
+        profile="vllm_mysky",
+    )
+    gw_cfg = AppSettings(
+        model=ModelSettings(provider="duplex"),
+        duplex=duplex_cfg,
+        safety=SafetySettings(mode="autonomous"),
+    )
+    gw_app = create_gateway_app(gw_cfg, planner=VllmDuplexPlanner(duplex_cfg, client=mock_client))
+    gw_srv = uvicorn.Server(uvicorn.Config(gw_app, host="127.0.0.1", port=0, log_level="error"))
+    gw_task = asyncio.create_task(gw_srv.serve())
+    while not gw_srv.started:
+        await asyncio.sleep(0.01)
+    try:
+        gw_port = gw_srv.servers[0].sockets[0].getsockname()[1]
+        gw_url = f"ws://127.0.0.1:{gw_port}/ws/session"
+        e2e_cfg = replace(
+            AppSettings(),
+            gateway_url=gw_url,
             safety=SafetySettings(mode="autonomous"),
         )
-        gw_app = create_gateway_app(gw_cfg, planner=RealtimeDuplexPlanner(duplex_cfg))
-        gw_srv = uvicorn.Server(uvicorn.Config(gw_app, host="127.0.0.1", port=0, log_level="error"))
-        gw_task = asyncio.create_task(gw_srv.serve())
-        while not gw_srv.started:
-            await asyncio.sleep(0.01)
-        try:
-            gw_port = gw_srv.servers[0].sockets[0].getsockname()[1]
-            gw_url = f"ws://127.0.0.1:{gw_port}/ws/session"
-            e2e_cfg = replace(
-                AppSettings(),
-                gateway_url=gw_url,
-                safety=SafetySettings(mode="autonomous"),
-            )
-            rt = VirtualDesktopRuntime()
-            e2e_ui = create_ui_app(
-                e2e_cfg,
-                virtual_runtime=True,
-                runtime_factory=lambda: rt,
-                state_dir=tmp_path / "e2e_ui",
-            )
+        rt = VirtualDesktopRuntime()
+        e2e_ui = create_ui_app(
+            e2e_cfg,
+            virtual_runtime=True,
+            runtime_factory=lambda: rt,
+            state_dir=tmp_path / "e2e_ui",
+        )
 
-            # Verify /api/gateway/probe returns clean duplex metadata without mode fields.
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=e2e_ui), base_url="http://127.0.0.1"
-            ) as probe_client:
-                probe = await probe_client.post(
-                    "/api/gateway/probe",
-                    headers=_auth_headers(e2e_ui),
-                    json={"gateway_url": gw_url},
-                )
-                assert probe.status_code == 200
-                pdata = probe.json()
-                assert pdata["ok"] is True
-                assert pdata["provider"] == "duplex"
-                assert pdata["model"] == "AURA_2"
-                assert pdata["duplex_profile"] == "aura_silent"
-                assert pdata["action_format"] == "skydive_17"
-                assert "duplex_mode" not in pdata
-                assert "duplex_modes" not in pdata
-                assert "grounding_model" not in pdata
+        # Verify /api/gateway/probe returns clean duplex metadata without mode fields.
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=e2e_ui), base_url="http://127.0.0.1"
+        ) as probe_client:
+            probe = await probe_client.post(
+                "/api/gateway/probe",
+                headers=_auth_headers(e2e_ui),
+                json={"gateway_url": gw_url},
+            )
+            assert probe.status_code == 200
+            pdata = probe.json()
+            assert pdata["ok"] is True
+            assert pdata["provider"] == "duplex"
+            assert pdata["model"] == "MySky-9B-test"
+            assert pdata["duplex_profile"] == "vllm_mysky"
+            assert pdata["action_format"] == "skydive_17"
+            assert "duplex_mode" not in pdata
+            assert "duplex_modes" not in pdata
+            assert "grounding_model" not in pdata
 
-            hub = e2e_ui.state.mysky_ui_hub
-            await hub.start_goal("Click CONFIRM")
-            assert hub._task is not None
-            await asyncio.wait_for(hub._task, timeout=5.0)
-            assert rt.buttons[0].clicked_count == 1
-            await hub.close()
-        finally:
-            gw_srv.should_exit = True
-            await gw_task
+        hub = e2e_ui.state.mysky_ui_hub
+        await hub.start_goal("Click CONFIRM")
+        assert hub._task is not None
+        await asyncio.wait_for(hub._task, timeout=5.0)
+        assert rt.buttons[0].clicked_count == 1
+        await hub.close()
+    finally:
+        gw_srv.should_exit = True
+        await gw_task
+        await mock_client.aclose()
 
 
 @pytest.mark.asyncio
@@ -2162,10 +2154,11 @@ def test_doctor_checks_local_asr_status_and_conditional_warning(
     assert "sherpa-onnx" in rep_qwen_onnx_inconsistent["local_asr_detail"]
     assert any("local ASR not ready" in w for w in rep_qwen_onnx_inconsistent["warnings"])
 
-    # sherpa_onnx_installed=False overrides local_asr_ready when optional FireRedASR2 is selected.
+    # Legacy MYSKY_LOCAL_ASR_MODEL=firered_asr2 smoothly coerces to active qwen3_asr_06b.
     monkeypatch.setenv("MYSKY_LOCAL_ASR_MODEL", "firered_asr2")
     monkeypatch.setattr(desktop_mod, "_has_module", lambda name: name != "sherpa_onnx")
     rep_inconsistent = desktop_mod.doctor_checks()
+    assert rep_inconsistent["local_asr_model"] == "qwen3_asr_06b"
     assert rep_inconsistent["sherpa_onnx_installed"] is False
     assert rep_inconsistent["local_asr_ready"] is False
     assert rep_inconsistent["local_asr_files_present"] is False
@@ -2330,7 +2323,7 @@ def test_audio_ws_flush_ack_in_local_mode(tmp_path: pathlib.Path) -> None:
         UiSettingsPatch(expected_revision=cur.revision, voice_channel="local")
     )
     pcm_300ms = (np.sin(2 * np.pi * 440 * np.arange(4800) / 16000) * 6500).astype("<i2").tobytes()
-    silence_800ms = bytes(26 * 1024)
+    silence_release = bytes((cfg.audio.silence_release_frames + 4) * 1024)
 
     with TestClient(app_local) as client:
         tk = client.post(
@@ -2351,7 +2344,7 @@ def test_audio_ws_flush_ack_in_local_mode(tmp_path: pathlib.Path) -> None:
             assert ws.receive_json() == {"type": "audio.flushed"}
 
             # 2. Multi-utterance followed by flush(ack=True) emits finals then audio.flushed last.
-            ws.send_bytes(pcm_300ms + silence_800ms + pcm_300ms)
+            ws.send_bytes(pcm_300ms + silence_release + pcm_300ms)
             ws.send_json({"type": "flush", "ack": True})
             ev_list: list[dict[str, Any]] = []
             while True:
@@ -3989,7 +3982,8 @@ def test_ui_denoise_modes_sensitivity_health_capabilities_and_audio_ready(
                     break
             assert seen_final is True
 
-        # 4. Switching local_asr_model persists, rejects invalid values, and guards expected_local_asr_model.
+        # 4. Switching local_asr_model persists, migrates legacy firered_asr2, rejects invalid values,
+        #    and guards expected_local_asr_model.
         bad_asr = client.put(
             "/api/settings",
             headers=headers,
@@ -3997,15 +3991,15 @@ def test_ui_denoise_modes_sensitivity_health_capabilities_and_audio_ready(
         )
         assert bad_asr.status_code == 422
 
-        upd_fr = client.put(
+        upd_17b = client.put(
             "/api/settings",
             headers=headers,
-            json={"expected_revision": s1["revision"], "local_asr_model": "firered_asr2"},
+            json={"expected_revision": s1["revision"], "local_asr_model": "qwen3_asr_17b"},
         )
-        assert upd_fr.status_code == 200
-        assert upd_fr.json()["local_asr_model"] == "firered_asr2"
-        h_fr = client.get("/api/health", headers=headers).json()
-        assert h_fr["audio_capabilities"]["local_asr_model"] == "firered_asr2"
+        assert upd_17b.status_code == 200
+        assert upd_17b.json()["local_asr_model"] == "qwen3_asr_17b"
+        h_17b = client.get("/api/health", headers=headers).json()
+        assert h_17b["audio_capabilities"]["local_asr_model"] == "qwen3_asr_17b"
 
         tk_mismatch = client.post(
             "/api/ws-ticket", headers=headers, json={"scope": "audio"}
@@ -4018,16 +4012,28 @@ def test_ui_denoise_modes_sensitivity_health_capabilities_and_audio_ready(
             assert err_msg["type"] == "audio.error"
             assert err_msg["code"] == "settings_mismatch"
 
-        tk_fr = client.post("/api/ws-ticket", headers=headers, json={"scope": "audio"}).json()[
+        tk_17b = client.post("/api/ws-ticket", headers=headers, json={"scope": "audio"}).json()[
             "ticket"
         ]
         with client.websocket_connect(
-            "/ws/hud-audio?expected_voice_channel=local&expected_local_asr_model=firered_asr2",
-            subprotocols=[WS_SUBPROTOCOL, f"{WS_TICKET_PREFIX}{tk_fr}"],
-        ) as ws_fr:
-            ready_fr = ws_fr.receive_json()
-            assert ready_fr["type"] == "audio.ready"
-            assert ready_fr["asr_backend"] == "firered_asr2"
+            "/ws/hud-audio?expected_voice_channel=local&expected_local_asr_model=qwen3_asr_17b",
+            subprotocols=[WS_SUBPROTOCOL, f"{WS_TICKET_PREFIX}{tk_17b}"],
+        ) as ws_17b:
+            ready_17b = ws_17b.receive_json()
+            assert ready_17b["type"] == "audio.ready"
+            assert ready_17b["asr_backend"] == "qwen3_asr_17b"
+
+        # Legacy persisted/submitted "firered_asr2" migrates cleanly to "qwen3_asr_06b".
+        upd_legacy = client.put(
+            "/api/settings",
+            headers=headers,
+            json={
+                "expected_revision": upd_17b.json()["revision"],
+                "local_asr_model": "firered_asr2",
+            },
+        )
+        assert upd_legacy.status_code == 200
+        assert upd_legacy.json()["local_asr_model"] == "qwen3_asr_06b"
 
 
 @pytest.mark.asyncio
@@ -4617,31 +4623,31 @@ async def test_ui_hub_local_asr_model_hot_switch_refcounted_close(
         assert model_qwen == "qwen3_asr_06b"
         assert isinstance(b_qwen, _StubBackend) and b_qwen.closed is False
 
-        # 2. Switch to firered_asr2 while b_qwen is still referenced -> must stay open until released.
+        # 2. Switch to qwen3_asr_17b while b_qwen is still referenced -> must stay open until released.
         updated = store.update(
-            UiSettingsPatch(expected_revision=store.get().revision, local_asr_model="firered_asr2")
+            UiSettingsPatch(expected_revision=store.get().revision, local_asr_model="qwen3_asr_17b")
         )
         await hub.reconcile_local_asr(updated)
         assert b_qwen.closed is False
 
-        # Acquiring new model returns firered_asr2 immediately.
-        b_fr, model_fr = await hub.acquire_local_asr()
-        assert model_fr == "firered_asr2"
-        assert isinstance(b_fr, _StubBackend) and b_fr is not b_qwen and b_fr.closed is False
+        # Acquiring new model returns qwen3_asr_17b immediately.
+        b_17, model_17 = await hub.acquire_local_asr()
+        assert model_17 == "qwen3_asr_17b"
+        assert isinstance(b_17, _StubBackend) and b_17 is not b_qwen and b_17.closed is False
 
         # Releasing the last ref on retired b_qwen closes it automatically.
         await hub.release_local_asr(b_qwen)
         assert b_qwen.closed is True
-        assert b_fr.closed is False
+        assert b_17.closed is False
 
-        # 3. Switching voice_channel off when idle closes b_fr immediately.
-        await hub.release_local_asr(b_fr)
-        assert b_fr.closed is False
+        # 3. Switching voice_channel off when idle closes b_17 immediately.
+        await hub.release_local_asr(b_17)
+        assert b_17.closed is False
         off_cfg = store.update(
             UiSettingsPatch(expected_revision=store.get().revision, voice_channel="off")
         )
         await hub.reconcile_local_asr(off_cfg)
-        assert b_fr.closed is True
+        assert b_17.closed is True
     finally:
         await hub.close()
 
@@ -5155,17 +5161,17 @@ def test_ui_server_voice_models_api_auth_download_cancel_delete_and_guards(
     from dataclasses import replace
 
     from mysky.audio import (
-        FIRERED_ASR2_DIR_NAME,
-        FIRERED_ASR2_URL,
         GTCRN_DENOISER_FILENAME,
         GTCRN_DENOISER_URL,
+        QWEN3_ASR_06B_ONNX_DIR_NAME,
+        QWEN3_ASR_06B_ONNX_URL,
         SILERO_VAD_FILENAME,
         SILERO_VAD_URL,
         ASRBackend,
     )
     from mysky.audio import asr as asr_mod
     from mysky.audio import enhancer as enh_mod
-    from mysky.ui_server import UiControlHub
+    from mysky.ui_server import UiControlHub, UiSettings
 
     def _varint(val: int) -> bytes:
         out = bytearray()
@@ -5181,22 +5187,21 @@ def test_ui_server_voice_models_api_auth_download_cancel_delete_and_guards(
     def _ld(fnum: int, payload: bytes) -> bytes:
         return _varint((fnum << 3) | 2) + _varint(len(payload)) + payload
 
-    kv_mt = _ld(1, b"model_type") + _ld(2, b"fire-red-asr-2-ctc")
-    kv_vs = _ld(1, b"vocab_size") + _ld(2, b"1005")
-    model_raw = _ld(14, kv_mt) + _ld(14, kv_vs) + _ld(99, b"\x00" * 1_050_000)
-    tokens_raw = ("\n".join(["<blk> 0"] + [f"t{i} {i}" for i in range(1, 1005)]) + "\n").encode(
-        "utf-8"
-    )
+    model_raw = b"\x08\x08" + _ld(7, _ld(5, _ld(9, b"\x00" * 1_050_000))) + _ld(8, b"\x10\x0d")
     tar_buf = io.BytesIO()
     with tarfile.open(fileobj=tar_buf, mode="w:bz2") as tf:
         for name, raw in (
-            (f"{FIRERED_ASR2_DIR_NAME}/model.int8.onnx", model_raw),
-            (f"{FIRERED_ASR2_DIR_NAME}/tokens.txt", tokens_raw),
+            (f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/conv_frontend.onnx", model_raw),
+            (f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/encoder.int8.onnx", model_raw),
+            (f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/decoder.int8.onnx", model_raw),
+            (f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/tokenizer/vocab.json", b'{"a": 0}'),
+            (f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/tokenizer/merges.txt", b"a b\n"),
+            (f"{QWEN3_ASR_06B_ONNX_DIR_NAME}/tokenizer/tokenizer_config.json", b"{}"),
         ):
             info = tarfile.TarInfo(name=name)
             info.size = len(raw)
             tf.addfile(info, io.BytesIO(raw))
-    firered_tar = tar_buf.getvalue()
+    onnx_tar = tar_buf.getvalue()
 
     models_dir = tmp_path / "models"
     models_dir.mkdir()
@@ -5204,16 +5209,19 @@ def test_ui_server_voice_models_api_auth_download_cancel_delete_and_guards(
     allow_finish = threading.Event()
 
     def _slow_fake_download(url: str, dest: pathlib.Path) -> None:
-        if url == FIRERED_ASR2_URL:
+        if url == QWEN3_ASR_06B_ONNX_URL:
             download_started.set()
             assert allow_finish.wait(timeout=5.0)
-            dest.write_bytes(firered_tar)
+            dest.write_bytes(onnx_tar)
         elif url == SILERO_VAD_URL:
             dest.write_bytes(b"v" * 120_000)
         elif url == GTCRN_DENOISER_URL:
             dest.write_bytes(b"g" * 60_000)
         else:
             raise AssertionError(f"Unexpected download URL: {url}")
+
+    # Legacy UiSettings(local_asr_model="firered_asr2") migrates cleanly to active default.
+    assert UiSettings(local_asr_model="firered_asr2").local_asr_model == "qwen3_asr_06b"  # type: ignore[arg-type]
 
     token = "voice-mgr-test-token"
     hdrs = {UI_TOKEN_HEADER: token}
@@ -5247,37 +5255,39 @@ def test_ui_server_voice_models_api_auth_download_cancel_delete_and_guards(
             assert tc.get("/api/audio/models").status_code == 401
             assert (
                 tc.post(
-                    "/api/audio/models/download", json={"asr_model": "firered_asr2"}
+                    "/api/audio/models/download", json={"asr_model": "qwen3_asr_06b"}
                 ).status_code
                 == 401
             )
             assert tc.post("/api/audio/models/cancel").status_code == 401
-            assert tc.delete("/api/audio/models/firered_asr2").status_code == 401
+            assert tc.delete("/api/audio/models/qwen3_asr_06b").status_code == 401
 
-            # 2. Initial inventory.
+            # 2. Initial inventory exposes only active models (no retired firered_asr2).
             init_resp = tc.get("/api/audio/models", headers=hdrs)
             assert init_resp.status_code == 200
             init_data = init_resp.json()
             assert init_data["ok"] is True
             assert init_data["download"]["state"] == "idle"
             by_id = {m["id"]: m for m in init_data["models"]}
-            assert by_id["firered_asr2"]["installed"] is False
+            assert set(by_id) == {"qwen3_asr_06b", "qwen3_asr_17b"}
+            assert by_id["qwen3_asr_06b"]["installed"] is False
             assert by_id["qwen3_asr_17b"]["installable"] is False
 
-            # 3. 400 validation errors: invalid model, invalid source, unsupported platform 1.7B.
+            # 3. 400 validation errors: invalid/retired model, invalid source, unsupported platform 1.7B.
+            for bad_id in ("bad_model", "firered_asr2"):
+                assert (
+                    tc.post(
+                        "/api/audio/models/download",
+                        headers=hdrs,
+                        json={"asr_model": bad_id},
+                    ).status_code
+                    == 400
+                )
             assert (
                 tc.post(
                     "/api/audio/models/download",
                     headers=hdrs,
-                    json={"asr_model": "bad_model"},
-                ).status_code
-                == 400
-            )
-            assert (
-                tc.post(
-                    "/api/audio/models/download",
-                    headers=hdrs,
-                    json={"asr_model": "firered_asr2", "source": "invalid_src"},
+                    json={"asr_model": "qwen3_asr_06b", "source": "invalid_src"},
                 ).status_code
                 == 400
             )
@@ -5287,14 +5297,16 @@ def test_ui_server_voice_models_api_auth_download_cancel_delete_and_guards(
                 json={"asr_model": "qwen3_asr_17b"},
             )
             assert r_unsup.status_code == 400
-            assert "local-asr-torch" in r_unsup.json()["detail"]
+            detail_17 = r_unsup.json()["detail"]
+            assert "Apple Silicon" in detail_17 and "Qwen3-ASR-0.6B" in detail_17
+            assert "local-asr-torch" not in detail_17
             assert tc.get("/api/audio/models", headers=hdrs).json()["download"]["state"] == "idle"
 
             # 4. Start download, verify 409 concurrent conflict & 409 delete-while-downloading, then cancel & clean.
             r_start = tc.post(
                 "/api/audio/models/download",
                 headers=hdrs,
-                json={"asr_model": "firered_asr2"},
+                json={"asr_model": "qwen3_asr_06b"},
             )
             assert r_start.status_code == 200
             assert download_started.wait(timeout=3.0)
@@ -5302,11 +5314,11 @@ def test_ui_server_voice_models_api_auth_download_cancel_delete_and_guards(
             r_conflict = tc.post(
                 "/api/audio/models/download",
                 headers=hdrs,
-                json={"asr_model": "firered_asr2"},
+                json={"asr_model": "qwen3_asr_06b"},
             )
             assert r_conflict.status_code == 409
 
-            r_del_while_dl = tc.delete("/api/audio/models/firered_asr2", headers=hdrs)
+            r_del_while_dl = tc.delete("/api/audio/models/qwen3_asr_06b", headers=hdrs)
             assert r_del_while_dl.status_code == 409
 
             r_cancel = tc.post("/api/audio/models/cancel", headers=hdrs)
@@ -5323,7 +5335,7 @@ def test_ui_server_voice_models_api_auth_download_cancel_delete_and_guards(
                 time.sleep(0.02)
             assert final_cancel_state == "cancelled"
             assert [p for p in models_dir.iterdir() if p.name.startswith(".")] == []
-            assert not (models_dir / FIRERED_ASR2_DIR_NAME).exists()
+            assert not (models_dir / QWEN3_ASR_06B_ONNX_DIR_NAME).exists()
 
             # Idempotent cancel when idle/terminal.
             r_cancel_idle = tc.post("/api/audio/models/cancel", headers=hdrs)
@@ -5336,7 +5348,7 @@ def test_ui_server_voice_models_api_auth_download_cancel_delete_and_guards(
             r_start2 = tc.post(
                 "/api/audio/models/download",
                 headers=hdrs,
-                json={"asr_model": "firered_asr2"},
+                json={"asr_model": "qwen3_asr_06b"},
             )
             assert r_start2.status_code == 200
             done_overview: dict[str, Any] = {}
@@ -5346,17 +5358,21 @@ def test_ui_server_voice_models_api_auth_download_cancel_delete_and_guards(
                     break
                 time.sleep(0.02)
             assert done_overview["download"]["state"] == "completed"
+            # Re-fetch after terminal state to avoid reading pre-publish inventory from the polling tick.
+            done_overview = tc.get("/api/audio/models", headers=hdrs).json()
+            assert done_overview["download"]["state"] == "completed"
             by_id_done = {m["id"]: m for m in done_overview["models"]}
-            assert by_id_done["firered_asr2"]["installed"] is True
-            assert by_id_done["firered_asr2"]["bytes_on_disk"] > 1_000_000
+            assert by_id_done["qwen3_asr_06b"]["installed"] is True
+            assert by_id_done["qwen3_asr_06b"]["bytes_on_disk"] > 1_000_000
             assert done_overview["silero_vad_ready"] is True
             assert done_overview["gtcrn_denoiser_ready"] is True
 
             # 6. DELETE rejects invalid model (400) and rejects when active audio session uses model (409).
             assert tc.delete("/api/audio/models/not_a_model", headers=hdrs).status_code == 400
-            hub.register_active_audio_session("as-live-1", "firered_asr2")
+            assert tc.delete("/api/audio/models/firered_asr2", headers=hdrs).status_code == 400
+            hub.register_active_audio_session("as-live-1", "qwen3_asr_06b")
             try:
-                r_in_use = tc.delete("/api/audio/models/firered_asr2", headers=hdrs)
+                r_in_use = tc.delete("/api/audio/models/qwen3_asr_06b", headers=hdrs)
                 assert r_in_use.status_code == 409
                 assert "关闭语音" in r_in_use.json()["detail"]
             finally:
@@ -5376,9 +5392,9 @@ def test_ui_server_voice_models_api_auth_download_cancel_delete_and_guards(
 
             cached_backend = _TrackedAsr()
             hub._local_asr = cached_backend
-            hub._local_asr_model_loaded = "firered_asr2"
+            hub._local_asr_model_loaded = "qwen3_asr_06b"
 
-            r_del = tc.delete("/api/audio/models/firered_asr2", headers=hdrs)
+            r_del = tc.delete("/api/audio/models/qwen3_asr_06b", headers=hdrs)
             assert r_del.status_code == 200
             del_data = r_del.json()
             assert cached_backend.closed is True
@@ -5390,8 +5406,8 @@ def test_ui_server_voice_models_api_auth_download_cancel_delete_and_guards(
             assert del_data["gtcrn_denoiser_ready"] is True
             assert (models_dir / SILERO_VAD_FILENAME).is_file()
             assert (models_dir / GTCRN_DENOISER_FILENAME).is_file()
-            assert not (models_dir / FIRERED_ASR2_DIR_NAME).exists()
-            assert {m["id"]: m["installed"] for m in del_data["models"]}["firered_asr2"] is False
+            assert not (models_dir / QWEN3_ASR_06B_ONNX_DIR_NAME).exists()
+            assert {m["id"]: m["installed"] for m in del_data["models"]}["qwen3_asr_06b"] is False
 
         # 8. Lifespan shutdown cancels an active download cleanly and leaves zero temp files.
         shutdown_started = threading.Event()
@@ -5421,7 +5437,7 @@ def test_ui_server_voice_models_api_auth_download_cancel_delete_and_guards(
             r_sd = tc_sd.post(
                 "/api/audio/models/download",
                 headers=hdrs,
-                json={"asr_model": "firered_asr2"},
+                json={"asr_model": "qwen3_asr_06b"},
             )
             assert r_sd.status_code == 200
             assert shutdown_started.wait(timeout=3.0)
@@ -5443,7 +5459,7 @@ def test_ui_server_voice_models_rev2_stalled_cancel_symlink_lock409_status_and_e
     from collections.abc import AsyncIterator
     from dataclasses import replace
 
-    from mysky.audio import FIRERED_ASR2_DIR_NAME
+    from mysky.audio import QWEN3_ASR_17B_DIR_NAME
     from mysky.audio import asr as asr_mod
     from mysky.audio import enhancer as enh_mod
     from mysky.audio import models as models_mod
@@ -5587,7 +5603,7 @@ def test_ui_server_voice_models_rev2_stalled_cancel_symlink_lock409_status_and_e
             r_sym = tc_sym.post(
                 "/api/audio/models/download",
                 headers=hdrs,
-                json={"asr_model": "firered_asr2"},
+                json={"asr_model": "qwen3_asr_06b"},
             )
             assert r_sym.status_code == 400
             assert "符号链接" in r_sym.json()["detail"]
@@ -5597,8 +5613,8 @@ def test_ui_server_voice_models_rev2_stalled_cancel_symlink_lock409_status_and_e
     # 3. DELETE lock contention (BlockingIOError) returns 409 (not 500), and deleting a non-selected
     #    model preserves the selected model's _local_asr_load_error.
     lock_dir = tmp_path / "models_lock"
-    (lock_dir / FIRERED_ASR2_DIR_NAME).mkdir(parents=True)
-    (lock_dir / FIRERED_ASR2_DIR_NAME / "dummy.bin").write_bytes(b"abc")
+    (lock_dir / QWEN3_ASR_17B_DIR_NAME).mkdir(parents=True)
+    (lock_dir / QWEN3_ASR_17B_DIR_NAME / "dummy.bin").write_bytes(b"abc")
     cfg_lock = replace(
         base_cfg,
         audio=replace(
@@ -5629,12 +5645,701 @@ def test_ui_server_voice_models_rev2_stalled_cancel_symlink_lock409_status_and_e
 
             with mp.context() as mp2:
                 mp2.setattr(models_mod, "_target_install_lock", _busy_lock)
-                r_busy = tc_lock.delete("/api/audio/models/firered_asr2", headers=hdrs)
+                r_busy = tc_lock.delete("/api/audio/models/qwen3_asr_17b", headers=hdrs)
                 assert r_busy.status_code == 409
                 assert "占用" in r_busy.json()["detail"]
 
-            # Delete non-selected firered_asr2 cleanly; selected qwen3_asr_06b load error must stay intact.
-            r_ok_del = tc_lock.delete("/api/audio/models/firered_asr2", headers=hdrs)
+            # Delete non-selected qwen3_asr_17b cleanly; selected qwen3_asr_06b load error must stay intact.
+            r_ok_del = tc_lock.delete("/api/audio/models/qwen3_asr_17b", headers=hdrs)
             assert r_ok_del.status_code == 200
             assert r_ok_del.json()["deleted"] is True
             assert hub_lock._local_asr_load_error == (("fp",), "本机 Qwen3 加载错误应保留")
+
+
+async def test_ui_hangup_outcome_reports_cancelled_not_done() -> None:
+    from types import SimpleNamespace
+
+    from mysky.client.controller import ControllerRunSummary
+    from mysky.ui_server import UiControlHub, _classify_end_reason_code
+
+    events: list[dict[str, Any]] = []
+
+    async def _broadcast(msg: dict[str, Any]) -> None:
+        events.append(msg)
+
+    summary = ControllerRunSummary(
+        goal="发送邮件",
+        completed=False,
+        steps=1,
+        revision=1,
+        reason="skydive_hangup",
+    )
+    await UiControlHub._broadcast_run_outcome(
+        SimpleNamespace(broadcast=_broadcast),  # type: ignore[arg-type]
+        summary,
+        ["prior ask should not override hangup"],
+    )
+    assert len(events) == 1
+    assert events[0]["kind"] == "info"
+    assert events[0]["ok"] is False
+    assert (
+        _classify_end_reason_code(completed=False, has_ask=True, raw_reason="skydive_hangup")
+        == "cancelled"
+    )
+
+
+@pytest.mark.asyncio
+async def test_p0_overlapping_utt_steer_keeps_barge_in_and_natural_completion_preserves_followup(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Single-source _audio_utterances: scoped barge-in keepalive, atomic partial_steer rebind, and voice stop_epoch/origin guards."""
+    from mysky.audio.asr import ASRBackend
+    from mysky.config import GatewaySettings, SafetySettings
+    from mysky.providers import PlannerResult, TurnContext, VisionPlanner
+    from mysky.ui_server import (
+        UiControlHub,
+        _run_local_asr_loop,
+        _UiAppContext,
+        _WsTicketStore,
+    )
+
+    # Part A: Live gateway + controller + UiControlHub verifying:
+    # 1) overlapping utt=1 steer while utt=2 is open for SAME (run_id, stop_epoch) keeps barge_in;
+    # 2) stale open utt=2 from a stopped/prior run NEVER pauses manual steer on a newer run (P1-3);
+    # 3) voice-originated start_goal / steer_goal carrying old stop_epoch are rejected (P1-2).
+    turn_calls: list[tuple[int, str]] = []
+    first_step_done = asyncio.Event()
+    utt1_steered_seen = asyncio.Event()
+    second_run_started = asyncio.Event()
+
+    class _OverlapPlanner(VisionPlanner):
+        model_name = "overlap-test"
+
+        async def plan(self, ctx: TurnContext) -> PlannerResult:
+            turn_calls.append((len(turn_calls) + 1, ctx.goal))
+            if "独立新任务" in ctx.goal:
+                second_run_started.set()
+                if "换成整理表格" in ctx.goal:
+                    act = DesktopAction(kind=ActionKind.DONE, reason="skydive_stop")
+                else:
+                    act = DesktopAction(
+                        kind=ActionKind.CLICK, target=NormCoord(400, 400), label="note"
+                    )
+            elif "utt2" in ctx.goal:
+                act = DesktopAction(kind=ActionKind.DONE, reason="skydive_stop")
+            elif "utt1" in ctx.goal:
+                utt1_steered_seen.set()
+                act = DesktopAction(kind=ActionKind.DONE, reason="skydive_stop")
+            else:
+                first_step_done.set()
+                act = DesktopAction(kind=ActionKind.CLICK, target=NormCoord(500, 500), label="btn")
+            return PlannerResult(action=act, latency_ms=1.0, model=self.model_name)
+
+    gw_app = create_gateway_app(
+        AppSettings(gateway=GatewaySettings(max_fps=15.0)),
+        planner=_OverlapPlanner(),
+    )
+    gw_srv = uvicorn.Server(uvicorn.Config(gw_app, host="127.0.0.1", port=0, log_level="error"))
+    gw_task = asyncio.create_task(gw_srv.serve())
+    while not gw_srv.started:
+        await asyncio.sleep(0.01)
+    gw_port = gw_srv.servers[0].sockets[0].getsockname()[1]
+
+    try:
+        cfg_a = AppSettings(
+            gateway=GatewaySettings(max_fps=15.0),
+            safety=SafetySettings(mode="autonomous", max_steps=6),
+            gateway_url=f"ws://127.0.0.1:{gw_port}/ws/session",
+        )
+        store_a = UiSettingsStore(tmp_path / "overlap_a", UiSettings.from_app_settings(cfg_a))
+        hub_a = UiControlHub(cfg_a, store_a, virtual_runtime=True, auto_update_background=False)
+        try:
+            assert await hub_a.start_goal("initial goal") is True
+            await asyncio.wait_for(first_step_done.wait(), timeout=3.0)
+            assert hub_a.active_run_id() == 1
+            assert hub_a.last_completed_run_id() is None
+
+            # utt=2 opens while run 1 is running -> barge_in active, open utterance tracked.
+            hub_a.record_audio_utterance_event("as-1", 2, is_open=True)
+            assert hub_a.has_open_audio_utterance() is True
+            assert await hub_a.barge_in() is True
+            assert hub_a.status_dict()["barge_in"] is True
+
+            # Late utt=1 final sends steer_goal while utt=2 is STILL open for same (run 1, epoch 0):
+            # must NOT clear barge_in or let run 1 exit early on skydive_stop!
+            assert (
+                await hub_a.steer_goal(
+                    "utt1",
+                    expected_stop_epoch=0,
+                    utterance_id="1",
+                    audio_session_id="as-1",
+                    origin_run_id=1,
+                )
+                is True
+            )
+            assert hub_a.status_dict()["barge_in"] is True
+            await asyncio.sleep(0.15)
+            assert hub_a.active_run_id() == 1
+            assert hub_a.status_dict()["barge_in"] is True
+            assert not utt1_steered_seen.is_set()
+
+            # utt=2 finishes speaking -> closes open utterance and steers -> clears barge_in -> completes!
+            hub_a.record_audio_utterance_event("as-1", 2, is_open=False)
+            assert hub_a.has_open_audio_utterance() is False
+            assert (
+                await hub_a.steer_goal(
+                    "utt2",
+                    expected_stop_epoch=0,
+                    utterance_id="2",
+                    audio_session_id="as-1",
+                    origin_run_id=1,
+                )
+                is True
+            )
+            assert hub_a.status_dict()["barge_in"] is False
+
+            for _ in range(100):
+                if hub_a.active_run_id() is None:
+                    break
+                await asyncio.sleep(0.02)
+            assert hub_a.active_run_id() is None
+            assert hub_a.last_completed_run_id() == 1
+            assert hub_a.status_dict()["last_completed_run_id"] == 1
+            assert any("utt1" in g and "utt2" in g for _, g in turn_calls)
+
+            # P1-3 + P1-2: Open stale utt=3 from epoch 0, then POST /api/stop (epoch -> 1).
+            hub_a.record_audio_utterance_event("as-1", 3, is_open=True)
+            assert await hub_a.stop_goal("manual_stop") is False
+            assert hub_a.stop_epoch == 1
+            assert hub_a.last_completed_run_id() is None
+            assert hub_a.status_dict()["last_completed_run_id"] is None
+
+            # In-flight voice task.start / task.steer from old epoch 0 MUST be rejected (P1-2)!
+            assert (
+                await hub_a.start_goal(
+                    "stale voice start",
+                    expected_stop_epoch=0,
+                    utterance_id="3",
+                    audio_session_id="as-1",
+                )
+                is False
+            )
+            assert (
+                await hub_a.steer_goal(
+                    "stale voice steer",
+                    expected_stop_epoch=0,
+                    utterance_id="3",
+                    audio_session_id="as-1",
+                )
+                is False
+            )
+            assert hub_a.active_run_id() is None
+
+            # Start an independent manual task in epoch 1 while old utt=3 is STILL open:
+            # 1) Stale barge_in / hold_barge_in carrying old origin_run_id=1 or stop_epoch=0 MUST be rejected (Rev 3 P1-2)!
+            # 2) Stale late steer_goal carrying origin_run_id=1 after mic-off cleared _audio_utterances MUST be rejected (Rev 3 P1-1)!
+            # 3) Manual steer MUST NOT be paused by stale utt=3 and MUST finish immediately (P1-3)!
+            assert await hub_a.start_goal("独立新任务整理笔记") is True
+            await asyncio.wait_for(second_run_started.wait(), timeout=3.0)
+            new_rid = hub_a.active_run_id()
+            assert new_rid is not None and new_rid >= 2
+            assert hub_a.has_open_audio_utterance() is False
+            assert (
+                await hub_a.barge_in(
+                    expected_stop_epoch=0,
+                    utterance_id="3",
+                    audio_session_id="as-1",
+                    origin_run_id=1,
+                )
+                is False
+            )
+            assert (
+                await hub_a.barge_in(
+                    expected_stop_epoch=1,
+                    origin_run_id=1,
+                )
+                is False
+            )
+            assert hub_a.status_dict()["barge_in"] is False
+            # Simulate mic-off clearing the audio session table while run 2 is active (tailOff):
+            hub_a.clear_audio_utterances("as-1")
+            assert (
+                await hub_a.steer_goal(
+                    "然后发送草稿给同事",
+                    expected_stop_epoch=1,
+                    utterance_id="2",
+                    audio_session_id="as-1",
+                    origin_run_id=1,
+                )
+                is False
+            )
+            assert (
+                await hub_a.hold_barge_in(
+                    run_id=new_rid,
+                    reason="speech",
+                    require_run_id=True,
+                    expected_stop_epoch=1,
+                    origin_run_id=1,
+                )
+                is False
+            )
+            assert await hub_a.steer_goal("换成整理表格") is True
+            assert hub_a.status_dict()["barge_in"] is False
+            for _ in range(100):
+                if hub_a.active_run_id() is None:
+                    break
+                await asyncio.sleep(0.02)
+            assert hub_a.active_run_id() is None
+            assert hub_a.last_completed_run_id() == new_rid
+            # Legitimate mic-off natural-completion handoff (table cleared, idle, origin == last_completed_run_id) stays valid:
+            assert (
+                hub_a._is_voice_command_stale(
+                    expected_stop_epoch=1,
+                    utterance_id="9",
+                    audio_session_id="as-closed",
+                    origin_run_id=new_rid,
+                )
+                is False
+            )
+        finally:
+            await hub_a.close()
+    finally:
+        gw_srv.should_exit = True
+        await gw_task
+
+    # Part B: Local /ws/hud-audio single-source scenarios:
+    # - natural_complete: utt=2 after run 1 natural completion preserves true origin_run_id=1, stop_epoch=0, and text;
+    # - natural_partial_steer: partial_steer starts streaming_init run 2 & atomically rebinds rec.origin_run_id=2;
+    # - foreign_after_short_partial: short partial while idle does NOT clear origin_run_id=1 -> external run 2 blocks final;
+    # - streaming_init_failed_after_rebind: partial_steer binds run 2 -> run 2 fails -> utt=2 final blocked (no run 3!);
+    # - failed_run / stop_goal / new_run controls + failed_run residual partial_steer rejected (Neon P1-1(c)).
+    t = np.arange(int(16000 * 0.50), dtype=np.float32) / 16000.0
+    pcm_speech = (
+        np.clip(0.30 * np.sin(2.0 * np.pi * 440.0 * t) * 32767.0, -32768, 32767)
+        .astype(np.int16)
+        .tobytes()
+    )
+
+    class _ControlledAsr(ASRBackend):
+        def __init__(self, reply: str = "然后提这个 issue") -> None:
+            self.final_started = asyncio.Event()
+            self.release_final = asyncio.Event()
+            self.reply = reply
+
+        async def transcribe(self, pcm16: bytes, *, sample_rate: int = 16000) -> str:
+            _ = (pcm16, sample_rate)
+            self.final_started.set()
+            await self.release_final.wait()
+            return self.reply
+
+    async def _run_single_case(mode: str) -> list[dict[str, Any]]:
+        asr = _ControlledAsr(
+            reply="然后" if mode == "foreign_after_short_partial" else "然后提这个 issue"
+        )
+        cfg = AppSettings()
+        store = UiSettingsStore(tmp_path / f"case_{mode}", UiSettings.from_app_settings(cfg))
+        hub = UiControlHub(
+            cfg, store, virtual_runtime=True, local_asr=asr, auto_update_background=False
+        )
+        ctx = _UiAppContext(
+            store=store,
+            hub=hub,
+            tickets=_WsTicketStore(),
+            ui_token=f"tok-{mode}",
+            instance_id=f"inst-{mode}",
+            virtual_runtime=True,
+            dist_dir=tmp_path / "dist",
+        )
+        in_q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        sent: list[dict[str, Any]] = []
+        partial_ev = asyncio.Event()
+        final_ev = asyncio.Event()
+
+        class _QueueWs:
+            async def receive(self) -> dict[str, Any]:
+                return await in_q.get()
+
+            async def send_json(self, payload: dict[str, Any]) -> None:
+                sent.append(payload)
+                if payload.get("type") == "transcript.partial":
+                    partial_ev.set()
+                elif payload.get("type") == "transcript.final":
+                    final_ev.set()
+
+        # Simulate active run 1 when utt begins.
+        hub._run_id = 1
+        hub._state = "running"
+        session_id = f"as-{mode}"
+        loop_task = asyncio.create_task(
+            _run_local_asr_loop(
+                _QueueWs(),  # type: ignore[arg-type]
+                asyncio.Lock(),
+                ctx,
+                audio_session_id=session_id,
+            )
+        )
+        partial_ms = (
+            250
+            if mode
+            in {
+                "foreign_after_short_partial",
+                "natural_partial_steer",
+                "streaming_init_failed_after_rebind",
+            }
+            else 0
+        )
+        await in_q.put(
+            {
+                "type": "websocket.receive",
+                "text": json.dumps(
+                    {"type": "state", "active": True, "partial_interval_ms": partial_ms}
+                ),
+            }
+        )
+        await in_q.put({"type": "websocket.receive", "bytes": pcm_speech})
+
+        if mode == "foreign_after_short_partial":
+            # Astra P1-1 (`foreign`): short partial after natural completion MUST NOT erase origin_run_id=1.
+            await asyncio.wait_for(asr.final_started.wait(), timeout=2.0)
+            await hub._finalize_worker_run(1, completed=True)
+            asr.release_final.set()
+            await asyncio.wait_for(partial_ev.wait(), timeout=2.0)
+            p_msg = next(m for m in sent if m.get("type") == "transcript.partial")
+            assert p_msg["origin_run_id"] == 1
+            assert p_msg["stop_epoch"] == 0
+            # External manual run 2 starts -> utt's final MUST be suppressed as stale!
+            hub._invalidate_active_sync(release_task_lock=False)
+            hub._state = "running"
+            assert hub.active_run_id() == 2
+            asr.reply = "然后发送草稿给同事"
+            await in_q.put({"type": "websocket.receive", "text": json.dumps({"type": "flush"})})
+            await asyncio.wait_for(final_ev.wait(), timeout=2.0)
+            await in_q.put({"type": "websocket.disconnect"})
+            await asyncio.wait_for(loop_task, timeout=2.0)
+            await hub.close()
+            return [m for m in sent if m.get("type") == "transcript.final"]
+
+        if mode in {"natural_partial_steer", "streaming_init_failed_after_rebind"}:
+            await asyncio.wait_for(asr.final_started.wait(), timeout=2.0)
+            await hub._finalize_worker_run(1, completed=True)
+            asr.release_final.set()
+            await asyncio.wait_for(partial_ev.wait(), timeout=2.0)
+            # partial_steer creates streaming_init run 2 and atomically rebinds ONLY this utterance to run 2.
+            assert (
+                await hub.partial_steer(
+                    "然后提这个 issue",
+                    utterance_id="1",
+                    stop_epoch=0,
+                    audio_session_id=session_id,
+                )
+                is True
+            )
+            assert hub.active_run_id() == 2
+            found_after = hub.lookup_audio_utterance("1", audio_session_id=session_id)
+            assert found_after is not None and found_after[1].origin_run_id == 2
+            if mode == "streaming_init_failed_after_rebind":
+                # Simulate takeover/hangup ending run 2 with completed=False -> final MUST be suppressed!
+                await hub._finalize_worker_run(2, completed=False)
+                assert hub.active_run_id() is None
+                assert hub.last_completed_run_id() is None
+            await in_q.put({"type": "websocket.receive", "text": json.dumps({"type": "flush"})})
+            await asyncio.wait_for(final_ev.wait(), timeout=2.0)
+            await in_q.put({"type": "websocket.disconnect"})
+            await asyncio.wait_for(loop_task, timeout=2.0)
+            await hub.close()
+            return [m for m in sent if m.get("type") == "transcript.final"]
+
+        await in_q.put({"type": "websocket.receive", "text": json.dumps({"type": "flush"})})
+        await asyncio.wait_for(asr.final_started.wait(), timeout=2.0)
+
+        if mode == "natural_complete":
+            await hub._finalize_worker_run(1, completed=True)
+            assert hub.active_run_id() is None
+            assert hub.last_completed_run_id() == 1
+        elif mode == "failed_run":
+            await hub._finalize_worker_run(1, completed=False)
+            assert hub.active_run_id() is None
+            assert hub.last_completed_run_id() is None
+            # Neon P1-1(c): residual partial_steer from failed run 1 MUST be rejected!
+            assert (
+                await hub.partial_steer(
+                    "再打开浏览器",
+                    utterance_id="1",
+                    stop_epoch=0,
+                    audio_session_id=session_id,
+                )
+                is False
+            )
+            assert hub.active_run_id() is None
+        elif mode == "stop_goal":
+            await hub._finalize_worker_run(1, completed=True)
+            await hub.stop_goal("emergency_stop")
+            assert hub.last_completed_run_id() is None
+        elif mode == "new_run":
+            await hub._finalize_worker_run(1, completed=True)
+            hub._invalidate_active_sync(release_task_lock=False)
+            hub._state = "running"
+            assert hub.active_run_id() == 2
+            assert hub.last_completed_run_id() is None
+            # Residual partial_steer from run 1 MUST NOT inject into foreign run 2!
+            assert (
+                await hub.partial_steer(
+                    "再打开浏览器",
+                    utterance_id="1",
+                    stop_epoch=0,
+                    audio_session_id=session_id,
+                )
+                is False
+            )
+
+        asr.release_final.set()
+        await asyncio.wait_for(final_ev.wait(), timeout=2.0)
+        await in_q.put({"type": "websocket.disconnect"})
+        await asyncio.wait_for(loop_task, timeout=2.0)
+        await hub.close()
+        return [m for m in sent if m.get("type") == "transcript.final"]
+
+    # Positive 1: natural completion idle handoff -> keeps true origin_run_id=1, stop_epoch=0, text preserved.
+    nat_finals = await _run_single_case("natural_complete")
+    assert len(nat_finals) == 1
+    assert nat_finals[0]["text"] == "然后提这个 issue"
+    assert nat_finals[0]["suppressed"] is False
+    assert nat_finals[0].get("stale_after_stop") is None
+    assert nat_finals[0]["origin_run_id"] == 1
+    assert nat_finals[0]["stop_epoch"] == 0
+
+    # Positive 2 (Neon P1-1(a)): partial_steer atomically rebinds origin_run_id=2 -> final passes with origin_run_id=2!
+    ps_finals = await _run_single_case("natural_partial_steer")
+    assert len(ps_finals) == 1
+    assert ps_finals[0]["text"] == "然后提这个 issue"
+    assert ps_finals[0]["suppressed"] is False
+    assert ps_finals[0].get("stale_after_stop") is None
+    assert ps_finals[0]["origin_run_id"] == 2
+    assert ps_finals[0]["stop_epoch"] == 0
+
+    # Negative controls: foreign short-partial, failed rebind (takeover2/hangup2), failed_run, stop_goal, new_run.
+    for blocked_mode, expected_origin in (
+        ("foreign_after_short_partial", 1),
+        ("streaming_init_failed_after_rebind", 2),
+        ("failed_run", 1),
+        ("stop_goal", 1),
+        ("new_run", 1),
+    ):
+        blocked_finals = await _run_single_case(blocked_mode)
+        assert len(blocked_finals) == 1, blocked_mode
+        assert blocked_finals[0]["text"] == "", blocked_mode
+        assert blocked_finals[0]["suppressed"] is True, blocked_mode
+        assert blocked_finals[0]["stale_after_stop"] is True, blocked_mode
+        assert blocked_finals[0]["stale_from_ended_run"] is True, blocked_mode
+        assert blocked_finals[0]["origin_run_id"] == expected_origin, blocked_mode
+        assert blocked_finals[0]["stop_epoch"] == 0, blocked_mode
+
+
+@pytest.mark.asyncio
+async def test_ui_server_v32_confirm_hud_notice_and_supervised_confirm_click_gate(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Supervised v32_confirm emits instant HUD notice and blocks subsequent click until approved/denied."""
+    import websockets
+
+    from mysky.config import DuplexSettings, SafetySettings
+    from mysky.duplex import VllmDuplexPlanner
+
+    v32_cfg = DuplexSettings(prompt_protocol="v32_stream")
+    scripted = [
+        # Run 1 (approve): confirm card -> click -> stop
+        ("<|respond|>confirm 30000 500,500 : 确认删除文件？", 248046),
+        ("<|respond|>move 500,500\nclick", 248046),
+        ("<|respond|>stop", 248046),
+        # Run 2 (deny): confirm card -> click (denied, never executes)
+        ("<|respond|>confirm 30000 500,500 : 确认删除文件？", 248046),
+        ("<|respond|>move 500,500\nclick", 248046),
+    ]
+
+    def _sse_reply(_req: httpx.Request) -> httpx.Response:
+        content, stop = scripted.pop(0) if scripted else ("<|respond|>stop", 248046)
+        payload = json.dumps(
+            {
+                "id": f"req-{len(scripted)}",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"content": content},
+                        "finish_reason": "stop",
+                        "stop_reason": stop,
+                    }
+                ],
+            }
+        )
+        return httpx.Response(200, content=f"data: {payload}\n\ndata: [DONE]\n\n".encode())
+
+    gw_cfg = AppSettings(
+        duplex=v32_cfg,
+        safety=SafetySettings(mode="supervised", max_steps=10),
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_sse_reply)) as mock_hc:
+        gw_app = create_gateway_app(gw_cfg, planner=VllmDuplexPlanner(v32_cfg, client=mock_hc))
+        gw_server = uvicorn.Server(
+            uvicorn.Config(gw_app, host="127.0.0.1", port=0, log_level="error")
+        )
+        gw_task = asyncio.create_task(gw_server.serve())
+        while not gw_server.started:
+            await asyncio.sleep(0.01)
+        gw_port = gw_server.servers[0].sockets[0].getsockname()[1]
+
+        runtime = VirtualDesktopRuntime()
+        ui_cfg = replace(
+            AppSettings(),
+            gateway_url=f"ws://127.0.0.1:{gw_port}/ws/session",
+            safety=SafetySettings(mode="supervised", max_steps=10),
+        )
+        ui_app = create_ui_app(
+            ui_cfg,
+            virtual_runtime=True,
+            runtime_factory=lambda: runtime,
+            state_dir=tmp_path / "v32_confirm_state",
+            local_asr=MockASRBackend(["不对。", "不对，先别搜那个，改成打开计算器"]),
+        )
+        ui_server = uvicorn.Server(
+            uvicorn.Config(ui_app, host="127.0.0.1", port=0, log_level="error")
+        )
+        ui_task = asyncio.create_task(ui_server.serve())
+        while not ui_server.started:
+            await asyncio.sleep(0.01)
+        ui_port = ui_server.servers[0].sockets[0].getsockname()[1]
+        token = ui_app.state.mysky_ui_token
+
+        try:
+            async with httpx.AsyncClient(
+                base_url=f"http://127.0.0.1:{ui_port}",
+                headers={UI_TOKEN_HEADER: token},
+                trust_env=False,
+            ) as api_client:
+                t_hud = (await api_client.post("/api/ws-ticket", json={"scope": "hud"})).json()[
+                    "ticket"
+                ]
+                t_aud = (await api_client.post("/api/ws-ticket", json={"scope": "audio"})).json()[
+                    "ticket"
+                ]
+
+            ws_url = f"ws://127.0.0.1:{ui_port}/ws/hud"
+            async with websockets.connect(
+                ws_url,
+                subprotocols=[
+                    websockets.Subprotocol(WS_SUBPROTOCOL),
+                    websockets.Subprotocol(f"{WS_TICKET_PREFIX}{t_hud}"),
+                ],
+            ) as ws:
+                snap = json.loads(await ws.recv())
+                assert snap["type"] == "snapshot"
+
+                # Run 1: v32_confirm emits instant HUD notice -> click triggers confirm.request & blocks until approved.
+                await ws.send(json.dumps({"type": "task.start", "goal": "删除临时文件"}))
+                saw_confirm_notice = False
+                saw_confirm_req = False
+                saw_done = False
+                for _ in range(40):
+                    ev = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
+                    if (
+                        ev.get("type") == "notice"
+                        and ev.get("kind") == "ask"
+                        and "等待确认：确认删除文件？" in str(ev.get("text") or "")
+                    ):
+                        saw_confirm_notice = True
+                    elif ev.get("type") == "confirm.request":
+                        saw_confirm_req = True
+                        assert saw_confirm_notice is True
+                        assert "确认删除文件？" in str(ev.get("reason") or "")
+                        # Click MUST remain blocked until user replies.
+                        await asyncio.sleep(0.05)
+                        assert runtime.buttons[0].clicked_count == 0
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "confirm.reply",
+                                    "request_id": ev["request_id"],
+                                    "approved": True,
+                                }
+                            )
+                        )
+                    elif ev.get("type") == "notice" and ev.get("kind") == "done":
+                        saw_done = True
+                        break
+                assert saw_confirm_notice is True
+                assert saw_confirm_req is True
+                assert saw_done is True
+                assert runtime.buttons[0].clicked_count == 1
+
+                # Run 2: deny confirmation -> click never executes.
+                await ws.send(json.dumps({"type": "task.start", "goal": "再次删除临时文件"}))
+                saw_notice_2 = False
+                saw_req_2 = False
+                saw_err_2 = False
+                for _ in range(40):
+                    ev = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
+                    if (
+                        ev.get("type") == "notice"
+                        and ev.get("kind") == "ask"
+                        and "等待确认：确认删除文件？" in str(ev.get("text") or "")
+                    ):
+                        saw_notice_2 = True
+                    elif ev.get("type") == "confirm.request":
+                        saw_req_2 = True
+                        assert runtime.buttons[0].clicked_count == 1
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "confirm.reply",
+                                    "request_id": ev["request_id"],
+                                    "approved": False,
+                                }
+                            )
+                        )
+                    elif ev.get("type") == "notice" and ev.get("kind") == "error":
+                        saw_err_2 = True
+                        break
+                assert saw_notice_2 is True
+                assert saw_req_2 is True
+                assert saw_err_2 is True
+                assert runtime.buttons[0].clicked_count == 1
+
+            # Also verify local audio WS partial '不对' -> final correction does NOT set is_stop or stale_after_stop.
+            audio_url = f"ws://127.0.0.1:{ui_port}/ws/hud-audio"
+            async with websockets.connect(
+                audio_url,
+                subprotocols=[
+                    websockets.Subprotocol(WS_SUBPROTOCOL),
+                    websockets.Subprotocol(f"{WS_TICKET_PREFIX}{t_aud}"),
+                ],
+            ) as aws:
+                ready = json.loads(await asyncio.wait_for(aws.recv(), timeout=3.0))
+                assert ready["type"] == "audio.ready"
+                await aws.send(
+                    json.dumps({"type": "state", "active": True, "partial_interval_ms": 250})
+                )
+                pcm = (
+                    (np.sin(2 * np.pi * 440 * np.arange(8000) / 16000) * 6500)
+                    .astype("<i2")
+                    .tobytes()
+                )
+                await aws.send(pcm)
+                await asyncio.sleep(0.05)
+                await aws.send(json.dumps({"type": "flush", "ack": True}))
+                aud_msgs: list[dict[str, Any]] = []
+                for _ in range(12):
+                    ev = json.loads(await asyncio.wait_for(aws.recv(), timeout=3.0))
+                    aud_msgs.append(ev)
+                    if ev.get("type") == "audio.flushed":
+                        break
+                partials = [m for m in aud_msgs if m.get("type") == "transcript.partial"]
+                finals = [m for m in aud_msgs if m.get("type") == "transcript.final"]
+                assert partials and partials[0]["text"] == "不对。"
+                assert partials[0]["is_stop"] is False
+                assert finals and finals[0]["text"] == "不对，先别搜那个，改成打开计算器"
+                assert finals[0]["is_stop"] is False
+                assert finals[0].get("stale_after_stop") is not True
+        finally:
+            ui_server.should_exit = True
+            await ui_task
+            gw_server.should_exit = True
+            await gw_task

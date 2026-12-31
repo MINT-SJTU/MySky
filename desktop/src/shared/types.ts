@@ -1,29 +1,19 @@
 export type WorkMode = "continuous" | "step";
 export type VoiceChannel = "local" | "off";
-export type LocalAsrModel = "qwen3_asr_06b" | "qwen3_asr_17b" | "firered_asr2";
+export type LocalAsrModel = "qwen3_asr_06b" | "qwen3_asr_17b";
 export const DEFAULT_LOCAL_ASR_MODEL: LocalAsrModel = "qwen3_asr_06b";
+export const normalizeLocalAsrModel = (raw: unknown): LocalAsrModel =>
+  raw === "qwen3_asr_17b" ? raw : DEFAULT_LOCAL_ASR_MODEL;
 
-export function normalizeLocalAsrModel(raw: unknown): LocalAsrModel {
-  if (raw === "qwen3_asr_17b") return "qwen3_asr_17b";
-  if (raw === "firered_asr2") return "firered_asr2";
-  return DEFAULT_LOCAL_ASR_MODEL;
-}
 export type VoiceDenoiseMode = "off" | "balanced" | "neural";
 export type VoiceSensitivity = "high" | "balanced" | "strict";
-export type VadBackendKind = "silero" | "fire_red" | "energy";
+export type VadBackendKind = "silero" | "energy";
 export type SafetyMode = "supervised" | "guide" | "autonomous";
 export type EngineState = "idle" | "running" | "waiting_user";
 export type ActionFormat = "skydive_17" | "json";
 export type UpdateChannel = "release" | "main";
 export type UpdateIntervalHours = 0 | 6 | 12 | 24;
-export type UpdateStateKind =
-  | "idle"
-  | "checking"
-  | "up_to_date"
-  | "update_available"
-  | "updating"
-  | "restart_required"
-  | "error";
+export type UpdateStateKind = "idle" | "checking" | "up_to_date" | "update_available" | "updating" | "restart_required" | "error";
 
 export interface UpdateStatusSnapshot {
   state: UpdateStateKind;
@@ -56,8 +46,6 @@ export interface AudioCapabilities {
   apple_silicon?: boolean;
   mlx_audio_installed?: boolean;
   sherpa_onnx_installed: boolean;
-  qwen3_torch_installed?: boolean;
-  cuda_available?: boolean;
   local_asr_model?: LocalAsrModel;
   local_asr_engine?: string;
   local_asr_ready: boolean;
@@ -72,15 +60,7 @@ export interface AudioCapabilities {
 
 export type VoiceModelDownloadSource = "huggingface" | "modelscope";
 export type VoiceModelEngine = "mlx" | "sherpa_onnx" | "torch" | "unsupported";
-export type VoiceModelDownloadStateKind =
-  | "idle"
-  | "downloading"
-  | "extracting"
-  | "verifying"
-  | "cancelling"
-  | "completed"
-  | "cancelled"
-  | "error";
+export type VoiceModelDownloadStateKind = "idle" | "downloading" | "extracting" | "verifying" | "cancelling" | "completed" | "cancelled" | "error";
 
 export interface LocalVoiceModelInfo {
   id: LocalAsrModel;
@@ -138,6 +118,7 @@ export interface HudStatus {
   stop_epoch?: number;
   confirmation: ConfirmRequest | null;
   run_id?: number;
+  last_completed_run_id?: number | null;
   status_seq?: number;
   client_req_id?: string | null;
   voice_model_downloading?: boolean;
@@ -174,35 +155,12 @@ export interface UiSettings {
   revision: number;
 }
 
-export interface UiSettingsPatch {
+export type UiSettingsPatch = Partial<Omit<UiSettings, "has_auth_token" | "revision">> & {
   expected_revision: number;
   expected_gateway_url?: string;
-  work_mode?: WorkMode;
-  voice_channel?: VoiceChannel;
-  local_asr_model?: LocalAsrModel;
-  voice_hotkey_enabled?: boolean;
-  voice_hotkey?: string;
-  voice_denoise_mode?: VoiceDenoiseMode;
-  voice_sensitivity?: VoiceSensitivity;
-  voice_auto_send?: boolean;
-  act_while_speaking?: boolean;
-  voice_tts?: boolean;
-  safety_mode?: SafetyMode;
-  protect_sensitive_windows?: boolean;
-  protect_system_settings?: boolean;
-  takeover_guard?: boolean;
-  use_ax_tree?: boolean;
-  record_session?: boolean;
-  gateway_url?: string;
   gateway_auth_token?: string;
   clear_auth_token?: boolean;
-  max_fps?: number;
-  max_steps?: number;
-  protected_titles?: string[];
-  auto_update_enabled?: boolean;
-  auto_update_interval_hours?: UpdateIntervalHours;
-  auto_update_channel?: UpdateChannel;
-}
+};
 
 export interface GatewayProbeResult {
   ok: boolean;
@@ -219,10 +177,23 @@ export interface GatewayProbeResult {
   error?: string;
 }
 
+export type VoiceRouteKind = "stop" | "ambiguous_stop_preview" | "draft" | "filler" | "idle_noise" | "command";
+
 export interface AudioTranscriptEvent {
   type: "transcript.partial" | "transcript.final";
   text?: string;
   is_stop?: boolean;
+  stop_handled?: boolean;
+  is_ambiguous_stop_preview?: boolean;
+  is_ambiguous_stop_draft?: boolean;
+  is_short_active_draft?: boolean;
+  is_filler?: boolean;
+  is_idle_noise?: boolean;
+  stop_preview_conflict?: boolean;
+  voice_route?: VoiceRouteKind;
+  merged_voice_route?: VoiceRouteKind;
+  merged_is_short_active_draft?: boolean;
+  merged_is_ambiguous_stop_draft?: boolean;
   suppressed?: boolean;
   bytes?: number;
   voiced_ms?: number;
@@ -231,7 +202,8 @@ export interface AudioTranscriptEvent {
   chunk_truncated?: boolean;
   utterance_id?: string | number;
   audio_incomplete?: boolean;
-  origin_run_id?: number;
+  origin_run_id?: number | null;
+  stop_epoch?: number;
   stale_after_stop?: boolean;
   error?: string;
 }
@@ -248,14 +220,7 @@ export interface NoticeItem {
 export interface TraceEvent {
   id: number;
   ts_ms: number;
-  kind:
-    | "run.start"
-    | "run.goal"
-    | "step.proposal"
-    | "step.result"
-    | "step.error"
-    | "step.partial_hold"
-    | "run.end";
+  kind: "run.start" | "run.goal" | "step.proposal" | "step.result" | "step.error" | "step.partial_hold" | "run.end";
   run_id: number;
   goal?: string;
   work_mode?: WorkMode;
@@ -319,19 +284,8 @@ export interface HudMenuState {
   latestVersion?: string | null;
 }
 
-export type OverlayActionKind =
-  | "click"
-  | "double_click"
-  | "right_click"
-  | "move"
-  | "drag"
-  | "scroll"
-  | "annotate"
-  | "type_text"
-  | "hotkey";
-
+export type OverlayActionKind = "click" | "double_click" | "right_click" | "move" | "drag" | "scroll" | "annotate" | "type_text" | "hotkey";
 export type OverlayScrollDirection = "up" | "down" | "left" | "right";
-
 export type OverlayCaptionTone = "speaking" | "barge_in" | "recognized" | "ask" | "done";
 
 export interface OverlayCaptionPayload {
@@ -344,47 +298,17 @@ export interface OverlayCaptionPayload {
 }
 
 export type OverlayEvent =
-  | {
-      type: "pointer.action";
-      action: OverlayActionKind;
-      label: string;
-      x?: number;
-      y?: number;
-      endX?: number;
-      endY?: number;
-      scrollDir?: OverlayScrollDirection;
-      step?: number;
-      speculative?: boolean;
-    }
-  | {
-      type: "pointer.result";
-      ok: boolean;
-      blocked?: boolean;
-      denied?: boolean;
-      step?: number;
-    }
-  | {
-      type: "pointer.hide";
-      delayMs?: number;
-    }
-  | {
-      type: "caption.update";
-      caption: OverlayCaptionPayload;
-    }
-  | {
-      type: "caption.clear";
-    }
-  | {
-      type: "overlay.reset";
-    };
+  | { type: "pointer.action"; action: OverlayActionKind; label: string; x?: number; y?: number; endX?: number; endY?: number; scrollDir?: OverlayScrollDirection; step?: number; speculative?: boolean }
+  | { type: "pointer.result"; ok: boolean; blocked?: boolean; denied?: boolean; step?: number }
+  | { type: "pointer.hide"; delayMs?: number }
+  | { type: "caption.update"; caption: OverlayCaptionPayload }
+  | { type: "caption.clear" }
+  | { type: "overlay.reset" };
 
 export interface MySkyDesktopBridge {
   getConfig: () => Promise<ShellConfig>;
   getVoiceHotkeyState?: () => Promise<VoiceHotkeyState>;
-  syncVoiceHotkey?: (payload: {
-    enabled: boolean;
-    accelerator: string;
-  }) => Promise<VoiceHotkeyState>;
+  syncVoiceHotkey?: (payload: { enabled: boolean; accelerator: string }) => Promise<VoiceHotkeyState>;
   setHotkeyCapture?: (active: boolean) => Promise<VoiceHotkeyState>;
   copyText?: (text: string) => Promise<boolean>;
   relaunchApp?: (opts?: { mode?: "auto" | "manual" }) => Promise<boolean>;
@@ -392,20 +316,14 @@ export interface MySkyDesktopBridge {
   setHudLayout: (layout: HudLayout) => boolean;
   setHudLayoutAsync?: (layout: HudLayout) => Promise<boolean>;
   setHudIgnoreMouse?: (ignore: boolean) => void;
-  setHudInteractiveRects?: (
-    rects: readonly { left: number; top: number; right: number; bottom: number }[] | null,
-  ) => void;
+  setHudInteractiveRects?: (rects: readonly { left: number; top: number; right: number; bottom: number }[] | null) => void;
   setHudPointerActive?: (active: boolean) => void;
   setTracePassthrough?: (ignore: boolean) => void;
   sendOverlayEvent?: (event: OverlayEvent) => void;
   moveHudBy: (dx: number, dy: number) => void;
   showHudMenu: (state: HudMenuState) => void;
   focusHud: (opts?: { epoch?: number }) => void;
-  releaseFocus: (opts?: {
-    ifCollapsed?: boolean;
-    yieldToExternal?: boolean;
-    epoch?: number;
-  }) => void;
+  releaseFocus: (opts?: { ifCollapsed?: boolean; yieldToExternal?: boolean; epoch?: number }) => void;
   openTrace: () => void;
   closeSettings: () => void;
   minimizeSettings: () => void;
@@ -416,9 +334,7 @@ export interface MySkyDesktopBridge {
   onToggleRecording: (cb: () => void) => () => void;
   onToggleVoice?: (cb: () => void) => () => void;
   onEmergencyStop: (cb: (reason?: string) => void) => () => void;
-  onSyncMousePassthrough?: (
-    cb: (pt: { inside: boolean; clientX: number; clientY: number }) => void,
-  ) => () => void;
+  onSyncMousePassthrough?: (cb: (pt: { inside: boolean; clientX: number; clientY: number }) => void) => () => void;
   onOverlayEvent?: (cb: (event: OverlayEvent) => void) => () => void;
   onOverlayEnabled?: (cb: (enabled: boolean) => void) => () => void;
   onTracePassthrough?: (cb: (passthrough: boolean) => void) => () => void;

@@ -23,7 +23,6 @@ from .config import (
     AppSettings,
     same_gateway_origin,
 )
-from .duplex.bench import run_duplex_bench
 from .gateway import create_gateway_app
 from .protocol import DesktopAction
 from .runtime import LocalDesktopRuntime, VirtualDesktopRuntime, doctor_checks
@@ -143,7 +142,7 @@ def build_parser() -> argparse.ArgumentParser:
     gw.add_argument("--duplex-model", default=None, help="External full-duplex model name")
     gw.add_argument(
         "--duplex-profile",
-        choices=["vllm_mysky", "aura_silent", "minicpm_tdm"],
+        choices=["vllm_mysky"],
         default=None,
     )
     gw.add_argument(
@@ -156,7 +155,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--duplex-max-session-turns",
         type=int,
         default=None,
-        help="Maximum turns per persistent duplex session before rebase (default: env or 20)",
+        help=(
+            "Retained turns in vllm_mysky (batch trim, rebase if smaller than image window) "
+            "or turns before WebSocket rebase (default: env or 12)"
+        ),
+    )
+    gw.add_argument(
+        "--duplex-evict-text-turns",
+        type=int,
+        help="Oldest text-only turns to drop per vllm_mysky batch (default: env or 4)",
     )
     gw.add_argument(
         "--duplex-max-image-rounds",
@@ -174,6 +181,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Image turns batch-evicted on overflow in vllm_mysky (default: env or 3)",
     )
     gw.add_argument(
+        "--duplex-prompt-protocol",
+        choices=("skydive_17", "v32_stream"),
+        default=None,
+        help="vLLM duplex prompt protocol (default: env or skydive_17)",
+    )
+    gw.add_argument(
         "--duplex-action-format",
         choices=["skydive_17", "json"],
         default=None,
@@ -183,7 +196,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--duplex-video-stream-fps",
         type=float,
         default=None,
-        help="Live desktop video frame push rate in FPS, clamped to 0.0..4.0 (default: env or 1.5)",
+        help="Live desktop video frame push rate in FPS, clamped to 0.0..4.0 (default: env or 0.0)",
     )
 
     run = sub.add_parser(
@@ -203,29 +216,6 @@ def build_parser() -> argparse.ArgumentParser:
             "Enable or disable foreground UI accessibility tree context "
             "(default: disabled / pure-screenshot; overrides MYSKY_AX_TREE_ENABLED)"
         ),
-    )
-
-    bench = sub.add_parser(
-        "duplex-bench", help="Run a synthetic offline full-duplex benchmark", allow_abbrev=False
-    )
-    bench.add_argument(
-        "--profile",
-        choices=["vllm_mysky", "aura_silent", "minicpm_tdm"],
-        default="vllm_mysky",
-    )
-    bench.add_argument(
-        "--action-format",
-        "--duplex-action-format",
-        dest="duplex_action_format",
-        choices=["skydive_17", "json"],
-        default="skydive_17",
-        help="Duplex action format to benchmark (default: skydive_17)",
-    )
-    bench.add_argument(
-        "--duplex-video-stream-fps",
-        type=float,
-        default=1.5,
-        help="Video stream FPS setting in benchmark, clamped to 0.0..4.0 (default: 1.5)",
     )
 
     ui = sub.add_parser(
@@ -264,7 +254,7 @@ def build_parser() -> argparse.ArgumentParser:
         "setup-voice",
         help=(
             "Download selected on-device ASR model (default Qwen3-ASR-0.6B: Apple Silicon MLX 8bit "
-            "/ Windows & Linux sherpa-onnx INT8; optional PyTorch CUDA 1.7B or FireRedASR2-CTC) "
+            "/ Windows & Linux sherpa-onnx INT8; optional Apple Silicon MLX 4bit 1.7B) "
             "+ Silero VAD + GTCRN denoiser"
         ),
         allow_abbrev=False,
@@ -275,9 +265,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Local ASR model to download: qwen3_asr_06b (default, Apple Silicon MLX 8bit / "
-            "Windows & Linux sherpa-onnx INT8), qwen3_asr_17b (Apple Silicon MLX 4bit / "
-            "Windows & Linux optional PyTorch CUDA), or firered_asr2 (Xiaohongshu CPU optional; "
-            "never downloaded unless selected). "
+            "Windows & Linux sherpa-onnx INT8) or qwen3_asr_17b (Apple Silicon MLX 4bit). "
             f"Defaults to MYSKY_LOCAL_ASR_MODEL or {DEFAULT_LOCAL_ASR_MODEL}."
         ),
     )
@@ -286,8 +274,8 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["huggingface", "modelscope"],
         default="huggingface",
         help=(
-            "Download source for Qwen3-ASR weights (MLX / PyTorch; "
-            "default: huggingface; honors HTTPS HF_ENDPOINT)"
+            "Download source for Qwen3-ASR MLX weights "
+            "(default: huggingface; honors HTTPS HF_ENDPOINT)"
         ),
     )
     setup_voice.add_argument(
@@ -430,40 +418,12 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return rc
 
-    if args.command == "duplex-bench":
-        if not math.isfinite(args.duplex_video_stream_fps) or not (
-            0.0 <= args.duplex_video_stream_fps <= 4.0
-        ):
-            print(
-                "Configuration error: --duplex-video-stream-fps must be within 0.0..4.0",
-                file=sys.stderr,
-            )
-            return 2
-        report = asyncio.run(
-            run_duplex_bench(
-                profile=args.profile,
-                action_format=args.duplex_action_format,
-                video_stream_fps=args.duplex_video_stream_fps,
-            )
-        )
-        print(json.dumps(report, ensure_ascii=False, indent=2))
-        transport_ok = (
-            report.get("http_requests") == 3
-            if args.profile == "vllm_mysky"
-            else report.get("ws_connections") == 1
-        )
-        ok = (
-            report["silent_gate_noop"]
-            and report["confirm_clicks"] == 1
-            and report["step1_action"] == "click"
-            and report["step2_action"] == "done"
-            and transport_ok
-        )
-        return 0 if ok else 1
-
     if args.command == "gateway":
         if args.duplex_max_session_turns is not None and args.duplex_max_session_turns < 1:
             print("Configuration error: --duplex-max-session-turns must be >= 1", file=sys.stderr)
+            return 2
+        if args.duplex_evict_text_turns is not None and args.duplex_evict_text_turns < 1:
+            print("Configuration error: --duplex-evict-text-turns must be >= 1", file=sys.stderr)
             return 2
         if args.duplex_max_image_rounds is not None and not (
             1 <= args.duplex_max_image_rounds <= 16
@@ -522,8 +482,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(
                     "Configuration error: --duplex-url with a non-HTTP(S) URL is not valid for "
-                    "profile='vllm_mysky'; pass --duplex-base-url http(s)://... or select "
-                    "--duplex-profile aura_silent|minicpm_tdm",
+                    "profile='vllm_mysky'; pass --duplex-base-url http(s)://...",
                     file=sys.stderr,
                 )
                 return 2
@@ -543,8 +502,10 @@ def main(argv: list[str] | None = None) -> int:
                 if args.duplex_max_session_turns is not None
                 else settings.duplex.max_session_turns
             ),
+            evict_text_turns=args.duplex_evict_text_turns or settings.duplex.evict_text_turns,
             max_image_rounds=effective_max_image_rounds,
             evict_image_rounds=effective_evict_image_rounds,
+            prompt_protocol=args.duplex_prompt_protocol or settings.duplex.prompt_protocol,
             action_format=args.duplex_action_format or settings.duplex.action_format,
             video_stream_fps=(
                 args.duplex_video_stream_fps

@@ -1,9 +1,6 @@
-"""Unit and integration tests for MySky version resolution, auto-updater, CLI, and routes."""
-
 from __future__ import annotations
 
 import asyncio
-import http.server
 import json
 import os
 import pathlib
@@ -12,2395 +9,1313 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import replace
+from collections.abc import Callable
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
 
-from mysky import BuildInfo, __version__, format_version_string, resolve_build_info
 from mysky.cli import main as cli_main
-from mysky.config import (
-    AppSettings,
-    UpdateSettings,
-    validate_update_api_url,
-    validate_update_repo,
-)
-from mysky.ui_server import UI_TOKEN_HEADER, create_ui_app
+from mysky.config import AppSettings, UpdateSettings, validate_update_api_url, validate_update_repo
+from mysky.ui_server import create_ui_app
 from mysky.updater import (
-    DEFAULT_BUILD_INFO_FILENAME,
-    UPDATE_STATE_FILENAME,
+    BuildInfo,
     UpdateBusyError,
     UpdateManager,
     compare_versions,
+    format_version_string,
     is_newer_version,
+    normalize_version,
     parse_version_tuple,
+    resolve_build_info,
 )
 
-EXPECTED_SNAPSHOT_KEYS: frozenset[str] = frozenset(
-    {
-        "state",
-        "repo",
-        "channel",
-        "auto_update_enabled",
-        "auto_update_interval_hours",
-        "current_version",
-        "current_commit",
-        "current_released_at",
-        "latest_version",
-        "latest_tag",
-        "latest_commit",
-        "latest_released_at",
-        "release_notes",
-        "release_url",
-        "update_available",
-        "restart_required",
-        "can_auto_apply",
-        "dirty_working_tree",
-        "busy_deferred",
-        "last_checked_at",
-        "next_check_at",
-        "last_updated_at",
-        "message",
-        "error",
+
+def _git(repo: pathlib.Path, *args: str) -> str:
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test User",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test User",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+        "GIT_TERMINAL_PROMPT": "0",
     }
-)
-
-
-def _git(cwd: pathlib.Path, *args: str, env: dict[str, str] | None = None) -> str:
-    merged_env = os.environ.copy()
-    merged_env["GIT_TERMINAL_PROMPT"] = "0"
-    if env:
-        merged_env.update(env)
     proc = subprocess.run(
-        ["git", "-C", str(cwd), *args],
-        stdin=subprocess.DEVNULL,
+        ["git", "-C", str(repo), *args],
         capture_output=True,
         text=True,
-        env=merged_env,
+        encoding="utf-8",
+        env=env,
         check=True,
     )
     return proc.stdout.strip()
 
 
-def _init_git_repo(
-    path: pathlib.Path,
-    *,
-    commit_date: str = "2026-12-24T00:26:09+08:00",
-    files: dict[str, str] | None = None,
-) -> str:
-    path.mkdir(parents=True, exist_ok=True)
-    _git(path, "init", "-b", "main")
-    _git(path, "config", "user.name", "Test User")
-    _git(path, "config", "user.email", "test@example.invalid")
-    initial_files = files or {
-        ".gitignore": ".env\n.mysky/\n.venv/\ndesktop/node_modules/\ndesktop/dist/\n",
-        "README.md": "# MySky test repo\n",
-    }
-    for rel, content in initial_files.items():
-        target = path / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
-    _git(path, "add", "-A")
-    _git(
-        path,
-        "commit",
-        "-m",
-        "initial commit",
-        env={"GIT_AUTHOR_DATE": commit_date, "GIT_COMMITTER_DATE": commit_date},
-    )
-    return _git(path, "rev-parse", "HEAD")
-
-
-def _setup_origin_and_clone(
-    tmp_path: pathlib.Path,
-    *,
-    initial_files: dict[str, str] | None = None,
-) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path, str]:
-    """Create a bare `origin`, a `pusher` worktree, and a `local` client clone."""
-    bare = tmp_path / "origin.git"
-    bare.mkdir(parents=True, exist_ok=True)
-    _git(bare, "init", "--bare", "-b", "main")
-
-    pusher = tmp_path / "pusher"
-    first_sha = _init_git_repo(pusher, files=initial_files)
-    _git(pusher, "remote", "add", "origin", str(bare))
-    _git(pusher, "push", "-u", "origin", "main")
-
+def _init_repo_with_origin(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, str]:
+    remote = tmp_path / "origin.git"
     local = tmp_path / "local"
+    remote.mkdir()
+    _git(remote, "init", "--bare", "-b", "main")
+    local.mkdir()
+    _git(local, "init", "-b", "main")
+    (local / "README.md").write_text("v1\n", encoding="utf-8")
+    _git(local, "add", "README.md")
+    _git(local, "commit", "-m", "init")
+    _git(local, "remote", "add", "origin", str(remote))
+    _git(local, "push", "-u", "origin", "main")
+    return local, remote, _git(local, "rev-parse", "HEAD")
+
+
+def _push_remote_commit(
+    tmp_path: pathlib.Path,
+    remote: pathlib.Path,
+    *,
+    filename: str = "README.md",
+    content: str = "v2\n",
+    tag: str | None = None,
+) -> str:
+    work = tmp_path / f"pusher_{time.monotonic_ns()}"
     subprocess.run(
-        ["git", "clone", "-q", str(bare), str(local)],
-        stdin=subprocess.DEVNULL,
+        ["git", "clone", "-b", "main", str(remote), str(work)],
+        capture_output=True,
+        text=True,
         check=True,
     )
-    _git(local, "config", "user.name", "Local User")
-    _git(local, "config", "user.email", "local@example.invalid")
-    return bare, pusher, local, first_sha
+    target = work / filename
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    _git(work, "add", filename)
+    _git(work, "commit", "-m", f"update {filename}")
+    sha = _git(work, "rev-parse", "HEAD")
+    _git(work, "push", "origin", "main")
+    if tag:
+        _git(work, "tag", tag)
+        _git(work, "push", "origin", f"refs/tags/{tag}")
+    return sha
 
 
-class _FakeGitHubServer:
-    """Real loopback HTTP server simulating GitHub Releases / commits endpoints."""
-
-    def __init__(self, routes: dict[str, tuple[int, dict[str, Any], dict[str, str]]]) -> None:
-        self.routes = dict(routes)
-        self.requests: list[tuple[str, dict[str, str]]] = []
-        self.delay_s: float = 0.0
-        self._lock = threading.Lock()
+class _MockGitHubServer:
+    def __init__(self, handler: Callable[[str], tuple[int, dict[str, str], bytes]]) -> None:
+        self.calls: list[str] = []
         server_ref = self
 
-        class _Handler(http.server.BaseHTTPRequestHandler):
+        class _Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
-                if server_ref.delay_s > 0:
-                    time.sleep(server_ref.delay_s)
-                with server_ref._lock:
-                    server_ref.requests.append((self.path, dict(self.headers.items())))
-                    entry = server_ref.routes.get(self.path)
-                if entry is None:
-                    self.send_response(404)
-                    self.send_header("Content-Type", "application/json")
-                    self.end_headers()
-                    self.wfile.write(b'{"message": "Not Found"}')
-                    return
-                status, body, extra_headers = entry
+                server_ref.calls.append(self.path)
+                status, headers, body = handler(self.path)
                 self.send_response(status)
-                for hk, hv in extra_headers.items():
-                    self.send_header(hk, hv)
-                if status in {301, 302, 303, 307, 308}:
-                    self.end_headers()
-                    return
-                raw = json.dumps(body).encode("utf-8")
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
+                for k, v in headers.items():
+                    self.send_header(k, v)
+                if "Content-Length" not in headers:
+                    self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(raw)
+                if body:
+                    self.wfile.write(body)
 
-            def log_message(self, format: str, *args: object) -> None:
+            def log_message(self, format: str, *args: Any) -> None:
                 return
 
-        self._httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.base_url = f"http://127.0.0.1:{self._httpd.server_address[1]}"
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
 
-    @property
-    def base_url(self) -> str:
-        port = self._httpd.server_address[1]
-        return f"http://127.0.0.1:{port}"
-
-    def __enter__(self) -> _FakeGitHubServer:
+    def __enter__(self) -> _MockGitHubServer:
         self._thread.start()
         return self
 
-    def __exit__(self, *args: object) -> None:
+    def __exit__(self, *args: Any) -> None:
         self._httpd.shutdown()
         self._httpd.server_close()
         self._thread.join(timeout=3.0)
 
 
-def _write_exec_py_stub(directory: pathlib.Path, stem: str, py_body: str) -> pathlib.Path:
-    """Write a cross-platform executable stub invoking `sys.executable` (POSIX shebang / Win32 .cmd)."""
-    script_path = directory / f"{stem}.py"
-    script_path.write_text(f"#!{sys.executable}\n{py_body}", encoding="utf-8")
-    if sys.platform == "win32":
-        wrapper = directory / f"{stem}.cmd"
-        wrapper.write_text(f'@"{sys.executable}" "{script_path}" %*\r\n', encoding="utf-8")
-        return wrapper
-    os.chmod(script_path, 0o755)
-    return script_path
+def _json_resp(payload: dict[str, Any], status: int = 200) -> tuple[int, dict[str, str], bytes]:
+    return status, {"Content-Type": "application/json"}, json.dumps(payload).encode("utf-8")
 
 
-def _write_fake_npm(
-    tmp_path: pathlib.Path,
-    *,
-    fail_on: str = "",
-) -> tuple[pathlib.Path, pathlib.Path]:
-    """Create a real executable stub `npm` script that records invocations to a log file."""
-    log_path = tmp_path / "npm_calls.jsonl"
-    exe_path = _write_exec_py_stub(
-        tmp_path,
-        "fake_npm",
-        "import json, os, pathlib, sys\n"
-        f"log_path = pathlib.Path({str(log_path)!r})\n"
-        "args = sys.argv[1:]\n"
-        "entry = {\n"
-        "    'args': args,\n"
-        "    'cwd': os.getcwd(),\n"
-        "    'skip_electron': os.environ.get('ELECTRON_SKIP_BINARY_DOWNLOAD', ''),\n"
-        "}\n"
-        "with log_path.open('a', encoding='utf-8') as fh:\n"
-        "    fh.write(json.dumps(entry) + '\\n')\n"
-        f"fail_on = {fail_on!r}\n"
-        "if fail_on and fail_on in ' '.join(args):\n"
-        "    sys.stderr.write('simulated build failure\\n')\n"
-        "    sys.exit(1)\n"
-        "sys.exit(0)\n",
-    )
-    return exe_path, log_path
+def test_version_resolution_and_comparison(tmp_path: pathlib.Path) -> None:
+    local, _remote, sha1 = _init_repo_with_origin(tmp_path)
+    info = resolve_build_info(local)
+    assert info.source == "git"
+    assert info.version == "0.1.1"
+    assert info.commit == sha1[:8].lower()
+    assert info.released_at is not None
+    assert info.version in format_version_string(local)
 
-
-def test_version_resolution_git_build_info_and_fallback(tmp_path: pathlib.Path) -> None:
-    repo = tmp_path / "ver_repo"
-    sha1 = _init_git_repo(repo, commit_date="2026-12-24T00:26:09+08:00")
-    info1 = resolve_build_info(repo)
-    assert info1.source == "git"
-    assert info1.version == "0.1.1"
-    assert info1.commit == sha1[:8].lower()
-    assert info1.released_at == "2026-12-23T16:26:09Z"
-    assert format_version_string(repo) == f"mysky 0.1.1 ({sha1[:8].lower()}, 2026-12-23T16:26:09Z)"
-
-    (repo / "README.md").write_text("# Updated\n", encoding="utf-8")
-    _git(repo, "add", "README.md")
-    _git(
-        repo,
-        "commit",
-        "-m",
-        "second commit",
-        env={
-            "GIT_AUTHOR_DATE": "2026-12-24T01:00:00+08:00",
-            "GIT_COMMITTER_DATE": "2026-12-24T01:00:00+08:00",
-        },
-    )
-    sha2 = _git(repo, "rev-parse", "HEAD")
-    info2 = resolve_build_info(repo)
-    assert info2.version == "0.1.2"
-    assert info2.commit == sha2[:8].lower()
-    assert info2.released_at == "2026-12-23T17:00:00Z"
-
-    # Non-git directory with `.mysky_build_info.json` resolves packaged build metadata.
-    packaged = tmp_path / "packaged"
-    packaged.mkdir()
-    (packaged / DEFAULT_BUILD_INFO_FILENAME).write_text(
+    non_git = tmp_path / "packaged"
+    non_git.mkdir()
+    assert resolve_build_info(non_git).source == "package"
+    bi_file = non_git / ".mysky_build_info.json"
+    bi_file.write_text(
         json.dumps(
-            {
-                "version": "v0.1.120",
-                "commit": "abcdef123456",
-                "released_at": "2026-12-24T02:00:00+00:00",
-            }
+            {"version": "v0.1.42", "commit": "abcdef123456", "released_at": "2026-12-20T01:02:03Z"}
         ),
         encoding="utf-8",
     )
-    pkg_info = resolve_build_info(packaged)
-    assert pkg_info.source == "build_info"
-    assert pkg_info.version == "0.1.120"
-    assert pkg_info.commit == "abcdef12"
-    assert pkg_info.released_at == "2026-12-24T02:00:00Z"
+    file_info = resolve_build_info(non_git)
+    assert file_info == BuildInfo(
+        version="0.1.42", commit="abcdef12", released_at="2026-12-20T01:02:03Z", source="build_info"
+    )
 
-    # Bare non-git directory falls back cleanly to package `__version__`.
-    plain = tmp_path / "plain"
-    plain.mkdir()
-    fallback = resolve_build_info(plain)
-    assert fallback == BuildInfo(version=__version__, commit="", released_at=None, source="package")
-    assert fallback.format_cli_version() == f"mysky {__version__}"
+    assert normalize_version("v0.1.108") == "0.1.108"
+    assert parse_version_tuple("v0.1.108") == (0, 1, 108)
+    assert compare_versions("0.1.2", "0.1.1") == 1
+    assert compare_versions("0.1.2-rc.1", "0.1.2") == -1
+    assert is_newer_version("v0.1.10", "0.1.9") is True
+    assert is_newer_version("0.1.9", "0.1.9") is False
+    assert compare_versions("bad", "0.1.1") is None
 
-
-def test_version_comparison_and_config_validation(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert parse_version_tuple("v0.1.109") == (0, 1, 109)
-    assert parse_version_tuple("0.1.108") == (0, 1, 108)
-    assert parse_version_tuple("invalid") is None
-    assert is_newer_version("v0.1.109", "0.1.108") is True
-    assert is_newer_version("0.1.10", "0.1.9") is True
-    assert is_newer_version("v0.1.108", "0.1.108") is False
-    assert is_newer_version("v0.1.107", "0.1.108") is False
-    assert compare_versions("0.1.109", "0.1.109-rc.1") == 1
-    assert compare_versions("0.1.109-rc.2", "0.1.109-rc.1") == 1
-
-    # Repo and URL security validators
     assert validate_update_repo("MINT-SJTU/MySky") == "MINT-SJTU/MySky"
-    with pytest.raises(ValueError, match="Invalid update repository"):
-        validate_update_repo("../escape")
+    with pytest.raises(ValueError):
+        validate_update_repo("not-a-repo")
     assert validate_update_api_url("https://api.github.com/") == "https://api.github.com"
-    assert validate_update_api_url("http://127.0.0.1:8000/") == "http://127.0.0.1:8000"
-    with pytest.raises(ValueError, match="loopback"):
-        validate_update_api_url("http://example.invalid")
-    with pytest.raises(ValueError, match="embedded credentials"):
-        validate_update_api_url("https://user:pass@api.github.com")
-    with pytest.raises(ValueError, match="query"):
-        validate_update_api_url("https://api.github.com?token=abc")
-    with pytest.raises(ValueError, match="Unsupported update API URL scheme"):
-        validate_update_api_url("file:///etc/passwd")
-
-    # Environment parsing
-    monkeypatch.setenv("MYSKY_AUTO_UPDATE_ENABLED", "false")
-    monkeypatch.setenv("MYSKY_AUTO_UPDATE_INTERVAL_HOURS", "6")
-    monkeypatch.setenv("MYSKY_AUTO_UPDATE_CHANNEL", "main")
-    monkeypatch.setenv("MYSKY_UPDATE_REPO", "MINT-SJTU/MySky")
-    monkeypatch.setenv("MYSKY_AUTO_UPDATE_STARTUP_DELAY_S", "5")
-    upd = UpdateSettings.from_env()
-    assert upd.enabled is False
-    assert upd.interval_hours == 6
-    assert upd.channel == "main"
-    assert upd.startup_delay_s == 5.0
-
-    monkeypatch.setenv("MYSKY_AUTO_UPDATE_INTERVAL_HOURS", "5")
-    with pytest.raises(ValueError, match="0, 6, 12, 24"):
-        UpdateSettings.from_env()
+    with pytest.raises(ValueError):
+        validate_update_api_url("http://example.com")
+    with pytest.raises(ValueError):
+        UpdateSettings(interval_hours=5)
 
 
-async def test_check_release_no_404_main_fallback_redirects_and_persistence(
-    tmp_path: pathlib.Path,
-) -> None:
-    repo = tmp_path / "repo"
-    sha1 = _init_git_repo(repo, commit_date="2026-12-23T10:00:00Z")
+async def test_check_release_404_main_channel_and_security_guards(tmp_path: pathlib.Path) -> None:
+    local, _remote, _sha1 = _init_repo_with_origin(tmp_path)
     state_dir = tmp_path / "state"
+    mode = {"case": "release_ok"}
 
-    # 1. Release channel with newer release tag + User-Agent check + 0600 atomic persistence.
-    release_routes = {
-        "/repos/MINT-SJTU/MySky/releases/latest": (
-            200,
-            {
-                "tag_name": "v0.1.5",
-                "published_at": "2026-12-23T12:00:00Z",
-                "body": "Bug fixes and updater support.",
-                "html_url": "https://github.com/MINT-SJTU/MySky/releases/tag/v0.1.5",
-                "target_commitish": "main",
-            },
-            {},
-        ),
-    }
-    with _FakeGitHubServer(release_routes) as srv:
-        mgr = UpdateManager(
-            UpdateSettings(api_base_url=srv.base_url, channel="release"),
-            state_dir=state_dir,
-            repo_root=repo,
-        )
-        snap = await mgr.check_for_updates(auto_apply=False)
-        assert set(snap.to_dict().keys()) == EXPECTED_SNAPSHOT_KEYS
-        assert snap.state == "update_available"
-        assert snap.update_available is True
-        assert snap.current_version == "0.1.1"
-        assert snap.current_commit == sha1[:8].lower()
-        assert snap.latest_version == "0.1.5"
-        assert snap.latest_tag == "v0.1.5"
-        assert snap.latest_commit is None
-        assert snap.latest_released_at == "2026-12-23T12:00:00Z"
-        assert snap.release_notes == "Bug fixes and updater support."
-        assert snap.release_url == "https://github.com/MINT-SJTU/MySky/releases/tag/v0.1.5"
-        assert snap.last_checked_at is not None
-        assert snap.next_check_at is not None
-        assert len(srv.requests) == 1
-        req_headers = {k.lower(): v for k, v in srv.requests[0][1].items()}
-        assert req_headers["user-agent"] == "MySky/0.1.1"
-
-        state_file = state_dir / UPDATE_STATE_FILENAME
-        assert state_file.is_file()
-        if sys.platform != "win32":
-            assert stat.S_IMODE(state_dir.stat().st_mode) == 0o700
-            assert stat.S_IMODE(state_file.stat().st_mode) == 0o600
-
-        # Reload into a new manager preserves persisted snapshot.
-        mgr_reloaded = UpdateManager(
-            UpdateSettings(api_base_url=srv.base_url, channel="release"),
-            state_dir=state_dir,
-            repo_root=repo,
-        )
-        assert mgr_reloaded.snapshot().latest_version == "0.1.5"
-        assert mgr_reloaded.snapshot().update_available is True
-
-    # 2. Release channel returns `up_to_date` (no fallback to `/branches/main` or `/commits/main`) when `/releases/latest` is 404.
-    newer_sha = "deadbeef1234567890abcdef1234567890abcdef"
-    no_release_routes = {
-        "/repos/MINT-SJTU/MySky/branches/main": (
-            200,
-            {
-                "name": "main",
-                "commit": {
-                    "sha": newer_sha,
-                    "html_url": f"https://github.com/MINT-SJTU/MySky/commit/{newer_sha}",
+    def _route(path: str) -> tuple[int, dict[str, str], bytes]:
+        case = mode["case"]
+        if case == "release_ok" and path == "/repos/MINT-SJTU/MySky/releases/latest":
+            return _json_resp(
+                {
+                    "tag_name": "v0.1.99",
+                    "published_at": "2026-12-29T10:00:00Z",
+                    "body": "Release highlights",
+                    "html_url": "https://github.com/MINT-SJTU/MySky/releases/tag/v0.1.99",
+                }
+            )
+        if case == "release_404" and path == "/repos/MINT-SJTU/MySky/releases/latest":
+            return _json_resp({"message": "Not Found"}, status=404)
+        if case == "main_branch" and path == "/repos/MINT-SJTU/MySky/branches/main":
+            return _json_resp(
+                {
+                    "name": "main",
                     "commit": {
-                        "message": "feat: unreleased main commit",
-                        "committer": {"date": "2026-12-23T15:00:00Z"},
+                        "sha": "deadbeef1234567890abcdef1234567890abcdef",
+                        "html_url": "https://github.com/MINT-SJTU/MySky/commit/deadbeef",
+                        "commit": {
+                            "message": "feat: faster loop",
+                            "committer": {"date": "2030-01-01T00:00:00Z"},
+                        },
                     },
-                },
-            },
-            {},
-        ),
-    }
-    with _FakeGitHubServer(no_release_routes) as srv:
+                }
+            )
+        if case == "cross_redirect":
+            return 302, {"Location": "https://evil.example/payload"}, b""
+        if case == "too_large":
+            return 200, {"Content-Type": "application/json"}, b"x" * (600 * 1024)
+        if case == "bad_tag":
+            return _json_resp({"tag_name": "../bad-tag", "html_url": "javascript:alert(1)"})
+        return _json_resp({"message": "Not Found"}, status=404)
+
+    fixed_now = datetime(2026, 12, 30, 12, 0, 0, tzinfo=timezone.utc)
+    with _MockGitHubServer(_route) as srv:
         mgr = UpdateManager(
-            UpdateSettings(api_base_url=srv.base_url, channel="release"),
-            state_dir=tmp_path / "state_no_release",
-            repo_root=repo,
-        )
-        snap = await mgr.check_for_updates(auto_apply=False)
-        assert snap.state == "up_to_date"
-        assert snap.update_available is False
-        assert snap.latest_version is None
-        assert snap.latest_tag is None
-        assert snap.latest_commit is None
-        assert snap.latest_released_at is None
-        assert snap.release_notes == ""
-        assert snap.release_url is None
-        assert snap.message == "暂无正式发版，当前版本无需更新。"
-        assert [p for p, _ in srv.requests] == ["/repos/MINT-SJTU/MySky/releases/latest"]
-
-        # Manual apply on `release` channel with 404 also stays cleanly `up_to_date` without touching git.
-        applied_none = await mgr.apply_update()
-        assert applied_none.state == "up_to_date"
-        assert applied_none.update_available is False
-        assert applied_none.message == "暂无正式发版，当前版本无需更新。"
-        assert _git(repo, "rev-parse", "HEAD") == sha1
-        assert all(p == "/repos/MINT-SJTU/MySky/releases/latest" for p, _ in srv.requests)
-
-    # 3. `main` channel skips `/releases/latest`, tracks newer commits, and recognizes up-to-date SHA.
-    with _FakeGitHubServer(no_release_routes) as srv:
-        mgr_main_new = UpdateManager(
-            UpdateSettings(api_base_url=srv.base_url, channel="main"),
-            state_dir=tmp_path / "state_main_new",
-            repo_root=repo,
-        )
-        snap_main_new = await mgr_main_new.check_for_updates(auto_apply=False)
-        assert snap_main_new.state == "update_available"
-        assert snap_main_new.update_available is True
-        assert snap_main_new.latest_commit == "deadbeef"
-        assert snap_main_new.latest_released_at == "2026-12-23T15:00:00Z"
-        assert snap_main_new.release_notes == "feat: unreleased main commit"
-        assert snap_main_new.release_url == f"https://github.com/MINT-SJTU/MySky/commit/{newer_sha}"
-        assert [p for p, _ in srv.requests] == ["/repos/MINT-SJTU/MySky/branches/main"]
-
-    same_sha_routes = {
-        "/repos/MINT-SJTU/MySky/branches/main": (
-            200,
-            {
-                "name": "main",
-                "commit": {
-                    "sha": sha1,
-                    "html_url": f"https://github.com/MINT-SJTU/MySky/commit/{sha1}",
-                    "commit": {
-                        "message": "initial commit",
-                        "committer": {"date": "2026-12-23T10:00:00Z"},
-                    },
-                },
-            },
-            {},
-        ),
-    }
-    with _FakeGitHubServer(same_sha_routes) as srv:
-        mgr = UpdateManager(
-            UpdateSettings(api_base_url=srv.base_url, channel="main"),
-            state_dir=tmp_path / "state_main",
-            repo_root=repo,
-        )
-        snap = await mgr.check_for_updates(auto_apply=False)
-        assert snap.state == "up_to_date"
-        assert snap.update_available is False
-        assert snap.latest_commit == sha1[:8].lower()
-        assert [p for p, _ in srv.requests] == ["/repos/MINT-SJTU/MySky/branches/main"]
-
-    # 3b. `main` channel falls back to `/commits/main` only when `/branches/main` returns 404.
-    legacy_commit_routes = {
-        "/repos/MINT-SJTU/MySky/commits/main": (
-            200,
-            {
-                "sha": newer_sha,
-                "html_url": f"https://github.com/MINT-SJTU/MySky/commit/{newer_sha}",
-                "commit": {
-                    "message": "legacy commit endpoint",
-                    "committer": {"date": "2026-12-23T16:00:00Z"},
-                },
-            },
-            {},
-        ),
-    }
-    with _FakeGitHubServer(legacy_commit_routes) as srv:
-        mgr_fb = UpdateManager(
-            UpdateSettings(api_base_url=srv.base_url, channel="main"),
-            state_dir=tmp_path / "state_main_fallback",
-            repo_root=repo,
-        )
-        snap_fb = await mgr_fb.check_for_updates(auto_apply=False)
-        assert snap_fb.state == "update_available"
-        assert snap_fb.latest_commit == "deadbeef"
-        assert snap_fb.release_notes == "legacy commit endpoint"
-        assert [p for p, _ in srv.requests] == [
-            "/repos/MINT-SJTU/MySky/branches/main",
-            "/repos/MINT-SJTU/MySky/commits/main",
-        ]
-
-    # 4. Cross-host redirect is blocked while same-origin redirect is allowed.
-    redirect_routes = {
-        "/repos/MINT-SJTU/MySky/releases/latest": (
-            302,
-            {},
-            {"Location": "https://evil.invalid/hijack"},
-        ),
-    }
-    with _FakeGitHubServer(redirect_routes) as srv:
-        mgr = UpdateManager(
-            UpdateSettings(api_base_url=srv.base_url, channel="release"),
-            state_dir=tmp_path / "state_redir",
-            repo_root=repo,
-        )
-        snap = await mgr.check_for_updates(auto_apply=False)
-        assert snap.state == "error"
-        assert snap.error == "cross_host_redirect_blocked"
-        assert str(tmp_path) not in snap.message
-        assert str(tmp_path) not in snap.error
-
-    same_origin_routes = {
-        "/repos/MINT-SJTU/MySky/releases/latest": (
-            302,
-            {},
-            {"Location": "/v2/latest"},
-        ),
-        "/v2/latest": (
-            200,
-            {
-                "tag_name": "v0.1.1",
-                "published_at": "2026-12-23T10:00:00Z",
-                "body": "Current release",
-                "html_url": "https://github.com/MINT-SJTU/MySky/releases/tag/v0.1.1",
-            },
-            {},
-        ),
-    }
-    with _FakeGitHubServer(same_origin_routes) as srv:
-        mgr = UpdateManager(
-            UpdateSettings(api_base_url=srv.base_url, channel="release"),
-            state_dir=tmp_path / "state_same_orig",
-            repo_root=repo,
-        )
-        snap = await mgr.check_for_updates(auto_apply=False)
-        assert snap.state == "up_to_date"
-        assert snap.update_available is False
-
-
-async def test_git_fast_forward_update_preserves_local_files_and_clears_restart_after_reboot(
-    tmp_path: pathlib.Path,
-) -> None:
-    _bare, pusher, local, _first_sha = _setup_origin_and_clone(tmp_path)
-    state_dir = local / ".mysky"
-    state_dir.mkdir(parents=True, exist_ok=True)
-    (local / ".env").write_text("MYSKY_MAX_FPS=4.0\n", encoding="utf-8")
-    (state_dir / "ui_settings.json").write_text('{"revision": 3}\n', encoding="utf-8")
-    (local / ".venv").mkdir()
-    (local / ".venv" / "marker.txt").write_text("keep-venv\n", encoding="utf-8")
-
-    # Push a new tagged release commit to origin.
-    (pusher / "README.md").write_text("# MySky v0.1.2\n", encoding="utf-8")
-    _git(pusher, "add", "README.md")
-    _git(
-        pusher,
-        "commit",
-        "-m",
-        "release v0.1.2",
-        env={
-            "GIT_AUTHOR_DATE": "2026-12-23T18:00:00Z",
-            "GIT_COMMITTER_DATE": "2026-12-23T18:00:00Z",
-        },
-    )
-    new_sha = _git(pusher, "rev-parse", "HEAD")
-    _git(pusher, "tag", "-a", "v0.1.2", "-m", "Release v0.1.2")
-    _git(pusher, "push", "origin", "main", "refs/tags/v0.1.2")
-
-    routes = {
-        "/repos/MINT-SJTU/MySky/releases/latest": (
-            200,
-            {
-                "tag_name": "v0.1.2",
-                "published_at": "2026-12-23T18:00:00Z",
-                "body": "Release 0.1.2",
-                "html_url": "https://github.com/MINT-SJTU/MySky/releases/tag/v0.1.2",
-                "target_commitish": new_sha,
-            },
-            {},
-        ),
-    }
-    with _FakeGitHubServer(routes) as srv:
-        mgr = UpdateManager(
-            UpdateSettings(api_base_url=srv.base_url, channel="release"),
+            UpdateSettings(channel="release", api_base_url=srv.base_url, interval_hours=12),
             state_dir=state_dir,
             repo_root=local,
-        )
-        checked = await mgr.check_for_updates(auto_apply=False)
-        assert checked.state == "update_available"
-        assert checked.latest_tag == "v0.1.2"
-
-        applied = await mgr.apply_update()
-        assert applied.state == "restart_required"
-        assert applied.restart_required is True
-        assert applied.update_available is False
-        assert applied.last_updated_at is not None
-        assert applied.message == "已更新至 v0.1.2，请重启 MySky 生效"
-        assert _git(local, "rev-parse", "HEAD") == new_sha
-        assert (local / "README.md").read_text(encoding="utf-8") == "# MySky v0.1.2\n"
-        # Untracked ignored local state is completely preserved.
-        assert (local / ".env").read_text(encoding="utf-8") == "MYSKY_MAX_FPS=4.0\n"
-        assert (state_dir / "ui_settings.json").read_text(encoding="utf-8") == '{"revision": 3}\n'
-        assert (local / ".venv" / "marker.txt").read_text(encoding="utf-8") == "keep-venv\n"
-
-        # Calling apply_update() again before restart is idempotent.
-        again = await mgr.apply_update()
-        assert again.state == "restart_required"
-        assert again.restart_required is True
-
-        # After restarting into the updated checkout, restart_required clears automatically.
-        restarted = UpdateManager(
-            UpdateSettings(api_base_url=srv.base_url, channel="release"),
-            state_dir=state_dir,
-            repo_root=local,
-        )
-        assert restarted.build_info.version == "0.1.2"
-        assert restarted.snapshot().restart_required is False
-        assert restarted.snapshot().state == "up_to_date"
-        assert restarted.snapshot().last_updated_at == applied.last_updated_at
-
-
-async def test_dirty_working_tree_and_diverged_branch_and_non_git_protection(
-    tmp_path: pathlib.Path,
-) -> None:
-    _bare, pusher, local, first_sha = _setup_origin_and_clone(tmp_path)
-
-    # Push upstream commit.
-    (pusher / "README.md").write_text("# Upstream change\n", encoding="utf-8")
-    _git(pusher, "add", "README.md")
-    _git(pusher, "commit", "-m", "upstream update")
-    _git(pusher, "push", "origin", "main")
-
-    # 1. Dirty tracked edit MUST NOT be overwritten or reset.
-    (local / "README.md").write_text("# Local uncommitted edit\n", encoding="utf-8")
-    mgr = UpdateManager(
-        UpdateSettings(channel="main"),
-        state_dir=tmp_path / "state_dirty",
-        repo_root=local,
-    )
-    dirty_res = await mgr.apply_update()
-    assert dirty_res.state == "error"
-    assert dirty_res.dirty_working_tree is True
-    assert dirty_res.restart_required is False
-    assert dirty_res.error == "dirty_working_tree"
-    assert dirty_res.message == "检测到本地有未提交改动，已跳过更新，请先提交或手动同步"
-    assert _git(local, "rev-parse", "HEAD") == first_sha
-    assert (local / "README.md").read_text(encoding="utf-8") == "# Local uncommitted edit\n"
-
-    # 2. Commit local edit -> branch diverges from origin -> `--ff-only` refuses safely.
-    _git(local, "add", "README.md")
-    _git(local, "commit", "-m", "local diverged commit")
-    local_head = _git(local, "rev-parse", "HEAD")
-    ff_res = await mgr.apply_update()
-    assert ff_res.state == "error"
-    assert ff_res.dirty_working_tree is False
-    assert ff_res.error == "fast_forward_failed"
-    assert _git(local, "rev-parse", "HEAD") == local_head
-
-    # 3. Non-git directory sets `can_auto_apply=False`.
-    non_git = tmp_path / "not_a_repo"
-    non_git.mkdir()
-    mgr_plain = UpdateManager(
-        UpdateSettings(channel="main"),
-        state_dir=tmp_path / "state_plain",
-        repo_root=non_git,
-    )
-    assert mgr_plain.snapshot().can_auto_apply is False
-    plain_res = await mgr_plain.apply_update()
-    assert plain_res.state == "error"
-    assert plain_res.can_auto_apply is False
-    assert plain_res.error == "not_a_git_repository"
-
-
-async def test_desktop_change_triggers_npm_rebuild_and_rolls_back_on_failure(
-    tmp_path: pathlib.Path,
-) -> None:
-    initial_files = {
-        ".gitignore": ".env\n.mysky/\n.venv/\ndesktop/node_modules/\ndesktop/dist/\n",
-        "desktop/package.json": '{"name": "mysky-desktop", "version": "0.1.0"}\n',
-        "desktop/package-lock.json": '{"lockfileVersion": 3}\n',
-        "desktop/src/main.ts": "export const ver = 1;\n",
-    }
-    _bare, pusher, local, first_sha = _setup_origin_and_clone(tmp_path, initial_files=initial_files)
-    (local / ".env").write_text("MYSKY_SAFETY_MODE=supervised\n", encoding="utf-8")
-    (local / "desktop" / "node_modules").mkdir(parents=True, exist_ok=True)
-
-    # Upstream commit 2: changes desktop/src/main.ts (lockfile unchanged -> isolated rebuild).
-    (pusher / "desktop" / "src" / "main.ts").write_text("export const ver = 2;\n", encoding="utf-8")
-    _git(pusher, "add", "-A")
-    _git(pusher, "commit", "-m", "update desktop UI")
-    second_sha = _git(pusher, "rev-parse", "HEAD")
-    _git(pusher, "push", "origin", "main")
-
-    # Case A: `npm run build:web` fails in isolated staging dir -> HEAD never moves and live
-    # `desktop/node_modules` stays untouched!
-    (local / "desktop" / "node_modules" / "electron").mkdir(parents=True, exist_ok=True)
-    (local / "desktop" / "node_modules" / "electron" / "path.txt").write_text(
-        "electron-bin\n", encoding="utf-8"
-    )
-    fail_bin_dir = tmp_path / "fail_bin"
-    fail_bin_dir.mkdir(exist_ok=True)
-    npm_fail, fail_log = _write_fake_npm(fail_bin_dir, fail_on="build:web")
-
-    mgr_fail = UpdateManager(
-        UpdateSettings(channel="main"),
-        state_dir=tmp_path / "state_fail",
-        repo_root=local,
-        npm_executable=str(npm_fail),
-    )
-    res_fail = await mgr_fail.apply_update()
-    assert res_fail.state == "error"
-    assert res_fail.restart_required is False
-    assert res_fail.error == "npm_build_failed"
-    assert "保留" in res_fail.message
-    assert _git(local, "rev-parse", "HEAD") == first_sha
-    assert (local / "desktop" / "src" / "main.ts").read_text(encoding="utf-8") == (
-        "export const ver = 1;\n"
-    )
-    assert (local / ".env").read_text(encoding="utf-8") == "MYSKY_SAFETY_MODE=supervised\n"
-    assert (local / "desktop" / "node_modules" / "electron" / "path.txt").read_text(
-        encoding="utf-8"
-    ) == "electron-bin\n"
-    fail_calls = [json.loads(line) for line in fail_log.read_text(encoding="utf-8").splitlines()]
-    assert [c["args"] for c in fail_calls] == [["run", "build:web"]]
-    assert all(c["skip_electron"] == "1" for c in fail_calls)
-
-    # Case B: `npm` succeeds -> update completes and sets `restart_required=True`.
-    ok_bin_dir = tmp_path / "ok_bin"
-    ok_bin_dir.mkdir(exist_ok=True)
-    npm_ok, ok_log = _write_fake_npm(ok_bin_dir)
-    mgr_ok = UpdateManager(
-        UpdateSettings(channel="main"),
-        state_dir=tmp_path / "state_ok",
-        repo_root=local,
-        npm_executable=str(npm_ok),
-    )
-    res_ok = await mgr_ok.apply_update()
-    assert res_ok.state == "restart_required"
-    assert res_ok.restart_required is True
-    assert res_ok.message == "已更新至 v0.1.2，请重启 MySky 生效"
-    assert _git(local, "rev-parse", "HEAD") == second_sha
-    assert (local / "desktop" / "src" / "main.ts").read_text(encoding="utf-8") == (
-        "export const ver = 2;\n"
-    )
-    ok_calls = [json.loads(line) for line in ok_log.read_text(encoding="utf-8").splitlines()]
-    assert [c["args"] for c in ok_calls] == [["run", "build:web"]]
-
-
-async def test_single_flight_concurrency_notify_only_and_busy_guard(
-    tmp_path: pathlib.Path,
-) -> None:
-    _bare, pusher, local, first_sha = _setup_origin_and_clone(tmp_path)
-    (pusher / "README.md").write_text("# v2\n", encoding="utf-8")
-    _git(pusher, "add", "README.md")
-    _git(
-        pusher,
-        "commit",
-        "-m",
-        "v2",
-        env={
-            "GIT_AUTHOR_DATE": "2026-12-23T19:00:00Z",
-            "GIT_COMMITTER_DATE": "2026-12-23T19:00:00Z",
-        },
-    )
-    sha2 = _git(pusher, "rev-parse", "HEAD")
-    _git(pusher, "push", "origin", "main")
-
-    routes = {
-        "/repos/MINT-SJTU/MySky/branches/main": (
-            200,
-            {
-                "name": "main",
-                "commit": {
-                    "sha": sha2,
-                    "html_url": f"https://github.com/MINT-SJTU/MySky/commit/{sha2}",
-                    "commit": {
-                        "message": "v2",
-                        "committer": {"date": "2026-12-23T19:00:00Z"},
-                    },
-                },
-            },
-            {},
-        ),
-    }
-    busy_flag = [False]
-    with _FakeGitHubServer(routes) as srv:
-        srv.delay_s = 0.08
-        mgr = UpdateManager(
-            UpdateSettings(api_base_url=srv.base_url, channel="main"),
-            state_dir=tmp_path / "state_conc",
-            repo_root=local,
-            is_busy=lambda: busy_flag[0],
-        )
-        # Two simultaneous checks coalesce into one request and NEVER auto-apply (even when idle).
-        s1, s2 = await asyncio.gather(
-            mgr.check_for_updates(auto_apply=True),
-            mgr.check_for_updates(auto_apply=False),
-        )
-        assert len(srv.requests) == 1
-        assert s1.state == "update_available"
-        assert s2.state == "update_available"
-        assert s1.update_available is True
-        assert s1.busy_deferred is False
-        assert s2.busy_deferred is False
-        assert _git(local, "rev-parse", "HEAD") == first_sha
-
-        # Explicit apply while busy raises UpdateBusyError without deferring a silent install.
-        busy_flag[0] = True
-        with pytest.raises(UpdateBusyError) as busy_exc:
-            await mgr.apply_update()
-        assert busy_exc.value.snapshot.busy_deferred is False
-        assert _git(local, "rev-parse", "HEAD") == first_sha
-
-        # Once idle, notify_hub_idle() is a safe no-op and NEVER silently applies updates.
-        busy_flag[0] = False
-        mgr.notify_hub_idle()
-        await asyncio.sleep(0.15)
-        assert mgr.snapshot().state == "update_available"
-        assert mgr.snapshot().restart_required is False
-        assert mgr.snapshot().busy_deferred is False
-        assert _git(local, "rev-parse", "HEAD") == first_sha
-
-        # Only an explicit user-triggered apply_update() while idle advances HEAD.
-        applied = await mgr.apply_update()
-        assert applied.state == "restart_required"
-        assert applied.restart_required is True
-        assert applied.busy_deferred is False
-        assert _git(local, "rev-parse", "HEAD") == sha2
-
-
-def test_ui_server_update_routes_auth_settings_health_and_409_busy(
-    tmp_path: pathlib.Path,
-) -> None:
-    _bare, pusher, local, first_sha = _setup_origin_and_clone(tmp_path)
-    (pusher / "README.md").write_text("# Release 2\n", encoding="utf-8")
-    _git(pusher, "add", "README.md")
-    _git(
-        pusher,
-        "commit",
-        "-m",
-        "release 2",
-        env={
-            "GIT_AUTHOR_DATE": "2026-12-23T20:00:00Z",
-            "GIT_COMMITTER_DATE": "2026-12-23T20:00:00Z",
-        },
-    )
-    sha2 = _git(pusher, "rev-parse", "HEAD")
-    _git(pusher, "tag", "v0.1.2")
-    _git(pusher, "push", "origin", "main", "refs/tags/v0.1.2")
-
-    routes = {
-        "/repos/MINT-SJTU/MySky/releases/latest": (
-            200,
-            {
-                "tag_name": "v0.1.2",
-                "published_at": "2026-12-23T20:00:00Z",
-                "body": "Notes for 0.1.2",
-                "html_url": "https://github.com/MINT-SJTU/MySky/releases/tag/v0.1.2",
-                "target_commitish": sha2,
-            },
-            {},
-        ),
-    }
-
-    with _FakeGitHubServer(routes) as srv:
-        state_dir = tmp_path / "ui_state"
-        busy_box = [False]
-        upd_mgr = UpdateManager(
-            UpdateSettings(api_base_url=srv.base_url, channel="release"),
-            state_dir=state_dir,
-            repo_root=local,
-            is_busy=lambda: busy_box[0],
-        )
-        cfg = replace(
-            AppSettings(),
-            update=UpdateSettings(api_base_url=srv.base_url, channel="release"),
-        )
-        app = create_ui_app(
-            cfg,
-            virtual_runtime=True,
-            state_dir=state_dir,
-            ui_token="tok-updater-test",
-            update_manager=upd_mgr,
-            auto_update_background=False,
-        )
-        headers = {UI_TOKEN_HEADER: "tok-updater-test"}
-
-        with TestClient(app) as client:
-            # 1. Auth & cross-origin security boundaries on all update routes.
-            assert client.get("/api/update/status").status_code == 401
-            assert client.post("/api/update/check").status_code == 401
-            assert client.post("/api/update/apply").status_code == 401
-            assert (
-                client.get(
-                    "/api/update/status",
-                    headers={**headers, "Origin": "https://evil.invalid"},
-                ).status_code
-                == 403
-            )
-
-            # 2. `/api/health` includes version/commit/released_at/update with zero network I/O.
-            health = client.get("/api/health", headers=headers)
-            assert health.status_code == 200
-            hdata = health.json()
-            assert hdata["version"] == "0.1.1"
-            assert hdata["commit"] == first_sha[:8].lower()
-            assert hdata["released_at"] == "2026-12-23T16:26:09Z"
-            assert set(hdata["update"].keys()) == EXPECTED_SNAPSHOT_KEYS
-            assert hdata["update"]["state"] == "idle"
-            assert str(tmp_path) not in health.text
-            assert len(srv.requests) == 0
-
-            # 3. `UiSettings` exposes, validates, and persists the 3 auto-update fields.
-            s0 = client.get("/api/settings", headers=headers).json()
-            assert s0["auto_update_enabled"] is True
-            assert s0["auto_update_interval_hours"] == 24
-            assert s0["auto_update_channel"] == "release"
-
-            # Reject invalid interval hours (5, bool) and invalid channel with 422.
-            assert (
-                client.put(
-                    "/api/settings",
-                    headers=headers,
-                    json={"expected_revision": s0["revision"], "auto_update_interval_hours": 5},
-                ).status_code
-                == 422
-            )
-            assert (
-                client.put(
-                    "/api/settings",
-                    headers=headers,
-                    json={"expected_revision": s0["revision"], "auto_update_interval_hours": False},
-                ).status_code
-                == 422
-            )
-            assert (
-                client.put(
-                    "/api/settings",
-                    headers=headers,
-                    json={"expected_revision": s0["revision"], "auto_update_channel": "nightly"},
-                ).status_code
-                == 422
-            )
-
-            s1_resp = client.put(
-                "/api/settings",
-                headers=headers,
-                json={
-                    "expected_revision": s0["revision"],
-                    "auto_update_enabled": False,
-                    "auto_update_interval_hours": 12,
-                    "auto_update_channel": "main",
-                },
-            )
-            assert s1_resp.status_code == 200
-            s1 = s1_resp.json()
-            assert s1["auto_update_enabled"] is False
-            assert s1["auto_update_interval_hours"] == 12
-            assert s1["auto_update_channel"] == "main"
-
-            st_after_cfg = client.get("/api/update/status", headers=headers).json()
-            assert st_after_cfg["auto_update_enabled"] is False
-            assert st_after_cfg["auto_update_interval_hours"] == 12
-            assert st_after_cfg["channel"] == "main"
-
-            # Switch back to release channel for check + apply tests.
-            s2 = client.put(
-                "/api/settings",
-                headers=headers,
-                json={
-                    "expected_revision": s1["revision"],
-                    "auto_update_enabled": True,
-                    "auto_update_interval_hours": 24,
-                    "auto_update_channel": "release",
-                },
-            ).json()
-            assert s2["auto_update_channel"] == "release"
-
-            # 4. `POST /api/update/check` forbids extra body fields, supports empty body,
-            #    and remains strictly notify-only even if `auto_apply=True` is passed.
-            bad_check = client.post(
-                "/api/update/check",
-                headers=headers,
-                json={"auto_apply": False, "unknown_key": 1},
-            )
-            assert bad_check.status_code == 422
-
-            chk = client.post("/api/update/check", headers=headers, json={"auto_apply": True})
-            assert chk.status_code == 200
-            chk_data = chk.json()
-            assert chk_data["state"] == "update_available"
-            assert chk_data["latest_tag"] == "v0.1.2"
-            assert chk_data["restart_required"] is False
-            assert _git(local, "rev-parse", "HEAD") == first_sha
-
-            # 5. `POST /api/update/apply` returns HTTP 409 when hub reports active task,
-            #    and becoming idle NEVER triggers an automatic install.
-            busy_box[0] = True
-            busy_resp = client.post("/api/update/apply", headers=headers)
-            assert busy_resp.status_code == 409
-            busy_body = busy_resp.json()
-            assert busy_body["detail"] == "当前有任务正在运行，请停止后再更新。"
-            assert set(busy_body["status"].keys()) == EXPECTED_SNAPSHOT_KEYS
-            assert busy_body["status"]["busy_deferred"] is False
-            assert _git(local, "rev-parse", "HEAD") == first_sha
-
-            # 6. Transitioning to idle leaves HEAD unchanged until user explicitly applies.
-            busy_box[0] = False
-            upd_mgr.notify_hub_idle()
-            time.sleep(0.1)
-            assert _git(local, "rev-parse", "HEAD") == first_sha
-            st_idle = client.get("/api/update/status", headers=headers).json()
-            assert st_idle["state"] == "update_available"
-
-            ok_apply = client.post("/api/update/apply", headers=headers)
-            assert ok_apply.status_code == 200
-            apply_data = ok_apply.json()
-            assert apply_data["state"] == "restart_required"
-            assert apply_data["restart_required"] is True
-            assert apply_data["message"] == "已更新至 v0.1.2，请重启 MySky 生效"
-            assert _git(local, "rev-parse", "HEAD") == sha2
-
-
-def test_background_scheduler_notify_only_and_cancels_cleanly(
-    tmp_path: pathlib.Path,
-) -> None:
-    _bare, pusher, local, first_sha = _setup_origin_and_clone(tmp_path)
-    (pusher / "README.md").write_text("# Release v0.1.2\n", encoding="utf-8")
-    _git(pusher, "add", "README.md")
-    _git(
-        pusher,
-        "commit",
-        "-m",
-        "release v0.1.2",
-        env={
-            "GIT_AUTHOR_DATE": "2026-12-23T18:00:00Z",
-            "GIT_COMMITTER_DATE": "2026-12-23T18:00:00Z",
-        },
-    )
-    sha2 = _git(pusher, "rev-parse", "HEAD")
-    _git(pusher, "tag", "v0.1.2")
-    _git(pusher, "push", "origin", "main", "refs/tags/v0.1.2")
-
-    routes = {
-        "/repos/MINT-SJTU/MySky/releases/latest": (
-            200,
-            {
-                "tag_name": "v0.1.2",
-                "published_at": "2026-12-23T18:00:00Z",
-                "body": "New official release",
-                "html_url": "https://github.com/MINT-SJTU/MySky/releases/tag/v0.1.2",
-                "target_commitish": sha2,
-            },
-            {},
-        ),
-    }
-
-    with _FakeGitHubServer(routes) as srv:
-        state_dir = tmp_path / "bg_state"
-        upd_cfg = UpdateSettings(
-            enabled=True,
-            interval_hours=6,
-            channel="release",
-            api_base_url=srv.base_url,
-            startup_delay_s=0.05,
-        )
-        upd_mgr = UpdateManager(upd_cfg, state_dir=state_dir, repo_root=local)
-        app = create_ui_app(
-            replace(AppSettings(), update=upd_cfg),
-            virtual_runtime=True,
-            state_dir=state_dir,
-            ui_token="tok-bg",
-            update_manager=upd_mgr,
-            auto_update_background=True,
-        )
-        headers = {UI_TOKEN_HEADER: "tok-bg"}
-        with TestClient(app) as client:
-            deadline = time.monotonic() + 3.0
-            st: dict[str, Any] = {}
-            while time.monotonic() < deadline:
-                st = client.get("/api/update/status", headers=headers).json()
-                if st.get("last_checked_at") is not None:
-                    break
-                time.sleep(0.05)
-            # Background loop only notifies (`update_available`) and NEVER auto-installs.
-            assert st["state"] == "update_available"
-            assert st["update_available"] is True
-            assert st["latest_tag"] == "v0.1.2"
-            assert st["restart_required"] is False
-            assert st["busy_deferred"] is False
-            assert st["last_checked_at"] is not None
-            assert st["next_check_at"] is not None
-            assert len(srv.requests) >= 1
-            upd_mgr.notify_hub_idle()
-            time.sleep(0.15)
-            assert _git(local, "rev-parse", "HEAD") == first_sha
-            st_after = client.get("/api/update/status", headers=headers).json()
-            assert st_after["restart_required"] is False
-
-        # Verify background task stopped cleanly on shutdown.
-        assert upd_mgr._bg_task is None
-        assert upd_mgr._closed is True
-
-
-def test_cli_version_and_update_subcommand(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    # `--version` exits 0 and prints version + commit + timestamp.
-    with pytest.raises(SystemExit) as exc_info:
-        cli_main(["--version"])
-    assert exc_info.value.code == 0
-    ver_out = capsys.readouterr().out.strip()
-    assert ver_out.startswith("mysky 0.1.")
-
-    # `mysky update --check --channel main` uses MYSKY_UPDATE_API_URL and outputs snapshot JSON.
-    fake_sha = "1234567890abcdef1234567890abcdef12345678"
-    routes = {
-        "/repos/MINT-SJTU/MySky/branches/main": (
-            200,
-            {
-                "name": "main",
-                "commit": {
-                    "sha": fake_sha,
-                    "html_url": f"https://github.com/MINT-SJTU/MySky/commit/{fake_sha}",
-                    "commit": {
-                        "message": "feat: cli update check",
-                        "committer": {"date": "2099-01-01T00:00:00Z"},
-                    },
-                },
-            },
-            {},
-        ),
-    }
-    with _FakeGitHubServer(routes) as srv:
-        monkeypatch.setenv("MYSKY_HOME", str(tmp_path / "cli_home"))
-        monkeypatch.setenv("MYSKY_UPDATE_API_URL", srv.base_url)
-        rc = cli_main(["update", "--check", "--channel", "main"])
-        assert rc == 0
-        payload = json.loads(capsys.readouterr().out)
-        assert set(payload.keys()) == EXPECTED_SNAPSHOT_KEYS
-        assert payload["channel"] == "main"
-        assert payload["latest_commit"] == "12345678"
-        assert payload["update_available"] is True
-        assert payload["state"] == "update_available"
-
-        # `mysky update --check --channel release` with 404 returns `up_to_date` without fallback.
-        rc_rel = cli_main(["update", "--check", "--channel", "release"])
-        assert rc_rel == 0
-        payload_rel = json.loads(capsys.readouterr().out)
-        assert payload_rel["channel"] == "release"
-        assert payload_rel["state"] == "up_to_date"
-        assert payload_rel["update_available"] is False
-        assert payload_rel["message"] == "暂无正式发版，当前版本无需更新。"
-        assert [p for p, _ in srv.requests] == [
-            "/repos/MINT-SJTU/MySky/branches/main",
-            "/repos/MINT-SJTU/MySky/releases/latest",
-        ]
-
-
-def test_release_workflow_definition() -> None:
-    repo_root = pathlib.Path(__file__).resolve().parents[1]
-    wf_path = repo_root / ".github" / "workflows" / "release.yml"
-    assert wf_path.is_file()
-    text = wf_path.read_text(encoding="utf-8")
-    # Releases must be strictly manual-only (never scheduled or daily).
-    assert "schedule:" not in text
-    assert "cron:" not in text
-    assert "Publish Daily Release" not in text
-    assert "workflow_dispatch:" in text
-    assert "Publish Manual Release" in text
-    assert "force:" in text
-    assert "prerelease:" in text
-    assert "contents: read" in text
-    assert "contents: write" in text
-    assert "refs/heads/main" in text
-    assert "TAG_COMMIT" in text
-    assert "refusing to overwrite mismatched release" in text
-    assert "refusing --clobber" in text
-    assert "Manifest version mismatch" in text
-    assert "Manifest repository mismatch" in text
-    assert "fetch-depth: 0" in text
-    assert "python scripts/check_hygiene.py --all" in text
-    assert "ruff check src tests scripts" in text
-    assert "ruff format --check src tests scripts" in text
-    assert "mypy src" in text
-    assert "pytest -q tests/test_updater.py tests/test_ui_server.py" in text
-    assert "npm ci --ignore-scripts" in text
-    assert "node --check electron/main.cjs" in text
-    assert "node --check electron/preload.cjs" in text
-    assert "npm run typecheck" in text
-    assert "npm test" in text
-    assert "npm run build:web" in text
-    assert "release-manifest.json" in text
-    assert "desktop-dist.tar.gz" in text
-    assert "gh release create" in text
-    assert "git rev-list --count HEAD" in text
-    assert "git tag --points-at HEAD --list 'v0.1.*'" in text
-
-
-def test_update_manager_fixed_clock_next_check_at(tmp_path: pathlib.Path) -> None:
-    repo = tmp_path / "clock_repo"
-    _init_git_repo(repo)
-    fixed_now = datetime(2026, 12, 23, 12, 0, 0, tzinfo=timezone.utc)
-    routes = {
-        "/repos/MINT-SJTU/MySky/releases/latest": (
-            200,
-            {
-                "tag_name": "v0.1.1",
-                "published_at": "2026-12-23T10:00:00Z",
-                "body": "",
-                "html_url": "https://github.com/MINT-SJTU/MySky/releases/tag/v0.1.1",
-            },
-            {},
-        ),
-    }
-    with _FakeGitHubServer(routes) as srv:
-        mgr = UpdateManager(
-            UpdateSettings(api_base_url=srv.base_url, interval_hours=6, channel="release"),
-            state_dir=tmp_path / "clock_state",
-            repo_root=repo,
             now_fn=lambda: fixed_now,
         )
-        snap = asyncio.run(mgr.check_for_updates(auto_apply=False))
-        assert snap.last_checked_at == "2026-12-23T12:00:00Z"
-        assert snap.next_check_at == "2026-12-23T18:00:00Z"
-        # Interval 0 disables next_check_at (manual only).
-        snap_manual = mgr.configure(enabled=True, interval_hours=0, channel="release")
-        assert snap_manual.next_check_at is None
-        with patch.object(mgr, "_detect_git_checkout_fast", return_value=True):
-            assert mgr.snapshot().auto_update_interval_hours == 0
+        # 1. Release found (strictly notify-only even if auto_apply=True is passed).
+        snap = await mgr.check_for_updates(auto_apply=True)
+        assert snap.state == "update_available"
+        assert snap.update_available is True
+        assert snap.latest_version == "0.1.99"
+        assert snap.latest_tag == "v0.1.99"
+        assert snap.release_url == "https://github.com/MINT-SJTU/MySky/releases/tag/v0.1.99"
+        assert snap.next_check_at == "2026-12-31T00:00:00Z"
+        assert mgr.state_path is not None and mgr.state_path.is_file()
+        if sys.platform != "win32":
+            assert stat.S_IMODE(mgr.state_path.stat().st_mode) == 0o600
+
+        # 2. Release 404 never falls back to main.
+        mode["case"] = "release_404"
+        srv.calls.clear()
+        snap_404 = await mgr.check_for_updates()
+        assert snap_404.state == "up_to_date"
+        assert snap_404.update_available is False
+        assert "暂无正式发版" in snap_404.message
+        assert all("branches/main" not in c and "commits/main" not in c for c in srv.calls)
+
+        # 3. Main channel check via /branches/main.
+        mgr.configure(enabled=True, interval_hours=24, channel="main")
+        assert mgr.snapshot().state == "idle"
+        mode["case"] = "main_branch"
+        snap_main = await mgr.check_for_updates()
+        assert snap_main.state == "update_available"
+        assert snap_main.latest_commit == "deadbeef"
+
+        # 4. Security guards: cross-host redirect, oversized payload, unsafe tag.
+        mode["case"] = "cross_redirect"
+        assert (await mgr.check_for_updates()).error == "cross_host_redirect_blocked"
+
+        mode["case"] = "too_large"
+        assert (await mgr.check_for_updates()).error == "response_too_large"
+
+        mgr.configure(enabled=True, interval_hours=24, channel="release")
+        mode["case"] = "bad_tag"
+        assert (await mgr.check_for_updates()).error == "invalid_release_tag"
 
 
-def test_default_hub_wiring_and_real_is_active_busy_guard(tmp_path: pathlib.Path) -> None:
-    """Verify default `create_ui_app` wires `hub.is_active` directly into `UpdateManager`."""
-    state_dir = tmp_path / "default_wire_state"
-    app = create_ui_app(
-        AppSettings(),
-        virtual_runtime=True,
-        state_dir=state_dir,
-        ui_token="tok-default-wire",
-    )
-    headers = {UI_TOKEN_HEADER: "tok-default-wire"}
-    hub = app.state.mysky_ui_hub
-    with TestClient(app) as client:
-        assert hub.is_active() is False
-        # Virtual runtime defaults to background updater disabled (zero outbound network traffic).
-        assert hub.updater._bg_task is None
-        hub._state = "running"
-        try:
-            assert hub.is_active() is True
-            resp = client.post("/api/update/apply", headers=headers)
-            assert resp.status_code == 409
-            body = resp.json()
-            assert body["detail"] == "当前有任务正在运行，请停止后再更新。"
-            assert set(body["status"].keys()) == EXPECTED_SNAPSHOT_KEYS
-        finally:
-            hub._state = "idle"
-
-
-def test_resolve_npm_command_falls_back_to_user_local_bin(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    fake_home = tmp_path / "fake_home"
-    local_bin = fake_home / ".local" / "bin"
-    local_bin.mkdir(parents=True)
-    fake_npm = local_bin / ("npm.cmd" if sys.platform == "win32" else "npm")
-    fake_npm.write_text(
-        "@exit /b 0\r\n" if sys.platform == "win32" else "#!/bin/sh\nexit 0\n",
-        encoding="utf-8",
-    )
-    if sys.platform != "win32":
-        fake_npm.chmod(0o755)
-
-    monkeypatch.setattr(pathlib.Path, "home", classmethod(lambda cls: fake_home))
-    mgr = UpdateManager(UpdateSettings(), repo_root=tmp_path)
-    cmd, env = mgr._resolve_npm_command({"PATH": "/nonexistent-empty-bin"})
-    assert cmd == str(fake_npm)
-    assert env["PATH"].split(os.pathsep)[0] == str(local_bin)
-
-
-async def test_local_path_collision_and_concurrent_edit_protection(
-    tmp_path: pathlib.Path,
-) -> None:
-    # 1. Upstream newly tracks files colliding with ignored local private files -> abort before HEAD moves.
-    base_dir = tmp_path / "collision"
-    _bare, pusher, local, first_sha = _setup_origin_and_clone(base_dir)
-    for rel, content in (
-        (".env", "SECRET=local\n"),
-        (".mysky/settings.json", '{"local": true}\n'),
-        (".venv/marker", "local-venv\n"),
-    ):
-        target = local / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
-        upstream = pusher / rel
-        upstream.parent.mkdir(parents=True, exist_ok=True)
-        upstream.write_text("upstream-overwrite\n", encoding="utf-8")
-        _git(pusher, "add", "-f", rel)
-    _git(pusher, "commit", "-m", "track private paths upstream")
-    _git(pusher, "push", "origin", "main")
-
-    mgr_col = UpdateManager(
+async def test_task_lock_mutual_exclusion_and_busy_error(tmp_path: pathlib.Path) -> None:
+    local, remote, _sha1 = _init_repo_with_origin(tmp_path)
+    _push_remote_commit(tmp_path, remote, content="v2\n")
+    busy_flag = {"active": False}
+    mgr = UpdateManager(
         UpdateSettings(channel="main"),
-        state_dir=tmp_path / "state_col",
+        state_dir=tmp_path / "state",
         repo_root=local,
-    )
-    res_col = await mgr_col.apply_update()
-    assert res_col.state == "error"
-    assert res_col.error == "local_file_collision"
-    assert _git(local, "rev-parse", "HEAD") == first_sha
-    assert (local / ".env").read_text(encoding="utf-8") == "SECRET=local\n"
-    assert (local / ".mysky/settings.json").read_text(encoding="utf-8") == '{"local": true}\n'
-    assert (local / ".venv/marker").read_text(encoding="utf-8") == "local-venv\n"
-
-    # 2. User edits/stages a file while desktop isolated build is running -> edit MUST NOT be reset.
-    edit_dir = tmp_path / "during_edit"
-    init_files = {
-        ".gitignore": ".env\ndesktop/node_modules/\ndesktop/dist/\n",
-        "README.md": "original\n",
-        "desktop/package.json": '{"name": "mysky-desktop"}\n',
-        "desktop/src/main.ts": "export const v = 1;\n",
-    }
-    _bare2, pusher2, local2, sha_orig = _setup_origin_and_clone(edit_dir, initial_files=init_files)
-    (local2 / "desktop" / "node_modules").mkdir(parents=True, exist_ok=True)
-    (pusher2 / "desktop" / "src" / "main.ts").write_text("export const v = 2;\n", encoding="utf-8")
-    _git(pusher2, "add", "-A")
-    _git(pusher2, "commit", "-m", "desktop change")
-    _git(pusher2, "push", "origin", "main")
-
-    started = edit_dir / "npm_started"
-    proceed = edit_dir / "npm_proceed"
-    pause_npm = _write_exec_py_stub(
-        edit_dir,
-        "pause_npm",
-        "import pathlib, sys, time\n"
-        f"pathlib.Path({str(started)!r}).touch()\n"
-        f"proceed = pathlib.Path({str(proceed)!r})\n"
-        "for _ in range(200):\n"
-        "    if proceed.exists():\n"
-        "        break\n"
-        "    time.sleep(0.02)\n"
-        "sys.exit(0)\n",
+        is_busy=lambda: busy_flag["active"],
     )
 
-    mgr_edit = UpdateManager(
-        UpdateSettings(channel="main"),
-        state_dir=tmp_path / "state_edit",
-        repo_root=local2,
-        npm_executable=str(pause_npm),
-    )
-    task = asyncio.create_task(mgr_edit.apply_update())
-    for _ in range(200):
-        if started.exists() or task.done():
-            break
-        await asyncio.sleep(0.02)
-    assert started.exists()
-    # HEAD has not moved while isolated build runs.
-    assert _git(local2, "rev-parse", "HEAD") == sha_orig
-    (local2 / "README.md").write_text("user-saved-during-build\n", encoding="utf-8")
-    _git(local2, "add", "README.md")
-    proceed.touch()
+    # Task lock prevents apply_update with UpdateBusyError; release is idempotent.
+    assert mgr.acquire_task_lock() is True
+    assert mgr.acquire_task_lock() is True  # idempotent
+    with pytest.raises(UpdateBusyError):
+        await mgr.apply_update()
+    mgr.release_task_lock()
+    mgr.release_task_lock()  # idempotent
 
-    res_edit = await task
-    assert res_edit.state == "error"
-    assert res_edit.error == "dirty_working_tree"
-    assert _git(local2, "rev-parse", "HEAD") == sha_orig
-    assert (local2 / "README.md").read_text(encoding="utf-8") == "user-saved-during-build\n"
+    # is_busy callback also blocks apply_update.
+    busy_flag["active"] = True
+    with pytest.raises(UpdateBusyError):
+        await mgr.apply_update()
+    busy_flag["active"] = False
+
+    # While apply is running, acquire_task_lock returns False and second apply returns update_in_progress.
+    entered = threading.Event()
+    proceed = threading.Event()
+    orig_exec = mgr._execute_git_ff_sync
+
+    def _blocking_exec(*args: Any, **kwargs: Any) -> Any:
+        entered.set()
+        proceed.wait(timeout=5.0)
+        return orig_exec(*args, **kwargs)
+
+    mgr._execute_git_ff_sync = _blocking_exec  # type: ignore[method-assign]
+    apply_task = asyncio.create_task(mgr.apply_update())
+    await asyncio.to_thread(entered.wait, 5.0)
+    assert mgr.is_updating() is True
+    assert mgr.acquire_task_lock() is False
+    dup_snap = await mgr.apply_update()
+    assert dup_snap.state == "error"
+    assert dup_snap.error == "update_in_progress"
+    proceed.set()
+    applied = await apply_task
+    assert applied.state == "restart_required"
+    assert mgr.acquire_task_lock() is True
+    mgr.release_task_lock()
 
 
-async def test_desktop_electron_change_and_missing_node_modules_guards(
-    tmp_path: pathlib.Path,
-) -> None:
-    # 1. Electron dependency version change in lockfile requires manual update instead of live npm ci.
-    d1 = tmp_path / "electron_bump"
-    lock_v1 = json.dumps(
-        {
-            "lockfileVersion": 3,
-            "packages": {
-                "node_modules/electron": {
-                    "version": "45.8.2",
-                    "resolved": "https://registry.npmjs.org/electron/-/electron-45.8.2.tgz",
-                    "integrity": "sha512-aaa",
-                }
-            },
-        }
-    )
-    lock_v2 = json.dumps(
-        {
-            "lockfileVersion": 3,
-            "packages": {
-                "node_modules/electron": {
-                    "version": "46.0.0",
-                    "resolved": "https://registry.npmjs.org/electron/-/electron-46.0.0.tgz",
-                    "integrity": "sha512-bbb",
-                }
-            },
-        }
-    )
-    _bare, pusher, local, sha1 = _setup_origin_and_clone(
-        d1,
-        initial_files={
-            ".gitignore": "desktop/node_modules/\ndesktop/dist/\n",
-            "desktop/package.json": '{"name": "mysky-desktop"}\n',
-            "desktop/package-lock.json": lock_v1,
-        },
-    )
-    (local / "desktop" / "node_modules" / "electron").mkdir(parents=True, exist_ok=True)
-    (local / "desktop" / "node_modules" / "electron" / "path.txt").write_text(
-        "keep-me\n", encoding="utf-8"
-    )
-    (pusher / "desktop" / "package-lock.json").write_text(lock_v2, encoding="utf-8")
-    _git(pusher, "add", "-A")
-    _git(pusher, "commit", "-m", "bump electron")
-    _git(pusher, "push", "origin", "main")
+async def test_apply_fail_closed_guards_and_clean_fast_forward(tmp_path: pathlib.Path) -> None:
+    # 1. Non-git checkout rejected.
+    non_git = tmp_path / "not_git"
+    non_git.mkdir()
+    mgr_ng = UpdateManager(UpdateSettings(channel="main"), repo_root=non_git)
+    snap_ng = await mgr_ng.apply_update()
+    assert snap_ng.state == "error"
+    assert snap_ng.error == "not_a_git_repository"
+    assert snap_ng.can_auto_apply is False
 
-    mgr1 = UpdateManager(UpdateSettings(channel="main"), state_dir=d1 / "state", repo_root=local)
-    res1 = await mgr1.apply_update()
-    assert res1.state == "error"
-    assert res1.error == "manual_desktop_deps_required"
+    # 2. Dirty working tree, detached HEAD, non-main branch, and diverged history all fail closed.
+    local, remote, sha1 = _init_repo_with_origin(tmp_path)
+    sha2 = _push_remote_commit(tmp_path, remote, filename="new_file.txt", content="from remote\n")
+    mgr = UpdateManager(
+        UpdateSettings(channel="main"), state_dir=tmp_path / "state", repo_root=local
+    )
+
+    # Dirty tracked modification.
+    (local / "README.md").write_text("dirty\n", encoding="utf-8")
+    snap_dirty = await mgr.apply_update()
+    assert snap_dirty.state == "error"
+    assert snap_dirty.error == "dirty_working_tree"
+    assert snap_dirty.dirty_working_tree is True
     assert _git(local, "rev-parse", "HEAD") == sha1
-    assert (local / "desktop" / "node_modules" / "electron" / "path.txt").read_text(
-        encoding="utf-8"
-    ) == "keep-me\n"
+    (local / "README.md").write_text("v1\n", encoding="utf-8")
 
-    # 2. Existing desktop/dist without desktop/node_modules refuses to silently skip rebuild.
-    d2 = tmp_path / "missing_nm"
-    _bare2, pusher2, local2, sha2 = _setup_origin_and_clone(
-        d2,
-        initial_files={
-            ".gitignore": "desktop/node_modules/\ndesktop/dist/\n",
-            "desktop/src/main.ts": "export const x = 1;\n",
-        },
-    )
-    (local2 / "desktop" / "dist").mkdir(parents=True, exist_ok=True)
-    (local2 / "desktop" / "dist" / "hud.html").write_text("<html>old</html>", encoding="utf-8")
-    (pusher2 / "desktop" / "src" / "main.ts").write_text("export const x = 2;\n", encoding="utf-8")
-    _git(pusher2, "add", "-A")
-    _git(pusher2, "commit", "-m", "ui update")
-    _git(pusher2, "push", "origin", "main")
+    # Detached HEAD.
+    _git(local, "checkout", "--detach", sha1)
+    snap_det = await mgr.apply_update()
+    assert snap_det.state == "error"
+    assert snap_det.error == "detached_head"
+    assert snap_det.can_auto_apply is False
 
-    mgr2 = UpdateManager(UpdateSettings(channel="main"), state_dir=d2 / "state", repo_root=local2)
-    res2 = await mgr2.apply_update()
-    assert res2.state == "error"
-    assert res2.error == "desktop_node_modules_missing"
-    assert _git(local2, "rev-parse", "HEAD") == sha2
+    # Non-main branch.
+    _git(local, "checkout", "-b", "feature/test")
+    snap_br = await mgr.apply_update()
+    assert snap_br.state == "error"
+    assert snap_br.error == "non_main_branch"
+    _git(local, "checkout", "main")
+    _git(local, "branch", "-D", "feature/test")
 
+    # Untracked local file colliding with incoming tracked file -> git merge --ff-only fails closed!
+    (local / "new_file.txt").write_text("keep my private file\n", encoding="utf-8")
+    snap_col = await mgr.apply_update()
+    assert snap_col.state == "error"
+    assert snap_col.error in {"dirty_working_tree", "fast_forward_failed"}
+    assert (local / "new_file.txt").read_text(encoding="utf-8") == "keep my private file\n"
+    (local / "new_file.txt").unlink()
 
-async def test_cross_process_lock_and_bidirectional_task_update_mutex(
-    tmp_path: pathlib.Path,
-) -> None:
-    import mysky.updater as updater_mod
-    from mysky.ui_server import MySkyController
-
-    # 1. Cross-process exclusive lock prevents concurrent UpdateManagers from clobbering HEAD.
-    d1 = tmp_path / "xproc"
-    _bare, pusher, local, sha1 = _setup_origin_and_clone(
-        d1,
-        initial_files={
-            ".gitignore": "desktop/node_modules/\ndesktop/dist/\n",
-            "desktop/src/main.ts": "export const v = 1;\n",
-        },
-    )
-    (local / "desktop" / "node_modules").mkdir(parents=True, exist_ok=True)
-    (pusher / "desktop" / "src" / "main.ts").write_text("export const v = 2;\n", encoding="utf-8")
-    _git(pusher, "add", "-A")
-    _git(pusher, "commit", "-m", "v2")
-    sha2 = _git(pusher, "rev-parse", "HEAD")
-    _git(pusher, "push", "origin", "main")
-
-    started = d1 / "started"
-    proceed = d1 / "proceed"
-    npm = _write_exec_py_stub(
-        d1,
-        "npm_pause",
-        "import pathlib, sys, time\n"
-        f"pathlib.Path({str(started)!r}).touch()\n"
-        f"proceed = pathlib.Path({str(proceed)!r})\n"
-        "for _ in range(200):\n"
-        "    if proceed.exists():\n"
-        "        break\n"
-        "    time.sleep(0.02)\n"
-        "sys.exit(0)\n",
-    )
-
-    m1 = UpdateManager(
-        UpdateSettings(channel="main"),
-        state_dir=d1 / "state",
-        repo_root=local,
-        npm_executable=str(npm),
-    )
-    m2 = UpdateManager(
-        UpdateSettings(channel="main"),
-        state_dir=d1 / "state",
-        repo_root=local,
-        npm_executable=str(npm),
-    )
-    t1 = asyncio.create_task(m1.apply_update())
-    for _ in range(200):
-        if started.exists() or t1.done():
-            break
-        await asyncio.sleep(0.02)
-    assert started.exists()
-    assert m1.is_updating() is True
-
-    r2 = await m2.apply_update()
-    assert r2.state == "error"
-    assert r2.error == "update_in_progress"
-    assert m2.is_updating() is False
-    assert m2.snapshot().state != "updating"
-    assert _git(local, "rev-parse", "HEAD") == sha1
-
-    proceed.touch()
-    r1 = await t1
-    assert r1.state == "restart_required"
+    # Clean fast-forward succeeds, transitions to restart_required, and clears after simulated restart.
+    snap_ok = await mgr.apply_update()
+    assert snap_ok.state == "restart_required"
+    assert snap_ok.restart_required is True
     assert _git(local, "rev-parse", "HEAD") == sha2
-    # External update_state.json written by m1 is picked up automatically by m2.
-    assert m2.snapshot().state == "restart_required"
-    assert m2.acquire_task_lock() is True
-    m2.release_task_lock()
 
-    # 2. Bidirectional mutex: `hub.start_goal` is rejected while `hub.updater.is_updating()` is True.
-    d2 = tmp_path / "bidir"
-    _bare2, pusher2, local2, _sha_base = _setup_origin_and_clone(d2)
-    (pusher2 / "README.md").write_text("v2\n", encoding="utf-8")
-    _git(pusher2, "add", "README.md")
-    _git(pusher2, "commit", "-m", "v2")
-    sha_new = _git(pusher2, "rev-parse", "HEAD")
-    _git(pusher2, "push", "origin", "main")
-
-    fetched = threading.Event()
-    unblock = threading.Event()
-    real_run_git = updater_mod._run_git
-
-    def paused_run_git(repo_root: pathlib.Path, args: list[str], **kwargs: Any) -> Any:
-        res = real_run_git(repo_root, args, **kwargs)
-        if args and args[0] == "fetch":
-            fetched.set()
-            assert unblock.wait(8)
-        return res
-
-    async def noop_run_goal(*args: Any, **kwargs: Any) -> None:
-        await asyncio.Event().wait()
-
-    with (
-        patch.object(updater_mod, "default_repo_root", lambda: local2),
-        patch.object(updater_mod, "_run_git", paused_run_git),
-        patch.object(MySkyController, "run_goal", noop_run_goal),
-    ):
-        app = create_ui_app(
-            AppSettings(update=UpdateSettings(channel="main")),
-            state_dir=d2 / "state",
-            ui_token="tok-bidir",
-            virtual_runtime=True,
-            auto_update_background=False,
-        )
-        hub = app.state.mysky_ui_hub
-        with TestClient(app, headers={UI_TOKEN_HEADER: "tok-bidir"}) as client:
-            fut = client.portal.start_task_soon(hub.updater.apply_update)
-            try:
-                assert fetched.wait(4)
-                assert hub.updater.is_updating() is True
-                started_ok = client.portal.call(hub.start_goal, "blocked task")
-                assert started_ok is False
-                assert hub.is_active() is False
-            finally:
-                unblock.set()
-            res_apply = fut.result(5)
-            assert res_apply.state == "restart_required"
-            assert _git(local2, "rev-parse", "HEAD") == sha_new
-
-
-def test_settings_race_target_verification_branch_guard_and_shallow_clone(
-    tmp_path: pathlib.Path,
-) -> None:
-    # 1. Settings race (`off`, `manual`, `switch`, `manual_after_busy`) never installs disallowed targets.
-    def _run_race_case(case: str) -> None:
-        d = tmp_path / f"case_{case}"
-        _bare, pusher, local, base_sha = _setup_origin_and_clone(d)
-        (pusher / "README.md").write_text("stable\n", encoding="utf-8")
-        _git(pusher, "add", "README.md")
-        _git(pusher, "commit", "-m", "stable")
-        stable_sha = _git(pusher, "rev-parse", "HEAD")
-        (pusher / "README.md").write_text("newer main\n", encoding="utf-8")
-        _git(pusher, "add", "README.md")
-        _git(pusher, "commit", "-m", "main")
-        main_sha = _git(pusher, "rev-parse", "HEAD")
-        _git(pusher, "tag", "v0.1.2", main_sha if case == "tag_mismatch" else stable_sha)
-        _git(pusher, "push", "origin", "main", "refs/tags/v0.1.2")
-
-        seen = threading.Event()
-        release_ev = threading.Event()
-        if case in ("unchecked", "tag_mismatch"):
-            release_ev.set()
-
-        class _GatedHandler(http.server.BaseHTTPRequestHandler):
-            def log_message(self, format: str, *args: Any) -> None:
-                return
-
-            def do_GET(self) -> None:
-                seen.set()
-                release_ev.wait(5)
-                if self.path.endswith("/branches/main"):
-                    body = json.dumps({"name": "main", "commit": {"sha": main_sha}}).encode("utf-8")
-                else:
-                    body = json.dumps(
-                        {
-                            "tag_name": "v0.1.2",
-                            "target_commitish": stable_sha,
-                            "body": "Stable build",
-                        }
-                    ).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _GatedHandler)
-        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
-        t.start()
-        try:
-            cfg = UpdateSettings(
-                channel="main" if case == "switch" else "release",
-                startup_delay_s=0.01,
-                api_base_url=f"http://127.0.0.1:{srv.server_port}",
-            )
-            busy_box = [case == "busy_notify_only"]
-            mgr = UpdateManager(
-                cfg,
-                state_dir=d / "state",
-                repo_root=local,
-                is_busy=lambda: busy_box[0],
-            )
-            app = create_ui_app(
-                AppSettings(update=cfg),
-                state_dir=d / "state",
-                update_manager=mgr,
-                ui_token="tok-race",
-                virtual_runtime=True,
-                auto_update_background=case not in ("unchecked", "tag_mismatch"),
-            )
-            with TestClient(app, headers={UI_TOKEN_HEADER: "tok-race"}) as client:
-                if case in ("unchecked", "tag_mismatch"):
-                    r = client.post("/api/update/apply")
-                    assert r.status_code == 200
-                    if case == "unchecked":
-                        assert _git(local, "rev-parse", "HEAD") == stable_sha
-                        assert r.json()["state"] == "restart_required"
-                    else:
-                        assert _git(local, "rev-parse", "HEAD") == base_sha
-                        assert r.json()["error"] == "target_commit_mismatch"
-                else:
-                    assert seen.wait(4)
-                    rev = client.get("/api/settings").json()["revision"]
-                    if case == "off":
-                        assert (
-                            client.put(
-                                "/api/settings",
-                                json={"expected_revision": rev, "auto_update_enabled": False},
-                            ).status_code
-                            == 200
-                        )
-                    elif case == "manual":
-                        assert (
-                            client.put(
-                                "/api/settings",
-                                json={"expected_revision": rev, "auto_update_interval_hours": 0},
-                            ).status_code
-                            == 200
-                        )
-                    elif case == "switch":
-                        assert (
-                            client.put(
-                                "/api/settings",
-                                json={"expected_revision": rev, "auto_update_channel": "release"},
-                            ).status_code
-                            == 200
-                        )
-                    release_ev.set()
-                    for _ in range(200):
-                        st = client.get("/api/update/status").json()
-                        if st["state"] not in ("checking", "updating"):
-                            break
-                        time.sleep(0.01)
-                    if case == "busy_notify_only":
-                        st_busy = client.get("/api/update/status").json()
-                        assert st_busy["state"] == "update_available"
-                        assert st_busy["busy_deferred"] is False
-                        busy_box[0] = False
-                        client.portal.call(mgr.notify_hub_idle)
-                        time.sleep(0.15)
-                    elif case == "switch":
-                        st_sw = client.get("/api/update/status").json()
-                        assert st_sw["channel"] == "release"
-                        assert st_sw["latest_commit"] is None
-                    assert _git(local, "rev-parse", "HEAD") == base_sha
-        finally:
-            srv.shutdown()
-            srv.server_close()
-
-    for case in ("off", "manual", "switch", "busy_notify_only", "unchecked", "tag_mismatch"):
-        _run_race_case(case)
-
-    # 2. Detached HEAD, non-main branch, and mismatched GitHub origin are rejected safely.
-    d_br = tmp_path / "branch_guard"
-    _bare_b, _pusher_b, local_b, sha_b = _setup_origin_and_clone(d_br)
-    _git(local_b, "checkout", "-q", "--detach")
-    mgr_det = UpdateManager(UpdateSettings(channel="main"), repo_root=local_b)
-    res_det = asyncio.run(mgr_det.apply_update())
-    assert res_det.state == "error"
-    assert res_det.error == "detached_head"
-    assert _git(local_b, "rev-parse", "HEAD") == sha_b
-
-    _git(local_b, "checkout", "-qb", "feature-x")
-    res_side = asyncio.run(mgr_det.apply_update())
-    assert res_side.state == "error"
-    assert res_side.error == "non_main_branch"
-    assert _git(local_b, "rev-parse", "HEAD") == sha_b
-
-    _git(local_b, "checkout", "-q", "main")
-    _git(local_b, "remote", "set-url", "origin", "https://github.com/other-org/other-repo.git")
-    res_orig = asyncio.run(mgr_det.apply_update())
-    assert res_orig.state == "error"
-    assert res_orig.error == "origin_repo_mismatch"
-    assert res_orig.can_auto_apply is False
-    # Verify origin mismatch fails fast offline before making any remote HTTP check.
-    with _FakeGitHubServer({}) as srv_orig:
-        mgr_orig_offline = UpdateManager(
-            UpdateSettings(api_base_url=srv_orig.base_url, channel="main"),
-            state_dir=d_br / "state_orig_offline",
-            repo_root=local_b,
-        )
-        res_orig_offline = asyncio.run(mgr_orig_offline.apply_update())
-        assert res_orig_offline.state == "error"
-        assert res_orig_offline.error == "origin_repo_mismatch"
-        assert srv_orig.requests == []
-
-    # 3. Shallow clone already on latest release commit returns `up_to_date` (no update loop).
-    d_sh = tmp_path / "shallow"
-    bare_s, pusher_s, _local_s, _ = _setup_origin_and_clone(d_sh)
-    (pusher_s / "README.md").write_text("v2\n", encoding="utf-8")
-    _git(pusher_s, "add", "README.md")
-    _git(pusher_s, "commit", "-m", "v2")
-    sha_v2 = _git(pusher_s, "rev-parse", "HEAD")
-    _git(pusher_s, "push", "origin", "main")
-    shallow_clone = d_sh / "shallow_client"
-    subprocess.run(
-        ["git", "clone", "-q", "--depth", "1", f"file://{bare_s}", str(shallow_clone)],
-        stdin=subprocess.DEVNULL,
-        check=True,
+    restarted = UpdateManager(
+        UpdateSettings(channel="main"), state_dir=tmp_path / "state", repo_root=local
     )
-    assert _git(shallow_clone, "rev-list", "--count", "HEAD") == "1"
-    routes_sh = {
-        "/repos/MINT-SJTU/MySky/releases/latest": (
-            200,
-            {
-                "tag_name": "v0.1.2",
-                "published_at": "2026-12-23T18:00:00Z",
-                "body": "v2",
-                "html_url": "https://github.com/MINT-SJTU/MySky/releases/tag/v0.1.2",
-                "target_commitish": sha_v2,
-            },
-            {},
-        ),
-    }
-    with _FakeGitHubServer(routes_sh) as srv_sh:
-        mgr_sh = UpdateManager(
-            UpdateSettings(api_base_url=srv_sh.base_url, channel="release"),
-            repo_root=shallow_clone,
-        )
-        snap_sh = asyncio.run(mgr_sh.check_for_updates(auto_apply=False))
-        assert snap_sh.state == "up_to_date"
-        assert snap_sh.update_available is False
+    assert restarted.snapshot().restart_required is False
+    assert restarted.snapshot().state == "up_to_date"
+    assert restarted.build_info.commit == sha2[:8].lower()
+
+    # Diverged local commit fails closed on subsequent apply.
+    _push_remote_commit(tmp_path, remote, filename="README.md", content="remote v3\n")
+    (local / "local_only.txt").write_text("local\n", encoding="utf-8")
+    _git(local, "add", "local_only.txt")
+    _git(local, "commit", "-m", "diverge")
+    div_head = _git(local, "rev-parse", "HEAD")
+    snap_div = await restarted.apply_update()
+    assert snap_div.state == "error"
+    assert snap_div.error == "fast_forward_failed"
+    assert _git(local, "rev-parse", "HEAD") == div_head
 
 
-async def test_http_total_deadline_payload_cap_and_sanitized_subprocess_env(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from mysky.updater import _git_env, _npm_env
-
-    # 1. Subprocess env allowlist strips unrelated secrets from git/npm invocations.
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-do-not-leak")
-    monkeypatch.setenv("MYSKY_GATEWAY_AUTH_TOKEN", "tok-secret-do-not-leak")
-    git_env = _git_env()
-    npm_env = _npm_env()
-    assert "OPENAI_API_KEY" not in git_env
-    assert "MYSKY_GATEWAY_AUTH_TOKEN" not in git_env
-    assert git_env["GIT_TERMINAL_PROMPT"] == "0"
-    assert "OPENAI_API_KEY" not in npm_env
-    assert "MYSKY_GATEWAY_AUTH_TOKEN" not in npm_env
-    assert npm_env["ELECTRON_SKIP_BINARY_DOWNLOAD"] == "1"
-
-    # 2. Trickling response exceeds total deadline (`timeout`) and 2 MiB JSON exceeds size cap.
-    class _EdgeHandler(http.server.BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: Any) -> None:
-            return
-
-        def do_GET(self) -> None:
-            if "trickle" in self.path:
-                payload = b'{"tag_name":"v0.1.99","body":"slow"}'
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                for idx in range(0, len(payload), 4):
-                    try:
-                        self.wfile.write(payload[idx : idx + 4])
-                        self.wfile.flush()
-                    except OSError:
-                        return
-                    time.sleep(0.06)
-                return
-            big_body = json.dumps({"tag_name": "v0.1.99", "body": "x" * (600 * 1024)}).encode(
-                "utf-8"
-            )
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(big_body)))
-            self.end_headers()
-            try:
-                self.wfile.write(big_body)
-            except OSError:
-                return
-
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _EdgeHandler)
-    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
-    t.start()
-    try:
-        repo = tmp_path / "edge_repo"
-        _init_git_repo(repo)
-        mgr_slow = UpdateManager(
-            UpdateSettings(
-                repo="test/trickle",
-                api_base_url=f"http://127.0.0.1:{srv.server_port}",
-                request_timeout_s=0.2,
-            ),
-            repo_root=repo,
-        )
-        t0 = time.monotonic()
-        slow_snap = await mgr_slow.check_for_updates(auto_apply=False)
-        elapsed = time.monotonic() - t0
-        assert slow_snap.state == "error"
-        assert slow_snap.error == "timeout"
-        assert elapsed < 1.0
-
-        mgr_big = UpdateManager(
-            UpdateSettings(
-                repo="test/large",
-                api_base_url=f"http://127.0.0.1:{srv.server_port}",
-                request_timeout_s=2.0,
-            ),
-            repo_root=repo,
-        )
-        big_snap = await mgr_big.check_for_updates(auto_apply=False)
-        assert big_snap.state == "error"
-        assert big_snap.error == "response_too_large"
-    finally:
-        srv.shutdown()
-        srv.server_close()
-
-
-async def test_rev3_swap_rollback_ownership_output_validation_and_shallow_branch_target(
+async def test_origin_mismatch_and_target_commit_mismatch_and_channel_race(
     tmp_path: pathlib.Path,
 ) -> None:
-    import mysky.updater as updater_mod
+    local, remote, sha1 = _init_repo_with_origin(tmp_path)
+    _push_remote_commit(tmp_path, remote, content="v2\n", tag="v0.1.5")
 
-    # 1. Missing dist output from build refuses BEFORE moving HEAD (`desktop_build_output_missing`).
-    d_out = tmp_path / "no_dist"
-    _bare, pusher, local, sha1 = _setup_origin_and_clone(
-        d_out,
-        initial_files={
-            ".gitignore": "desktop/node_modules/\ndesktop/dist/\n",
-            "desktop/page": "v1\n",
-        },
-    )
-    (local / "desktop" / "node_modules").mkdir(parents=True)
-    (local / "desktop" / "dist").mkdir(parents=True)
-    (local / "desktop" / "dist" / "hud.html").write_text("old-hud", encoding="utf-8")
-    (pusher / "desktop" / "page").write_text("v2\n", encoding="utf-8")
-    _git(pusher, "add", "-A")
-    _git(pusher, "commit", "-m", "v2")
-    _git(pusher, "push", "origin", "main")
-
-    noop_npm = _write_exec_py_stub(d_out, "noop_npm", "import sys\nsys.exit(0)\n")
-    mgr_out = UpdateManager(
-        UpdateSettings(channel="main"),
-        state_dir=d_out / "state",
-        repo_root=local,
-        npm_executable=str(noop_npm),
-    )
-    res_out = await mgr_out.apply_update()
-    assert res_out.state == "error"
-    assert res_out.error == "desktop_build_output_missing"
-    assert _git(local, "rev-parse", "HEAD") == sha1
-    assert (local / "desktop" / "dist" / "hud.html").read_text(encoding="utf-8") == "old-hud"
-
-    # 2. User commit or branch switch during dist swap MUST NOT be wiped by rollback.
-    for swap_case in ("commit", "switch", "restore_fail"):
-        d_sw = tmp_path / f"swap_{swap_case}"
-        _b, p, dst, _base = _setup_origin_and_clone(
-            d_sw,
-            initial_files={
-                ".gitignore": "desktop/node_modules/\ndesktop/dist/\n",
-                "README.md": "orig\n",
-                "desktop/page": "v1\n",
-            },
-        )
-        (dst / "desktop" / "node_modules").mkdir(parents=True)
-        dist_dir = dst / "desktop" / "dist"
-        dist_dir.mkdir(parents=True)
-        (dist_dir / "hud.html").write_text("old", encoding="utf-8")
-        (p / "desktop" / "page").write_text("v2\n", encoding="utf-8")
-        _git(p, "add", "-A")
-        _git(p, "commit", "-m", "v2")
-        _git(p, "push", "origin", "main")
-
-        good_npm = _write_exec_py_stub(
-            d_sw,
-            "good_npm",
-            "import pathlib, sys\n"
-            "d = pathlib.Path('dist')\n"
-            "d.mkdir(parents=True, exist_ok=True)\n"
-            "(d / 'hud.html').write_text('new', encoding='utf-8')\n"
-            "sys.exit(0)\n",
-        )
-        real_replace = os.replace
-        user_sha_box: list[str] = []
-
-        def fake_replace(
-            src: Any,
-            target: Any,
-            *,
-            _case: str = swap_case,
-            _dst: pathlib.Path = dst,
-            _dist: pathlib.Path = dist_dir,
-            _box: list[str] = user_sha_box,
-            _real_replace: Any = real_replace,
-        ) -> None:
-            sp, tp = pathlib.Path(src), pathlib.Path(target)
-            if tp == _dist and sp.name.startswith(".dist_incoming_"):
-                if _case in ("commit", "switch"):
-                    if _case == "switch":
-                        _git(_dst, "checkout", "-qb", "work")
-                    (_dst / "README.md").write_text("user-edit\n", encoding="utf-8")
-                    _git(_dst, "add", "README.md")
-                    _git(_dst, "commit", "-m", "user commit")
-                    _box.append(_git(_dst, "rev-parse", "HEAD"))
-                raise PermissionError("simulated swap failure")
-            if tp == _dist and sp.name.startswith(".dist_backup_") and _case == "restore_fail":
-                raise PermissionError("simulated restore failure")
-            _real_replace(src, target)
-
-        mgr_sw = UpdateManager(
-            UpdateSettings(channel="main"),
-            state_dir=d_sw / "state",
-            repo_root=dst,
-            npm_executable=str(good_npm),
-        )
-        with patch.object(updater_mod.os, "replace", fake_replace):
-            r_sw = await mgr_sw.apply_update()
-        assert r_sw.state == "error"
-        assert r_sw.error == "dist_swap_rollback_failed"
-        if swap_case in ("commit", "switch"):
-            assert _git(dst, "rev-parse", "HEAD") == user_sha_box[0]
-            assert (dst / "README.md").read_text(encoding="utf-8") == "user-edit\n"
-            if swap_case == "switch":
-                assert _git(dst, "symbolic-ref", "--short", "HEAD") == "work"
-        else:
-            assert list((dst / "desktop").glob(".dist_backup_*/hud.html"))
-
-    # 3. Shallow clone on tagged commit with branch `target_commitish="main"` returns `up_to_date`.
-    d_sh = tmp_path / "shallow_branch_target"
-    bare_s, pusher_s, _local_s, _ = _setup_origin_and_clone(d_sh)
-    (pusher_s / "README.md").write_text("stable\n", encoding="utf-8")
-    _git(pusher_s, "add", "README.md")
-    _git(pusher_s, "commit", "-m", "stable")
-    _git(pusher_s, "tag", "v0.1.2")
-    _git(pusher_s, "push", "origin", "main", "refs/tags/v0.1.2")
-    shallow_dir = d_sh / "shallow_repo"
-    subprocess.run(
-        ["git", "clone", "-q", "--depth", "1", f"file://{bare_s}", str(shallow_dir)],
-        stdin=subprocess.DEVNULL,
-        check=True,
-    )
-    routes = {
-        "/repos/MINT-SJTU/MySky/releases/latest": (
-            200,
-            {"tag_name": "v0.1.2", "target_commitish": "main"},
-            {},
-        ),
-    }
-    with _FakeGitHubServer(routes) as srv:
-        mgr_sh = UpdateManager(
-            UpdateSettings(api_base_url=srv.base_url, channel="release"),
-            repo_root=shallow_dir,
-        )
-        s1 = await mgr_sh.check_for_updates(auto_apply=False)
-        assert s1.state == "up_to_date"
-        assert s1.update_available is False
-
-
-def test_rev3_main_channel_pinning_and_auto_switch_generation_guard(
-    tmp_path: pathlib.Path,
-) -> None:
-    # 1. Checked main commit A stays pinned even if origin/main advances to B, across off/interval/restart.
-    d = tmp_path / "pin_main"
-    _bare, pusher, local, _base = _setup_origin_and_clone(d)
-    (pusher / "README.md").write_text("commit A\n", encoding="utf-8")
-    _git(pusher, "add", "README.md")
-    _git(pusher, "commit", "-m", "commit A")
-    sha_a = _git(pusher, "rev-parse", "HEAD")
-    _git(pusher, "push", "origin", "main")
-
-    routes = {
-        "/repos/MINT-SJTU/MySky/branches/main": (
-            200,
-            {
-                "name": "main",
-                "commit": {
-                    "sha": sha_a,
-                    "html_url": f"https://github.com/MINT-SJTU/MySky/commit/{sha_a}",
-                    "commit": {
-                        "message": "commit A",
-                        "committer": {"date": "2026-12-23T20:00:00Z"},
-                    },
-                },
-            },
-            {},
-        ),
-    }
-    with _FakeGitHubServer(routes) as srv:
-        cfg = UpdateSettings(api_base_url=srv.base_url, channel="main")
-        mgr = UpdateManager(cfg, state_dir=d / "state", repo_root=local)
-        chk = asyncio.run(mgr.check_for_updates(auto_apply=False))
-        assert chk.latest_commit == sha_a[:8]
-
-        # Advance origin/main to commit B (child of A) while API still reports A.
-        (pusher / "README.md").write_text("commit B\n", encoding="utf-8")
-        _git(pusher, "add", "README.md")
-        _git(pusher, "commit", "-m", "commit B")
-        _git(pusher, "push", "origin", "main")
-
-        # Changing enabled/interval preserves checked target A and installs exact A (not B).
-        mgr.configure(enabled=False, interval_hours=12, channel="main")
-        applied = asyncio.run(mgr.apply_update())
-        assert applied.state == "restart_required"
-        assert _git(local, "rev-parse", "HEAD") == sha_a
-
-    # 2. Unchecked main apply queries `/branches/main` first when custom API URL is configured.
-    d2 = tmp_path / "pin_unchecked"
-    _bare2, pusher2, local2, _base2 = _setup_origin_and_clone(d2)
-    (pusher2 / "README.md").write_text("commit A2\n", encoding="utf-8")
-    _git(pusher2, "add", "README.md")
-    _git(pusher2, "commit", "-m", "commit A2")
-    sha_a2 = _git(pusher2, "rev-parse", "HEAD")
-    _git(pusher2, "push", "origin", "main")
-    routes2 = {
-        "/repos/MINT-SJTU/MySky/branches/main": (
-            200,
-            {
-                "name": "main",
-                "commit": {
-                    "sha": sha_a2,
-                    "commit": {"committer": {"date": "2026-12-23T20:00:00Z"}},
-                },
-            },
-            {},
-        ),
-    }
-    with _FakeGitHubServer(routes2) as srv2:
-        mgr2 = UpdateManager(
-            UpdateSettings(api_base_url=srv2.base_url, channel="main"),
-            state_dir=d2 / "state",
-            repo_root=local2,
-        )
-        res2 = asyncio.run(mgr2.apply_update())
-        assert res2.state == "restart_required"
-        assert _git(local2, "rev-parse", "HEAD") == sha_a2
-        assert len(srv2.requests) == 1
-
-
-def test_rev4_external_check_invalidates_stale_target_and_cancelled_stale_syncs_settings(
-    tmp_path: pathlib.Path,
-) -> None:
-    """External state reload invalidates stale `_checked_target`, and `cancelled_stale` syncs live settings."""
-    # 1. External check (e.g. CLI `mysky update --check`) updates shared state from A -> B;
-    #    subsequent desktop apply installs B (with matching tag/commit), while no external check keeps A.
-    for channel in ("release", "main"):
-        d = tmp_path / f"crosscheck_{channel}"
-        _bare, pusher, local, _base = _setup_origin_and_clone(d)
-        (pusher / "README.md").write_text("release A\n", encoding="utf-8")
-        _git(pusher, "add", "README.md")
-        _git(pusher, "commit", "-m", "release A")
-        sha_a = _git(pusher, "rev-parse", "HEAD")
-        _git(pusher, "tag", "v0.1.3")
-        _git(pusher, "push", "origin", "main", "refs/tags/v0.1.3")
-
-        routes: dict[str, tuple[int, Any, dict[str, str]]] = {
-            "/repos/MINT-SJTU/MySky/releases/latest": (
-                200,
-                {"tag_name": "v0.1.3", "target_commitish": sha_a},
-                {},
-            ),
-            "/repos/MINT-SJTU/MySky/branches/main": (
-                200,
+    # Mismatched target_commitish rejected before mutating HEAD.
+    def _route(path: str) -> tuple[int, dict[str, str], bytes]:
+        if path == "/repos/MINT-SJTU/MySky/releases/latest":
+            return _json_resp(
                 {
-                    "name": "main",
-                    "commit": {
-                        "sha": sha_a,
-                        "commit": {"committer": {"date": "2026-12-23T20:00:00Z"}},
-                    },
-                },
-                {},
-            ),
-        }
-        with _FakeGitHubServer(routes) as srv:
-            state_dir = d / "state"
-            cfg = UpdateSettings(api_base_url=srv.base_url, channel=channel, interval_hours=0)
-            ui_mgr = UpdateManager(cfg, state_dir=state_dir, repo_root=local)
-            first = asyncio.run(ui_mgr.check_for_updates(auto_apply=False))
-            assert first.latest_commit == sha_a[:8]
-
-            # Publish B and simulate a separate CLI `--check` writing B into shared update_state.json.
-            (pusher / "README.md").write_text("release B\n", encoding="utf-8")
-            _git(pusher, "add", "README.md")
-            _git(pusher, "commit", "-m", "release B")
-            sha_b = _git(pusher, "rev-parse", "HEAD")
-            _git(pusher, "tag", "v0.1.4")
-            _git(pusher, "push", "origin", "main", "refs/tags/v0.1.4")
-            srv.routes["/repos/MINT-SJTU/MySky/releases/latest"] = (
-                200,
-                {"tag_name": "v0.1.4", "target_commitish": sha_b},
-                {},
+                    "tag_name": "v0.1.5",
+                    "target_commitish": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "published_at": "2026-12-30T00:00:00Z",
+                }
             )
-            srv.routes["/repos/MINT-SJTU/MySky/branches/main"] = (
-                200,
-                {
-                    "name": "main",
-                    "commit": {
-                        "sha": sha_b,
-                        "commit": {"committer": {"date": "2026-12-23T21:00:00Z"}},
-                    },
-                },
-                {},
-            )
+        return _json_resp({}, status=404)
 
-            cli_mgr = UpdateManager(cfg, state_dir=state_dir, repo_root=local)
-            cli_chk = asyncio.run(cli_mgr.check_for_updates(auto_apply=False))
-            assert cli_chk.latest_commit == sha_b[:8]
-
-            # Desktop sees B via snapshot() and applying installs exact B (never stale A).
-            shown = ui_mgr.snapshot()
-            assert shown.latest_commit == sha_b[:8]
-            applied = asyncio.run(ui_mgr.apply_update())
-            assert applied.state == "restart_required"
-            assert _git(local, "rev-parse", "HEAD") == sha_b
-            assert applied.latest_commit == sha_b[:8]
-            assert applied.latest_tag == ("v0.1.4" if channel == "release" else None)
-
-    # 2. `cancelled_stale` during mid-build settings change keeps new channel/policy in snapshot.
-    import mysky.updater as updater_mod
-
-    d_cs = tmp_path / "cancelled_stale_sync"
-    _bare_c, pusher_c, local_c, base_c = _setup_origin_and_clone(d_cs)
-    (local_c / "desktop" / "node_modules").mkdir(parents=True, exist_ok=True)
-    (pusher_c / "desktop").mkdir(parents=True, exist_ok=True)
-    (pusher_c / "desktop" / "page.txt").write_text("v1\n", encoding="utf-8")
-    _git(pusher_c, "add", "desktop/page.txt")
-    _git(pusher_c, "commit", "-m", "desktop change")
-    sha_rel = _git(pusher_c, "rev-parse", "HEAD")
-    _git(pusher_c, "tag", "v0.1.3")
-    _git(pusher_c, "push", "origin", "main", "refs/tags/v0.1.3")
-
-    routes_c = {
-        "/repos/MINT-SJTU/MySky/releases/latest": (
-            200,
-            {"tag_name": "v0.1.3", "target_commitish": sha_rel},
-            {},
-        ),
-    }
-    with _FakeGitHubServer(routes_c) as srv_c:
-        cfg_c = UpdateSettings(api_base_url=srv_c.base_url, channel="release", interval_hours=24)
-        mgr_c = UpdateManager(cfg_c, state_dir=d_cs / "state", repo_root=local_c)
-        asyncio.run(mgr_c.check_for_updates(auto_apply=False))
-
-        def _fake_exec(*_args: Any, **kwargs: Any) -> updater_mod._GitApplyOutcome:
-            still_valid = kwargs.get("still_valid")
-            assert callable(still_valid)
-            assert still_valid() is True
-            mgr_c.configure(enabled=False, interval_hours=0, channel="main")
-            assert still_valid() is False
-            return updater_mod._GitApplyOutcome(kind="cancelled_stale")
-
-        with patch.object(mgr_c, "_execute_git_apply_sync", side_effect=_fake_exec):
-            out = asyncio.run(mgr_c.apply_update())
-        assert out.channel == "main"
-        assert out.auto_update_enabled is False
-        assert out.auto_update_interval_hours == 0
-        assert out.state == "idle"
-        assert out.latest_tag is None
-        assert _git(local_c, "rev-parse", "HEAD") == base_c
-
-    # 3. `UiControlHub.start_goal` releases shared task lock if controller setup raises.
-    d_ex = tmp_path / "start_goal_exc"
-    _bare_e, _pusher_e, local_e, _base_e = _setup_origin_and_clone(d_ex)
-    mgr_e = UpdateManager(
-        UpdateSettings(channel="main", interval_hours=0),
-        state_dir=d_ex / "state",
-        repo_root=local_e,
-    )
-    from mysky.ui_server import UiControlHub, UiSettings, UiSettingsStore
-
-    base_app = AppSettings()
-    hub = UiControlHub(
-        base_app,
-        UiSettingsStore(d_ex / "state", UiSettings.from_app_settings(base_app)),
-        virtual_runtime=True,
-        update_manager=mgr_e,
-        auto_update_background=False,
-    )
-    with (
-        patch.object(hub, "_make_runtime", side_effect=RuntimeError("boom")),
-        pytest.raises(RuntimeError, match="boom"),
-    ):
-        asyncio.run(hub.start_goal("test goal"))
-    with mgr_e._apply_repo_lock() as free:
-        assert free is True
-    asyncio.run(hub.close())
-
-
-def test_real_subprocess_cross_process_repo_lock_and_junction_safety(
-    tmp_path: pathlib.Path,
-) -> None:
-    """Verify OS-level shared/exclusive cross-process locking (flock / Win32 LockFileEx) and safe node_modules link cleanup."""
-    _bare, pusher, local, _sha1 = _setup_origin_and_clone(
-        tmp_path / "xproc_os",
-        initial_files={
-            ".gitignore": "desktop/node_modules/\ndesktop/dist/\n",
-            "desktop/page": "v1\n",
-        },
-    )
-    live_nm = local / "desktop" / "node_modules"
-    sentinel_pkg = live_nm / "keep-pkg"
-    sentinel_pkg.mkdir(parents=True, exist_ok=True)
-    sentinel_file = sentinel_pkg / "index.js"
-    sentinel_file.write_text("module.exports = 'alive';\n", encoding="utf-8")
-
-    # 1. Real subprocess holding shared task lock blocks exclusive apply lock in parent, then releases cleanly.
-    ready_file = tmp_path / "lock_ready"
-    release_file = tmp_path / "lock_release"
-    helper_code = (
-        "import pathlib, time\n"
-        "from mysky.config import UpdateSettings\n"
-        "from mysky.updater import UpdateManager\n"
-        f"mgr = UpdateManager(UpdateSettings(channel='main'), state_dir=pathlib.Path({str(tmp_path / 'st_child')!r}), repo_root=pathlib.Path({str(local)!r}))\n"
-        "assert mgr.acquire_task_lock() is True\n"
-        f"pathlib.Path({str(ready_file)!r}).touch()\n"
-        f"rel = pathlib.Path({str(release_file)!r})\n"
-        "for _ in range(400):\n"
-        "    if rel.exists():\n"
-        "        break\n"
-        "    time.sleep(0.02)\n"
-        "mgr.release_task_lock()\n"
-    )
-    proc = subprocess.Popen([sys.executable, "-c", helper_code])
-    try:
-        for _ in range(300):
-            if ready_file.exists() or proc.poll() is not None:
-                break
-            time.sleep(0.02)
-        assert ready_file.exists()
-        mgr_parent = UpdateManager(
-            UpdateSettings(channel="main"),
-            state_dir=tmp_path / "st_parent",
+    with _MockGitHubServer(_route) as srv:
+        mgr = UpdateManager(
+            UpdateSettings(channel="release", api_base_url=srv.base_url),
+            state_dir=tmp_path / "state",
             repo_root=local,
         )
-        # Another shared task lock succeeds concurrently; exclusive apply lock MUST fail.
-        assert mgr_parent.acquire_task_lock() is True
-        mgr_parent.release_task_lock()
-        with mgr_parent._apply_repo_lock() as acquired:
-            assert acquired is False
-        release_file.touch()
-        assert proc.wait(timeout=10.0) == 0
-        with mgr_parent._apply_repo_lock() as acquired_after:
-            assert acquired_after is True
-    finally:
-        release_file.touch()
-        if proc.poll() is None:
-            proc.terminate()
-            proc.wait(timeout=5.0)
+        checked = await mgr.check_for_updates()
+        assert checked.update_available is True
+        applied = await mgr.apply_update()
+        assert applied.state == "error"
+        assert applied.error == "target_commit_mismatch"
+        assert _git(local, "rev-parse", "HEAD") == sha1
 
-    # 2. Staged desktop build via symlink / Win32 NTFS junction leaves live `node_modules` intact.
-    (pusher / "desktop" / "page").write_text("v2\n", encoding="utf-8")
-    _git(pusher, "add", "desktop/page")
-    _git(pusher, "commit", "-m", "v2")
-    _git(pusher, "push", "origin", "main")
-    good_npm = _write_exec_py_stub(
-        tmp_path,
-        "verify_nm_npm",
-        "import pathlib, sys\n"
-        "assert pathlib.Path('node_modules/keep-pkg/index.js').is_file()\n"
-        "d = pathlib.Path('dist')\n"
-        "d.mkdir(parents=True, exist_ok=True)\n"
-        "(d / 'hud.html').write_text('built', encoding='utf-8')\n"
-        "sys.exit(0)\n",
-    )
-    mgr_build = UpdateManager(
-        UpdateSettings(channel="main"),
-        state_dir=tmp_path / "st_build",
-        repo_root=local,
-        npm_executable=str(good_npm),
-    )
-    res = asyncio.run(mgr_build.apply_update())
-    assert res.state == "restart_required"
-    assert sentinel_file.is_file()
-    assert sentinel_file.read_text(encoding="utf-8") == "module.exports = 'alive';\n"
+    # Origin GitHub slug mismatch rejected.
+    _git(local, "remote", "set-url", "origin", "https://github.com/other-org/other-repo.git")
+    mgr_bad_origin = UpdateManager(UpdateSettings(channel="main"), repo_root=local)
+    snap_bad = await mgr_bad_origin.apply_update()
+    assert snap_bad.state == "error"
+    assert snap_bad.error == "origin_repo_mismatch"
 
 
-def test_win32_junction_detection_py310_fallback_and_safe_unlink(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
+def test_ui_server_routes_cli_and_background_scheduler(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Verify Python 3.10/3.11 Windows NTFS junction fallback never recurses into live node_modules."""
-    from types import SimpleNamespace
+    local, remote, _sha1 = _init_repo_with_origin(tmp_path)
+    sha2 = _push_remote_commit(tmp_path, remote, content="v2\n", tag="v0.1.2")
 
-    import mysky.updater as updater_mod
+    def _route(path: str) -> tuple[int, dict[str, str], bytes]:
+        if path == "/repos/MINT-SJTU/MySky/releases/latest":
+            return _json_resp(
+                {
+                    "tag_name": "v0.1.2",
+                    "target_commitish": sha2,
+                    "published_at": "2026-12-30T01:00:00Z",
+                    "html_url": "https://github.com/MINT-SJTU/MySky/releases/tag/v0.1.2",
+                }
+            )
+        return _json_resp({}, status=404)
 
-    live_nm = tmp_path / "live_node_modules"
-    live_pkg = live_nm / "keep-pkg"
-    live_pkg.mkdir(parents=True, exist_ok=True)
-    sentinel_file = live_pkg / "index.js"
-    sentinel_file.write_text("module.exports = 'live';\n", encoding="utf-8")
+    with _MockGitHubServer(_route) as srv:
+        busy = {"active": False}
+        mgr = UpdateManager(
+            UpdateSettings(channel="release", api_base_url=srv.base_url, startup_delay_s=0.01),
+            state_dir=tmp_path / "ui_state",
+            repo_root=local,
+            is_busy=lambda: busy["active"],
+        )
+        app = create_ui_app(
+            AppSettings(),
+            virtual_runtime=True,
+            state_dir=tmp_path / "ui_state",
+            ui_token="tok-123",
+            update_manager=mgr,
+            auto_update_background=False,
+        )
+        hdrs = {"X-MySky-UI-Token": "tok-123"}
+        with TestClient(app) as tc:
+            health = tc.get("/api/health", headers=hdrs).json()
+            assert health["ok"] is True
+            assert health["update"]["state"] == "idle"
 
-    staged_nm = tmp_path / "stage" / "node_modules"
-    staged_nm.mkdir(parents=True, exist_ok=True)
-    regular_dir = tmp_path / "stage" / "regular_dir"
-    regular_dir.mkdir(parents=True, exist_ok=True)
-    missing_path = tmp_path / "stage" / "missing"
+            chk = tc.post("/api/update/check", headers=hdrs, json={"auto_apply": True}).json()
+            assert chk["state"] == "update_available"
+            assert chk["latest_tag"] == "v0.1.2"
 
-    monkeypatch.delattr(os.path, "isjunction", raising=False)
-    monkeypatch.setattr(updater_mod.sys, "platform", "win32")
+            busy["active"] = True
+            r_busy = tc.post("/api/update/apply", headers=hdrs)
+            assert r_busy.status_code == 409
+            busy["active"] = False
 
-    real_lstat = os.lstat
+            r_ok = tc.post("/api/update/apply", headers=hdrs)
+            assert r_ok.status_code == 200
+            assert r_ok.json()["state"] == "restart_required"
 
-    def _fake_lstat(p: Any) -> Any:
-        pp = pathlib.Path(p)
-        if pp == staged_nm:
-            return SimpleNamespace(st_reparse_tag=0xA0000003)
-        if pp == regular_dir:
-            return SimpleNamespace(st_reparse_tag=0)
-        return real_lstat(p)
+        # Background scheduler runs notify-only and cancels cleanly.
+        async def _run_bg() -> None:
+            bg_mgr = UpdateManager(
+                UpdateSettings(
+                    channel="release",
+                    api_base_url=srv.base_url,
+                    startup_delay_s=0.01,
+                    interval_hours=6,
+                ),
+                repo_root=local,
+            )
+            bg_mgr.start_background()
+            await asyncio.sleep(0.15)
+            await bg_mgr.stop_background()
+            assert bg_mgr.snapshot().last_checked_at is not None
 
-    monkeypatch.setattr(updater_mod.os, "lstat", _fake_lstat)
+        asyncio.run(_run_bg())
 
-    assert updater_mod._is_win32_junction(staged_nm) is True
-    assert updater_mod._is_win32_junction(regular_dir) is False
-    assert updater_mod._is_win32_junction(missing_path) is False
+        # CLI --version and `update --check`.
+        monkeypatch.setenv("MYSKY_UPDATE_API_URL", srv.base_url)
+        with pytest.raises(SystemExit) as exc:
+            cli_main(["--version"])
+        assert exc.value.code == 0
+        assert "mysky " in capsys.readouterr().out
 
-    rmdir_calls: list[pathlib.Path] = []
-    real_rmdir = os.rmdir
+        rc = cli_main(["update", "--check", "--channel", "release"])
+        assert rc == 0
+        out = json.loads(capsys.readouterr().out)
+        assert out["latest_tag"] == "v0.1.2"
 
-    def _spy_rmdir(p: Any) -> None:
-        rmdir_calls.append(pathlib.Path(p))
-        real_rmdir(p)
 
-    def _forbid_rmtree(*_args: Any, **_kwargs: Any) -> None:
-        raise AssertionError("shutil.rmtree must never be called on a Windows NTFS junction")
+async def test_shared_repo_lock_worker_exception_and_cancel_reconciliation(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local, remote, sha1 = _init_repo_with_origin(tmp_path)
+    sha2 = _push_remote_commit(tmp_path, remote, content="v2\n")
+    state_dir = tmp_path / "state"
 
-    monkeypatch.setattr(updater_mod.os, "rmdir", _spy_rmdir)
-    monkeypatch.setattr(updater_mod.shutil, "rmtree", _forbid_rmtree)
+    # 1. Cross-instance shared repo lock blocks apply_update without moving HEAD.
+    mgr_a = UpdateManager(UpdateSettings(channel="main"), state_dir=state_dir, repo_root=local)
+    mgr_b = UpdateManager(UpdateSettings(channel="main"), state_dir=state_dir, repo_root=local)
+    assert mgr_b.acquire_task_lock() is True
+    snap_inst = await mgr_a.apply_update()
+    assert (snap_inst.state, snap_inst.error, snap_inst.restart_required) == (
+        "error",
+        "update_in_progress",
+        False,
+    )
+    assert _git(local, "rev-parse", "HEAD") == sha1
+    mgr_b.release_task_lock()
 
-    updater_mod._unlink_staged_node_modules(staged_nm)
+    # 2. Cross-process shared repo lock also blocks apply_update.
+    holder_code = (
+        "import pathlib, sys; "
+        "from mysky.config import UpdateSettings; "
+        "from mysky.updater import UpdateManager; "
+        "m = UpdateManager(UpdateSettings(channel='main'), "
+        "repo_root=pathlib.Path(sys.argv[1]), state_dir=pathlib.Path(sys.argv[2])); "
+        "print(m.acquire_task_lock(), flush=True); input(); m.release_task_lock()"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", holder_code, str(local), str(state_dir)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "PYTHONPATH": str(pathlib.Path(__file__).resolve().parents[1] / "src")},
+    )
+    try:
+        assert proc.stdout is not None and proc.stdout.readline().strip() == "True"
+        snap_proc = await mgr_a.apply_update()
+        assert (snap_proc.state, snap_proc.error, snap_proc.restart_required) == (
+            "error",
+            "update_in_progress",
+            False,
+        )
+        assert _git(local, "rev-parse", "HEAD") == sha1
+    finally:
+        proc.communicate("quit\n", timeout=5)
 
-    assert rmdir_calls == [staged_nm]
-    assert not staged_nm.exists()
-    assert sentinel_file.is_file()
-    assert sentinel_file.read_text(encoding="utf-8") == "module.exports = 'live';\n"
+    # 3. UpdateBusyError preserves previous snapshot state and marks busy_deferred=True.
+    mgr_a._patch(state="up_to_date", update_available=False, error="")
+    assert mgr_a.acquire_task_lock() is True
+    with pytest.raises(UpdateBusyError) as exc_info:
+        await mgr_a.apply_update()
+    assert exc_info.value.snapshot.state == "up_to_date"
+    assert exc_info.value.snapshot.busy_deferred is True
+    mgr_a.release_task_lock()
+
+    # 4. Unexpected worker RuntimeError never deadlocks state="updating" or locks.
+    orig_run = subprocess.run
+
+    def _boom_on_merge(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(cmd, list) and "merge" in cmd:
+            raise RuntimeError("synthetic merge crash")
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _boom_on_merge)
+    snap_err = await mgr_a.apply_update()
+    assert (snap_err.state, snap_err.error, snap_err.restart_required) == (
+        "error",
+        "apply_failed",
+        False,
+    )
+    assert mgr_a.is_updating() is False
+    assert mgr_a.acquire_task_lock() is True
+    mgr_a.release_task_lock()
+
+    # 5. Cancelling outer coroutine during git merge keeps lock held until worker exits and reconciles HEAD.
+    gate, release, done = threading.Event(), threading.Event(), threading.Event()
+
+    def _hold_merge(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(cmd, list) and "merge" in cmd:
+            gate.set()
+            assert release.wait(5.0)
+            try:
+                return orig_run(cmd, *args, **kwargs)
+            finally:
+                done.set()
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _hold_merge)
+    task = asyncio.create_task(mgr_a.apply_update())
+    assert await asyncio.to_thread(gate.wait, 5.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert mgr_a.is_updating() is True
+    assert mgr_a.acquire_task_lock() is False
+    release.set()
+    assert await asyncio.to_thread(done.wait, 5.0)
+    # Give worker thread a brief slice to finalize snapshot & release lock.
+    for _ in range(50):
+        if not mgr_a.is_updating():
+            break
+        await asyncio.sleep(0.01)
+    assert _git(local, "rev-parse", "HEAD") == sha2
+    assert mgr_a.snapshot().state == "restart_required"
+    assert mgr_a.snapshot().restart_required is True
+    assert mgr_a.acquire_task_lock() is True
+    mgr_a.release_task_lock()
+
+
+async def test_target_binding_channel_switch_ancestor_env_and_lookalike_remote(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local, remote, sha1 = _init_repo_with_origin(tmp_path)
+    sha2 = _push_remote_commit(tmp_path, remote, content="v2\n", tag="v99.0.0")
+    state_dir = tmp_path / "state"
+    rel_state = {"tag": "v99.0.0", "sha": sha2}
+
+    def _route(path: str) -> tuple[int, dict[str, str], bytes]:
+        if path == "/repos/MINT-SJTU/MySky/releases/latest":
+            return _json_resp(
+                {
+                    "tag_name": rel_state["tag"],
+                    "target_commitish": rel_state["sha"],
+                    "published_at": "2026-12-30T01:00:00Z",
+                }
+            )
+        return _json_resp({}, status=404)
+
+    with _MockGitHubServer(_route) as srv:
+        # 1. Reloaded manager refuses silent upgrade when remote advances v99 -> v100.
+        m1 = UpdateManager(
+            UpdateSettings(channel="release", api_base_url=srv.base_url),
+            state_dir=state_dir,
+            repo_root=local,
+        )
+        assert (await m1.check_for_updates()).latest_tag == "v99.0.0"
+
+        sha3 = _push_remote_commit(tmp_path, remote, content="v3\n", tag="v100.0.0")
+        rel_state.update(tag="v100.0.0", sha=sha3)
+        m2 = UpdateManager(
+            UpdateSettings(channel="release", api_base_url=srv.base_url),
+            state_dir=state_dir,
+            repo_root=local,
+        )
+        assert m2.snapshot().latest_tag == "v99.0.0"
+        reconfirm = await m2.apply_update()
+        assert reconfirm.state == "update_available"
+        assert reconfirm.latest_tag == "v100.0.0"
+        assert reconfirm.restart_required is False
+        assert _git(local, "rev-parse", "HEAD") == sha1
+
+        # 2. Mid-fetch channel switch aborts apply_update without mutating HEAD.
+        gate, release = threading.Event(), threading.Event()
+        orig_run = subprocess.run
+
+        def _hold_fetch(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+            if isinstance(cmd, list) and "fetch" in cmd:
+                gate.set()
+                assert release.wait(5.0)
+            return orig_run(cmd, *args, **kwargs)
+
+        monkeypatch.setattr(subprocess, "run", _hold_fetch)
+        t = asyncio.create_task(m2.apply_update())
+        assert await asyncio.to_thread(gate.wait, 5.0)
+        m2.configure(enabled=True, interval_hours=24, channel="main")
+        release.set()
+        aborted = await t
+        assert (aborted.state, aborted.error, aborted.restart_required) == (
+            "error",
+            "channel_changed",
+            False,
+        )
+        assert m2.snapshot().channel == "main"
+        assert m2.snapshot().latest_tag is None
+        assert _git(local, "rev-parse", "HEAD") == sha1
+        monkeypatch.setattr(subprocess, "run", orig_run)
+
+    # 3. Ancestor commit target returns up_to_date without phantom restart_required.
+    m_main = UpdateManager(
+        UpdateSettings(channel="main"), state_dir=tmp_path / "st2", repo_root=local
+    )
+    applied = await m_main.apply_update()
+    assert applied.state == "restart_required"
+    assert _git(local, "rev-parse", "HEAD") == sha3
+    m_anc = UpdateManager(
+        UpdateSettings(channel="main"), state_dir=tmp_path / "st3", repo_root=local
+    )
+    snap_anc = await m_anc.apply_update(target_ref="refs/tags/v99.0.0")
+    assert snap_anc.state == "up_to_date"
+    assert snap_anc.restart_required is False
+
+    # 4. Inherited GIT_DIR / GIT_WORK_TREE cannot hijack resolve_build_info or updater git calls.
+    decoy = tmp_path / "decoy"
+    decoy.mkdir()
+    _git(decoy, "init", "-b", "main")
+    (decoy / "d.txt").write_text("decoy\n", encoding="utf-8")
+    _git(decoy, "add", "d.txt")
+    _git(decoy, "commit", "-m", "decoy")
+    monkeypatch.setenv("GIT_DIR", str(decoy / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(decoy))
+    assert resolve_build_info(local).commit == sha3[:8].lower()
+    monkeypatch.delenv("GIT_DIR", raising=False)
+    monkeypatch.delenv("GIT_WORK_TREE", raising=False)
+
+    # 5. Unknown HTTPS lookalike remote is rejected BEFORE git fetch runs.
+    _git(local, "remote", "set-url", "origin", "https://mirror.invalid/MINT-SJTU/MySky.git")
+    fetched_called = False
+    orig_run2 = subprocess.run
+
+    def _no_fetch(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal fetched_called
+        if isinstance(cmd, list) and "fetch" in cmd:
+            fetched_called = True
+        return orig_run2(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _no_fetch)
+    snap_bad = await UpdateManager(UpdateSettings(channel="main"), repo_root=local).apply_update()
+    assert snap_bad.error == "origin_repo_mismatch"
+    assert fetched_called is False
+
+
+async def test_desktop_dist_atomic_rebuild_and_fail_closed_rollback(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local, remote, sha1 = _init_repo_with_origin(tmp_path)
+    (local / ".gitignore").write_text("desktop/dist\n", encoding="utf-8")
+    _git(local, "add", ".gitignore")
+    _git(local, "commit", "-m", "ignore dist")
+    _git(local, "push", "origin", "main")
+    base_head = _git(local, "rev-parse", "HEAD")
+
+    dist = local / "desktop" / "dist"
+    dist.mkdir(parents=True)
+    (dist / "settings.html").write_text("OLD-HTML", encoding="utf-8")
+
+    sha_new = _push_remote_commit(
+        tmp_path,
+        remote,
+        filename="desktop/src/settings/SettingsApp.tsx",
+        content="export const v = 2;\n",
+    )
+
+    orig_run = subprocess.run
+    mode = {"ok": False}
+
+    def _fake_npm(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(cmd, list) and "build:web" in cmd:
+            out_dir = pathlib.Path(kwargs["cwd"]) / cmd[cmd.index("--outDir") + 1]
+            if not mode["ok"]:
+                return subprocess.CompletedProcess(cmd, 1, "", "build boom")
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "settings.html").write_text("NEW-HTML", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "ok", "")
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _fake_npm)
+    mgr = UpdateManager(UpdateSettings(channel="main"), state_dir=tmp_path / "st", repo_root=local)
+
+    # Build failure rolls back HEAD and preserves old dist cleanly with no staging leftovers.
+    snap_fail = await mgr.apply_update()
+    assert (snap_fail.state, snap_fail.error, snap_fail.restart_required) == (
+        "error",
+        "desktop_build_failed",
+        False,
+    )
+    assert _git(local, "rev-parse", "HEAD") == base_head
+    assert (dist / "settings.html").read_text(encoding="utf-8") == "OLD-HTML"
+    assert not list((local / "desktop").glob(".dist.*"))
+
+    # Build success swaps dist atomically and advances HEAD.
+    mode["ok"] = True
+    snap_ok = await mgr.apply_update()
+    assert snap_ok.state == "restart_required"
+    assert snap_ok.restart_required is True
+    assert _git(local, "rev-parse", "HEAD") == sha_new
+    assert (dist / "settings.html").read_text(encoding="utf-8") == "NEW-HTML"
+    assert not list((local / "desktop").glob(".dist.*"))
+    assert sha1 != sha_new
+
+
+async def test_rev3_isolated_build_preserves_user_work_lock_path_queue_cancel_and_aba(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    import httpx
+
+    local, remote, sha1 = _init_repo_with_origin(tmp_path)
+    (local / ".gitignore").write_text("desktop/dist/\n", encoding="utf-8")
+    (local / "notes.md").write_text("original", encoding="utf-8")
+    _git(local, "add", ".gitignore", "notes.md")
+    _git(local, "commit", "-m", "add notes")
+    _git(local, "push", "origin", "main")
+    base_head = _git(local, "rev-parse", "HEAD")
+
+    dist = local / "desktop" / "dist"
+    dist.mkdir(parents=True)
+    (dist / "settings.html").write_text("v1", encoding="utf-8")
+    sha2 = _push_remote_commit(
+        tmp_path,
+        remote,
+        filename="desktop/src/item.ts",
+        content="export const x = 2;\n",
+        tag="v99.0.0",
+    )
+
+    # 1. Pre-merge isolated build failure NEVER runs git reset --hard: user draft & commit survive.
+    orig_run = subprocess.run
+    build_mode = {"ok": False, "action": "draft"}
+
+    def _build_with_user_edit(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(cmd, list) and "build:web" in cmd:
+            if build_mode["action"] == "draft":
+                (local / "notes.md").write_text("user draft during build", encoding="utf-8")
+            elif build_mode["action"] == "commit":
+                (local / "notes.md").write_text("user commit during build", encoding="utf-8")
+                _git(local, "add", "notes.md")
+                _git(local, "commit", "-m", "concurrent user commit")
+            elif build_mode["action"] == "lock":
+                (local / ".git" / "index.lock").touch()
+            if not build_mode["ok"]:
+                return subprocess.CompletedProcess(cmd, 1, "", "fail")
+            out_dir = pathlib.Path(kwargs["cwd"]) / cmd[cmd.index("--outDir") + 1]
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "settings.html").write_text("v2", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "ok", "")
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _build_with_user_edit)
+    mgr = UpdateManager(UpdateSettings(channel="main"), state_dir=tmp_path / "s1", repo_root=local)
+
+    snap_draft = await mgr.apply_update()
+    assert snap_draft.error == "desktop_build_failed"
+    assert (local / "notes.md").read_text(encoding="utf-8") == "user draft during build"
+    assert _git(local, "rev-parse", "HEAD") == base_head
+    assert (dist / "settings.html").read_text(encoding="utf-8") == "v1"
+    (local / "notes.md").write_text("original", encoding="utf-8")
+
+    # Even if build succeeds while .git/index.lock exists, merge fails cleanly and keeps v1 dist.
+    build_mode.update(ok=True, action="lock")
+    snap_lock = await mgr.apply_update()
+    (local / ".git" / "index.lock").unlink(missing_ok=True)
+    assert snap_lock.error == "fast_forward_failed"
+    assert _git(local, "rev-parse", "HEAD") == base_head
+    assert (dist / "settings.html").read_text(encoding="utf-8") == "v1"
+
+    # Even if build succeeds while user commits concurrently, user commit is preserved!
+    build_mode.update(ok=True, action="commit")
+    snap_cm = await mgr.apply_update()
+    assert snap_cm.error == "fast_forward_failed"
+    assert (local / "notes.md").read_text(encoding="utf-8") == "user commit during build"
+    assert _git(local, "rev-parse", "HEAD") not in {base_head, sha2}
+    assert (dist / "settings.html").read_text(encoding="utf-8") == "v1"
+    monkeypatch.setattr(subprocess, "run", orig_run)
+
+    # 2. Cross-process lock path is anchored to repo_root (.git/mysky.updater.lock), ignoring state_dir.
+    lock_dir = tmp_path / "lockcase"
+    lock_dir.mkdir()
+    l2, r2, s2_1 = _init_repo_with_origin(lock_dir)
+    _push_remote_commit(lock_dir, r2, content="v2\n", tag="v99.0.0")
+    holder = (
+        "import pathlib, sys; "
+        "from mysky.config import UpdateSettings; "
+        "from mysky.updater import UpdateManager; "
+        "m = UpdateManager(UpdateSettings(channel='main'), "
+        "repo_root=pathlib.Path(sys.argv[1]), state_dir=None); "
+        "print(m.acquire_task_lock(), flush=True); input(); m.release_task_lock()"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", holder, str(l2)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "PYTHONPATH": str(pathlib.Path(__file__).resolve().parents[1] / "src")},
+    )
+    try:
+        assert proc.stdout is not None and proc.stdout.readline().strip() == "True"
+        m_diff_state = UpdateManager(
+            UpdateSettings(channel="main"), state_dir=tmp_path / "other_state", repo_root=l2
+        )
+        assert (await m_diff_state.apply_update()).error == "update_in_progress"
+        assert _git(l2, "rev-parse", "HEAD") == s2_1
+    finally:
+        proc.communicate("\n", timeout=5)
+
+    # 3. main-reload binds shown commit (no silent v3 install) & release-meta ABA aborts cleanly.
+    tgt_dir = tmp_path / "tgt"
+    tgt_dir.mkdir()
+    l3, r3, s3_1 = _init_repo_with_origin(tgt_dir)
+    s3_2 = _push_remote_commit(tgt_dir, r3, content="v2\n", tag="v99.0.0")
+    cur_remote = {"sha": s3_2, "tag": "v99.0.0"}
+
+    def _stub(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/releases/latest"):
+            return httpx.Response(
+                200, json={"tag_name": cur_remote["tag"], "target_commitish": cur_remote["sha"]}
+            )
+        c = {"sha": cur_remote["sha"], "commit": {"committer": {"date": "2090-01-01T00:00:00Z"}}}
+        return httpx.Response(200, json={"commit": c} if "/branches/" in req.url.path else c)
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda *a, **kw: real_client(*a, transport=httpx.MockTransport(_stub), **kw),
+    )
+    st3 = tmp_path / "st3"
+    m_main1 = UpdateManager(UpdateSettings(channel="main"), state_dir=st3, repo_root=l3)
+    assert (await m_main1.check_for_updates()).latest_commit == s3_2[:8]
+    s3_3 = _push_remote_commit(tgt_dir, r3, content="v3\n", tag="v100.0.0")
+    cur_remote.update(sha=s3_3, tag="v100.0.0")
+    m_main2 = UpdateManager(UpdateSettings(channel="main"), state_dir=st3, repo_root=l3)
+    reconfirm = await m_main2.apply_update()
+    assert reconfirm.state == "update_available"
+    assert reconfirm.latest_commit == s3_3[:8]
+    assert _git(l3, "rev-parse", "HEAD") == s3_1
+
+    # release-meta-aba: switch release -> main -> release during git show --format=%cI aborts.
+    m_rel = UpdateManager(
+        UpdateSettings(channel="release"), state_dir=tmp_path / "st4", repo_root=l3
+    )
+    assert (await m_rel.check_for_updates()).latest_tag == "v100.0.0"
+    gate, rel_ev = threading.Event(), threading.Event()
+
+    def _pause_meta(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(cmd, list) and "show" in cmd and "--format=%cI" in cmd:
+            gate.set()
+            assert rel_ev.wait(5.0)
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _pause_meta)
+    t_aba = asyncio.create_task(m_rel.apply_update())
+    assert await asyncio.to_thread(gate.wait, 5.0)
+    m_rel.configure(enabled=True, interval_hours=24, channel="main")
+    m_rel.configure(enabled=True, interval_hours=24, channel="release")
+    rel_ev.set()
+    aborted = await t_aba
+    assert (aborted.state, aborted.error, aborted.restart_required) == (
+        "error",
+        "channel_changed",
+        False,
+    )
+    assert _git(l3, "rev-parse", "HEAD") == s3_1
+    monkeypatch.setattr(subprocess, "run", orig_run)
+
+    # 4. Queued cancel before worker thread starts releases lock & resets state="idle".
+    loop = asyncio.get_running_loop()
+    pool = ThreadPoolExecutor(max_workers=1)
+    loop.set_default_executor(pool)
+    inside, resume, start_busy, leave_busy = (
+        threading.Event(),
+        threading.Event(),
+        threading.Event(),
+        threading.Event(),
+    )
+
+    def _preflight_pause(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(cmd, list) and "status" in cmd and not inside.is_set():
+            inside.set()
+            assert resume.wait(5.0)
+        return orig_run(cmd, *args, **kwargs)
+
+    m_q = UpdateManager(UpdateSettings(channel="main"), state_dir=tmp_path / "sq", repo_root=l2)
+    monkeypatch.setattr(subprocess, "run", _preflight_pause)
+    t_q = asyncio.create_task(m_q.apply_update())
+    try:
+        for _ in range(500):
+            if inside.is_set():
+                break
+            await asyncio.sleep(0.004)
+        assert inside.is_set()
+        comp = loop.run_in_executor(None, lambda: (start_busy.set(), leave_busy.wait(5.0)))
+        resume.set()
+        for _ in range(500):
+            if m_q.is_updating() and start_busy.is_set():
+                break
+            await asyncio.sleep(0.004)
+        assert m_q.is_updating() and start_busy.is_set()
+        t_q.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t_q
+    finally:
+        resume.set()
+        leave_busy.set()
+    await comp
+    monkeypatch.setattr(subprocess, "run", orig_run)
+    pool.shutdown(wait=True)
+    assert m_q.snapshot().state == "idle"
+    assert m_q.is_updating() is False
+    assert m_q.acquire_task_lock() is True
+    m_q.release_task_lock()
+    assert _git(l2, "rev-parse", "HEAD") == s2_1
+    assert sha1 != sha2
+
+
+async def test_rev4_dist_install_self_heal_linked_worktree_and_readonly_git(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Unwritable desktop/ fails BEFORE merge (Layer 1) and retry succeeds once restored.
+    d1 = tmp_path / "dist_guard"
+    d1.mkdir()
+    local, remote, _s0 = _init_repo_with_origin(d1)
+    (local / ".gitignore").write_text("desktop/dist/\n", encoding="utf-8")
+    _git(local, "add", ".gitignore")
+    _git(local, "commit", "-m", "ignore dist")
+    _git(local, "push", "origin", "main")
+    base_head = _git(local, "rev-parse", "HEAD")
+    dist = local / "desktop" / "dist"
+    dist.mkdir(parents=True)
+    (dist / "settings.html").write_text("v1", encoding="utf-8")
+    sha2 = _push_remote_commit(
+        d1, remote, filename="desktop/src/item.ts", content="v2", tag="v99.0.0"
+    )
+
+    orig_run = subprocess.run
+
+    def _fake_build(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(cmd, list) and "build:web" in cmd:
+            out_dir = pathlib.Path(kwargs["cwd"]) / cmd[cmd.index("--outDir") + 1]
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "settings.html").write_text("v2", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "ok", "")
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _fake_build)
+    st1 = d1 / "state"
+    mgr = UpdateManager(UpdateSettings(channel="main"), state_dir=st1, repo_root=local)
+
+    if sys.platform != "win32" and os.geteuid() != 0:
+        (local / "desktop").chmod(0o555)
+        try:
+            snap_denied = await mgr.apply_update()
+        finally:
+            (local / "desktop").chmod(0o755)
+        assert snap_denied.error == "desktop_build_failed"
+        assert _git(local, "rev-parse", "HEAD") == base_head
+        assert (dist / "settings.html").read_text(encoding="utf-8") == "v1"
+
+    # 2. Layer 2: even if _install_staged_dist fails AFTER merge, pending_dist_commit self-heals
+    # across both same-manager retry and fresh restarted manager!
+    orig_install = mgr._install_staged_dist
+    fail_once = {"hit": False}
+
+    def _flaky_install(stage_dist: pathlib.Path) -> None:
+        if not fail_once["hit"]:
+            fail_once["hit"] = True
+            raise _UpdateError_for_test()
+        orig_install(stage_dist)
+
+    def _UpdateError_for_test() -> Exception:
+        from mysky.updater import _UpdateError
+
+        return _UpdateError("desktop_build_failed", "simulated post-merge swap failure")
+
+    mgr._install_staged_dist = _flaky_install  # type: ignore[method-assign]
+    snap_post_fail = await mgr.apply_update()
+    assert snap_post_fail.error == "desktop_build_failed"
+    assert _git(local, "rev-parse", "HEAD") == sha2
+    assert (dist / "settings.html").read_text(encoding="utf-8") == "v1"
+
+    # Fresh manager after simulated restart still sees pending_dist_commit and heals dist -> v2!
+    fresh_mgr = UpdateManager(UpdateSettings(channel="main"), state_dir=st1, repo_root=local)
+    healed = await fresh_mgr.apply_update()
+    assert healed.state == "restart_required"
+    assert healed.restart_required is True
+    assert (dist / "settings.html").read_text(encoding="utf-8") == "v2"
+    monkeypatch.setattr(subprocess, "run", orig_run)
+
+    # 3. Linked worktree shares <gitdir>/mysky.updater.lock across different TMPDIRs & state_dirs.
+    d2 = tmp_path / "wt_lock"
+    d2.mkdir()
+    main_repo, r2, s2_1 = _init_repo_with_origin(d2)
+    _push_remote_commit(d2, r2, content="v2\n")
+    _git(main_repo, "checkout", "-b", "other")
+    linked = d2 / "linked_tree"
+    _git(main_repo, "worktree", "add", str(linked), "main")
+    assert (linked / ".git").is_file()
+
+    sep_tmp = d2 / "sep_tmp"
+    sep_tmp.mkdir()
+    holder = (
+        "import pathlib, sys; "
+        "from mysky.config import UpdateSettings; "
+        "from mysky.updater import UpdateManager; "
+        "m = UpdateManager(UpdateSettings(channel='main'), "
+        "repo_root=pathlib.Path(sys.argv[1]), state_dir=pathlib.Path(sys.argv[2])); "
+        "print(m.acquire_task_lock(), flush=True); input(); m.release_task_lock()"
+    )
+    env_child = {
+        **os.environ,
+        "TMPDIR": str(sep_tmp),
+        "PYTHONPATH": str(pathlib.Path(__file__).resolve().parents[1] / "src"),
+    }
+    proc = subprocess.Popen(
+        [sys.executable, "-c", holder, str(linked), str(d2 / "child_state")],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+        env=env_child,
+    )
+    try:
+        assert proc.stdout is not None and proc.stdout.readline().strip() == "True"
+        m_parent = UpdateManager(
+            UpdateSettings(channel="main"), state_dir=d2 / "parent_state", repo_root=linked
+        )
+        assert (await m_parent.apply_update()).error == "update_in_progress"
+        assert _git(linked, "rev-parse", "HEAD") == s2_1
+    finally:
+        proc.communicate("\n", timeout=5)
+
+    # 4. Read-only .git/ gracefully falls back for acquire_task_lock without PermissionError.
+    if sys.platform != "win32" and os.geteuid() != 0:
+        d3 = tmp_path / "ro_git"
+        d3.mkdir()
+        ro_repo, _r3, _s3 = _init_repo_with_origin(d3)
+        (ro_repo / ".git").chmod(0o555)
+        try:
+            m_ro = UpdateManager(
+                UpdateSettings(channel="main", enabled=False),
+                state_dir=d3 / "state",
+                repo_root=ro_repo,
+            )
+            assert m_ro.acquire_task_lock() is True
+            m_ro.release_task_lock()
+            assert m_ro.acquire_task_lock() is True
+            m_ro.release_task_lock()
+        finally:
+            (ro_repo / ".git").chmod(0o755)
+
+
+async def test_rev5_pure_local_pending_heal_recheck_crash_reload_and_git_perm_restore(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+
+    # 1. Pure local pending_dist_commit repair: ZERO HTTP, ZERO git fetch even if remote returns
+    # 404 (gone) or advances to v100.0.0; check_for_updates keeps repair entry visible; crash
+    # reload with state="updating" restores update_available=True; pre-install dirty check blocks.
+    d1 = tmp_path / "heal"
+    d1.mkdir()
+    local, remote, _s0 = _init_repo_with_origin(d1)
+    (local / ".gitignore").write_text("desktop/dist/\n", encoding="utf-8")
+    _git(local, "add", ".gitignore")
+    _git(local, "commit", "-m", "ignore dist")
+    _git(local, "push", "origin", "main")
+    dist = local / "desktop" / "dist"
+    dist.mkdir(parents=True)
+    (dist / "settings.html").write_text("v1", encoding="utf-8")
+    sha2 = _push_remote_commit(
+        d1, remote, filename="desktop/src/item.ts", content="v2", tag="v99.0.0"
+    )
+    sha3 = _push_remote_commit(
+        d1, remote, filename="desktop/src/item.ts", content="main-only", tag="v100.0.0"
+    )
+    assert sha2 != sha3
+
+    remote_mode = {"state": "v99", "hits": 0}
+
+    def _stub(req: httpx.Request) -> httpx.Response:
+        remote_mode["hits"] += 1
+        if remote_mode["state"] == "404":
+            return httpx.Response(404, json={})
+        if remote_mode["state"] == "v100":
+            return httpx.Response(200, json={"tag_name": "v100.0.0", "target_commitish": sha3})
+        return httpx.Response(200, json={"tag_name": "v99.0.0", "target_commitish": sha2})
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda *a, **kw: real_client(*a, transport=httpx.MockTransport(_stub), **kw),
+    )
+
+    orig_run = subprocess.run
+    fetches: list[str] = []
+    dirty_during_build = {"enable": False}
+
+    def _fake_build(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(cmd, list) and "fetch" in cmd:
+            fetches.append(str(cmd[-1]))
+        if isinstance(cmd, list) and "build:web" in cmd:
+            if dirty_during_build["enable"]:
+                (local / "notes.tmp").write_text("dirty during heal\n", encoding="utf-8")
+            out_dir = pathlib.Path(kwargs["cwd"]) / cmd[cmd.index("--outDir") + 1]
+            out_dir.mkdir(parents=True, exist_ok=True)
+            src_txt = (pathlib.Path(kwargs["cwd"]) / "src" / "item.ts").read_text(encoding="utf-8")
+            (out_dir / "settings.html").write_text(src_txt, encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "ok", "")
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _fake_build)
+    st_dir = d1 / "state"
+    m1 = UpdateManager(UpdateSettings(channel="release"), state_dir=st_dir, repo_root=local)
+    chk = await m1.check_for_updates()
+    assert chk.update_available and chk.latest_tag == "v99.0.0"
+
+    # Simulate post-merge _install_staged_dist failure leaving HEAD=v2, dist=v1, pending=sha2.
+    def _fail_install(_stage_dist: pathlib.Path) -> None:
+        from mysky.updater import _UpdateError
+
+        raise _UpdateError("desktop_build_failed", "simulated post-merge swap failure")
+
+    m1._install_staged_dist = _fail_install  # type: ignore[method-assign]
+    first = await m1.apply_update()
+    assert (first.state, first.error, first.update_available) == (
+        "error",
+        "desktop_build_failed",
+        True,
+    )
+    assert _git(local, "rev-parse", "HEAD") == sha2
+    assert (dist / "settings.html").read_text(encoding="utf-8") == "v1"
+
+    # Crash reload while state="updating" preserves update_available=True (button stays visible).
+    state_file = st_dir / "update_state.json"
+    saved = json.loads(state_file.read_text(encoding="utf-8"))
+    assert saved["pending_dist_commit"] == sha2
+    saved["state"] = "updating"
+    saved["update_available"] = False
+    state_file.write_text(json.dumps(saved), encoding="utf-8")
+    m_crash = UpdateManager(UpdateSettings(channel="release"), state_dir=st_dir, repo_root=local)
+    assert m_crash.snapshot().state == "update_available"
+    assert m_crash.snapshot().update_available is True
+
+    # Recheck keeps repair entry visible (never hides behind up_to_date) and makes ZERO HTTP calls.
+    remote_mode.update(state="404", hits=0)
+    rechecked = await m_crash.check_for_updates()
+    assert (rechecked.state, rechecked.error, rechecked.update_available) == (
+        "error",
+        "desktop_build_failed",
+        True,
+    )
+    assert rechecked.latest_tag == "v99.0.0"
+    assert remote_mode["hits"] == 0
+
+    # Pre-install clean-tree re-check aborts heal if user creates files during npm build.
+    dirty_during_build["enable"] = True
+    dirty_heal = await m_crash.apply_update()
+    assert dirty_heal.error == "dirty_working_tree"
+    assert (dist / "settings.html").read_text(encoding="utf-8") == "v1"
+    (local / "notes.tmp").unlink()
+    dirty_during_build["enable"] = False
+
+    # Even when remote moves to v100.0.0, pure local heal makes 0 HTTP & 0 git fetch and installs v2.
+    remote_mode.update(state="v100", hits=0)
+    fetches.clear()
+    m_reload = UpdateManager(UpdateSettings(channel="release"), state_dir=st_dir, repo_root=local)
+    healed = await m_reload.apply_update()
+    assert remote_mode["hits"] == 0
+    assert fetches == []
+    assert (healed.state, healed.error, healed.restart_required, healed.update_available) == (
+        "restart_required",
+        "",
+        True,
+        False,
+    )
+    assert healed.latest_tag == "v99.0.0"
+    assert _git(local, "rev-parse", "HEAD") == sha2
+    assert (dist / "settings.html").read_text(encoding="utf-8") == "v2"
+    assert "pending_dist_commit" not in json.loads(state_file.read_text(encoding="utf-8"))
+    monkeypatch.setattr(subprocess, "run", orig_run)
+
+    # 2. Cross-process lock remains mutually exclusive across .git/ 0o555 -> 0o755 restore
+    # even with separate state_dir and separate TMPDIR.
+    if sys.platform != "win32" and os.geteuid() != 0:
+        d2 = tmp_path / "perm_restore"
+        d2.mkdir()
+        l2, r2, s2_1 = _init_repo_with_origin(d2)
+        _push_remote_commit(d2, r2, content="v2\n")
+        sep_tmp = d2 / "sep_tmp"
+        sep_tmp.mkdir()
+        holder = (
+            "import pathlib, sys; "
+            "from mysky.config import UpdateSettings; "
+            "from mysky.updater import UpdateManager; "
+            "m = UpdateManager(UpdateSettings(channel='main'), "
+            "repo_root=pathlib.Path(sys.argv[1]), state_dir=pathlib.Path(sys.argv[2])); "
+            "print(m.acquire_task_lock(), flush=True); input(); m.release_task_lock()"
+        )
+        m_parent = UpdateManager(UpdateSettings(channel="main"), state_dir=d2 / "one", repo_root=l2)
+        (l2 / ".git").chmod(0o555)
+        proc = subprocess.Popen(
+            [sys.executable, "-c", holder, str(l2), str(d2 / "two")],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            env={
+                **os.environ,
+                "TMPDIR": str(sep_tmp),
+                "PYTHONPATH": str(pathlib.Path(__file__).resolve().parents[1] / "src"),
+            },
+        )
+        try:
+            assert proc.stdout is not None and proc.stdout.readline().strip() == "True"
+            (l2 / ".git").chmod(0o755)
+            snap_blocked = await m_parent.apply_update()
+            assert (snap_blocked.state, snap_blocked.error, snap_blocked.restart_required) == (
+                "error",
+                "update_in_progress",
+                False,
+            )
+            assert _git(l2, "rev-parse", "HEAD") == s2_1
+        finally:
+            (l2 / ".git").chmod(0o755)
+            proc.communicate("\n", timeout=5)

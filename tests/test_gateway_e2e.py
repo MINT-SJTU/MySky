@@ -8,6 +8,7 @@ import json
 from dataclasses import replace
 from typing import Any
 
+import httpx
 import pytest
 import uvicorn
 import websockets
@@ -15,9 +16,25 @@ from fastapi.testclient import TestClient
 
 from mysky.client import MySkyController
 from mysky.config import AppSettings, DuplexSettings, ModelSettings
-from mysky.duplex import RealtimeDuplexPlanner
+from mysky.duplex import VllmDuplexPlanner
 from mysky.gateway import create_gateway_app
+from mysky.providers import PlannerError
 from mysky.runtime import VirtualDesktopRuntime
+
+
+def _vllm_sse_response(content: str) -> httpx.Response:
+    chunk = {
+        "choices": [
+            {
+                "index": 0,
+                "delta": {"content": content},
+                "finish_reason": "stop",
+                "stop_reason": 248046,
+            }
+        ]
+    }
+    body = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode()
+    return httpx.Response(200, content=body)
 
 
 def test_gateway_http_health_and_stateless_plan_with_auth() -> None:
@@ -497,10 +514,10 @@ def test_gateway_capabilities_advertise_live_steering_and_duplex_streaming() -> 
             assert welcome["live_steering"] is True
             assert welcome["duplex_streaming"] is False
 
-    # 2) Persistent RealtimeDuplexPlanner advertises duplex_streaming=True.
+    # 2) Persistent VllmDuplexPlanner advertises duplex_streaming=True.
     duplex_cfg = replace(AppSettings(), model=ModelSettings(provider="duplex"))
-    persistent_planner = RealtimeDuplexPlanner(
-        DuplexSettings(profile="aura_silent", persistent_session=True)
+    persistent_planner = VllmDuplexPlanner(
+        DuplexSettings(profile="vllm_mysky", persistent_session=True)
     )
     with TestClient(create_gateway_app(duplex_cfg, planner=persistent_planner)) as client:
         health = client.get("/healthz").json()
@@ -511,9 +528,9 @@ def test_gateway_capabilities_advertise_live_steering_and_duplex_streaming() -> 
             assert welcome["live_steering"] is True
             assert welcome["duplex_streaming"] is True
 
-    # 3) Ephemeral RealtimeDuplexPlanner advertises duplex_streaming=False.
-    ephemeral_planner = RealtimeDuplexPlanner(
-        DuplexSettings(profile="aura_silent", persistent_session=False)
+    # 3) Ephemeral VllmDuplexPlanner advertises duplex_streaming=False.
+    ephemeral_planner = VllmDuplexPlanner(
+        DuplexSettings(profile="vllm_mysky", persistent_session=False)
     )
     with TestClient(create_gateway_app(duplex_cfg, planner=ephemeral_planner)) as client:
         health = client.get("/healthz").json()
@@ -953,204 +970,6 @@ async def test_gateway_ws_passive_frame_gating_coalescing_and_barge_in_pause() -
 
 
 @pytest.mark.asyncio
-async def test_gateway_persistent_duplex_full_loop_barge_in_steer_and_passive() -> None:
-    """Full closed-loop: Gateway + RealtimeDuplexPlanner(persistent) + in-process Mock AURA WS."""
-    ws_connections = 0
-    disconnects = 0
-    close_codes: list[int | None] = []
-    cancel_events = 0
-    seen_updates: list[dict[str, Any]] = []
-    in_generation = asyncio.Event()
-    turn_idx = 0
-
-    async def _mock_aura_ws(ws: Any) -> None:
-        nonlocal ws_connections, disconnects, cancel_events, turn_idx
-        ws_connections += 1
-        last_user_text = ""
-        last_force_respond = True
-        try:
-            async for raw in ws:
-                msg = json.loads(raw)
-                mtype = msg.get("type")
-                if mtype == "session.update":
-                    eb = msg["session"].get("extra_body") or {}
-                    seen_updates.append(eb)
-                    last_user_text = str(eb.get("aura_user_text") or "")
-                    last_force_respond = bool(eb.get("aura_force_respond"))
-                    await ws.send(
-                        json.dumps({"type": "session.updated", "session": msg["session"]})
-                    )
-                elif mtype == "input_audio_buffer.commit":
-                    turn_idx += 1
-                    if "SLOW_GEN" in last_user_text:
-                        in_generation.set()
-                        continue
-                    if not last_force_respond and turn_idx == 2:
-                        await ws.send(json.dumps({"type": "response.listen"}))
-                        continue
-                    if "[Live user steering]: Click Cancel instead" in last_user_text:
-                        reply = '{"action":"click","x":120,"y":340,"label":"Cancel"}'
-                    elif not last_force_respond and turn_idx >= 5:
-                        reply = '{"action":"done","reason":"passive popup handled"}'
-                    else:
-                        reply = '{"action":"click","x":500,"y":500,"label":"CONFIRM"}'
-                    await ws.send(
-                        json.dumps(
-                            {
-                                "type": "response.output_audio_transcript.delta",
-                                "delta": f"<|respond|>{reply}",
-                            }
-                        )
-                    )
-                    await ws.send(
-                        json.dumps({"type": "response.done", "response": {"status": "completed"}})
-                    )
-                elif mtype == "response.cancel":
-                    cancel_events += 1
-                    await ws.send(
-                        json.dumps({"type": "response.done", "response": {"status": "cancelled"}})
-                    )
-        finally:
-            disconnects += 1
-            code = getattr(ws, "close_code", None)
-            if code is None and getattr(ws, "protocol", None) is not None:
-                code = ws.protocol.close_code
-            close_codes.append(code)
-
-    async with websockets.serve(_mock_aura_ws, "127.0.0.1", 0) as backend:
-        bport = backend.sockets[0].getsockname()[1]
-        duplex_cfg = DuplexSettings(
-            ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
-            model="aura-e2e-mock",
-            profile="aura_silent",
-            action_format="json",
-            persistent_session=True,
-            force_respond=True,
-            max_parse_retries=0,
-        )
-        planner = RealtimeDuplexPlanner(duplex_cfg)
-        app_cfg = replace(AppSettings(), model=ModelSettings(provider="duplex"), duplex=duplex_cfg)
-        server, task, gport = await _start_gateway_server(
-            create_gateway_app(app_cfg, planner=planner)
-        )
-        rt = VirtualDesktopRuntime()
-        try:
-            async with websockets.connect(f"ws://127.0.0.1:{gport}/ws/session") as ws:
-                welcome = await _ws_recv(ws)
-                assert welcome["live_steering"] is True
-                assert welcome["duplex_streaming"] is True
-
-                await _ws_send(
-                    ws,
-                    {
-                        "type": "goal.set",
-                        "goal": "Open settings and confirm",
-                        "revision": 1,
-                        "stream_frames": True,
-                        "platform_os": "Darwin",
-                    },
-                )
-                assert (await _ws_recv(ws))["type"] == "goal.ack"
-
-                # Turn 1 (active): opens the single persistent AURA WS and returns click(500, 500).
-                await _ws_send(ws, _frame_push_msg(rt, 1, trigger="active"))
-                assert (await _ws_recv(ws))["type"] == "frame.ack"
-                await _ws_send(ws, {"type": "turn.request", "revision": 1})
-                prop1 = await _ws_recv(ws)
-                assert prop1["type"] == "action.proposal"
-                assert prop1["action"]["x"] == 500
-                await _ws_send(
-                    ws,
-                    {
-                        "type": "action.receipt",
-                        "action_id": prop1["action_id"],
-                        "ok": True,
-                        "detail": "ok",
-                        "action": {"kind": "click", "x": 500, "y": 500},
-                    },
-                )
-                assert ws_connections == 1
-                assert disconnects == 0
-
-                # Turn 2 (passive silent): incremental update with force_respond=False -> turn.silent.
-                await _ws_send(ws, _frame_push_msg(rt, 2, trigger="passive"))
-                assert (await _ws_recv(ws))["type"] == "frame.ack"
-                silent2 = await _ws_recv(ws)
-                assert silent2["type"] == "turn.silent"
-                assert silent2["frame_seq"] == 2
-                assert ws_connections == 1
-                assert disconnects == 0
-
-                # Turn 3 (slow active): barge-in mid-generation sends response.cancel & keeps WS alive!
-                await _ws_send(
-                    ws, _frame_push_msg(rt, 3, trigger="active", window_title="SLOW_GEN")
-                )
-                assert (await _ws_recv(ws))["type"] == "frame.ack"
-                await _ws_send(ws, {"type": "turn.request", "revision": 1})
-                await asyncio.wait_for(in_generation.wait(), timeout=2.0)
-
-                await _ws_send(ws, {"type": "goal.barge_in", "revision": 1})
-                assert (await _ws_recv(ws))["type"] == "goal.barge_in.ack"
-                assert cancel_events == 1
-                assert ws_connections == 1
-                assert disconnects == 0
-                with pytest.raises(asyncio.TimeoutError):
-                    await _ws_recv(ws, timeout=0.08)
-
-                # Turn 4 (live steer): same revision, keeps WS #1 and Turn 1 receipt history!
-                await _ws_send(
-                    ws, {"type": "goal.steer", "revision": 1, "text": "Click Cancel instead"}
-                )
-                assert (await _ws_recv(ws))["type"] == "goal.steered"
-                await _ws_send(ws, _frame_push_msg(rt, 4, trigger="active", window_title="Dialog"))
-                assert (await _ws_recv(ws))["type"] == "frame.ack"
-                await _ws_send(ws, {"type": "turn.request", "revision": 1})
-                prop4 = await _ws_recv(ws)
-                assert prop4["type"] == "action.proposal"
-                assert prop4["frame_seq"] == 4
-                assert prop4["action"]["x"] == 120
-                assert prop4["action"]["y"] == 340
-                assert ws_connections == 1
-                assert disconnects == 0
-
-                # Turn 5 (passive proactive action): AURA responds over the SAME persistent WS #1!
-                await _ws_send(ws, _frame_push_msg(rt, 5, trigger="passive"))
-                assert (await _ws_recv(ws))["type"] == "frame.ack"
-                prop5 = await _ws_recv(ws)
-                assert prop5["type"] == "action.proposal"
-                assert prop5["frame_seq"] == 5
-                assert prop5["action"]["action"] == "done"
-                assert ws_connections == 1
-                assert disconnects == 0
-
-            # Verify full protocol trace: 1 full session.update + 4 incremental updates, history intact.
-            assert len(seen_updates) == 5
-            assert "aura_system_prompt" in seen_updates[0]
-            for eb in seen_updates[1:]:
-                assert "aura_system_prompt" not in eb
-            assert seen_updates[1]["aura_force_respond"] is False
-            assert seen_updates[1]["aura_user_text"] == ""
-            assert "[Live user steering]: Click Cancel instead" in seen_updates[3]["aura_user_text"]
-            assert (
-                "Goal: Open settings and confirm | Click Cancel instead"
-                in seen_updates[3]["aura_user_text"]
-            )
-            assert '"kind": "click"' in seen_updates[3]["aura_user_text"]
-
-            # Closing client WS cleanly closes the single persistent AURA WS with code 1000.
-            for _ in range(40):
-                if disconnects == 1:
-                    break
-                await asyncio.sleep(0.02)
-            assert ws_connections == 1
-            assert disconnects == 1
-            assert close_codes == [1000]
-        finally:
-            server.should_exit = True
-            await task
-
-
-@pytest.mark.asyncio
 async def test_gateway_steer_persists_goal_across_overflow_and_duplex_rebase() -> None:
     from mysky.gateway.server import SessionState
     from mysky.protocol import ActionKind, DesktopAction, NormCoord
@@ -1210,87 +1029,6 @@ async def test_gateway_steer_persists_goal_across_overflow_and_duplex_rebase() -
     finally:
         server.should_exit = True
         await task
-
-    # 2) Persistent RealtimeDuplexPlanner rebase (max_session_turns=2) retains steered effective goal.
-    ws_connections = 0
-    seen_updates: list[dict[str, Any]] = []
-
-    async def _rebase_aura_ws(ws: Any) -> None:
-        nonlocal ws_connections
-        ws_connections += 1
-        async for raw in ws:
-            msg = json.loads(raw)
-            mtype = msg.get("type")
-            if mtype == "session.update":
-                seen_updates.append(msg["session"].get("extra_body") or {})
-                await ws.send(json.dumps({"type": "session.updated", "session": msg["session"]}))
-            elif mtype == "input_audio_buffer.commit":
-                await ws.send(
-                    json.dumps(
-                        {
-                            "type": "response.output_audio_transcript.delta",
-                            "delta": '<|respond|>{"action":"click","x":500,"y":500}',
-                        }
-                    )
-                )
-                await ws.send(
-                    json.dumps({"type": "response.done", "response": {"status": "completed"}})
-                )
-
-    async with websockets.serve(_rebase_aura_ws, "127.0.0.1", 0) as backend:
-        bport = backend.sockets[0].getsockname()[1]
-        duplex_cfg = DuplexSettings(
-            ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
-            model="aura-rebase-mock",
-            profile="aura_silent",
-            action_format="json",
-            persistent_session=True,
-            max_session_turns=2,
-            force_respond=True,
-            max_parse_retries=0,
-        )
-        planner = RealtimeDuplexPlanner(duplex_cfg)
-        app_cfg = replace(AppSettings(), model=ModelSettings(provider="duplex"), duplex=duplex_cfg)
-        srv2, task2, gport = await _start_gateway_server(
-            create_gateway_app(app_cfg, planner=planner)
-        )
-        try:
-            async with websockets.connect(f"ws://127.0.0.1:{gport}/ws/session") as ws:
-                await _ws_recv(ws)
-                await _ws_send(ws, {"type": "goal.set", "goal": "Open settings", "revision": 1})
-                assert (await _ws_recv(ws))["type"] == "goal.ack"
-                await _ws_send(ws, _frame_push_msg(rt, 1, trigger="active"))
-                assert (await _ws_recv(ws))["type"] == "frame.ack"
-
-                # Turn 1 on WS #1.
-                await _ws_send(ws, {"type": "turn.request", "revision": 1})
-                assert (await _ws_recv(ws))["type"] == "action.proposal"
-
-                # Hot-steer and run Turn 2 on WS #1.
-                await _ws_send(
-                    ws, {"type": "goal.steer", "revision": 1, "text": "Switch to dark mode"}
-                )
-                assert (await _ws_recv(ws))["type"] == "goal.steered"
-                await _ws_send(ws, _frame_push_msg(rt, 2, trigger="active"))
-                assert (await _ws_recv(ws))["type"] == "frame.ack"
-                await _ws_send(ws, {"type": "turn.request", "revision": 1})
-                assert (await _ws_recv(ws))["type"] == "action.proposal"
-                assert ws_connections == 1
-
-                # Turn 3 triggers max_session_turns=2 rebase -> WS #2 must receive the steered goal!
-                await _ws_send(ws, _frame_push_msg(rt, 3, trigger="active"))
-                assert (await _ws_recv(ws))["type"] == "frame.ack"
-                await _ws_send(ws, {"type": "turn.request", "revision": 1})
-                assert (await _ws_recv(ws))["type"] == "action.proposal"
-                assert ws_connections == 2
-
-            assert len(seen_updates) == 3
-            assert "aura_system_prompt" in seen_updates[2]
-            assert "Goal: Open settings | Switch to dark mode" in seen_updates[2]["aura_user_text"]
-            assert "[Live user steering]" not in seen_updates[2]["aura_user_text"]
-        finally:
-            srv2.should_exit = True
-            await task2
 
 
 @pytest.mark.asyncio
@@ -1449,7 +1187,7 @@ def test_gateway_capabilities_advertise_duplex_and_action_format() -> None:
             assert "asr_configured" not in welcome
             assert "external_asr_configured" not in welcome
 
-    # 3) Default AppSettings() uses full-duplex (vllm_mysky, skydive_17, 1.5 FPS).
+    # 3) Default AppSettings() uses full-duplex (vllm_mysky, skydive_17, 0.0 FPS).
     default_cfg = AppSettings()
     assert default_cfg.model.provider == "duplex"
     assert default_cfg.duplex.profile == "vllm_mysky"
@@ -1459,7 +1197,7 @@ def test_gateway_capabilities_advertise_duplex_and_action_format() -> None:
         assert health["provider"] == "duplex"
         assert health["duplex_profile"] == "vllm_mysky"
         assert health["action_format"] == "skydive_17"
-        assert health["video_stream_fps"] == 1.5
+        assert health["video_stream_fps"] == 0.0
         assert "native_audio_stream" not in health
         assert "asr_configured" not in health
         assert "external_asr_configured" not in health
@@ -1470,7 +1208,7 @@ def test_gateway_capabilities_advertise_duplex_and_action_format() -> None:
     # 3b) Persistent planner with default DuplexSettings tracks configured default format & FPS.
     default_duplex_cfg = replace(AppSettings(), model=ModelSettings(provider="duplex"))
     expected_default_fmt = getattr(DuplexSettings(), "action_format", "json")
-    expected_default_fps = float(getattr(DuplexSettings(), "video_stream_fps", 1.5))
+    expected_default_fps = float(getattr(DuplexSettings(), "video_stream_fps", 0.0))
     with TestClient(
         create_gateway_app(default_duplex_cfg, planner=_DuplexCapPlanner(persistent=True))
     ) as client:
@@ -1695,7 +1433,7 @@ async def test_gateway_ws_frame_push_stream_rate_limit_and_no_plan_race() -> Non
 
 @pytest.mark.asyncio
 async def test_gateway_e2e_r3_p0_1_cross_step_pointer_coord_lifecycle() -> None:
-    """R3-P0-1: real Gateway + RealtimeDuplexPlanner(skydive_17) cross-step bare click/drag lifecycle."""
+    """R3-P0-1: real Gateway + VllmDuplexPlanner(skydive_17) cross-step bare click/drag lifecycle."""
     scripted_deltas: list[str] = [
         "<|respond|>move 420,310",
         "<|respond|>click",
@@ -1706,195 +1444,194 @@ async def test_gateway_e2e_r3_p0_1_cross_step_pointer_coord_lifecycle() -> None:
         "<|respond|>move 300,400",
         "<|respond|>click",
     ]
+    mock_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: _vllm_sse_response(scripted_deltas.pop(0)))
+    )
+    duplex_cfg = DuplexSettings(
+        base_url="http://127.0.0.1:8001/v1",
+        model="vllm-r3-p0-mock",
+        profile="vllm_mysky",
+        action_format="skydive_17",
+        persistent_session=True,
+        force_respond=True,
+        max_parse_retries=0,
+    )
+    planner = VllmDuplexPlanner(duplex_cfg, client=mock_client)
+    parse_details: list[str] = []
+    orig_plan = planner.plan
 
-    async def _mock_aura_ws(ws: Any) -> None:
-        async for raw in ws:
-            msg = json.loads(raw)
-            mtype = msg.get("type")
-            if mtype == "session.update":
-                await ws.send(json.dumps({"type": "session.updated", "session": msg["session"]}))
-            elif mtype == "input_audio_buffer.commit":
-                delta = scripted_deltas.pop(0)
-                await ws.send(
-                    json.dumps({"type": "response.output_audio_transcript.delta", "delta": delta})
-                )
-                await ws.send(
-                    json.dumps({"type": "response.done", "response": {"status": "completed"}})
-                )
-
-    async with websockets.serve(_mock_aura_ws, "127.0.0.1", 0) as backend:
-        bport = backend.sockets[0].getsockname()[1]
-        duplex_cfg = DuplexSettings(
-            ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
-            model="aura-r3-p0-mock",
-            profile="aura_silent",
-            action_format="skydive_17",
-            persistent_session=True,
-            force_respond=True,
-            max_parse_retries=0,
-        )
-        planner = RealtimeDuplexPlanner(duplex_cfg)
-        app_cfg = replace(AppSettings(), model=ModelSettings(provider="duplex"), duplex=duplex_cfg)
-        server, srv_task, gport = await _start_gateway_server(
-            create_gateway_app(app_cfg, planner=planner)
-        )
-        rt = VirtualDesktopRuntime()
+    async def _spy_plan(ctx: Any) -> Any:
         try:
-            async with websockets.connect(f"ws://127.0.0.1:{gport}/ws/session") as ws:
-                assert (await _ws_recv(ws))["type"] == "welcome"
+            return await orig_plan(ctx)
+        except PlannerError as exc:
+            parse_details.append(exc.parse_detail or "")
+            raise
 
-                await _ws_send(ws, {"type": "goal.set", "goal": "Cross-step click", "revision": 1})
-                assert (await _ws_recv(ws))["type"] == "goal.ack"
-                await _ws_send(ws, _frame_push_msg(rt, 1, trigger="active"))
-                assert (await _ws_recv(ws))["type"] == "frame.ack"
+    planner.plan = _spy_plan  # type: ignore[method-assign]
+    app_cfg = replace(AppSettings(), model=ModelSettings(provider="duplex"), duplex=duplex_cfg)
+    server, srv_task, gport = await _start_gateway_server(
+        create_gateway_app(app_cfg, planner=planner)
+    )
+    rt = VirtualDesktopRuntime()
+    try:
+        async with websockets.connect(f"ws://127.0.0.1:{gport}/ws/session") as ws:
+            assert (await _ws_recv(ws))["type"] == "welcome"
 
-                # Step 1: move 420,310 -> ok receipt seeds session.last_pointer_coord = (420, 310).
-                await _ws_send(ws, {"type": "turn.request", "revision": 1})
-                p1 = await _ws_recv(ws)
-                assert p1["type"] == "action.proposal"
-                assert p1["action"] == {"action": "move", "x": 420, "y": 310}
-                await _ws_send(
-                    ws,
-                    {
-                        "type": "action.receipt",
-                        "action_id": p1["action_id"],
-                        "ok": True,
-                        "blocked": False,
-                        "detail": "ok",
-                        "action": {"kind": "move", "x": 420, "y": 310},
+            await _ws_send(ws, {"type": "goal.set", "goal": "Cross-step click", "revision": 1})
+            assert (await _ws_recv(ws))["type"] == "goal.ack"
+            await _ws_send(ws, _frame_push_msg(rt, 1, trigger="active"))
+            assert (await _ws_recv(ws))["type"] == "frame.ack"
+
+            # Step 1: move 420,310 -> ok receipt seeds session.last_pointer_coord = (420, 310).
+            await _ws_send(ws, {"type": "turn.request", "revision": 1})
+            p1 = await _ws_recv(ws)
+            assert p1["type"] == "action.proposal"
+            assert p1["action"] == {"action": "move", "x": 420, "y": 310}
+            await _ws_send(
+                ws,
+                {
+                    "type": "action.receipt",
+                    "action_id": p1["action_id"],
+                    "ok": True,
+                    "blocked": False,
+                    "detail": "ok",
+                    "action": {"kind": "move", "x": 420, "y": 310},
+                },
+            )
+
+            # Step 2: bare `click` resolves cleanly to (420, 310)!
+            await _ws_send(ws, {"type": "turn.request", "revision": 1})
+            p2 = await _ws_recv(ws)
+            assert p2["type"] == "action.proposal"
+            assert p2["action"] == {"action": "click", "x": 420, "y": 310}
+
+            # Failed, blocked, denied, or out-of-range receipts MUST NOT overwrite last_pointer_coord.
+            for bad_receipt in (
+                {
+                    "type": "action.receipt",
+                    "action_id": "act-fail",
+                    "ok": False,
+                    "blocked": False,
+                    "detail": "failed",
+                    "action": {"kind": "move", "x": 900, "y": 900},
+                },
+                {
+                    "type": "action.receipt",
+                    "action_id": "act-blocked",
+                    "ok": True,
+                    "blocked": True,
+                    "detail": "blocked:protected_foreground",
+                    "action": {"kind": "move", "x": 910, "y": 910},
+                },
+                {
+                    "type": "action.receipt",
+                    "action_id": "act-denied",
+                    "ok": True,
+                    "blocked": False,
+                    "denied": True,
+                    "detail": "user_denied",
+                    "action": {"kind": "move", "x": 920, "y": 920},
+                },
+                {
+                    "type": "action.receipt",
+                    "action_id": "act-oob",
+                    "ok": True,
+                    "blocked": False,
+                    "detail": "ok",
+                    "action": {"kind": "move", "x": 1500, "y": 10},
+                },
+            ):
+                await _ws_send(ws, bad_receipt)
+
+            # Step 3: bare `click right` still uses (420, 310).
+            await _ws_send(ws, {"type": "turn.request", "revision": 1})
+            p3 = await _ws_recv(ws)
+            assert p3["type"] == "action.proposal"
+            assert p3["action"] == {"action": "right_click", "x": 420, "y": 310}
+
+            # Successful drag receipt updates last_pointer_coord to end_target (640, 520).
+            await _ws_send(
+                ws,
+                {
+                    "type": "action.receipt",
+                    "action_id": "act-drag",
+                    "ok": True,
+                    "blocked": False,
+                    "detail": "ok",
+                    "action": {
+                        "kind": "drag",
+                        "x": 420,
+                        "y": 310,
+                        "end_x": 640,
+                        "end_y": 520,
                     },
-                )
+                },
+            )
 
-                # Step 2: bare `click` resolves cleanly to (420, 310)!
-                await _ws_send(ws, {"type": "turn.request", "revision": 1})
-                p2 = await _ws_recv(ws)
-                assert p2["type"] == "action.proposal"
-                assert p2["action"] == {"action": "click", "x": 420, "y": 310}
+            # Step 4: bare `click\nclick` resolves double_click at (640, 520).
+            await _ws_send(ws, {"type": "turn.request", "revision": 1})
+            p4 = await _ws_recv(ws)
+            assert p4["type"] == "action.proposal"
+            assert p4["action"] == {"action": "double_click", "x": 640, "y": 520}
 
-                # Failed, blocked, denied, or out-of-range receipts MUST NOT overwrite last_pointer_coord.
-                for bad_receipt in (
-                    {
-                        "type": "action.receipt",
-                        "action_id": "act-fail",
-                        "ok": False,
-                        "blocked": False,
-                        "detail": "failed",
-                        "action": {"kind": "move", "x": 900, "y": 900},
-                    },
-                    {
-                        "type": "action.receipt",
-                        "action_id": "act-blocked",
-                        "ok": True,
-                        "blocked": True,
-                        "detail": "blocked:protected_foreground",
-                        "action": {"kind": "move", "x": 910, "y": 910},
-                    },
-                    {
-                        "type": "action.receipt",
-                        "action_id": "act-denied",
-                        "ok": True,
-                        "blocked": False,
-                        "denied": True,
-                        "detail": "user_denied",
-                        "action": {"kind": "move", "x": 920, "y": 920},
-                    },
-                    {
-                        "type": "action.receipt",
-                        "action_id": "act-oob",
-                        "ok": True,
-                        "blocked": False,
-                        "detail": "ok",
-                        "action": {"kind": "move", "x": 1500, "y": 10},
-                    },
-                ):
-                    await _ws_send(ws, bad_receipt)
+            # Step 5: bare `drag\nmove 700,600\nrelease` resolves from (640, 520) -> (700, 600).
+            await _ws_send(ws, {"type": "turn.request", "revision": 1})
+            p5 = await _ws_recv(ws)
+            assert p5["type"] == "action.proposal"
+            assert p5["action"] == {
+                "action": "drag",
+                "x": 640,
+                "y": 520,
+                "end_x": 700,
+                "end_y": 600,
+            }
 
-                # Step 3: bare `click right` still uses (420, 310).
-                await _ws_send(ws, {"type": "turn.request", "revision": 1})
-                p3 = await _ws_recv(ws)
-                assert p3["type"] == "action.proposal"
-                assert p3["action"] == {"action": "right_click", "x": 420, "y": 310}
+            # goal.set resets last_pointer_coord -> bare `click` fails with ProtocolError.
+            await _ws_send(ws, {"type": "goal.set", "goal": "Fresh goal", "revision": 2})
+            assert (await _ws_recv(ws))["type"] == "goal.ack"
+            await _ws_send(ws, _frame_push_msg(rt, 2, trigger="active"))
+            assert (await _ws_recv(ws))["type"] == "frame.ack"
+            await _ws_send(ws, {"type": "turn.request", "revision": 2})
+            err2 = await _ws_recv(ws)
+            assert err2["type"] == "error"
+            assert err2["detail"] == "Duplex model emitted invalid Skydive-17 action"
+            assert "Skydive click requires a preceding move X,Y coordinate" in parse_details[-1]
 
-                # Successful drag receipt updates last_pointer_coord to end_target (640, 520).
-                await _ws_send(
-                    ws,
-                    {
-                        "type": "action.receipt",
-                        "action_id": "act-drag",
-                        "ok": True,
-                        "blocked": False,
-                        "detail": "ok",
-                        "action": {
-                            "kind": "drag",
-                            "x": 420,
-                            "y": 310,
-                            "end_x": 640,
-                            "end_y": 520,
-                        },
-                    },
-                )
+            # Seed pointer again, then verify goal.cancel clears last_pointer_coord too.
+            await _ws_send(ws, {"type": "goal.set", "goal": "Cancel reset", "revision": 3})
+            assert (await _ws_recv(ws))["type"] == "goal.ack"
+            await _ws_send(ws, _frame_push_msg(rt, 3, trigger="active"))
+            assert (await _ws_recv(ws))["type"] == "frame.ack"
+            await _ws_send(ws, {"type": "turn.request", "revision": 3})
+            p6 = await _ws_recv(ws)
+            assert p6["action"] == {"action": "move", "x": 300, "y": 400}
+            await _ws_send(
+                ws,
+                {
+                    "type": "action.receipt",
+                    "action_id": p6["action_id"],
+                    "ok": True,
+                    "blocked": False,
+                    "detail": "ok",
+                    "action": {"kind": "move", "x": 300, "y": 400},
+                },
+            )
+            await _ws_send(ws, {"type": "goal.cancel", "revision": 4})
+            assert (await _ws_recv(ws))["type"] == "goal.cancelled"
 
-                # Step 4: bare `click\nclick` resolves double_click at (640, 520).
-                await _ws_send(ws, {"type": "turn.request", "revision": 1})
-                p4 = await _ws_recv(ws)
-                assert p4["type"] == "action.proposal"
-                assert p4["action"] == {"action": "double_click", "x": 640, "y": 520}
-
-                # Step 5: bare `drag\nmove 700,600\nrelease` resolves from (640, 520) -> (700, 600).
-                await _ws_send(ws, {"type": "turn.request", "revision": 1})
-                p5 = await _ws_recv(ws)
-                assert p5["type"] == "action.proposal"
-                assert p5["action"] == {
-                    "action": "drag",
-                    "x": 640,
-                    "y": 520,
-                    "end_x": 700,
-                    "end_y": 600,
-                }
-
-                # goal.set resets last_pointer_coord -> bare `click` fails with ProtocolError.
-                await _ws_send(ws, {"type": "goal.set", "goal": "Fresh goal", "revision": 2})
-                assert (await _ws_recv(ws))["type"] == "goal.ack"
-                await _ws_send(ws, _frame_push_msg(rt, 2, trigger="active"))
-                assert (await _ws_recv(ws))["type"] == "frame.ack"
-                await _ws_send(ws, {"type": "turn.request", "revision": 2})
-                err2 = await _ws_recv(ws)
-                assert err2["type"] == "error"
-                assert "Skydive click requires a preceding move X,Y coordinate" in err2["detail"]
-
-                # Seed pointer again, then verify goal.cancel clears last_pointer_coord too.
-                await _ws_send(ws, {"type": "goal.set", "goal": "Cancel reset", "revision": 3})
-                assert (await _ws_recv(ws))["type"] == "goal.ack"
-                await _ws_send(ws, _frame_push_msg(rt, 3, trigger="active"))
-                assert (await _ws_recv(ws))["type"] == "frame.ack"
-                await _ws_send(ws, {"type": "turn.request", "revision": 3})
-                p6 = await _ws_recv(ws)
-                assert p6["action"] == {"action": "move", "x": 300, "y": 400}
-                await _ws_send(
-                    ws,
-                    {
-                        "type": "action.receipt",
-                        "action_id": p6["action_id"],
-                        "ok": True,
-                        "blocked": False,
-                        "detail": "ok",
-                        "action": {"kind": "move", "x": 300, "y": 400},
-                    },
-                )
-                await _ws_send(ws, {"type": "goal.cancel", "revision": 4})
-                assert (await _ws_recv(ws))["type"] == "goal.cancelled"
-
-                await _ws_send(ws, {"type": "goal.set", "goal": "Post-cancel", "revision": 5})
-                assert (await _ws_recv(ws))["type"] == "goal.ack"
-                await _ws_send(ws, _frame_push_msg(rt, 4, trigger="active"))
-                assert (await _ws_recv(ws))["type"] == "frame.ack"
-                await _ws_send(ws, {"type": "turn.request", "revision": 5})
-                err5 = await _ws_recv(ws)
-                assert err5["type"] == "error"
-                assert "Skydive click requires a preceding move X,Y coordinate" in err5["detail"]
-        finally:
-            server.should_exit = True
-            await srv_task
+            await _ws_send(ws, {"type": "goal.set", "goal": "Post-cancel", "revision": 5})
+            assert (await _ws_recv(ws))["type"] == "goal.ack"
+            await _ws_send(ws, _frame_push_msg(rt, 4, trigger="active"))
+            assert (await _ws_recv(ws))["type"] == "frame.ack"
+            await _ws_send(ws, {"type": "turn.request", "revision": 5})
+            err5 = await _ws_recv(ws)
+            assert err5["type"] == "error"
+            assert err5["detail"] == "Duplex model emitted invalid Skydive-17 action"
+            assert "Skydive click requires a preceding move X,Y coordinate" in parse_details[-1]
+    finally:
+        server.should_exit = True
+        await srv_task
+        await mock_client.aclose()
 
 
 @pytest.mark.asyncio
@@ -1913,202 +1650,195 @@ async def test_gateway_e2e_r3_p0_1_scroll_and_open_app_pointer_coord_invalidatio
         "<|respond|>hotkey spotlight\nsleep 300\ntext Calculator\npress enter",
         "<|respond|>click",
     ]
+    mock_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: _vllm_sse_response(scripted_deltas.pop(0)))
+    )
+    duplex_cfg = DuplexSettings(
+        base_url="http://127.0.0.1:8001/v1",
+        model="vllm-r3-scroll-mock",
+        profile="vllm_mysky",
+        action_format="skydive_17",
+        persistent_session=True,
+        force_respond=True,
+        max_parse_retries=0,
+    )
+    planner = VllmDuplexPlanner(duplex_cfg, client=mock_client)
+    parse_details: list[str] = []
+    orig_plan = planner.plan
 
-    async def _mock_aura_ws(ws: Any) -> None:
-        async for raw in ws:
-            msg = json.loads(raw)
-            mtype = msg.get("type")
-            if mtype == "session.update":
-                await ws.send(json.dumps({"type": "session.updated", "session": msg["session"]}))
-            elif mtype == "input_audio_buffer.commit":
-                delta = scripted_deltas.pop(0)
-                await ws.send(
-                    json.dumps({"type": "response.output_audio_transcript.delta", "delta": delta})
-                )
-                await ws.send(
-                    json.dumps({"type": "response.done", "response": {"status": "completed"}})
-                )
-
-    async with websockets.serve(_mock_aura_ws, "127.0.0.1", 0) as backend:
-        bport = backend.sockets[0].getsockname()[1]
-        duplex_cfg = DuplexSettings(
-            ws_url=f"ws://127.0.0.1:{bport}/v1/realtime?duplex=1",
-            model="aura-r3-scroll-mock",
-            profile="aura_silent",
-            action_format="skydive_17",
-            persistent_session=True,
-            force_respond=True,
-            max_parse_retries=0,
-        )
-        planner = RealtimeDuplexPlanner(duplex_cfg)
-        app_cfg = replace(AppSettings(), model=ModelSettings(provider="duplex"), duplex=duplex_cfg)
-        server, srv_task, gport = await _start_gateway_server(
-            create_gateway_app(app_cfg, planner=planner)
-        )
-        rt = VirtualDesktopRuntime()
+    async def _spy_plan(ctx: Any) -> Any:
         try:
-            async with websockets.connect(f"ws://127.0.0.1:{gport}/ws/session") as ws:
-                assert (await _ws_recv(ws))["type"] == "welcome"
-                await _ws_send(
-                    ws, {"type": "goal.set", "goal": "Scroll and app switch", "revision": 1}
-                )
-                assert (await _ws_recv(ws))["type"] == "goal.ack"
-                await _ws_send(ws, _frame_push_msg(rt, 1, trigger="active"))
-                assert (await _ws_recv(ws))["type"] == "frame.ack"
+            return await orig_plan(ctx)
+        except PlannerError as exc:
+            parse_details.append(exc.parse_detail or "")
+            raise
 
-                # 1) move (500,500) -> targeted scroll at (500,250) -> bare click hits (500,250).
-                await _ws_send(ws, {"type": "turn.request", "revision": 1})
-                p1 = await _ws_recv(ws)
-                assert p1["action"] == {"action": "move", "x": 500, "y": 500}
-                await _ws_send(
-                    ws,
-                    {
-                        "type": "action.receipt",
-                        "action_id": p1["action_id"],
-                        "ok": True,
-                        "blocked": False,
-                        "detail": "ok",
-                        "action": {"kind": "move", "x": 500, "y": 500},
-                    },
-                )
+    planner.plan = _spy_plan  # type: ignore[method-assign]
+    app_cfg = replace(AppSettings(), model=ModelSettings(provider="duplex"), duplex=duplex_cfg)
+    server, srv_task, gport = await _start_gateway_server(
+        create_gateway_app(app_cfg, planner=planner)
+    )
+    rt = VirtualDesktopRuntime()
+    try:
+        async with websockets.connect(f"ws://127.0.0.1:{gport}/ws/session") as ws:
+            assert (await _ws_recv(ws))["type"] == "welcome"
+            await _ws_send(ws, {"type": "goal.set", "goal": "Scroll and app switch", "revision": 1})
+            assert (await _ws_recv(ws))["type"] == "goal.ack"
+            await _ws_send(ws, _frame_push_msg(rt, 1, trigger="active"))
+            assert (await _ws_recv(ws))["type"] == "frame.ack"
 
-                await _ws_send(ws, {"type": "turn.request", "revision": 1})
-                p2 = await _ws_recv(ws)
-                assert p2["action"] == {"action": "scroll", "x": 500, "y": 250, "delta_y": -4}
-                await _ws_send(
-                    ws,
-                    {
-                        "type": "action.receipt",
-                        "action_id": p2["action_id"],
-                        "ok": True,
-                        "blocked": False,
-                        "detail": "ok",
-                        "action": {"kind": "scroll", "x": 500, "y": 250, "delta_y": -4},
-                    },
-                )
+            # 1) move (500,500) -> targeted scroll at (500,250) -> bare click hits (500,250).
+            await _ws_send(ws, {"type": "turn.request", "revision": 1})
+            p1 = await _ws_recv(ws)
+            assert p1["action"] == {"action": "move", "x": 500, "y": 500}
+            await _ws_send(
+                ws,
+                {
+                    "type": "action.receipt",
+                    "action_id": p1["action_id"],
+                    "ok": True,
+                    "blocked": False,
+                    "detail": "ok",
+                    "action": {"kind": "move", "x": 500, "y": 500},
+                },
+            )
 
-                # Blocked or failed bare scroll must NOT clear the valid (500,250) pointer coord.
-                for ignored_scroll in (
-                    {
-                        "type": "action.receipt",
-                        "action_id": "act-scroll-blocked",
-                        "ok": True,
-                        "blocked": True,
-                        "detail": "blocked:protected_foreground",
-                        "action": {"kind": "scroll", "delta_y": -4},
-                    },
-                    {
-                        "type": "action.receipt",
-                        "action_id": "act-scroll-failed",
-                        "ok": False,
-                        "blocked": False,
-                        "detail": "failed",
-                        "action": {"kind": "scroll", "delta_y": -4},
-                    },
-                ):
-                    await _ws_send(ws, ignored_scroll)
+            await _ws_send(ws, {"type": "turn.request", "revision": 1})
+            p2 = await _ws_recv(ws)
+            assert p2["action"] == {"action": "scroll", "x": 500, "y": 250, "delta_y": -4}
+            await _ws_send(
+                ws,
+                {
+                    "type": "action.receipt",
+                    "action_id": p2["action_id"],
+                    "ok": True,
+                    "blocked": False,
+                    "detail": "ok",
+                    "action": {"kind": "scroll", "x": 500, "y": 250, "delta_y": -4},
+                },
+            )
 
-                await _ws_send(ws, {"type": "turn.request", "revision": 1})
-                p3 = await _ws_recv(ws)
-                assert p3["type"] == "action.proposal"
-                assert p3["action"] == {"action": "click", "x": 500, "y": 250}
+            # Blocked or failed bare scroll must NOT clear the valid (500,250) pointer coord.
+            for ignored_scroll in (
+                {
+                    "type": "action.receipt",
+                    "action_id": "act-scroll-blocked",
+                    "ok": True,
+                    "blocked": True,
+                    "detail": "blocked:protected_foreground",
+                    "action": {"kind": "scroll", "delta_y": -4},
+                },
+                {
+                    "type": "action.receipt",
+                    "action_id": "act-scroll-failed",
+                    "ok": False,
+                    "blocked": False,
+                    "detail": "failed",
+                    "action": {"kind": "scroll", "delta_y": -4},
+                },
+            ):
+                await _ws_send(ws, ignored_scroll)
 
-                # 2) move (500,500) -> bare targetless scroll -4 -> clears last_pointer_coord,
-                #    so subsequent bare click and bare drag both fail with ProtocolError!
-                await _ws_send(ws, {"type": "turn.request", "revision": 1})
-                p4 = await _ws_recv(ws)
-                assert p4["action"] == {"action": "move", "x": 500, "y": 500}
-                await _ws_send(
-                    ws,
-                    {
-                        "type": "action.receipt",
-                        "action_id": p4["action_id"],
-                        "ok": True,
-                        "blocked": False,
-                        "detail": "ok",
-                        "action": {"kind": "move", "x": 500, "y": 500},
-                    },
-                )
+            await _ws_send(ws, {"type": "turn.request", "revision": 1})
+            p3 = await _ws_recv(ws)
+            assert p3["type"] == "action.proposal"
+            assert p3["action"] == {"action": "click", "x": 500, "y": 250}
 
-                await _ws_send(ws, {"type": "turn.request", "revision": 1})
-                p5 = await _ws_recv(ws)
-                assert p5["action"] == {"action": "scroll", "delta_y": -4}
-                await _ws_send(
-                    ws,
-                    {
-                        "type": "action.receipt",
-                        "action_id": p5["action_id"],
-                        "ok": True,
-                        "blocked": False,
-                        "detail": "ok",
-                        "action": {"kind": "scroll", "delta_y": -4},
-                    },
-                )
+            # 2) move (500,500) -> bare targetless scroll -4 -> clears last_pointer_coord,
+            #    so subsequent bare click and bare drag both fail with ProtocolError!
+            await _ws_send(ws, {"type": "turn.request", "revision": 1})
+            p4 = await _ws_recv(ws)
+            assert p4["action"] == {"action": "move", "x": 500, "y": 500}
+            await _ws_send(
+                ws,
+                {
+                    "type": "action.receipt",
+                    "action_id": p4["action_id"],
+                    "ok": True,
+                    "blocked": False,
+                    "detail": "ok",
+                    "action": {"kind": "move", "x": 500, "y": 500},
+                },
+            )
 
-                await _ws_send(ws, {"type": "turn.request", "revision": 1})
-                err_click = await _ws_recv(ws)
-                assert err_click["type"] == "error"
-                assert (
-                    "Skydive click requires a preceding move X,Y coordinate" in err_click["detail"]
-                )
+            await _ws_send(ws, {"type": "turn.request", "revision": 1})
+            p5 = await _ws_recv(ws)
+            assert p5["action"] == {"action": "scroll", "delta_y": -4}
+            await _ws_send(
+                ws,
+                {
+                    "type": "action.receipt",
+                    "action_id": p5["action_id"],
+                    "ok": True,
+                    "blocked": False,
+                    "detail": "ok",
+                    "action": {"kind": "scroll", "delta_y": -4},
+                },
+            )
 
-                await _ws_send(ws, {"type": "turn.request", "revision": 1})
-                err_drag = await _ws_recv(ws)
-                assert err_drag["type"] == "error"
-                assert "Skydive drag requires a preceding move X,Y coordinate" in err_drag["detail"]
+            await _ws_send(ws, {"type": "turn.request", "revision": 1})
+            err_click = await _ws_recv(ws)
+            assert err_click["type"] == "error"
+            assert err_click["detail"] == "Duplex model emitted invalid Skydive-17 action"
+            assert "Skydive click requires a preceding move X,Y coordinate" in parse_details[-1]
 
-                # 3) move (500,500) -> failed open_app keeps coord, succeeded open_app clears it.
-                await _ws_send(ws, {"type": "turn.request", "revision": 1})
-                p6 = await _ws_recv(ws)
-                assert p6["action"] == {"action": "move", "x": 500, "y": 500}
-                await _ws_send(
-                    ws,
-                    {
-                        "type": "action.receipt",
-                        "action_id": p6["action_id"],
-                        "ok": True,
-                        "blocked": False,
-                        "detail": "ok",
-                        "action": {"kind": "move", "x": 500, "y": 500},
-                    },
-                )
-                await _ws_send(
-                    ws,
-                    {
-                        "type": "action.receipt",
-                        "action_id": "act-open-failed",
-                        "ok": False,
-                        "blocked": False,
-                        "detail": "app_not_found:try_canonical_name_or_https_url",
-                        "action": {"kind": "open_app", "app": "NoSuchApp"},
-                    },
-                )
-                await _ws_send(ws, {"type": "turn.request", "revision": 1})
-                p7 = await _ws_recv(ws)
-                assert p7["action"] == {"action": "click", "x": 500, "y": 500}
+            await _ws_send(ws, {"type": "turn.request", "revision": 1})
+            err_drag = await _ws_recv(ws)
+            assert err_drag["type"] == "error"
+            assert err_drag["detail"] == "Duplex model emitted invalid Skydive-17 action"
+            assert "Skydive drag requires a preceding move X,Y coordinate" in parse_details[-1]
 
-                await _ws_send(ws, {"type": "turn.request", "revision": 1})
-                p8 = await _ws_recv(ws)
-                assert p8["action"] == {"action": "open_app", "text": "Calculator"}
-                await _ws_send(
-                    ws,
-                    {
-                        "type": "action.receipt",
-                        "action_id": p8["action_id"],
-                        "ok": True,
-                        "blocked": False,
-                        "detail": "ok",
-                        "action": {"kind": "open_app", "app": "Calculator"},
-                    },
-                )
+            # 3) move (500,500) -> failed open_app keeps coord, succeeded open_app clears it.
+            await _ws_send(ws, {"type": "turn.request", "revision": 1})
+            p6 = await _ws_recv(ws)
+            assert p6["action"] == {"action": "move", "x": 500, "y": 500}
+            await _ws_send(
+                ws,
+                {
+                    "type": "action.receipt",
+                    "action_id": p6["action_id"],
+                    "ok": True,
+                    "blocked": False,
+                    "detail": "ok",
+                    "action": {"kind": "move", "x": 500, "y": 500},
+                },
+            )
+            await _ws_send(
+                ws,
+                {
+                    "type": "action.receipt",
+                    "action_id": "act-open-failed",
+                    "ok": False,
+                    "blocked": False,
+                    "detail": "app_not_found:try_canonical_name_or_https_url",
+                    "action": {"kind": "open_app", "app": "NoSuchApp"},
+                },
+            )
+            await _ws_send(ws, {"type": "turn.request", "revision": 1})
+            p7 = await _ws_recv(ws)
+            assert p7["action"] == {"action": "click", "x": 500, "y": 500}
 
-                await _ws_send(ws, {"type": "turn.request", "revision": 1})
-                err_after_open = await _ws_recv(ws)
-                assert err_after_open["type"] == "error"
-                assert (
-                    "Skydive click requires a preceding move X,Y coordinate"
-                    in err_after_open["detail"]
-                )
-        finally:
-            server.should_exit = True
-            await srv_task
+            await _ws_send(ws, {"type": "turn.request", "revision": 1})
+            p8 = await _ws_recv(ws)
+            assert p8["action"] == {"action": "open_app", "text": "Calculator"}
+            await _ws_send(
+                ws,
+                {
+                    "type": "action.receipt",
+                    "action_id": p8["action_id"],
+                    "ok": True,
+                    "blocked": False,
+                    "detail": "ok",
+                    "action": {"kind": "open_app", "app": "Calculator"},
+                },
+            )
+
+            await _ws_send(ws, {"type": "turn.request", "revision": 1})
+            err_after_open = await _ws_recv(ws)
+            assert err_after_open["type"] == "error"
+            assert err_after_open["detail"] == "Duplex model emitted invalid Skydive-17 action"
+            assert "Skydive click requires a preceding move X,Y coordinate" in parse_details[-1]
+    finally:
+        server.should_exit = True
+        await srv_task
+        await mock_client.aclose()

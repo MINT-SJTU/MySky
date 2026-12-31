@@ -36,15 +36,17 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 from .protocol import (
     COORD_MAX,
     COORD_MIN,
     MODIFIER_KEYS,
+    MOUSE_BUTTONS,
     ActionKind,
     ActionRisk,
     DesktopAction,
+    MouseButton,
     NormCoord,
     ProtocolError,
     clamp_scroll,
@@ -62,9 +64,6 @@ SKYDIVE_SLEEP_MAX_MS = 30_000
 SKYDIVE_WAIT_MAX_SECONDS = 4_102_444_800.0
 SKYDIVE_CONFIRM_MIN_MS = 100
 SKYDIVE_CONFIRM_MAX_MS = 60_000
-
-MouseButton = Literal["left", "right", "middle"]
-MOUSE_BUTTONS: frozenset[str] = frozenset({"left", "right", "middle"})
 
 
 class SkydiveVerb(str, Enum):
@@ -758,6 +757,7 @@ def parse_skydive_program(
     *,
     allow_markdown_fence: bool = False,
     require_balanced_release: bool = True,
+    allow_open_drag: bool = False,
 ) -> SkydiveProgram:
     """Parse and validate a multi-line Skydive-17 program (or standalone `<|silent|>`)."""
     text = (raw_text or "").strip()
@@ -797,7 +797,13 @@ def parse_skydive_program(
         cmds.append(cmd)
 
     if require_balanced_release and held:
-        raise ProtocolError(f"Unbalanced hold/drag without trailing release: {sorted(held)}")
+        unbalanced = (
+            sorted(h for h in held if not h.startswith("drag:"))
+            if allow_open_drag
+            else sorted(held)
+        )
+        if unbalanced:
+            raise ProtocolError(f"Unbalanced hold/drag without trailing release: {unbalanced}")
 
     return SkydiveProgram(commands=tuple(cmds))
 
@@ -895,6 +901,7 @@ class _PointerTrace:
     click_events: tuple[tuple[int, MouseButton, NormCoord], ...]
     drag_events: tuple[tuple[MouseButton, NormCoord, NormCoord | None], ...]
     scroll_pos: NormCoord | None
+    open_drag: tuple[MouseButton, NormCoord, NormCoord | None] | None = None
 
 
 def _trace_pointer_events(
@@ -936,11 +943,15 @@ def _trace_pointer_events(
         elif cmd.verb is SkydiveVerb.SCROLL and moved_in_program:
             scroll_pos = cur_pos
 
+    open_drag = (
+        (active_drag[0], active_drag[1], active_drag_end) if active_drag is not None else None
+    )
     return _PointerTrace(
         cur_pos=cur_pos,
         click_events=tuple(click_events),
         drag_events=tuple(drag_events),
         scroll_pos=scroll_pos,
+        open_drag=open_drag,
     )
 
 
@@ -963,7 +974,21 @@ def _convert_drag_program(
             f"Cannot mix {[v.value for v in sorted(disallowed, key=lambda v: v.value)]} "
             "with drag in one DesktopAction"
         )
-    if len(trace.drag_events) != 1 or verbs.count(SkydiveVerb.DRAG) != 1:
+    if verbs.count(SkydiveVerb.DRAG) != 1:
+        raise ProtocolError("Skydive drag program must contain exactly one drag sequence")
+    if trace.open_drag is not None and not trace.drag_events:
+        if SkydiveVerb.RELEASE in verbs:
+            raise ProtocolError("Cannot mix release before an open cross-turn drag")
+        drag_btn, drag_start, drag_end = trace.open_drag
+        return DesktopAction(
+            kind=ActionKind.DRAG_START,
+            target=drag_start,
+            end_target=drag_end,
+            button=None if drag_btn == "left" else drag_btn,
+            risk=risk,
+            label=label,
+        )
+    if len(trace.drag_events) != 1:
         raise ProtocolError("Skydive drag program must contain exactly one drag..release sequence")
     release_idx = next(idx for idx, c in enumerate(non_confirm) if c.verb is SkydiveVerb.RELEASE)
     trailing = [c for c in non_confirm[release_idx + 1 :] if c.verb is not SkydiveVerb.SLEEP]
@@ -1271,6 +1296,23 @@ def _convert_non_pointer_program(
     ):
         return DesktopAction(kind=ActionKind.NOOP, reason="skydive_release")
 
+    if (
+        set(verbs).issubset({SkydiveVerb.MOVE, SkydiveVerb.RELEASE, SkydiveVerb.SLEEP})
+        and SkydiveVerb.MOVE in verbs
+        and SkydiveVerb.RELEASE in verbs
+    ):
+        release_idx = next(
+            idx for idx, c in enumerate(non_confirm) if c.verb is SkydiveVerb.RELEASE
+        )
+        trailing = [c for c in non_confirm[release_idx + 1 :] if c.verb is not SkydiveVerb.SLEEP]
+        if trailing:
+            raise ProtocolError(
+                f"Unexpected trailing command '{trailing[0].verb.value}' after release"
+            )
+        if trace.cur_pos is None:
+            raise ProtocolError("Skydive move requires absolute X,Y coordinates")
+        return DesktopAction(kind=ActionKind.RELEASE, target=trace.cur_pos, risk=risk, label=label)
+
     if len(non_confirm) == 1:
         only = non_confirm[0]
         if only.verb is SkydiveVerb.INSPECT:
@@ -1336,7 +1378,10 @@ def parse_skydive_to_desktop_action(
 ) -> DesktopAction:
     """Parse Skydive-17 line output and convert losslessly into a canonical `DesktopAction`."""
     program = parse_skydive_program(
-        raw_text, allow_markdown_fence=True, require_balanced_release=True
+        raw_text,
+        allow_markdown_fence=True,
+        require_balanced_release=True,
+        allow_open_drag=True,
     )
     return skydive_program_to_desktop_action(
         program, platform_os=platform_os, initial_pos=initial_pos
@@ -1393,8 +1438,20 @@ def desktop_action_to_skydive_program(
         cmds.append(SkydiveCommand(verb=SkydiveVerb.MOVE, x=action.target.x, y=action.target.y))
         _maybe_confirm(action.target)
         cmds.append(SkydiveCommand(verb=SkydiveVerb.CLICK, button="right"))
-    elif k is ActionKind.MOVE and action.target is not None:
+    elif k in {ActionKind.MOVE, ActionKind.DRAG_MOVE} and action.target is not None:
         cmds.append(SkydiveCommand(verb=SkydiveVerb.MOVE, x=action.target.x, y=action.target.y))
+    elif k is ActionKind.DRAG_START and action.target is not None:
+        cmds.append(SkydiveCommand(verb=SkydiveVerb.MOVE, x=action.target.x, y=action.target.y))
+        _maybe_confirm(action.target)
+        cmds.append(SkydiveCommand(verb=SkydiveVerb.DRAG, button=action.button or "left"))
+        if action.end_target is not None:
+            cmds.append(
+                SkydiveCommand(verb=SkydiveVerb.MOVE, x=action.end_target.x, y=action.end_target.y)
+            )
+    elif k is ActionKind.RELEASE:
+        if action.target is not None:
+            cmds.append(SkydiveCommand(verb=SkydiveVerb.MOVE, x=action.target.x, y=action.target.y))
+        cmds.append(SkydiveCommand(verb=SkydiveVerb.RELEASE))
     elif k is ActionKind.DRAG and action.target is not None and action.end_target is not None:
         cmds.append(SkydiveCommand(verb=SkydiveVerb.MOVE, x=action.target.x, y=action.target.y))
         _maybe_confirm(action.target)
@@ -1482,6 +1539,10 @@ def format_unchanged_action_warning(platform_os: str = "") -> str:
     return UNCHANGED_ACTION_WARNING
 
 
+def receipt_unchanged(entry: dict[str, Any]) -> bool:
+    return entry.get("effect") == "unchanged" or entry.get("screen_changed") is False
+
+
 def last_mutating_action_unchanged(history: Sequence[dict[str, Any]]) -> bool:
     """Return True when the most recent mutating receipt succeeded with zero screen/window change."""
     for item in reversed(history):
@@ -1494,7 +1555,7 @@ def last_mutating_action_unchanged(history: Sequence[dict[str, Any]]) -> bool:
             kind = act_obj.strip().split(" ", 1)[0].lower()
         if not kind or kind in _NON_MUTATING_HISTORY_KINDS:
             continue
-        return item.get("ok") is True and item.get("screen_changed") is False
+        return item.get("ok") is True and receipt_unchanged(item)
     return False
 
 
@@ -1511,8 +1572,19 @@ def format_history_entry_skydive(entry: dict[str, Any], *, platform_os: str = ""
         cmd_str = f"move {x},{y}; click; click"
     elif kind == "right_click" and x is not None and y is not None:
         cmd_str = f"move {x},{y}; click right"
-    elif kind == "move" and x is not None and y is not None:
+    elif kind in {"move", "drag_move"} and x is not None and y is not None:
         cmd_str = f"move {x},{y}"
+    elif kind == "drag_start" and x is not None and y is not None:
+        btn = str(act.get("button") or "left").strip().lower()
+        drag_tok = "drag" if btn == "left" else f"drag {btn}"
+        ex, ey = act.get("end_x"), act.get("end_y")
+        cmd_str = (
+            f"move {x},{y}; {drag_tok}; move {ex},{ey}"
+            if (ex is not None and ey is not None)
+            else f"move {x},{y}; {drag_tok}"
+        )
+    elif kind == "release":
+        cmd_str = f"move {x},{y}; release" if (x is not None and y is not None) else "release"
     elif kind == "drag" and x is not None and y is not None:
         ex, ey = act.get("end_x", x), act.get("end_y", y)
         cmd_str = f"move {x},{y}; drag; move {ex},{ey}; release"
@@ -1546,7 +1618,7 @@ def format_history_entry_skydive(entry: dict[str, Any], *, platform_os: str = ""
 
     if "ok" in entry:
         ok_label = "ok" if entry.get("ok") is True else "failed"
-        if ok_label == "ok" and entry.get("screen_changed") is False:
+        if ok_label == "ok" and receipt_unchanged(entry):
             return f"{cmd_str} [ok: screen & foreground unchanged]"
         detail = str(entry.get("detail") or "").strip()
         if detail and detail != ok_label:

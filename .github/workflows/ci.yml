@@ -60,7 +60,7 @@ jobs:
         run: mypy src
 
   test:
-    name: Unit Tests, Demo & Duplex Bench (Python ${{ matrix.python-version }})
+    name: Unit Tests & Demo (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -88,15 +88,8 @@ jobs:
       - name: Run unit and integration tests
         run: pytest -v
 
-      - name: Run offline virtual desktop demo and duplex benchmarks
-        run: |
-          mysky demo
-          mysky duplex-bench --profile vllm_mysky --action-format skydive_17
-          mysky duplex-bench --profile vllm_mysky --action-format json
-          mysky duplex-bench --profile aura_silent --action-format skydive_17
-          mysky duplex-bench --profile aura_silent --action-format json
-          mysky duplex-bench --profile minicpm_tdm --action-format skydive_17
-          mysky duplex-bench --profile minicpm_tdm --action-format json
+      - name: Run offline virtual desktop demo
+        run: mysky demo
 
   desktop:
     name: Desktop HUD & Preferences (Node 24 typecheck, tests & build)

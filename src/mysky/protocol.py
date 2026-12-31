@@ -7,9 +7,14 @@ import math
 import time
 from dataclasses import asdict, dataclass
 from enum import Enum
+from functools import cached_property
 from typing import Any, Literal, cast
 
+from .visual import jpeg_fingerprint
+
 ActionRisk = Literal["safe", "destructive"]
+MouseButton = Literal["left", "right", "middle"]
+MOUSE_BUTTONS: frozenset[str] = frozenset({"left", "right", "middle"})
 
 PROTOCOL_VERSION = "mysky.v1"
 COORD_MIN = 0
@@ -55,6 +60,8 @@ WIRE_REJECTION_CODES: frozenset[str] = frozenset(
         "denied",
         "dropped:wait_timeout",
         "dropped:static_wait_settled",
+        "hold_released_for_confirm",
+        "pointer_release_failed",
     }
 )
 
@@ -72,6 +79,47 @@ _KEY_ALIASES: dict[str, str] = {
     "bs": "backspace",
     "+": "plus",
 }
+
+SUPPORTED_NAMED_KEYS: frozenset[str] = frozenset(
+    {
+        "enter",
+        "backspace",
+        "delete",
+        "tab",
+        "esc",
+        "space",
+        "up",
+        "down",
+        "left",
+        "right",
+        "home",
+        "end",
+        "pageup",
+        "page_up",
+        "pgup",
+        "pagedown",
+        "page_down",
+        "pgdn",
+        "help",
+        "capslock",
+        "caps_lock",
+        "insert",
+        "printscreen",
+        "print_screen",
+        "prtsc",
+        "pause",
+        "plus",
+        "minus",
+        *(f"f{i}" for i in range(1, 25)),
+    }
+)
+
+
+def is_supported_hotkey_key(key: str) -> bool:
+    """Return True iff canonical key name is a supported modifier, named key, or printable ASCII."""
+    if key in MODIFIER_KEYS or key in SUPPORTED_NAMED_KEYS:
+        return True
+    return len(key) == 1 and key.isascii() and key.isprintable() and not key.isspace()
 
 
 def normalize_key_name(key: str) -> str:
@@ -163,6 +211,8 @@ def parse_canonical_hotkey(raw_keys: Any) -> tuple[str, ...]:
             )
     if len(canonical) > 1 and canonical[-1] in MODIFIER_KEYS:
         raise ProtocolError(f"Multi-key hotkey must end with a primary key, got {canonical!r}")
+    if not is_supported_hotkey_key(canonical[-1]):
+        raise ProtocolError(f"Unsupported hotkey key: {canonical[-1]!r}")
     return canonical
 
 
@@ -264,6 +314,9 @@ class ActionKind(str, Enum):
     RIGHT_CLICK = "right_click"
     MOVE = "move"
     DRAG = "drag"
+    DRAG_START = "drag_start"
+    DRAG_MOVE = "drag_move"
+    RELEASE = "release"
     SCROLL = "scroll"
     TYPE_TEXT = "type_text"
     HOTKEY = "hotkey"
@@ -289,8 +342,15 @@ SPECULATIVE_PARTIAL_ALLOWED_KINDS: frozenset[ActionKind] = frozenset(
     {
         ActionKind.CLICK,
         ActionKind.DOUBLE_CLICK,
+        ActionKind.RIGHT_CLICK,
         ActionKind.MOVE,
+        ActionKind.DRAG,
+        ActionKind.DRAG_MOVE,
+        ActionKind.RELEASE,
         ActionKind.SCROLL,
+        ActionKind.TYPE_TEXT,
+        ActionKind.HOTKEY,
+        ActionKind.OPEN_APP,
     }
 )
 
@@ -340,6 +400,40 @@ class NormCoord:
 
 
 @dataclass(frozen=True)
+class HeldPointer:
+    """Canonical active cross-turn held mouse button snapshot in normalized `[0, 1000]` space."""
+
+    button: MouseButton
+    x: int
+    y: int
+
+    def __post_init__(self) -> None:
+        if self.button not in MOUSE_BUTTONS:
+            raise ProtocolError(f"Unsupported held pointer button: {self.button!r}")
+        NormCoord(self.x, self.y)
+
+    @property
+    def coord(self) -> NormCoord:
+        return NormCoord(self.x, self.y)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"button": self.button, "x": int(self.x), "y": int(self.y)}
+
+    @classmethod
+    def from_dict(cls, data: Any) -> HeldPointer | None:
+        if data is None:
+            return None
+        if not isinstance(data, dict):
+            raise ProtocolError("Wire field 'held_pointer' must be an object or null")
+        raw_btn = data.get("button")
+        if not isinstance(raw_btn, str) or raw_btn.strip().lower() not in MOUSE_BUTTONS:
+            raise ProtocolError(f"Invalid held_pointer button: {raw_btn!r}")
+        x = parse_strict_int(data.get("x"), "held_pointer.x")
+        y = parse_strict_int(data.get("y"), "held_pointer.y")
+        return cls(button=cast(MouseButton, raw_btn.strip().lower()), x=x, y=y)
+
+
+@dataclass(frozen=True)
 class DesktopAction:
     """Canonical atomic desktop action.
 
@@ -360,6 +454,7 @@ class DesktopAction:
     reason: str = ""
     replace: bool = False
     risk: ActionRisk = "safe"
+    button: MouseButton | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {"action": self.kind.value}
@@ -369,6 +464,8 @@ class DesktopAction:
         if self.end_target is not None:
             out["end_x"] = self.end_target.x
             out["end_y"] = self.end_target.y
+        if self.button is not None and self.button != "left":
+            out["button"] = self.button
         if self.text:
             out["text"] = self.text
         if self.replace:
@@ -420,6 +517,8 @@ class DesktopAction:
             ActionKind.RIGHT_CLICK,
             ActionKind.MOVE,
             ActionKind.DRAG,
+            ActionKind.DRAG_START,
+            ActionKind.DRAG_MOVE,
             ActionKind.ANNOTATE,
         }:
             raise ProtocolError(f"Action '{kind.value}' requires normalized 'x' and 'y'")
@@ -429,6 +528,19 @@ class DesktopAction:
             if "end_x" not in data or "end_y" not in data:
                 raise ProtocolError("Action 'drag' requires 'end_x' and 'end_y'")
             end_target = NormCoord.from_raw(data["end_x"], data["end_y"])
+        elif kind is ActionKind.DRAG_START and ("end_x" in data or "end_y" in data):
+            if "end_x" not in data or "end_y" not in data:
+                raise ProtocolError("Both 'end_x' and 'end_y' must be supplied together")
+            end_target = NormCoord.from_raw(data["end_x"], data["end_y"])
+
+        button: MouseButton | None = None
+        if "button" in data and data["button"] is not None:
+            raw_btn = data["button"]
+            if not isinstance(raw_btn, str) or raw_btn.strip().lower() not in MOUSE_BUTTONS:
+                raise ProtocolError(f"Field 'button' must be left|right|middle, got {raw_btn!r}")
+            norm_btn = raw_btn.strip().lower()
+            if norm_btn != "left":
+                button = cast(MouseButton, norm_btn)
 
         text = str(data.get("text") or data.get("app") or data.get("url") or "").strip()
         if "\x00" in text:
@@ -452,7 +564,8 @@ class DesktopAction:
 
         delta_x = clamp_scroll(_parse_int_field(data, "delta_x", 0))
         delta_y = clamp_scroll(_parse_int_field(data, "delta_y", 0))
-        duration_ms = max(0, min(10_000, _parse_int_field(data, "duration_ms", 0)))
+        max_duration_ms = 60_000 if kind is ActionKind.ASK else 10_000
+        duration_ms = max(0, min(max_duration_ms, _parse_int_field(data, "duration_ms", 0)))
         if kind is ActionKind.WAIT and duration_ms == 0:
             duration_ms = 500
 
@@ -484,6 +597,7 @@ class DesktopAction:
             reason=str(data.get("reason") or "").strip()[:300],
             replace=raw_replace,
             risk=risk,
+            button=button,
         )
 
 
@@ -496,6 +610,8 @@ def summarize_action(action: DesktopAction) -> dict[str, Any]:
     if action.end_target is not None:
         summary["end_x"] = action.end_target.x
         summary["end_y"] = action.end_target.y
+    if action.button is not None and action.button != "left":
+        summary["button"] = action.button
     if action.keys:
         summary["keys"] = list(action.keys)
     if action.kind is ActionKind.TYPE_TEXT:
@@ -620,3 +736,8 @@ class FrameRecord:
     pre_window_bundle_id: str = ""
     window_bundle_id: str = ""
     ax_tree: str = ""
+    action_seq: int | None = None
+
+    @cached_property
+    def fingerprint(self) -> bytes | None:
+        return jpeg_fingerprint(self.jpeg_bytes)

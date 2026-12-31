@@ -28,6 +28,7 @@ from ..skydive_dsl import (
     format_unchanged_action_warning,
     last_mutating_action_unchanged,
     parse_skydive_to_desktop_action,
+    receipt_unchanged,
     skydive_system_prompt,
 )
 
@@ -58,7 +59,7 @@ def _has_succeeded_mutating_history(history: tuple[dict[str, Any], ...]) -> bool
     for item in history:
         if not isinstance(item, dict) or item.get("ok") is not True:
             continue
-        if item.get("screen_changed") is False:
+        if receipt_unchanged(item):
             continue
         action = item.get("action")
         if isinstance(action, dict):

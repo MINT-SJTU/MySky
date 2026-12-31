@@ -7,25 +7,42 @@ import math
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Any, Literal, cast
+from typing import Annotated, Any, Literal, cast
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
+
+from pydantic import BeforeValidator
 
 from .protocol import DEFAULT_AX_MAX_DEPTH, MAX_AX_MAX_DEPTH
 
 SafetyMode = Literal["supervised", "guide", "autonomous"]
 ProviderKind = Literal["openai_compat", "mock", "duplex"]
-DuplexProfile = Literal["vllm_mysky", "aura_silent", "minicpm_tdm"]
+DuplexProfile = Literal["vllm_mysky"]
+PromptProtocol = Literal["skydive_17", "v32_stream"]
 ActionFormat = Literal["skydive_17", "json"]
 DenoiseMode = Literal["off", "balanced", "neural"]
 VoiceSensitivity = Literal["high", "balanced", "strict"]
-LocalAsrModel = Literal["qwen3_asr_06b", "qwen3_asr_17b", "firered_asr2"]
 UpdateChannel = Literal["release", "main"]
+
+_RETIRED_LOCAL_ASR_MODELS = frozenset(
+    {"firered_asr2", "firered_asr2_ctc", "sensevoice", "qwen3_asr_0_6b_pt"}
+)
+
+
+def _migrate_local_asr_model(value: object) -> object:
+    if isinstance(value, str) and value.strip().lower() in _RETIRED_LOCAL_ASR_MODELS:
+        return "qwen3_asr_06b"
+    return value
+
+
+LocalAsrModel = Annotated[
+    Literal["qwen3_asr_06b", "qwen3_asr_17b"],
+    BeforeValidator(_migrate_local_asr_model),
+]
 
 DEFAULT_LOCAL_ASR_MODEL: LocalAsrModel = "qwen3_asr_06b"
 LOCAL_ASR_MODELS: tuple[LocalAsrModel, ...] = (
     "qwen3_asr_06b",
     "qwen3_asr_17b",
-    "firered_asr2",
 )
 ALLOWED_AUTO_UPDATE_INTERVAL_HOURS: tuple[int, ...] = (0, 6, 12, 24)
 DEFAULT_UPDATE_REPO = "MINT-SJTU/MySky"
@@ -245,7 +262,7 @@ class GatewaySettings:
     port: int = 8000
     auth_token: str = ""
     max_frame_width: int = 1280
-    jpeg_quality: int = 80
+    jpeg_quality: int = 85
     max_fps: float = 4.0
 
     @classmethod
@@ -255,7 +272,7 @@ class GatewaySettings:
             port=_env_int("MYSKY_GATEWAY_PORT", 8000),
             auth_token=_env_str("MYSKY_GATEWAY_AUTH_TOKEN", ""),
             max_frame_width=max(320, _env_int("MYSKY_MAX_FRAME_WIDTH", 1280)),
-            jpeg_quality=min(95, max(30, _env_int("MYSKY_JPEG_QUALITY", 80))),
+            jpeg_quality=min(95, max(30, _env_int("MYSKY_JPEG_QUALITY", 85))),
             max_fps=min(15.0, max(0.5, _env_float("MYSKY_MAX_FPS", 4.0))),
         )
 
@@ -305,7 +322,7 @@ class AudioSettings:
     pre_roll_frames: int = 12
     onset_frames_idle: int = 3
     onset_frames_active: int = 4
-    silence_release_frames: int = 22
+    silence_release_frames: int = 32
     max_utterance_ms: int = 15000
     partial_interval_ms: int = 0
     asr_suppress_prompts: tuple[str, ...] = ()
@@ -318,6 +335,7 @@ class AudioSettings:
     voice_sensitivity: VoiceSensitivity = field(default="balanced", kw_only=True)
     vad_model_path: str = field(default="", kw_only=True)
     denoiser_model_path: str = field(default="", kw_only=True)
+    partial_window_seconds: float = field(default=12.0, kw_only=True)
 
     @property
     def frame_samples(self) -> int:
@@ -325,6 +343,21 @@ class AudioSettings:
 
     @classmethod
     def from_env(cls) -> AudioSettings:
+        raw_partial_window_s = _env_float("MYSKY_AUDIO_PARTIAL_WINDOW_SECONDS", 12.0)
+        if not math.isfinite(raw_partial_window_s):
+            raise ValueError(
+                f"Invalid MYSKY_AUDIO_PARTIAL_WINDOW_SECONDS={raw_partial_window_s!r}; "
+                "must be finite"
+            )
+        partial_window_seconds = min(30.0, max(4.0, raw_partial_window_s))
+        raw_local_asr = _env_str("MYSKY_LOCAL_ASR_MODEL", "").lower()
+        if raw_local_asr in _RETIRED_LOCAL_ASR_MODELS:
+            local_asr_model: LocalAsrModel = DEFAULT_LOCAL_ASR_MODEL
+        else:
+            local_asr_model = cast(
+                LocalAsrModel,
+                _env_choice("MYSKY_LOCAL_ASR_MODEL", LOCAL_ASR_MODELS, DEFAULT_LOCAL_ASR_MODEL),
+            )
         return cls(
             sample_rate=max(8000, _env_int("MYSKY_AUDIO_SAMPLE_RATE", 16000)),
             frame_ms=max(10, _env_int("MYSKY_AUDIO_FRAME_MS", 32)),
@@ -337,7 +370,7 @@ class AudioSettings:
             pre_roll_frames=max(0, _env_int("MYSKY_PRE_ROLL_FRAMES", 12)),
             onset_frames_idle=max(1, _env_int("MYSKY_ONSET_FRAMES_IDLE", 3)),
             onset_frames_active=max(1, _env_int("MYSKY_ONSET_FRAMES_ACTIVE", 4)),
-            silence_release_frames=max(2, _env_int("MYSKY_SILENCE_RELEASE_FRAMES", 22)),
+            silence_release_frames=max(2, _env_int("MYSKY_SILENCE_RELEASE_FRAMES", 32)),
             max_utterance_ms=max(1000, _env_int("MYSKY_MAX_UTTERANCE_MS", 15000)),
             partial_interval_ms=max(0, _env_int("MYSKY_AUDIO_PARTIAL_INTERVAL_MS", 0)),
             asr_suppress_prompts=tuple(
@@ -348,10 +381,7 @@ class AudioSettings:
             local_asr_model_dir=_env_str("MYSKY_LOCAL_ASR_MODEL_DIR", ""),
             local_asr_threads=max(0, min(8, _env_int("MYSKY_LOCAL_ASR_THREADS", 0))),
             act_while_speaking=_env_bool("MYSKY_ACT_WHILE_SPEAKING", True),
-            local_asr_model=cast(
-                LocalAsrModel,
-                _env_choice("MYSKY_LOCAL_ASR_MODEL", LOCAL_ASR_MODELS, DEFAULT_LOCAL_ASR_MODEL),
-            ),
+            local_asr_model=local_asr_model,
             local_asr_hotwords=tuple(
                 part.strip()
                 for part in re.split(r"[,，\r\n]+", _env_str("MYSKY_LOCAL_ASR_HOTWORDS", ""))
@@ -367,6 +397,7 @@ class AudioSettings:
             ),
             vad_model_path=_env_str("MYSKY_VAD_MODEL_PATH", ""),
             denoiser_model_path=_env_str("MYSKY_DENOISER_MODEL_PATH", ""),
+            partial_window_seconds=partial_window_seconds,
         )
 
 
@@ -417,7 +448,7 @@ class SafetySettings:
     )
     loop_repeat_limit: int = 3
     takeover_mouse_threshold_px: int = 0
-    max_steps: int = 20
+    max_steps: int = 40
     noop_settle_limit: int = 2
     protect_sensitive_windows: bool = field(default=True, kw_only=True)
     protect_system_settings: bool = field(default=True, kw_only=True)
@@ -450,7 +481,7 @@ class SafetySettings:
             protected_bundle_ids=bundle_ids,
             loop_repeat_limit=max(2, _env_int("MYSKY_LOOP_REPEAT_LIMIT", 3)),
             takeover_mouse_threshold_px=takeover_px,
-            max_steps=max(1, _env_int("MYSKY_MAX_STEPS", 20)),
+            max_steps=max(1, _env_int("MYSKY_MAX_STEPS", cls.max_steps)),
             noop_settle_limit=max(1, _env_int("MYSKY_NOOP_SETTLE_LIMIT", 2)),
         )
 
@@ -483,9 +514,8 @@ class AxTreeSettings:
 class DuplexSettings:
     """Environment-driven settings for full-duplex vision-action backends.
 
-    Default `vllm_mysky` targets any stock OpenAI-compatible `vllm serve` endpoint over HTTP SSE
-    (`/v1/chat/completions`) with zero custom server patches. Legacy WebSocket Realtime profiles
-    (`aura_silent`, `minicpm_tdm`) remain supported via `MYSKY_DUPLEX_PROFILE`.
+    Targets any stock OpenAI-compatible `vllm serve` endpoint over HTTP SSE
+    (`/v1/chat/completions`) with zero custom server patches (`profile="vllm_mysky"`).
     """
 
     ws_url: str = DEFAULT_DUPLEX_WS_URL
@@ -499,18 +529,28 @@ class DuplexSettings:
     turn_timeout_s: float = 15.0
     max_parse_retries: int = 0
     persistent_session: bool = True
-    max_session_turns: int = 20
+    # vLLM bounds retained turns (including images) and rebases only when the
+    # window cannot accommodate the visual history.
+    max_session_turns: int = 12
+    evict_text_turns: int = field(default=4, kw_only=True)
+    prompt_protocol: PromptProtocol = field(default="skydive_17", kw_only=True)
     action_format: ActionFormat = "skydive_17"
-    video_stream_fps: float = 1.5
+    video_stream_fps: float = 0.0
     base_url: str = DEFAULT_DUPLEX_BASE_URL
     max_image_rounds: int = field(default=DEFAULT_DUPLEX_MAX_IMAGE_ROUNDS, kw_only=True)
     evict_image_rounds: int = field(default=DEFAULT_DUPLEX_EVICT_IMAGE_ROUNDS, kw_only=True)
     silent_token_id: int = field(default=DEFAULT_DUPLEX_SILENT_TOKEN_ID, kw_only=True)
     im_end_token_id: int = field(default=DEFAULT_DUPLEX_IM_END_TOKEN_ID, kw_only=True)
     enable_thinking: bool = field(default=False, kw_only=True)
+    image_uuid_cache: bool = field(default=False, kw_only=True)
+    memo_tokenizer_path: str = field(default="", kw_only=True)
 
     def __post_init__(self) -> None:
         _validate_api_key(self.api_key)
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in self.memo_tokenizer_path):
+            raise ValueError("Invalid memo_tokenizer_path: must not contain control characters")
+        if type(self.evict_text_turns) is not int or self.evict_text_turns < 1:
+            raise ValueError("evict_text_turns must be a positive integer")
         if isinstance(self.silent_token_id, bool) or self.silent_token_id < 0:
             raise ValueError(f"Invalid silent_token_id={self.silent_token_id!r}; must be >= 0")
         if isinstance(self.im_end_token_id, bool) or self.im_end_token_id < 0:
@@ -520,17 +560,13 @@ class DuplexSettings:
     def from_env(cls) -> DuplexSettings:
         profile = cast(
             DuplexProfile,
-            _env_choice(
-                "MYSKY_DUPLEX_PROFILE",
-                ("vllm_mysky", "aura_silent", "minicpm_tdm"),
-                "vllm_mysky",
-            ),
+            _env_choice("MYSKY_DUPLEX_PROFILE", ("vllm_mysky",), "vllm_mysky"),
         )
         action_format = cast(
             ActionFormat,
             _env_choice("MYSKY_DUPLEX_ACTION_FORMAT", ("skydive_17", "json"), "skydive_17"),
         )
-        raw_video_fps = _env_float("MYSKY_VIDEO_STREAM_FPS", 1.5)
+        raw_video_fps = _env_float("MYSKY_VIDEO_STREAM_FPS", 0.0)
         if not math.isfinite(raw_video_fps):
             raise ValueError(f"Invalid MYSKY_VIDEO_STREAM_FPS={raw_video_fps!r}; must be finite")
         video_stream_fps = max(0.0, min(4.0, raw_video_fps))
@@ -567,7 +603,16 @@ class DuplexSettings:
             turn_timeout_s=max(2.0, _env_float("MYSKY_DUPLEX_TURN_TIMEOUT_S", 15.0)),
             max_parse_retries=max(0, min(3, _env_int("MYSKY_DUPLEX_MAX_PARSE_RETRIES", 0))),
             persistent_session=_env_bool("MYSKY_DUPLEX_PERSISTENT_SESSION", True),
-            max_session_turns=max(1, _env_int("MYSKY_DUPLEX_MAX_SESSION_TURNS", 20)),
+            max_session_turns=max(
+                1, _env_int("MYSKY_DUPLEX_MAX_SESSION_TURNS", cls.max_session_turns)
+            ),
+            evict_text_turns=_env_int("MYSKY_DUPLEX_EVICT_TEXT_TURNS", cls.evict_text_turns),
+            prompt_protocol=cast(
+                PromptProtocol,
+                _env_choice(
+                    "MYSKY_DUPLEX_PROMPT_PROTOCOL", ("skydive_17", "v32_stream"), "skydive_17"
+                ),
+            ),
             action_format=action_format,
             video_stream_fps=video_stream_fps,
             max_image_rounds=max_image_rounds,
@@ -575,6 +620,8 @@ class DuplexSettings:
             silent_token_id=silent_token_id,
             im_end_token_id=im_end_token_id,
             enable_thinking=_env_bool("MYSKY_DUPLEX_ENABLE_THINKING", False),
+            image_uuid_cache=_env_bool("MYSKY_DUPLEX_IMAGE_UUID_CACHE", False),
+            memo_tokenizer_path=_env_str("MYSKY_DUPLEX_MEMO_TOKENIZER_PATH", ""),
         )
 
 

@@ -58,6 +58,34 @@ _SYSTEM_SETTINGS_PROTECTED_BUNDLE_IDS: frozenset[str] = frozenset(
 LoopStateSnapshot = tuple[tuple[Any, ...] | None, int, tuple[str, ...]]
 
 
+def destructive_action_reason(
+    action: DesktopAction, canonical_keys: tuple[str, ...] = ()
+) -> str | None:
+    """Identify destructive actions via VLM semantic `risk` tags and deterministic OS floors.
+
+    Open-ended visual UI semantics (e.g. clicking 'OK' inside a delete confirmation modal or an
+    unlabeled red trash icon) are judged by the multimodal planner via `action.risk ==
+    'destructive'` rather than brittle keyword regexes; deterministic OS shortcuts and shell
+    footguns remain enforced locally as a defense-in-depth floor.
+    """
+    if action.kind not in READ_ONLY_ACTIONS and action.risk == "destructive":
+        return f"model-flagged destructive {action.kind.value}"
+    if action.kind is ActionKind.HOTKEY:
+        try:
+            keys = canonical_keys or parse_canonical_hotkey(action.keys)
+        except ProtocolError:
+            return "invalid hotkey specification"
+        combo = frozenset(keys)
+        if combo in RISKY_HOTKEY_COMBOS:
+            return f"risky hotkey {'+'.join(keys)}"
+    if action.kind is ActionKind.TYPE_TEXT:
+        low = action.text.lower()
+        for tok in RISKY_TEXT_TOKENS:
+            if tok in low:
+                return f"potentially destructive text containing '{tok.strip()}'"
+    return None
+
+
 @dataclass(frozen=True)
 class SafetyVerdict:
     allowed: bool
@@ -298,13 +326,15 @@ class SafetyGuard:
             self._recent_scroll_digests.append(frame_digest)
         else:
             self._recent_scroll_digests.clear()
-            same_sig = loop_sig == self._last_loop_signature
-        if same_sig:
-            self._last_loop_signature = loop_sig
-            self._repeat_action_count += 1
-        else:
-            self._last_loop_signature = loop_sig
-            self._repeat_action_count = 1
+            previous = self._last_loop_signature
+            if loop_sig[0] in {"click", "hotkey"} and screen_changed is not None:
+                same_sig = (
+                    not screen_changed and previous is not None and loop_sig[:-1] == previous[:-1]
+                )
+            else:
+                same_sig = loop_sig == previous
+        self._last_loop_signature = loop_sig
+        self._repeat_action_count = self._repeat_action_count + 1 if same_sig else 1
         if self._repeat_action_count >= loop_limit:
             return SafetyVerdict(allowed=False, blocked=True, reason=loop_reason)
         return None
@@ -361,9 +391,15 @@ class SafetyGuard:
 
         risk_reason = self._destructive_reason(action, canonical_keys)
         if risk_reason:
+            if not allow_confirm_prompt:
+                return SafetyVerdict(
+                    allowed=False,
+                    requires_confirmation=True,
+                    reason=f"Confirmation required: {risk_reason}",
+                )
             if self.settings.mode == "autonomous":
                 return SafetyVerdict(allowed=True, reason="autonomous")
-            if allow_confirm_prompt and self.confirm_callback is not None:
+            if self.confirm_callback is not None:
                 if bool(self.confirm_callback(action, risk_reason)):
                     return SafetyVerdict(allowed=True, reason="user_confirmed")
                 return SafetyVerdict(
@@ -382,23 +418,4 @@ class SafetyGuard:
     def _destructive_reason(
         self, action: DesktopAction, canonical_keys: tuple[str, ...] = ()
     ) -> str | None:
-        """Identify destructive actions via VLM semantic `risk` tags and deterministic OS floors.
-
-        Open-ended visual UI semantics (e.g. clicking 'OK' inside a delete confirmation modal or an
-        unlabeled red trash icon) are judged by the multimodal planner via `action.risk ==
-        'destructive'` rather than brittle keyword regexes; deterministic OS shortcuts and shell
-        footguns remain enforced locally as a defense-in-depth floor.
-        """
-        if action.kind not in READ_ONLY_ACTIONS and action.risk == "destructive":
-            return f"model-flagged destructive {action.kind.value}"
-        if action.kind is ActionKind.HOTKEY:
-            keys = canonical_keys or parse_canonical_hotkey(action.keys)
-            combo = frozenset(keys)
-            if combo in RISKY_HOTKEY_COMBOS:
-                return f"risky hotkey {'+'.join(keys)}"
-        if action.kind is ActionKind.TYPE_TEXT:
-            low = action.text.lower()
-            for tok in RISKY_TEXT_TOKENS:
-                if tok in low:
-                    return f"potentially destructive text containing '{tok.strip()}'"
-        return None
+        return destructive_action_reason(action, canonical_keys)

@@ -1129,11 +1129,11 @@ async def test_reenabling_window_protection_during_ax_capture_blocks_frame_push_
     err = await ctrl_direct._ws_send_frame_push(ws_direct, st, frame_direct, trigger="active")
     assert err == MySkyController._PROTECTED_FOREGROUND
     assert ws_direct.sent == []
-    assert st.last_pushed_digest == ""
+    assert st.last_pushed.digest == ""
     assert st.wait_screen_changed is False
     assert frame_direct.ax_tree == ""
 
-    # Passive WAIT frame push blocked under ws_send_lock must leave BOTH last_pushed_digest
+    # Passive WAIT frame push blocked under ws_send_lock must leave BOTH last_pushed
     # and wait_screen_changed untouched.
     frame_passive = rt_direct.capture_frame(2)
     err_passive = await ctrl_direct._ws_send_frame_push(
@@ -1141,7 +1141,7 @@ async def test_reenabling_window_protection_during_ax_capture_blocks_frame_push_
     )
     assert err_passive == MySkyController._PROTECTED_FOREGROUND
     assert ws_direct.sent == []
-    assert st.last_pushed_digest == ""
+    assert st.last_pushed.digest == ""
     assert st.wait_screen_changed is False
 
     # Contended ws_send_lock race on turn.request: protection is re-enabled while another
@@ -1187,7 +1187,8 @@ async def test_window_protection_tightening_evicts_duplex_kv_via_revision_reset(
 
     from mysky.client.controller import MySkyController
     from mysky.config import AppSettings, AxTreeSettings, DuplexSettings, GatewaySettings
-    from mysky.duplex.realtime_adapter import RealtimeDuplexPlanner
+    from mysky.duplex import VllmDuplexPlanner
+    from mysky.duplex.vllm_duplex import _VllmSession
     from mysky.gateway.server import create_gateway_app
     from mysky.protocol import ExecutionReceipt
     from mysky.providers.base import PlannerResult, TurnContext, VisionPlanner
@@ -1219,33 +1220,13 @@ async def test_window_protection_tightening_evicts_duplex_kv_via_revision_reset(
         is False
     )
 
-    # 2) RealtimeDuplexPlanner.on_revision_reset evicts pending video rings, utterance cache,
-    #    AND the persistent upstream session (model KV cache).
-    duplex_planner = RealtimeDuplexPlanner(DuplexSettings(profile="aura_silent"))
-    evicted_ws: list[str] = []
-
-    class _FakeWs:
-        async def close(self, code: int = 1000) -> None:
-            evicted_ws.append(f"closed:{code}")
-
-    class _FakePersistentSession:
-        def __init__(self) -> None:
-            self.closed = False
-            self.in_flight = True
-            self.ws: Any = _FakeWs()
-
-    editor_rt = VirtualDesktopRuntime(window_title="Notes")
-    f_secret = editor_rt.capture_frame(1)
-    assert await duplex_planner.push_video_frame("sess-kv", f_secret) is True
-    fake_sess = _FakePersistentSession()
-    duplex_planner._sessions["sess-kv"] = fake_sess  # type: ignore[assignment]
+    # 2) VllmDuplexPlanner.on_revision_reset evicts the persistent session state.
+    duplex_planner = VllmDuplexPlanner(DuplexSettings(profile="vllm_mysky"))
+    duplex_planner._sessions["sess-kv"] = _VllmSession(revision=1)
     duplex_planner.on_revision_reset("sess-kv", 2)
     await asyncio.sleep(0.01)
-    assert "sess-kv" not in duplex_planner._pending_video_rings
     assert "sess-kv" not in duplex_planner._sessions
-    assert fake_sess.closed is True
-    assert fake_sess.ws is None
-    assert evicted_ws == ["closed:1000"]
+    await duplex_planner.close()
 
     # 3) Live gateway + controller: Password frame pushed while protection is OFF -> switch to
     #    Editor + re-enable protection -> seamless `goal.set(rev+1)` resets gateway + calls
