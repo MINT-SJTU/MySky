@@ -61,6 +61,8 @@ from .base import (
     encode_frame_jpeg,
 )
 from .macos_ax import (
+    _K_AX_ERROR_ACTION_UNSUPPORTED,
+    _K_AX_ERROR_API_DISABLED,
     activate_macos_ax_at_point,
     macos_ax_is_trusted,
     parse_macos_window_identity,
@@ -135,9 +137,6 @@ _MACOS_FLOATING_OVERLAY_MIN_LAYER = 1000
 _MACOS_DOCK_WINDOW_LEVEL = 20
 _MACOS_DOCK_BUNDLE_ID = "com.apple.dock"
 _MACOS_SAFE_MODAL_BUNDLE_IDS: frozenset[str] = frozenset({"com.apple.coreservices.uiagent"})
-_MACOS_FOREGROUND_FALLBACK_REASONS: frozenset[str] = frozenset(
-    {"no_pressable_target", "target_disabled", "ax_press_failed"}
-)
 _MACOS_FULLSCREEN_PASS_THROUGH_BIDS: frozenset[str] = frozenset(
     {"com.apple.screencaptureui", "com.apple.notificationcenterui"}
 )
@@ -540,16 +539,117 @@ def _ttl_cache_put_locked(cache: dict[_K, tuple[float, _V]], key: _K, val: _V, e
     cache[key] = (exp, val)
 
 
-def _macos_frontmost_info_via_lsappinfo() -> tuple[int, str, str] | None:
-    """Query live LaunchServices frontmost `(pid, app_name, bundle_id)` without AppKit."""
+_MACOS_LSAPPINFO_TIMEOUT_S = 0.8
+_MACOS_SUBPROCESS_CANCEL_POLL_S = 0.015
+_MACOS_LOOKUP_ABORT_TLS = threading.local()
+
+
+@contextlib.contextmanager
+def _macos_lookup_abort_scope(
+    abort_check: Callable[[], bool] | None,
+    *,
+    deadline_mono: float | None = None,
+) -> Iterator[None]:
+    """Bind an abort predicate and optional wall-clock deadline for macOS helper lookups."""
+    prev_fn = getattr(_MACOS_LOOKUP_ABORT_TLS, "fn", None)
+    prev_deadline = getattr(_MACOS_LOOKUP_ABORT_TLS, "deadline", None)
+    _MACOS_LOOKUP_ABORT_TLS.fn = abort_check
+    _MACOS_LOOKUP_ABORT_TLS.deadline = deadline_mono
     try:
-        proc_front = subprocess.run(
-            [_LSAPPINFO_PATH, "front"],
+        yield
+    finally:
+        _MACOS_LOOKUP_ABORT_TLS.fn = prev_fn
+        _MACOS_LOOKUP_ABORT_TLS.deadline = prev_deadline
+
+
+def _run_macos_subprocess(
+    args: Sequence[str],
+    *,
+    timeout_s: float,
+    abort_check: Callable[[], bool] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run a short macOS helper CLI with strict wall-clock budget and cancel polling."""
+    eff_abort: Callable[[], bool] | None = (
+        abort_check if abort_check is not None else getattr(_MACOS_LOOKUP_ABORT_TLS, "fn", None)
+    )
+    if eff_abort is not None and eff_abort():
+        raise DispatchAborted("cancelled", "cancelled")
+    tls_deadline: float | None = getattr(_MACOS_LOOKUP_ABORT_TLS, "deadline", None)
+    eff_timeout = max(0.0, float(timeout_s))
+    if tls_deadline is not None:
+        rem = tls_deadline - time.monotonic()
+        if rem <= 0.0:
+            raise _SubprocessTimeoutError(args, eff_timeout)
+        eff_timeout = min(eff_timeout, rem)
+    if eff_timeout <= 0.0:
+        raise _SubprocessTimeoutError(args, eff_timeout)
+
+    if subprocess is not _STDLIB_SUBPROCESS or subprocess.run is not _STDLIB_SUBPROCESS_RUN:
+        proc_res = subprocess.run(
+            list(args),
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
-            timeout=2,
+            timeout=eff_timeout,
         )
+        if eff_abort is not None and eff_abort():
+            raise DispatchAborted("cancelled", "cancelled")
+        return proc_res
+
+    deadline = time.monotonic() + eff_timeout
+    proc = subprocess.Popen(
+        list(args),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+
+    def _kill_and_reap() -> None:
+        proc.kill()
+        try:
+            proc.communicate(timeout=0.2)
+        except Exception:
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=0.2)
+
+    try:
+        while True:
+            if eff_abort is not None and eff_abort():
+                _kill_and_reap()
+                raise DispatchAborted("cancelled", "cancelled")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                _kill_and_reap()
+                raise _SubprocessTimeoutError(args, eff_timeout)
+            slice_s = min(_MACOS_SUBPROCESS_CANCEL_POLL_S, remaining)
+            try:
+                stdout, _ = proc.communicate(timeout=slice_s)
+                if eff_abort is not None and eff_abort():
+                    raise DispatchAborted("cancelled", "cancelled")
+                rc = 0 if proc.returncode is None else proc.returncode
+                return subprocess.CompletedProcess(list(args), rc, stdout, "")
+            except _SubprocessTimeoutError:
+                continue
+    except BaseException:
+        if proc.poll() is None:
+            with contextlib.suppress(Exception):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=0.2)
+        if proc.stdout is not None:
+            with contextlib.suppress(Exception):
+                proc.stdout.close()
+        raise
+
+
+def _macos_frontmost_info_via_lsappinfo(
+    timeout_s: float | None = None,
+) -> tuple[int, str, str] | None:
+    """Query live LaunchServices frontmost `(pid, app_name, bundle_id)` without AppKit."""
+    base_timeout = 2.0 if timeout_s is None else max(0.0, float(timeout_s))
+    deadline = time.monotonic() + base_timeout
+    try:
+        proc_front = _run_macos_subprocess([_LSAPPINFO_PATH, "front"], timeout_s=base_timeout)
         asn = (
             _extract_lsappinfo_asn(proc_front.stdout or "") if proc_front.returncode == 0 else None
         )
@@ -558,13 +658,10 @@ def _macos_frontmost_info_via_lsappinfo() -> tuple[int, str, str] | None:
         cache_on = _macos_pid_cache_enabled()
         if cache_on and (cached := _ttl_cache_get(_MACOS_ASN_INFO_CACHE, asn)) is not None:
             return cached
-        proc_info = subprocess.run(
-            [*_LSAPPINFO_INFO_CMD, asn],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=2,
-        )
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            return None
+        proc_info = _run_macos_subprocess([*_LSAPPINFO_INFO_CMD, asn], timeout_s=rem)
         rec = _parse_lsappinfo_record(proc_info.stdout or "") if proc_info.returncode == 0 else None
         if rec is None or not rec[1]:
             return None
@@ -581,6 +678,8 @@ def _macos_frontmost_info_via_lsappinfo() -> tuple[int, str, str] | None:
                     _MACOS_PID_INFO_CACHE.pop(k, None)
                 _ttl_cache_put_locked(_MACOS_PID_INFO_CACHE, rec[0], pid_info, exp)
         return rec
+    except DispatchAborted:
+        raise
     except Exception:
         return None
 
@@ -592,21 +691,7 @@ class _MacOSBoundTarget(NamedTuple):
     owner_name: str
     title: str
     bundle_id: str = ""
-
-
-_MACOS_LSAPPINFO_TIMEOUT_S = 0.8
-_MACOS_LOOKUP_ABORT_TLS = threading.local()
-
-
-@contextlib.contextmanager
-def _macos_lookup_abort_scope(abort_check: Callable[[], bool] | None) -> Iterator[None]:
-    """Bind an abort predicate for `_macos_app_info_for_pid` without changing 1-arg call sites."""
-    prev = getattr(_MACOS_LOOKUP_ABORT_TLS, "fn", None)
-    _MACOS_LOOKUP_ABORT_TLS.fn = abort_check
-    try:
-        yield
-    finally:
-        _MACOS_LOOKUP_ABORT_TLS.fn = prev
+    is_fullscreen: bool = False
 
 
 def _macos_app_info_via_lsappinfo(
@@ -625,18 +710,9 @@ def _macos_app_info_via_lsappinfo(
         return (rec[1], rec[2])
 
     def _run_lsappinfo(args: list[str]) -> subprocess.CompletedProcess[str]:
-        if abort_check is not None and abort_check():
-            raise DispatchAborted("cancelled", "cancelled")
-        proc = subprocess.run(
-            args,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=_MACOS_LSAPPINFO_TIMEOUT_S,
+        return _run_macos_subprocess(
+            args, timeout_s=_MACOS_LSAPPINFO_TIMEOUT_S, abort_check=abort_check
         )
-        if abort_check is not None and abort_check():
-            raise DispatchAborted("cancelled", "cancelled")
-        return proc
 
     try:
         proc = _run_lsappinfo([*_LSAPPINFO_INFO_CMD, str(pid)])
@@ -2477,7 +2553,7 @@ class LocalDesktopRuntime(DesktopRuntime):
         )
 
     @classmethod
-    def _macos_foreground_inprocess(cls) -> WindowInfo | None:
+    def _macos_foreground_inprocess(cls, timeout_s: float | None = None) -> WindowInfo | None:
         try:
             import Quartz
         except Exception:
@@ -2497,9 +2573,17 @@ class LocalDesktopRuntime(DesktopRuntime):
             if ws_cls is None:
                 return None
 
+        deadline = None if timeout_s is None else (time.monotonic() + max(0.0, float(timeout_s)))
+
         def _read_front(pump_timeout_s: float = 0.0) -> _MacFrontmostApp:
             if use_lsappinfo:
-                live = _macos_frontmost_info_via_lsappinfo()
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        return _MacFrontmostApp(None, "", False, "")
+                    live = _macos_frontmost_info_via_lsappinfo(timeout_s=rem)
+                else:
+                    live = _macos_frontmost_info_via_lsappinfo()
                 if live is None:
                     return _MacFrontmostApp(None, "", False, "")
                 return _MacFrontmostApp(live[0], live[1], False, live[2])
@@ -3334,9 +3418,10 @@ class LocalDesktopRuntime(DesktopRuntime):
                 return ("", None)
             owner_name = str(entry.get("kCGWindowOwnerName") or "").strip()
             title = str(entry.get("kCGWindowName") or "").strip()
-            target = _MacOSBoundTarget(wid, owner_pid, layer, owner_name, title)
+            is_fullscreen = _is_fullscreen_bounds(win_bounds, bounds)
+            target = _MacOSBoundTarget(wid, owner_pid, layer, owner_name, title, "", is_fullscreen)
 
-            if layer > 0 and _is_fullscreen_bounds(win_bounds, bounds):
+            if layer > 0 and is_fullscreen:
                 backdrop_key = (wid, owner_pid, layer)
                 if resolve_pid is not None:
                     app_info = resolve_pid(owner_pid, wid)
@@ -3372,12 +3457,14 @@ class LocalDesktopRuntime(DesktopRuntime):
         *,
         bounds: tuple[int, int, int, int],
         allow_foreground: bool = False,
+        require_expected_foreground: bool = False,
         allow_dock: bool = False,
         allow_safe_modal: bool = False,
         expected_pid: int | None = None,
         expected_cg_wid: int | None = None,
         is_protected_title: Callable[[str], bool] | None = None,
         is_protected_bundle_id: Callable[[str], bool] | None = None,
+        initial_snapshot: tuple[list[Any], int, int, frozenset[int], set[int]] | None = None,
         verify_final: bool = True,
     ) -> tuple[
         str | None,
@@ -3398,7 +3485,11 @@ class LocalDesktopRuntime(DesktopRuntime):
             is_protected_title=is_protected_title,
             is_protected_bundle_id=is_protected_bundle_id,
         )
-        snapshot = self._macos_query_window_snapshot()
+        snapshot = (
+            initial_snapshot
+            if initial_snapshot is not None
+            else self._macos_query_window_snapshot()
+        )
         if snapshot is None:
             return ("", None, frozenset())
         dock_level = snapshot[2]
@@ -3443,7 +3534,19 @@ class LocalDesktopRuntime(DesktopRuntime):
                 if hit_err is not None:
                     return (hit_err, None, frozenset())
                 assert hit is not None
-                if not allow_foreground and (
+                if any(cand and prot_title(cand) for cand in (hit.owner_name, hit.title)):
+                    return ("blocked: protected target window", None, frozenset())
+                if _info_protected(pid_cache.get((hit.owner_pid, hit.window_id))):
+                    return ("blocked: protected target window", None, frozenset())
+                if require_expected_foreground:
+                    if not (
+                        hit.layer == 0
+                        and expected_pid is not None
+                        and hit.owner_pid == expected_pid
+                        and (expected_cg_wid is None or hit.window_id == expected_cg_wid)
+                    ):
+                        return ("", None, frozenset())
+                elif not allow_foreground and (
                     (expected_cg_wid is not None and hit.window_id == expected_cg_wid)
                     or (
                         expected_cg_wid is None
@@ -3453,10 +3556,6 @@ class LocalDesktopRuntime(DesktopRuntime):
                     )
                 ):
                     return ("", None, frozenset())
-                if any(cand and prot_title(cand) for cand in (hit.owner_name, hit.title)):
-                    return ("blocked: protected target window", None, frozenset())
-                if _info_protected(pid_cache.get((hit.owner_pid, hit.window_id))):
-                    return ("blocked: protected target window", None, frozenset())
                 if hit.layer not in allowed_layers and not (allow_safe_modal and hit.layer > 0):
                     return ("", None, frozenset())
                 bound_targets.append((px, py, hit))
@@ -3468,11 +3567,19 @@ class LocalDesktopRuntime(DesktopRuntime):
                 if app_info is None or not app_info[1]:
                     return ("", None, frozenset())
                 bid = app_info[1].lower()
+                if bid in _MACOS_SAFE_MODAL_BUNDLE_IDS and (
+                    not allow_safe_modal or hit.is_fullscreen
+                ):
+                    return ("", None, frozenset())
                 if hit.layer > 0:
                     is_dock_ok = (
                         allow_dock and hit.layer == dock_level and bid == _MACOS_DOCK_BUNDLE_ID
                     )
-                    is_modal_ok = allow_safe_modal and bid in _MACOS_SAFE_MODAL_BUNDLE_IDS
+                    is_modal_ok = (
+                        allow_safe_modal
+                        and not hit.is_fullscreen
+                        and bid in _MACOS_SAFE_MODAL_BUNDLE_IDS
+                    )
                     if not (is_dock_ok or is_modal_ok):
                         return ("", None, frozenset())
                 bound_targets[idx] = (px, py, hit._replace(bundle_id=bid))
@@ -3584,7 +3691,6 @@ class LocalDesktopRuntime(DesktopRuntime):
             if self._is_dispatch_cancelled():
                 raise DispatchAborted("cancelled", "cancelled")
 
-        _recheck_and_verify()
         if right:
             self._cg_click(
                 Quartz,
@@ -3593,6 +3699,7 @@ class LocalDesktopRuntime(DesktopRuntime):
                 Quartz.kCGEventRightMouseUp,
                 Quartz.kCGMouseButtonRight,
                 1,
+                recheck=_recheck_and_verify,
             )
             return
         self._cg_click(
@@ -3608,28 +3715,41 @@ class LocalDesktopRuntime(DesktopRuntime):
     def _macos_wait_after_dock_click(self) -> None:
         """Bounded wait after a Dock click so a woken hidden app exposes a readable layer-0 window."""
         deadline = time.monotonic() + _MACOS_DOCK_CLICK_FOCUS_TIMEOUT_S
-        while True:
-            if self._is_dispatch_cancelled():
-                return
-            try:
-                fg = self._macos_foreground_inprocess()
-            except Exception:
-                return
-            if fg is None or self._is_dispatch_cancelled():
-                return
-            fg_bid = fg.bundle_id.strip().lower()
-            is_dock_fg = (
-                fg_bid == _MACOS_DOCK_BUNDLE_ID
-                if fg_bid
-                else fg.app_name.strip().lower() in {"dock", "程序坞"}
-            )
-            if fg.readable and not is_dock_fg:
-                return
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.0:
-                return
-            if not self._sleep_dispatch_settle(min(_MACOS_DOCK_CLICK_FOCUS_POLL_S, remaining)):
-                return
+        use_timeout_arg = (
+            type(self)._macos_foreground_inprocess
+            is LocalDesktopRuntime._macos_foreground_inprocess
+            and "_macos_foreground_inprocess" not in self.__dict__
+        )
+        with _macos_lookup_abort_scope(self._is_dispatch_cancelled, deadline_mono=deadline):
+            while True:
+                if self._is_dispatch_cancelled():
+                    return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return
+                try:
+                    fg = (
+                        self._macos_foreground_inprocess(timeout_s=remaining)
+                        if use_timeout_arg
+                        else self._macos_foreground_inprocess()
+                    )
+                except Exception:
+                    return
+                if fg is None or self._is_dispatch_cancelled():
+                    return
+                fg_bid = fg.bundle_id.strip().lower()
+                is_dock_fg = (
+                    fg_bid == _MACOS_DOCK_BUNDLE_ID
+                    if fg_bid
+                    else fg.app_name.strip().lower() in {"dock", "程序坞"}
+                )
+                if fg.readable and not is_dock_fg:
+                    return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return
+                if not self._sleep_dispatch_settle(min(_MACOS_DOCK_CLICK_FOCUS_POLL_S, remaining)):
+                    return
 
     def _macos_dispatch_independent_pointer(self, action: DesktopAction) -> str:
         """Move or activate via macOS Accessibility without moving the macOS system pointer."""
@@ -3656,6 +3776,8 @@ class LocalDesktopRuntime(DesktopRuntime):
         expected_win, pid, expected_cg_wid, is_protected_title, is_protected_bundle_id = (
             self._resolve_independent_click_target(action, "macOS", parse_macos_window_identity)
         )
+        strict_cursor = self._macos_strict_independent_cursor()
+        pre_snapshot = None if strict_cursor else self._macos_query_window_snapshot()
         res = activate_macos_ax_at_point(
             pid=pid,
             x_pt=float(px),
@@ -3671,21 +3793,36 @@ class LocalDesktopRuntime(DesktopRuntime):
             return f"macos click ({px}, {py})"
         if res.reason_code == "cancelled":
             raise DispatchAborted("cancelled", "cancelled")
-        if not self._macos_strict_independent_cursor() and (
-            res.reason_code == "window_unverified"
-            or res.reason_code in _MACOS_FOREGROUND_FALLBACK_REASONS
+        is_cross_window_fallback = res.reason_code == "window_unverified" or (
+            res.reason_code == "no_pressable_target"
+            and res.ax_error not in {0, _K_AX_ERROR_API_DISABLED}
+        )
+        is_safe_foreground_fallback = res.ancestors_verified_safe and (
+            res.reason_code == "target_disabled"
+            or (res.reason_code == "no_pressable_target" and res.ax_error == 0)
+            or (
+                res.reason_code == "ax_press_failed"
+                and res.ax_error == _K_AX_ERROR_ACTION_UNSUPPORTED
+            )
+        )
+        if (
+            not strict_cursor
+            and pre_snapshot is not None
+            and (is_cross_window_fallback or is_safe_foreground_fallback)
         ):
             fallback_block, bound_targets, ignored_backdrops = self._macos_bind_safe_targets(
                 [(px, py)],
                 bounds=bounds,
-                allow_foreground=res.reason_code != "window_unverified",
-                allow_dock=True,
-                allow_safe_modal=True,
+                allow_foreground=is_safe_foreground_fallback,
+                require_expected_foreground=is_safe_foreground_fallback,
+                allow_dock=is_cross_window_fallback,
+                allow_safe_modal=is_cross_window_fallback,
                 expected_pid=pid,
                 expected_cg_wid=expected_cg_wid,
                 is_protected_title=is_protected_title,
                 is_protected_bundle_id=is_protected_bundle_id,
-                verify_final=False,
+                initial_snapshot=pre_snapshot,
+                verify_final=True,
             )
             if fallback_block is None and bound_targets:
                 self._macos_physical_click_at(
@@ -4042,12 +4179,12 @@ class LocalDesktopRuntime(DesktopRuntime):
         recheck: Any | None = None,
     ) -> None:
         for idx in range(1, clicks + 1):
-            if idx > 1 and callable(recheck):
-                recheck()
             ev_down = quartz.CGEventCreateMouseEvent(None, down_ev, pt, button)
             ev_up = quartz.CGEventCreateMouseEvent(None, up_ev, pt, button)
             quartz.CGEventSetIntegerValueField(ev_down, quartz.kCGMouseEventClickState, idx)
             quartz.CGEventSetIntegerValueField(ev_up, quartz.kCGMouseEventClickState, idx)
+            if callable(recheck):
+                recheck()
             quartz.CGEventPost(quartz.kCGHIDEventTap, ev_down)
             quartz.CGEventPost(quartz.kCGHIDEventTap, ev_up)
 

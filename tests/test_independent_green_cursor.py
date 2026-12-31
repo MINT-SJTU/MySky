@@ -44,6 +44,7 @@ from mysky.runtime.macos_ax import (
     _CHROME_AX_INIT_BUDGET_S,
     _CHROME_AX_INIT_POLL_S,
     _K_AX_ERROR_ACTION_UNSUPPORTED,
+    _K_AX_ERROR_API_DISABLED,
     _K_AX_ERROR_ATTR_UNSUPPORTED,
     _K_AX_ERROR_CANNOT_COMPLETE,
     _K_AX_ERROR_FAILURE,
@@ -4913,11 +4914,11 @@ async def test_macos_gate1_foreground_fallback_strict_and_protection_guards(
         )
 
     with patch.dict(sys.modules, {"Quartz": fake_quartz}):
-        # 1. Non-strict foreground fallback succeeds for target_disabled, no_pressable_target (ax_error=0), and ax_press_failed.
+        # 1. Non-strict foreground fallback succeeds for verified target_disabled, no_pressable_target (ax_error=0), and ax_press_failed (-25206).
         for reason_code, ax_err in (
             ("target_disabled", 0),
             ("no_pressable_target", 0),
-            ("ax_press_failed", -25200),
+            ("ax_press_failed", _K_AX_ERROR_ACTION_UNSUPPORTED),
         ):
             _reset()
             ax_res_box[0] = AXActivationResult(
@@ -4925,6 +4926,7 @@ async def test_macos_gate1_foreground_fallback_strict_and_protection_guards(
                 reason_code=reason_code,
                 detail=f"blocked: macOS independent activation unavailable ({reason_code})",
                 ax_error=ax_err,
+                ancestors_verified_safe=True,
             )
             out, rec, det = await _click(f"g1-ok-{reason_code}")
             assert out is _DispatchOutcome.DISPATCHED and rec is not None and rec.ok and det == ""
@@ -4933,26 +4935,47 @@ async def test_macos_gate1_foreground_fallback_strict_and_protection_guards(
             assert any(ev[0] == "left_up" and ev[1] == (410.0, 584.0) for ev in posted)
             assert snapshot_calls[0] >= 3
 
+        # 1b. Unverified ancestors_verified_safe=False (default) and ambiguous AXPress errors (-25204/-25200) fail closed.
+        for reason_code, ax_err, verified in (
+            ("target_disabled", 0, False),
+            ("no_pressable_target", 0, False),
+            ("ax_press_failed", _K_AX_ERROR_ACTION_UNSUPPORTED, False),
+            ("ax_press_failed", _K_AX_ERROR_CANNOT_COMPLETE, True),
+            ("ax_press_failed", _K_AX_ERROR_FAILURE, True),
+        ):
+            _reset()
+            ax_res_box[0] = AXActivationResult(
+                ok=False,
+                reason_code=reason_code,
+                detail=f"blocked: {reason_code}",
+                ax_error=ax_err,
+                ancestors_verified_safe=verified,
+            )
+            out_u, _r, _d = await _click(f"g1-unverified-{reason_code}-{ax_err}-{int(verified)}")
+            assert out_u is _DispatchOutcome.BLOCKED and warps == [] and posted == []
+
         # 2. Strict mode blocks ALL fallback reason codes with ZERO Quartz snapshots/warps/posts.
         monkeypatch.setenv("MYSKY_MACOS_STRICT_INDEPENDENT_CURSOR", "1")
-        for reason_code in (
-            "target_disabled",
-            "no_pressable_target",
-            "ax_press_failed",
-            "window_unverified",
+        for reason_code, ax_err in (
+            ("target_disabled", 0),
+            ("no_pressable_target", 0),
+            ("ax_press_failed", _K_AX_ERROR_ACTION_UNSUPPORTED),
+            ("window_unverified", 0),
         ):
             _reset()
             ax_res_box[0] = AXActivationResult(
                 ok=False,
                 reason_code=reason_code,
                 detail=f"blocked: macOS independent activation unavailable ({reason_code})",
+                ax_error=ax_err,
+                ancestors_verified_safe=True,
             )
             out, _rec, det = await _click(f"g1-strict-{reason_code}")
             assert out is _DispatchOutcome.BLOCKED and reason_code in det
             assert warps == [] and posted == [] and snapshot_calls[0] == 0
         monkeypatch.delenv("MYSKY_MACOS_STRICT_INDEPENDENT_CURSOR", raising=False)
 
-        # 3. Hard never-fallback reason codes NEVER touch Quartz even in non-strict mode.
+        # 3. Hard never-fallback reason codes NEVER move pointer, post events, or take post-AX snapshots.
         for reason_code in (
             "protected_window",
             "secure_field",
@@ -4966,6 +4989,7 @@ async def test_macos_gate1_foreground_fallback_strict_and_protection_guards(
                 ok=False,
                 reason_code=reason_code,
                 detail="cancelled" if reason_code == "cancelled" else f"blocked: {reason_code}",
+                ancestors_verified_safe=True,
             )
             out, _rec, _det = await _click(f"g1-never-{reason_code}")
             expected_out = (
@@ -4974,7 +4998,7 @@ async def test_macos_gate1_foreground_fallback_strict_and_protection_guards(
                 else _DispatchOutcome.BLOCKED
             )
             assert out is expected_out, (reason_code, out, _det)
-            assert warps == [] and posted == [] and snapshot_calls[0] == 0
+            assert warps == [] and posted == [] and snapshot_calls[0] == 1
 
         # 4. Protected foreground windows (System Settings & 1Password) block with ZERO AX & ZERO Quartz calls.
         for prot_fg in (
@@ -5024,16 +5048,25 @@ async def test_macos_gate1_foreground_fallback_strict_and_protection_guards(
                 "kCGWindowBounds": {"X": 200.0, "Y": 400.0, "Width": 500.0, "Height": 400.0},
             },
         ):
-            for reason_code in ("target_disabled", "no_pressable_target", "ax_press_failed"):
+            for reason_code, ax_err in (
+                ("target_disabled", 0),
+                ("no_pressable_target", 0),
+                ("ax_press_failed", _K_AX_ERROR_ACTION_UNSUPPORTED),
+            ):
                 _reset(wins=[prot_win, *_finder_windows()])
                 ax_res_box[0] = AXActivationResult(
-                    ok=False, reason_code=reason_code, detail=f"blocked: {reason_code}"
+                    ok=False,
+                    reason_code=reason_code,
+                    detail=f"blocked: {reason_code}",
+                    ax_error=ax_err,
+                    ancestors_verified_safe=True,
                 )
                 out, _rec, det = await _click(
                     f"g1-prot-ov-{prot_win['kCGWindowNumber']}-{reason_code}"
                 )
-                assert out is _DispatchOutcome.BLOCKED and "protected" in det.lower()
-                assert warps == [] and posted == []
+                assert out is _DispatchOutcome.BLOCKED and warps == [] and posted == []
+                if prot_win["kCGWindowOwnerName"] == "1Password":
+                    assert "protected" in det.lower()
 
         # 6. Mid-fallback TOCTOU swap & human pointer takeover still abort cleanly before clicking.
         mail_overlay = {
@@ -5046,7 +5079,10 @@ async def test_macos_gate1_foreground_fallback_strict_and_protection_guards(
             "kCGWindowBounds": {"X": 0.0, "Y": 25.0, "Width": 1440.0, "Height": 875.0},
         }
         ax_res_box[0] = AXActivationResult(
-            ok=False, reason_code="target_disabled", detail="blocked: disabled"
+            ok=False,
+            reason_code="target_disabled",
+            detail="blocked: disabled",
+            ancestors_verified_safe=True,
         )
         _reset()
         lookup_hook[0] = lambda pid: windows_ref.insert(0, mail_overlay) if pid == 310 else None
@@ -5298,9 +5334,12 @@ async def test_macos_gate1_safe_modal_whitelist_dock_wait_and_dead_stubs(
         for layer in (8, 20):
             modal = _modal_entry(6000 + layer, 600, layer, "CoreServicesUIAgent", "默认网页浏览器")
             wins = [*_base_backdrops_and_chrome()[:3], modal, _base_backdrops_and_chrome()[3]]
-            for reason in ("window_unverified", "no_pressable_target"):
+            for reason, ax_err in (
+                ("window_unverified", 0),
+                ("no_pressable_target", _K_AX_ERROR_NO_VALUE),
+            ):
                 ax_res_box[0] = AXActivationResult(
-                    ok=False, reason_code=reason, detail=f"blocked: {reason}"
+                    ok=False, reason_code=reason, detail=f"blocked: {reason}", ax_error=ax_err
                 )
                 _reset(wins, fg_seq=[WindowInfo(readable=False)])
                 out, rec, det = await _run(
@@ -5478,7 +5517,10 @@ async def test_macos_gate1_safe_modal_whitelist_dock_wait_and_dead_stubs(
 
         # (e) Non-Dock layer=0 foreground click -> 0 Dock-wait polls, 0 sleeps.
         ax_res_box[0] = AXActivationResult(
-            ok=False, reason_code="target_disabled", detail="blocked: disabled"
+            ok=False,
+            reason_code="target_disabled",
+            detail="blocked: disabled",
+            ancestors_verified_safe=True,
         )
         monkeypatch.setattr(rt, "_sleep_dispatch_settle", _fake_sleep)
         _reset(_base_backdrops_and_chrome(), fg_seq=[unready_notes])
@@ -5495,3 +5537,401 @@ async def test_macos_gate1_safe_modal_whitelist_dock_wait_and_dead_stubs(
     for d in (raw_caps, pub_caps, doc_rep):
         assert "qwen3_torch_installed" not in d
         assert "cuda_available" not in d
+
+
+@pytest.mark.asyncio
+async def test_macos_rev2_security_ancestor_chain_pre_snapshot_api_disabled_and_modal_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rev 2 P0/P1-1/P1-2/P2-2/P2-3: full ancestor safety, AX-gap freeze, -25211/acklost blocks, pre-built click recheck, and modal drag/fullscreen walls."""
+    monkeypatch.delenv("MYSKY_MACOS_STRICT_INDEPENDENT_CURSOR", raising=False)
+    monkeypatch.setenv("MYSKY_SHELL_PID", "777")
+
+    cursor_px = [(80, 400)]
+    posted: list[tuple[str, tuple[float, float], int]] = []
+    warps: list[tuple[float, float]] = []
+    target_pt = NormCoord(285, 650)  # (410, 584) on 1440x900
+    drag_end = NormCoord(300, 670)
+
+    apps: dict[str, tuple[int, int, int, str, str, str]] = {
+        "safari": (7101, 310, 0, "Safari", "Example", "com.apple.Safari"),
+        "other": (7102, 311, 0, "Mail", "Inbox", "com.apple.mail"),
+        "sibling": (7103, 310, 0, "Safari", "Other", "com.apple.Safari"),
+        "retitle": (7101, 310, 0, "Safari", "Other", "com.apple.Safari"),
+        "reskin": (7101, 311, 0, "Mail", "Inbox", "com.apple.mail"),
+        "back": (7112, 319, 20, "Dock", "Dock", "com.apple.dock"),
+        "modal": (
+            7113,
+            320,
+            20,
+            "CoreServicesUIAgent",
+            "Open dialog",
+            "com.apple.coreservices.uiagent",
+        ),
+        "modal0": (
+            7115,
+            320,
+            0,
+            "CoreServicesUIAgent",
+            "Open dialog",
+            "com.apple.coreservices.uiagent",
+        ),
+        "modal_fs": (
+            7116,
+            320,
+            1000,
+            "CoreServicesUIAgent",
+            "Open dialog",
+            "com.apple.coreservices.uiagent",
+        ),
+    }
+
+    def _win(key: str) -> dict[str, Any]:
+        wid, pid, lay, owner, title, _bid = apps[key]
+        bounds_xy = (
+            (0.0, 0.0, 1440.0, 900.0)
+            if key in {"back", "modal_fs"}
+            else (0.0, 25.0, 1440.0, 875.0)
+            if lay == 0
+            else (300.0, 490.0, 260.0, 170.0)
+        )
+        return {
+            "kCGWindowNumber": wid,
+            "kCGWindowOwnerPID": pid,
+            "kCGWindowLayer": lay,
+            "kCGWindowAlpha": 1.0,
+            "kCGWindowOwnerName": owner,
+            "kCGWindowName": title,
+            "kCGWindowBounds": {
+                "X": bounds_xy[0],
+                "Y": bounds_xy[1],
+                "Width": bounds_xy[2],
+                "Height": bounds_xy[3],
+            },
+        }
+
+    safari_fg = WindowInfo(
+        title="Example",
+        app_name="Safari",
+        owner_name="Safari",
+        window_id="cgwin:310:7101",
+        readable=True,
+        bounds=(0, 25, 1440, 875),
+        bundle_id="com.apple.Safari",
+    )
+    windows_ref: list[dict[str, Any]] = [_win("safari")]
+    create_down_hook: list[Callable[[], None] | None] = [None]
+
+    def _create_ev(_s: Any, typ: Any, pt: Any, btn: Any) -> tuple[Any, Any, Any]:
+        if typ == "left_down" and create_down_hook[0] is not None:
+            create_down_hook[0]()
+        return (typ, pt, btn)
+
+    fake_quartz = SimpleNamespace(
+        kCGWindowListOptionOnScreenOnly=1,
+        kCGNullWindowID=0,
+        kCGCursorWindowLevelKey=19,
+        kCGDockWindowLevelKey=7,
+        CGWindowLevelForKey=lambda k: 2147483630 if k == 19 else (20 if k == 7 else 0),
+        CGWindowListCopyWindowInfo=lambda _o, _n: list(windows_ref),
+        kCGMouseButtonLeft=0,
+        kCGMouseButtonRight=1,
+        kCGMouseButtonCenter=2,
+        kCGHIDEventTap=0,
+        kCGEventMouseMoved="mouse_moved",
+        kCGEventLeftMouseDown="left_down",
+        kCGEventLeftMouseDragged="left_drag",
+        kCGEventLeftMouseUp="left_up",
+        kCGMouseEventClickState=1,
+        CGEventCreateMouseEvent=_create_ev,
+        CGEventSetIntegerValueField=lambda _e, _f, _v: None,
+        CGEventPost=lambda _tap, ev: posted.append(ev),
+        CGWarpMouseCursorPosition=lambda pt: (
+            warps.append(pt),
+            cursor_px.__setitem__(0, (round(pt[0]), round(pt[1]))),
+            0,
+        )[2],
+        CGAssociateMouseAndMouseCursorPosition=lambda _yes: 0,
+    )
+
+    class _Rev2Rt(LocalDesktopRuntime):
+        def __init__(self) -> None:
+            super().__init__()
+            self.system = "darwin"
+
+        def screen_bounds(self) -> tuple[int, int, int, int]:
+            return (0, 0, 1440, 900)
+
+        def foreground_window(self) -> WindowInfo:
+            return safari_fg
+
+        def pointer_position(self) -> tuple[int, int] | None:
+            return cursor_px[0]
+
+    def _lookup(pid: int) -> tuple[str, str] | None:
+        return next(((v[3], v[5]) for v in apps.values() if v[1] == pid and v[5]), None)
+
+    provider_box: list[_FakeAXActionProvider] = []
+    ax_return_hook: list[Callable[[], None] | None] = [None]
+    ax_stub_box: list[AXActivationResult | None] = [None]
+
+    def _run_ax(**kw: Any) -> AXActivationResult:
+        if ax_stub_box[0] is not None:
+            res = ax_stub_box[0]
+        else:
+            res = activate_ax_at_point_from_provider(provider_box[0], **kw)
+        if ax_return_hook[0] is not None:
+            ax_return_hook[0]()
+        return res
+
+    monkeypatch.setattr(desktop_mod, "_macos_app_info_for_pid", _lookup)
+    monkeypatch.setattr(desktop_mod, "activate_macos_ax_at_point", _run_ax)
+
+    rt = _Rev2Rt()
+    base_safety = SafetySettings()
+    safety = SafetySettings(
+        mode="autonomous",
+        takeover_mouse_threshold_px=40,
+        protected_titles=(*base_safety.protected_titles, "privatenote"),
+    )
+    ctrl = MySkyController(rt, AppSettings(safety=safety))
+    tok = _RunToken(1, asyncio.get_running_loop(), guard=ctrl.guard)
+    ctrl._active_token = tok
+
+    def _build_tree(case: str) -> _FakeAXActionProvider:
+        _clear_enhanced_ui_cache()
+        win = _make_chrome_window(7101, "Example")
+
+        def _node(role: str, parent: _ActionNode | None, **kw: Any) -> _ActionNode:
+            rect = kw.pop("rect", (365.0, 548.0, 90.0, 70.0))
+            return _ActionNode(
+                role=role, parent=parent, window=win, window_id=7101, frame=rect, **kw
+            )
+
+        web = _node("AXWebArea", win, rect=(0.0, 100.0, 1440.0, 800.0))
+        hit_err = _K_AX_ERROR_SUCCESS
+        hit_node: _ActionNode | None
+        if case == "neon_popover_webarea":
+            pop = _node("AXPopover", win, title="1Password")
+            pop_web = _node("AXWebArea", pop)
+            hit_node = _node("AXStaticText", pop_web, rect=(400.0, 572.0, 26.0, 24.0))
+        elif case == "neon_secure_disabled_child":
+            sec = _node("AXSecureTextField", web)
+            hit_node = _node("AXButton", sec, enabled=False, actions=("AXPress",))
+        elif case == "astra_secure_subrole_disabled":
+            sec = _node("AXTextField", web, subrole="AXSecureTextField")
+            hit_node = _node("AXButton", sec, enabled=False, actions=("AXPress",))
+        elif case == "neon_secure_deep_child":
+            cur = _node("AXSecureTextField", web)
+            for _ in range(9):
+                cur = _node("AXGroup", cur)
+            hit_node = _node("AXStaticText", cur, rect=(400.0, 572.0, 26.0, 24.0))
+        elif case == "neon_keychain_dialog_disabled_group":
+            dlg = _node("AXDialog", win, title="Keychain Access")
+            grp = _node("AXGroup", dlg, enabled=False)
+            hit_node = _node("AXButton", grp, enabled=True, actions=("AXPress",))
+        elif case == "astra_secure_disabled_group":
+            sec = _node("AXTextField", web, subrole="AXSecureTextField")
+            grp = _node("AXGroup", sec, enabled=False)
+            hit_node = _node("AXButton", grp, enabled=True, actions=("AXPress",))
+        elif case == "astra_sheet_disabled":
+            sheet = _node("AXSheet", web, title="PrivateNote")
+            hit_node = _node("AXButton", sheet, enabled=False, actions=("AXPress",))
+        elif case == "plain_disabled":
+            hit_node = _node("AXButton", web, enabled=False, actions=("AXPress",))
+        elif case == "plain_no_pressable":
+            hit_node = _node("AXStaticText", web, rect=(400.0, 572.0, 26.0, 24.0))
+        elif case == "plain_press_unsupported":
+            hit_node = _node(
+                "AXButton",
+                web,
+                enabled=True,
+                actions=("AXPress",),
+                press_error=_K_AX_ERROR_ACTION_UNSUPPORTED,
+            )
+        elif case == "plain_ack_lost":
+            hit_node = _node(
+                "AXButton",
+                web,
+                enabled=True,
+                actions=("AXPress",),
+                press_error=_K_AX_ERROR_CANNOT_COMPLETE,
+            )
+        elif case == "api_disabled_query":
+            hit_err = _K_AX_ERROR_API_DISABLED
+            hit_node = None
+        elif case == "api_disabled_press":
+            hit_node = _node(
+                "AXButton",
+                web,
+                enabled=True,
+                actions=("AXPress",),
+                press_error=_K_AX_ERROR_API_DISABLED,
+            )
+        else:
+            raise AssertionError(case)
+
+        return _FakeAXActionProvider(
+            hit_resolver=lambda _x, _y: (hit_err, hit_node),
+            app_title="Safari",
+            focused_win=win,
+            accept_enhanced_ui=False,
+        )
+
+    def _reset(wins: list[dict[str, Any]] | None = None) -> None:
+        windows_ref[:] = [_win("safari")] if wins is None else wins
+        posted.clear()
+        warps.clear()
+        ax_return_hook[0] = None
+        ax_stub_box[0] = None
+        create_down_hook[0] = None
+        cursor_px[0] = (80, 400)
+        ctrl.guard.record_dispatched_pointer((80, 400))
+
+    async def _dispatch(act: DesktopAction, aid: str) -> tuple[_DispatchOutcome, Any, str]:
+        return await asyncio.to_thread(
+            ctrl._safe_dispatch_sync, act, aid, safari_fg.title, tok, expected_window=safari_fg
+        )
+
+    click_act = DesktopAction(kind=ActionKind.CLICK, target=target_pt)
+    drag_act = DesktopAction(kind=ActionKind.DRAG, target=target_pt, end_target=drag_end)
+
+    with patch.dict(sys.modules, {"Quartz": fake_quartz}):
+        # 1. P0: All 4 Neon bypass trees + 3 Astra bypass trees -> 0 physical clicks, 0 warps!
+        for case, expected_reason in (
+            ("neon_popover_webarea", "protected_window"),
+            ("neon_secure_disabled_child", "secure_field"),
+            ("astra_secure_subrole_disabled", "secure_field"),
+            ("neon_secure_deep_child", "secure_field"),
+            ("neon_keychain_dialog_disabled_group", "protected_window"),
+            ("astra_secure_disabled_group", "secure_field"),
+            ("astra_sheet_disabled", "protected_window"),
+        ):
+            _reset()
+            provider_box[:] = [_build_tree(case)]
+            direct = activate_ax_at_point_from_provider(
+                provider_box[0],
+                pid=310,
+                x_pt=410.0,
+                y_pt=584.0,
+                screen_bounds=(0, 0, 1440, 900),
+                expected_window_id=7101,
+                expected_window_title="Example",
+                is_protected_title=ctrl.guard.is_protected_window,
+            )
+            assert direct.reason_code == expected_reason and direct.ancestors_verified_safe is False
+            assert provider_box[0].live_handles == {}
+
+            out, _rec, _det = await _dispatch(click_act, f"p0-{case}")
+            assert out is _DispatchOutcome.BLOCKED and warps == [] and posted == []
+
+        # 2. Positive controls: verified safe foreground trees pass 3/3 via physical fallback.
+        for case in ("plain_disabled", "plain_no_pressable", "plain_press_unsupported"):
+            _reset()
+            provider_box[:] = [_build_tree(case)]
+            out, rec, det = await _dispatch(click_act, f"pos-{case}")
+            assert out is _DispatchOutcome.DISPATCHED and rec and rec.ok and det == ""
+            assert any(ev[0] == "left_down" for ev in posted)
+
+        # 3. P1-2: -25211 (query & press) -> permission_denied (0 clicks); -25204 ack-lost -> 0 PhysicalDown!
+        for case in ("api_disabled_query", "api_disabled_press", "plain_ack_lost"):
+            _reset()
+            provider_box[:] = [_build_tree(case)]
+            out, _rec, _det = await _dispatch(click_act, f"p12-{case}")
+            assert out is _DispatchOutcome.BLOCKED and warps == [] and posted == []
+
+        # 4. P1-1: AX-return window swap (other/sibling/retitle/reskin/modal) & mixed-gap (modal -> Dock) -> 0 warps, 0 down!
+        for swap_key in ("other", "sibling", "retitle", "reskin", "modal"):
+            _reset()
+            provider_box[:] = [_build_tree("plain_disabled")]
+            ax_return_hook[0] = lambda k=swap_key: windows_ref.__setitem__(
+                slice(None), [_win(k)] + ([] if k in {"retitle", "reskin"} else [_win("safari")])
+            )
+            out, _rec, det = await _dispatch(click_act, f"p11-axret-{swap_key}")
+            assert out is _DispatchOutcome.BLOCKED and "target window changed" in det.lower()
+            assert warps == [] and posted == []
+
+        _reset(wins=[_win("back"), _win("modal"), _win("safari")])
+        ax_stub_box[0] = AXActivationResult(
+            ok=False, reason_code="window_unverified", detail="blocked: outside"
+        )
+        ax_return_hook[0] = lambda: windows_ref.__setitem__(slice(None), [_win("back")])
+        out_mix, _rec, det_mix = await _dispatch(click_act, "p11-mixed-gap")
+        assert out_mix is _DispatchOutcome.BLOCKED and "target window changed" in det_mix.lower()
+        assert warps == [] and posted == []
+
+        # 5. P2-2: Window swap injected during CGEventCreateMouseEvent(down) -> caught BEFORE CGEventPost(down)!
+        _reset()
+        provider_box[:] = [_build_tree("plain_disabled")]
+        create_down_hook[0] = lambda: windows_ref.insert(0, _win("other"))
+        out_cd, _rec, det_cd = await _dispatch(click_act, "p22-create-down-swap")
+        assert out_cd is _DispatchOutcome.BLOCKED and "target window changed" in det_cd.lower()
+        assert not any(ev[0] == "left_down" for ev in posted)
+
+        # 6. P2-3: CoreServicesUIAgent layer=0 DRAG blocked & fullscreen CoreServicesUIAgent CLICK blocked!
+        _reset(wins=[_win("modal0"), _win("safari")])
+        out_dm0, _rec, _det = await _dispatch(drag_act, "p23-drag-modal0")
+        assert out_dm0 is _DispatchOutcome.BLOCKED and warps == [] and posted == []
+
+        _reset(wins=[_win("modal_fs"), _win("safari")])
+        ax_stub_box[0] = AXActivationResult(
+            ok=False, reason_code="window_unverified", detail="blocked: outside"
+        )
+        out_fs, _rec, _det = await _dispatch(click_act, "p23-click-modal-fullscreen")
+        assert out_fs is _DispatchOutcome.BLOCKED and warps == [] and posted == []
+
+
+def test_macos_rev2_p2_dock_wait_real_subprocess_budget_and_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    """Rev 2 P2-1: real subprocess Popen honors remaining Dock wait budget (<=250ms) and kills on cancel (<100ms)."""
+    if sys.platform == "win32":
+        pytest.skip("POSIX executable shebang script required")
+    import threading
+    import time
+
+    slow_cli = tmp_path / "slow_lsappinfo.py"
+    slow_cli.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(2.0)\n", encoding="utf-8")
+    slow_cli.chmod(0o755)
+
+    fake_quartz = SimpleNamespace(CGWindowListCopyWindowInfo=lambda *_a: [])
+    rt = LocalDesktopRuntime()
+    rt.system = "darwin"
+
+    with (
+        patch.dict(sys.modules, {"Quartz": fake_quartz}),
+        patch.object(desktop_mod, "_LSAPPINFO_PATH", str(slow_cli)),
+        patch.object(desktop_mod, "_use_macos_lsappinfo_frontmost", lambda: True),
+        patch.object(desktop_mod, "_lsappinfo_available", lambda: True),
+    ):
+        # 1. Slow lsappinfo without cancel is strictly bounded by the 250ms Dock budget (never 2000ms).
+        t0 = time.monotonic()
+        with rt.pin_action_prep({"_is_cancelled": lambda: False}):
+            rt._macos_wait_after_dock_click()
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        assert 200.0 <= elapsed_ms <= 450.0, elapsed_ms
+
+        # 2. Cancel at 40ms kills the slow child subprocess via Popen poll and exits rapidly.
+        stop = threading.Event()
+        fired_at: list[float] = []
+
+        def _fire() -> None:
+            fired_at.append(time.monotonic())
+            stop.set()
+
+        tm = threading.Timer(0.04, _fire)
+        t1 = time.monotonic()
+        tm.start()
+        try:
+            with rt.pin_action_prep({"_is_cancelled": stop.is_set}):
+                rt._macos_wait_after_dock_click()
+        finally:
+            end = time.monotonic()
+            tm.cancel()
+            tm.join()
+        assert fired_at, "cancel timer did not fire"
+        after_cancel_ms = (end - fired_at[0]) * 1000.0
+        total_ms = (end - t1) * 1000.0
+        assert after_cancel_ms < 120.0, (total_ms, after_cancel_ms)
+        assert total_ms < 180.0, (total_ms, after_cancel_ms)

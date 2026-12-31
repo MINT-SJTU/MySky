@@ -42,6 +42,7 @@ _K_AX_ERROR_CANNOT_COMPLETE = -25204
 _K_AX_ERROR_ATTR_UNSUPPORTED = -25205
 _K_AX_ERROR_ACTION_UNSUPPORTED = -25206
 _K_AX_ERROR_NOT_IMPLEMENTED = -25208
+_K_AX_ERROR_API_DISABLED = -25211
 _K_AX_ERROR_NO_VALUE = -25212
 _K_AX_ERROR_PARAM_ATTR_UNSUPPORTED = -25213
 _K_AX_PRESS_ACTION = "AXPress"
@@ -300,6 +301,7 @@ class AXActivationResult:
     role: str = ""
     subrole: str = ""
     ax_error: int = 0
+    ancestors_verified_safe: bool = False
 
 
 class AXActionProvider(Protocol):
@@ -661,6 +663,22 @@ class _AXPointActivator:
                     "",
                     AXActivationResult(ok=False, reason_code="cancelled", detail="cancelled"),
                 )
+            if err == _K_AX_ERROR_API_DISABLED:
+                return (
+                    None,
+                    owned,
+                    "",
+                    "",
+                    AXActivationResult(
+                        ok=False,
+                        reason_code="permission_denied",
+                        detail=(
+                            "blocked: macOS independent activation unavailable "
+                            f"(Accessibility API disabled, AXError={err})"
+                        ),
+                        ax_error=err,
+                    ),
+                )
             if err != _K_AX_ERROR_SUCCESS or hit_elem is None:
                 return (
                     None,
@@ -769,6 +787,11 @@ class _AXPointActivator:
                     break
 
                 if self._node_is_enabled(current) is False:
+                    enclosing_err = self._verify_enclosing_containers_safe(
+                        hit_elem, owned, check_disabled=False
+                    )
+                    if enclosing_err is not None:
+                        return (None, owned, ax_role, sub_res.value, enclosing_err)
                     return (
                         None,
                         owned,
@@ -783,6 +806,7 @@ class _AXPointActivator:
                             ),
                             role=ax_role,
                             subrole=sub_res.value,
+                            ancestors_verified_safe=True,
                         ),
                     )
 
@@ -839,6 +863,11 @@ class _AXPointActivator:
 
             if fallback_node is not None:
                 return (fallback_node, owned, fallback_role, fallback_subrole, None)
+            enclosing_err = self._verify_enclosing_containers_safe(
+                hit_elem, owned, check_disabled=False
+            )
+            if enclosing_err is not None:
+                return (None, owned, "", "", enclosing_err)
             return (
                 None,
                 owned,
@@ -851,6 +880,7 @@ class _AXPointActivator:
                         "blocked: macOS independent activation unavailable "
                         "(no clickable accessibility control at target)"
                     ),
+                    ancestors_verified_safe=True,
                 ),
             )
         except BaseException:
@@ -859,16 +889,22 @@ class _AXPointActivator:
             raise
 
     def _verify_enclosing_containers_safe(
-        self, target_node: Any, owned: list[Any]
+        self, target_node: Any, owned: list[Any], *, check_disabled: bool = True
     ) -> AXActivationResult | None:
         """Walk ancestors of `target_node` to a verified `AXWindow`/`AXApplication` boundary.
 
         Fails closed on parent IPC/type errors, cycles, truncated chains, missing root boundary,
-        enclosing secure fields, protected containers, and disabled ancestors.
+        enclosing secure fields, and protected containers. When `check_disabled=True`, records the
+        first disabled ancestor but still finishes walking to the root so any higher secure field
+        or protected container always takes precedence over `target_disabled`.
         """
+        target_role = self._provider.role(target_node)
+        if target_role == "AXApplication":
+            return None
         cur = target_node
         visited: list[Any] = [target_node]
         reached_root = False
+        disabled_err: AXActivationResult | None = None
         for _ in range(_MAX_WINDOW_WALK_DEPTH):
             if self._is_cancelled():
                 return AXActivationResult(ok=False, reason_code="cancelled", detail="cancelled")
@@ -881,6 +917,8 @@ class _AXPointActivator:
                 )
             nxt = parent_res.value
             if nxt is None:
+                if target_role == "AXWindow" and cur is target_node:
+                    reached_root = True
                 break
             owned.append(nxt)
             if any(self._provider.is_same(nxt, seen) for seen in visited):
@@ -949,8 +987,8 @@ class _AXPointActivator:
                     )
                 reached_root = True
                 break
-            if self._node_is_enabled(nxt) is False:
-                return AXActivationResult(
+            if check_disabled and disabled_err is None and self._node_is_enabled(nxt) is False:
+                disabled_err = AXActivationResult(
                     ok=False,
                     reason_code="target_disabled",
                     detail=(
@@ -959,6 +997,7 @@ class _AXPointActivator:
                     ),
                     role=ax_role,
                     subrole=sub_res.value,
+                    ancestors_verified_safe=True,
                 )
             if ax_role == "AXWindow":
                 reached_root = True
@@ -970,7 +1009,7 @@ class _AXPointActivator:
                 reason_code="protected_window",
                 detail="blocked: protected foreground window",
             )
-        return None
+        return disabled_err
 
     def _maybe_enable_enhanced_ui(self, app_node: Any) -> tuple[bool, float | None]:
         """Enable Chrome/Chromium/Electron lazy AX tree once per PID and track hydration state."""
@@ -1130,6 +1169,18 @@ class _AXPointActivator:
             if self._is_cancelled():
                 return AXActivationResult(ok=False, reason_code="cancelled", detail="cancelled")
             press_err = self._provider.perform_action(target_node, _K_AX_PRESS_ACTION)
+            if press_err == _K_AX_ERROR_API_DISABLED:
+                return AXActivationResult(
+                    ok=False,
+                    reason_code="permission_denied",
+                    detail=(
+                        "blocked: macOS independent activation unavailable "
+                        f"(Accessibility API disabled, AXError={press_err})"
+                    ),
+                    role=target_role,
+                    subrole=target_subrole,
+                    ax_error=press_err,
+                )
             if press_err != _K_AX_ERROR_SUCCESS:
                 return AXActivationResult(
                     ok=False,
@@ -1141,6 +1192,7 @@ class _AXPointActivator:
                     role=target_role,
                     subrole=target_subrole,
                     ax_error=press_err,
+                    ancestors_verified_safe=(press_err == _K_AX_ERROR_ACTION_UNSUPPORTED),
                 )
             return AXActivationResult(
                 ok=True,
