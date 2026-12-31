@@ -7,7 +7,7 @@ export const normalizeLocalAsrModel = (raw: unknown): LocalAsrModel =>
 
 export type VoiceDenoiseMode = "off" | "balanced" | "neural";
 export type VoiceSensitivity = "high" | "balanced" | "strict";
-export type VadBackendKind = "silero" | "fire_red" | "energy";
+export type VadBackendKind = "silero" | "energy";
 export type SafetyMode = "supervised" | "guide" | "autonomous";
 export type EngineState = "idle" | "running" | "waiting_user";
 export type ActionFormat = "skydive_17" | "json";
@@ -46,8 +46,6 @@ export interface AudioCapabilities {
   apple_silicon?: boolean;
   mlx_audio_installed?: boolean;
   sherpa_onnx_installed: boolean;
-  qwen3_torch_installed?: boolean;
-  cuda_available?: boolean;
   local_asr_model?: LocalAsrModel;
   local_asr_engine?: string;
   local_asr_ready: boolean;

@@ -220,8 +220,7 @@ export function describeLocalAudioCapabilities(
   selectedAsrModel?: LocalAsrModel,
 ) {
   if (!caps) return { vadLabel: "检测中", vadReady: true, denoiserWarning: "", asrHint: "" };
-  const vadLabel =
-    caps.vad_backend === "silero" ? "Silero 神经 VAD" : caps.vad_backend === "fire_red" ? "FireRedVAD 神经检测" : "能量频谱 VAD 回退";
+  const vadLabel = caps.vad_backend === "silero" ? "Silero 神经 VAD" : "能量频谱 VAD 回退";
   const denoiserWarning =
     denoiseMode === "neural" && !caps.gtcrn_denoiser_ready
       ? caps.gtcrn_denoiser_hint || "未检测到 gtcrn_simple.onnx，当前将自动回退到标准降噪；运行 mysky setup-voice 可一键下载"

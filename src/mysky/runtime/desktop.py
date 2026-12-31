@@ -134,6 +134,10 @@ _MACOS_SCREENCAPTURE_TIMEOUT_S = 5
 _MACOS_FLOATING_OVERLAY_MIN_LAYER = 1000
 _MACOS_DOCK_WINDOW_LEVEL = 20
 _MACOS_DOCK_BUNDLE_ID = "com.apple.dock"
+_MACOS_SAFE_MODAL_BUNDLE_IDS: frozenset[str] = frozenset({"com.apple.coreservices.uiagent"})
+_MACOS_FOREGROUND_FALLBACK_REASONS: frozenset[str] = frozenset(
+    {"no_pressable_target", "target_disabled", "ax_press_failed"}
+)
 _MACOS_FULLSCREEN_PASS_THROUGH_BIDS: frozenset[str] = frozenset(
     {"com.apple.screencaptureui", "com.apple.notificationcenterui"}
 )
@@ -200,6 +204,8 @@ _MACOS_DRAG_HOVER_SETTLE_S = 0.015
 _MACOS_DRAG_DOWN_SETTLE_S = 0.03
 _MACOS_OPEN_APP_FOCUS_TIMEOUT_S = 0.5
 _MACOS_OPEN_APP_FOCUS_POLL_S = 0.025
+_MACOS_DOCK_CLICK_FOCUS_TIMEOUT_S = 0.25
+_MACOS_DOCK_CLICK_FOCUS_POLL_S = 0.025
 _ENV_PROTECTION_LOCK = threading.Lock()
 _ENV_PROTECTION_CACHE_KEY: tuple[str, str, str, str] | None = None
 _ENV_PROTECTION_GUARD: SafetyGuard | None = None
@@ -585,6 +591,7 @@ class _MacOSBoundTarget(NamedTuple):
     layer: int
     owner_name: str
     title: str
+    bundle_id: str = ""
 
 
 _MACOS_LSAPPINFO_TIMEOUT_S = 0.8
@@ -1155,7 +1162,6 @@ def doctor_checks() -> dict[str, Any]:
     apple_silicon = is_apple_silicon()
     mlx_audio_installed = _has_module("mlx_audio")
     sherpa_installed = _has_module("sherpa_onnx")
-    qwen3_torch_installed = _has_module("torch") and _has_module("qwen_asr")
     local_asr_model = coerce_local_asr_model(
         os.environ.get("MYSKY_LOCAL_ASR_MODEL", ""), DEFAULT_LOCAL_ASR_MODEL
     )
@@ -1181,8 +1187,6 @@ def doctor_checks() -> dict[str, Any]:
         "apple_silicon": apple_silicon,
         "mlx_audio_installed": mlx_audio_installed,
         "sherpa_onnx_installed": sherpa_installed,
-        "qwen3_torch_installed": qwen3_torch_installed,
-        "cuda_available": bool(audio_caps.get("cuda_available", False)),
         "local_asr_model": local_asr_model,
         "local_asr_engine": local_asr_engine,
         "local_asr_ready": bool(local_asr_ready),
@@ -1336,7 +1340,6 @@ class LocalDesktopRuntime(DesktopRuntime):
         self._green_cursor_px: tuple[int, int] | None = None
         self._green_cursor_norm: NormCoord | None = None
         self._last_macos_foreground_win: WindowInfo | None = None
-        self._last_macos_foreground_mono: float = 0.0
         self._configured_protected_title: Callable[[str], bool] | None = None
         self._configured_protected_bundle_id: Callable[[str], bool] | None = None
         self._win32_dxgi: DxgiDesktopDuplicator | None = None
@@ -2721,7 +2724,6 @@ class LocalDesktopRuntime(DesktopRuntime):
             fast_win = self._macos_foreground_inprocess()
             win = fast_win if fast_win is not None else self._macos_foreground_applescript()
             self._last_macos_foreground_win = win
-            self._last_macos_foreground_mono = time.monotonic()
             self._maybe_warm_macos_ax_window(win)
             return win
         if self.system == "windows":
@@ -3371,6 +3373,7 @@ class LocalDesktopRuntime(DesktopRuntime):
         bounds: tuple[int, int, int, int],
         allow_foreground: bool = False,
         allow_dock: bool = False,
+        allow_safe_modal: bool = False,
         expected_pid: int | None = None,
         expected_cg_wid: int | None = None,
         is_protected_title: Callable[[str], bool] | None = None,
@@ -3454,22 +3457,25 @@ class LocalDesktopRuntime(DesktopRuntime):
                     return ("blocked: protected target window", None, frozenset())
                 if _info_protected(pid_cache.get((hit.owner_pid, hit.window_id))):
                     return ("blocked: protected target window", None, frozenset())
-                if hit.layer not in allowed_layers:
+                if hit.layer not in allowed_layers and not (allow_safe_modal and hit.layer > 0):
                     return ("", None, frozenset())
                 bound_targets.append((px, py, hit))
 
-            for _, _, hit in bound_targets:
+            for idx, (px, py, hit) in enumerate(bound_targets):
                 app_info = _resolve_pid(hit.owner_pid, hit.window_id)
-                if app_info is None or not app_info[1]:
-                    return ("", None, frozenset())
                 if _info_protected(app_info):
                     return ("blocked: protected target window", None, frozenset())
-                if (
-                    allow_dock
-                    and hit.layer == dock_level
-                    and app_info[1].lower() != _MACOS_DOCK_BUNDLE_ID
-                ):
+                if app_info is None or not app_info[1]:
                     return ("", None, frozenset())
+                bid = app_info[1].lower()
+                if hit.layer > 0:
+                    is_dock_ok = (
+                        allow_dock and hit.layer == dock_level and bid == _MACOS_DOCK_BUNDLE_ID
+                    )
+                    is_modal_ok = allow_safe_modal and bid in _MACOS_SAFE_MODAL_BUNDLE_IDS
+                    if not (is_dock_ok or is_modal_ok):
+                        return ("", None, frozenset())
+                bound_targets[idx] = (px, py, hit._replace(bundle_id=bid))
 
         ignored_frozen = frozenset(ignored_backdrops)
         if verify_final:
@@ -3500,7 +3506,10 @@ class LocalDesktopRuntime(DesktopRuntime):
         dock_level = snapshot[2]
         prot_title, _ = self._resolve_protection_predicates(is_protected_title=is_protected_title)
         for px, py, expected in targets:
-            is_dock = expected.layer == dock_level
+            is_dock = expected.layer == dock_level and expected.bundle_id in {
+                "",
+                _MACOS_DOCK_BUNDLE_ID,
+            }
             hit_err, hit = self._macos_hit_test_in_snapshot(
                 snapshot,
                 px,
@@ -3515,7 +3524,7 @@ class LocalDesktopRuntime(DesktopRuntime):
                     "blocked",
                     hit_err or "blocked: macOS target window changed before input",
                 )
-            if hit != expected:
+            if hit is None or hit._replace(bundle_id=expected.bundle_id) != expected:
                 if hit is not None and any(
                     cand and prot_title(cand) for cand in (hit.owner_name, hit.title)
                 ):
@@ -3596,6 +3605,32 @@ class LocalDesktopRuntime(DesktopRuntime):
             recheck=_recheck_and_verify,
         )
 
+    def _macos_wait_after_dock_click(self) -> None:
+        """Bounded wait after a Dock click so a woken hidden app exposes a readable layer-0 window."""
+        deadline = time.monotonic() + _MACOS_DOCK_CLICK_FOCUS_TIMEOUT_S
+        while True:
+            if self._is_dispatch_cancelled():
+                return
+            try:
+                fg = self._macos_foreground_inprocess()
+            except Exception:
+                return
+            if fg is None or self._is_dispatch_cancelled():
+                return
+            fg_bid = fg.bundle_id.strip().lower()
+            is_dock_fg = (
+                fg_bid == _MACOS_DOCK_BUNDLE_ID
+                if fg_bid
+                else fg.app_name.strip().lower() in {"dock", "程序坞"}
+            )
+            if fg.readable and not is_dock_fg:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return
+            if not self._sleep_dispatch_settle(min(_MACOS_DOCK_CLICK_FOCUS_POLL_S, remaining)):
+                return
+
     def _macos_dispatch_independent_pointer(self, action: DesktopAction) -> str:
         """Move or activate via macOS Accessibility without moving the macOS system pointer."""
         assert action.target is not None
@@ -3638,13 +3673,14 @@ class LocalDesktopRuntime(DesktopRuntime):
             raise DispatchAborted("cancelled", "cancelled")
         if not self._macos_strict_independent_cursor() and (
             res.reason_code == "window_unverified"
-            or (res.reason_code == "no_pressable_target" and res.ax_error != 0)
+            or res.reason_code in _MACOS_FOREGROUND_FALLBACK_REASONS
         ):
             fallback_block, bound_targets, ignored_backdrops = self._macos_bind_safe_targets(
                 [(px, py)],
                 bounds=bounds,
-                allow_foreground=False,
+                allow_foreground=res.reason_code != "window_unverified",
                 allow_dock=True,
+                allow_safe_modal=True,
                 expected_pid=pid,
                 expected_cg_wid=expected_cg_wid,
                 is_protected_title=is_protected_title,
@@ -3663,6 +3699,9 @@ class LocalDesktopRuntime(DesktopRuntime):
                         is_protected_title=is_protected_title,
                     ),
                 )
+                target = bound_targets[0][2]
+                if target.layer > 0 and target.bundle_id == _MACOS_DOCK_BUNDLE_ID:
+                    self._macos_wait_after_dock_click()
                 return f"macos click ({px}, {py})"
             if fallback_block:
                 raise DispatchAborted("blocked", fallback_block)

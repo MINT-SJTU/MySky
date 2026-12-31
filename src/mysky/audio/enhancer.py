@@ -152,8 +152,6 @@ def probe_local_audio_capabilities(audio_cfg: AudioSettings | None = None) -> di
         "apple_silicon": apple,
         "mlx_audio_installed": mlx_ok,
         "sherpa_onnx_installed": sh_ok,
-        "qwen3_torch_installed": False,
-        "cuda_available": False,
         "local_asr_model": model,
         "local_asr_engine": eng,
         "local_asr_ready": bool(asr_ready and dep_ok),
