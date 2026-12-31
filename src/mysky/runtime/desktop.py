@@ -642,14 +642,11 @@ def _run_macos_subprocess(
         raise
 
 
-def _macos_frontmost_info_via_lsappinfo(
-    timeout_s: float | None = None,
-) -> tuple[int, str, str] | None:
+def _macos_frontmost_info_via_lsappinfo() -> tuple[int, str, str] | None:
     """Query live LaunchServices frontmost `(pid, app_name, bundle_id)` without AppKit."""
-    base_timeout = 2.0 if timeout_s is None else max(0.0, float(timeout_s))
-    deadline = time.monotonic() + base_timeout
+    deadline = time.monotonic() + 2.0
     try:
-        proc_front = _run_macos_subprocess([_LSAPPINFO_PATH, "front"], timeout_s=base_timeout)
+        proc_front = _run_macos_subprocess([_LSAPPINFO_PATH, "front"], timeout_s=2.0)
         asn = (
             _extract_lsappinfo_asn(proc_front.stdout or "") if proc_front.returncode == 0 else None
         )
@@ -2553,7 +2550,7 @@ class LocalDesktopRuntime(DesktopRuntime):
         )
 
     @classmethod
-    def _macos_foreground_inprocess(cls, timeout_s: float | None = None) -> WindowInfo | None:
+    def _macos_foreground_inprocess(cls) -> WindowInfo | None:
         try:
             import Quartz
         except Exception:
@@ -2573,17 +2570,9 @@ class LocalDesktopRuntime(DesktopRuntime):
             if ws_cls is None:
                 return None
 
-        deadline = None if timeout_s is None else (time.monotonic() + max(0.0, float(timeout_s)))
-
         def _read_front(pump_timeout_s: float = 0.0) -> _MacFrontmostApp:
             if use_lsappinfo:
-                if deadline is not None:
-                    rem = deadline - time.monotonic()
-                    if rem <= 0.0:
-                        return _MacFrontmostApp(None, "", False, "")
-                    live = _macos_frontmost_info_via_lsappinfo(timeout_s=rem)
-                else:
-                    live = _macos_frontmost_info_via_lsappinfo()
+                live = _macos_frontmost_info_via_lsappinfo()
                 if live is None:
                     return _MacFrontmostApp(None, "", False, "")
                 return _MacFrontmostApp(live[0], live[1], False, live[2])
@@ -3715,24 +3704,12 @@ class LocalDesktopRuntime(DesktopRuntime):
     def _macos_wait_after_dock_click(self) -> None:
         """Bounded wait after a Dock click so a woken hidden app exposes a readable layer-0 window."""
         deadline = time.monotonic() + _MACOS_DOCK_CLICK_FOCUS_TIMEOUT_S
-        use_timeout_arg = (
-            type(self)._macos_foreground_inprocess
-            is LocalDesktopRuntime._macos_foreground_inprocess
-            and "_macos_foreground_inprocess" not in self.__dict__
-        )
         with _macos_lookup_abort_scope(self._is_dispatch_cancelled, deadline_mono=deadline):
             while True:
-                if self._is_dispatch_cancelled():
-                    return
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
+                if self._is_dispatch_cancelled() or time.monotonic() >= deadline:
                     return
                 try:
-                    fg = (
-                        self._macos_foreground_inprocess(timeout_s=remaining)
-                        if use_timeout_arg
-                        else self._macos_foreground_inprocess()
-                    )
+                    fg = self._macos_foreground_inprocess()
                 except Exception:
                     return
                 if fg is None or self._is_dispatch_cancelled():
@@ -3825,6 +3802,19 @@ class LocalDesktopRuntime(DesktopRuntime):
                 verify_final=True,
             )
             if fallback_block is None and bound_targets:
+                target = bound_targets[0][2]
+                if (
+                    is_cross_window_fallback
+                    and not is_safe_foreground_fallback
+                    and target.owner_pid == pid
+                    and res.reason_code == "window_unverified"
+                    and res.hit_window_id is not None
+                    and target.window_id != res.hit_window_id
+                ):
+                    raise DispatchAborted(
+                        "blocked",
+                        "blocked: macOS target window changed before input",
+                    )
                 self._macos_physical_click_at(
                     px,
                     py,
@@ -3836,7 +3826,6 @@ class LocalDesktopRuntime(DesktopRuntime):
                         is_protected_title=is_protected_title,
                     ),
                 )
-                target = bound_targets[0][2]
                 if target.layer > 0 and target.bundle_id == _MACOS_DOCK_BUNDLE_ID:
                     self._macos_wait_after_dock_click()
                 return f"macos click ({px}, {py})"

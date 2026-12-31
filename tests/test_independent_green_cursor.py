@@ -5935,3 +5935,294 @@ def test_macos_rev2_p2_dock_wait_real_subprocess_budget_and_cancel(
         total_ms = (end - t1) * 1000.0
         assert after_cancel_ms < 120.0, (total_ms, after_cancel_ms)
         assert total_ms < 180.0, (total_ms, after_cancel_ms)
+
+
+@pytest.mark.asyncio
+async def test_macos_rev3_same_pid_second_window_security_and_hit_window_id_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rev 3 P0 & P2: same-PID second-window secure/sheet blocks, hit_window_id lock, safe second-window parity, and Dock single-channel deadline cleanup."""
+    import inspect
+
+    monkeypatch.delenv("MYSKY_MACOS_STRICT_INDEPENDENT_CURSOR", raising=False)
+    monkeypatch.setenv("MYSKY_SHELL_PID", "777")
+
+    # P2: _macos_foreground_inprocess and _macos_frontmost_info_via_lsappinfo drop timeout_s.
+    assert (
+        "timeout_s"
+        not in inspect.signature(LocalDesktopRuntime._macos_foreground_inprocess).parameters
+    )
+    assert (
+        "timeout_s"
+        not in inspect.signature(desktop_mod._macos_frontmost_info_via_lsappinfo).parameters
+    )
+
+    cursor_px = [(80, 400)]
+    posted: list[tuple[str, tuple[float, float], int]] = []
+    warps: list[tuple[float, float]] = []
+    target_pt = NormCoord(285, 650)  # (410, 584) -> falls inside left-side second window (0..730)
+
+    def _cg_win(
+        wid: int, pid: int, owner: str, title: str, bounds_xy: tuple[float, float, float, float]
+    ) -> dict[str, Any]:
+        return {
+            "kCGWindowNumber": wid,
+            "kCGWindowOwnerPID": pid,
+            "kCGWindowLayer": 0,
+            "kCGWindowAlpha": 1.0,
+            "kCGWindowOwnerName": owner,
+            "kCGWindowName": title,
+            "kCGWindowBounds": {
+                "X": bounds_xy[0],
+                "Y": bounds_xy[1],
+                "Width": bounds_xy[2],
+                "Height": bounds_xy[3],
+            },
+        }
+
+    front_cg = _cg_win(7101, 310, "Safari", "Front", (740.0, 25.0, 700.0, 875.0))
+    second_cg = _cg_win(7103, 310, "Safari", "Other", (0.0, 25.0, 730.0, 875.0))
+    mail_cg = _cg_win(7102, 311, "Mail", "Inbox", (0.0, 25.0, 730.0, 875.0))
+    windows_ref: list[dict[str, Any]] = [second_cg, front_cg]
+
+    safari_fg = WindowInfo(
+        title="Front",
+        app_name="Safari",
+        owner_name="Safari",
+        window_id="cgwin:310:7101",
+        readable=True,
+        bounds=(740, 25, 700, 875),
+        bundle_id="com.apple.Safari",
+    )
+
+    fake_quartz = SimpleNamespace(
+        kCGWindowListOptionOnScreenOnly=1,
+        kCGNullWindowID=0,
+        kCGCursorWindowLevelKey=19,
+        kCGDockWindowLevelKey=7,
+        CGWindowLevelForKey=lambda k: 2147483630 if k == 19 else (20 if k == 7 else 0),
+        CGWindowListCopyWindowInfo=lambda _o, _n: list(windows_ref),
+        kCGMouseButtonLeft=0,
+        kCGMouseButtonRight=1,
+        kCGMouseButtonCenter=2,
+        kCGHIDEventTap=0,
+        kCGEventMouseMoved="mouse_moved",
+        kCGEventLeftMouseDown="left_down",
+        kCGEventLeftMouseUp="left_up",
+        kCGMouseEventClickState=1,
+        CGEventCreateMouseEvent=lambda _s, typ, pt, btn: (typ, pt, btn),
+        CGEventSetIntegerValueField=lambda _e, _f, _v: None,
+        CGEventPost=lambda _tap, ev: posted.append(ev),
+        CGWarpMouseCursorPosition=lambda pt: (
+            warps.append(pt),
+            cursor_px.__setitem__(0, (round(pt[0]), round(pt[1]))),
+            0,
+        )[2],
+        CGAssociateMouseAndMouseCursorPosition=lambda _yes: 0,
+    )
+
+    class _Rev3Rt(LocalDesktopRuntime):
+        def __init__(self) -> None:
+            super().__init__()
+            self.system = "darwin"
+
+        def screen_bounds(self) -> tuple[int, int, int, int]:
+            return (0, 0, 1440, 900)
+
+        def foreground_window(self) -> WindowInfo:
+            return safari_fg
+
+        def pointer_position(self) -> tuple[int, int] | None:
+            return cursor_px[0]
+
+    pid_map = {310: ("Safari", "com.apple.Safari"), 311: ("Mail", "com.apple.mail")}
+    provider_box: list[_FakeAXActionProvider] = []
+    ax_stub_box: list[AXActivationResult | None] = [None]
+
+    def _run_ax(**kw: Any) -> AXActivationResult:
+        if ax_stub_box[0] is not None:
+            return ax_stub_box[0]
+        return activate_ax_at_point_from_provider(provider_box[0], **kw)
+
+    monkeypatch.setattr(desktop_mod, "_macos_app_info_for_pid", lambda pid: pid_map.get(pid))
+    monkeypatch.setattr(desktop_mod, "activate_macos_ax_at_point", _run_ax)
+
+    rt = _Rev3Rt()
+    base_safety = SafetySettings()
+    safety = SafetySettings(
+        mode="supervised",
+        takeover_mouse_threshold_px=40,
+        protected_titles=(*base_safety.protected_titles, "PrivateNote"),
+    )
+    ctrl = MySkyController(rt, AppSettings(safety=safety))
+    tok = _RunToken(1, asyncio.get_running_loop(), guard=ctrl.guard)
+    ctrl._active_token = tok
+
+    def _build_second_tree(
+        case: str, *, second_wid: int = 7103
+    ) -> tuple[_FakeAXActionProvider, _ActionNode]:
+        _clear_enhanced_ui_cache()
+        front = _make_chrome_window(7101, "Front")
+        front.frame = (740.0, 25.0, 700.0, 875.0)
+        sec_win = _make_chrome_window(second_wid, "Other")
+        sec_win.frame = (0.0, 25.0, 730.0, 875.0)
+
+        def _elem(role: str, parent: _ActionNode | None, **kw: Any) -> _ActionNode:
+            return _ActionNode(
+                role=role,
+                window=sec_win,
+                window_id=second_wid,
+                parent=parent,
+                frame=(390.0, 560.0, 45.0, 46.0),
+                **kw,
+            )
+
+        web = _elem("AXWebArea", sec_win)
+        sec_sub = _elem("AXTextField", web, subrole="AXSecureTextField")
+        sec_role = _elem("AXSecureTextField", web)
+        sheet = _elem("AXSheet", web, title="PrivateNote")
+        popover = _elem("AXPopover", web, title="1Password")
+
+        if case == "second_secure_subrole":
+            hit = sec_sub
+        elif case == "second_secure_role":
+            hit = sec_role
+        elif case == "second_secure_descendant":
+            hit = _elem("AXButton", sec_sub, enabled=False, actions=("AXPress",))
+        elif case == "second_sheet":
+            hit = _elem("AXButton", sheet, enabled=False)
+        elif case == "second_popover":
+            hit = _elem("AXButton", popover, enabled=False)
+        elif case == "second_cycle":
+            hit = _elem("AXButton", web, enabled=False)
+            web.parent = hit
+        elif case == "second_truncated":
+            hit = _elem("AXButton", None, enabled=False)
+        elif case == "second_parent_timeout":
+            hit = _elem("AXButton", web, enabled=False, parent_error=_K_AX_ERROR_CANNOT_COMPLETE)
+        elif case == "second_missing_role":
+            hit = _elem("AXButton", _elem("", web), enabled=False)
+        elif case == "second_ordinary":
+            hit = _elem("AXButton", web, enabled=False)
+        elif case == "second_window":
+            hit = sec_win
+        elif case == "second_web":
+            hit = web
+        else:
+            raise AssertionError(case)
+
+        prov = _FakeAXActionProvider(
+            hit_resolver=lambda _x, _y: (_K_AX_ERROR_SUCCESS, hit),
+            app_title="Safari",
+            focused_win=front,
+            accept_enhanced_ui=False,
+        )
+        return prov, hit
+
+    def _reset(wins: list[dict[str, Any]] | None = None) -> None:
+        windows_ref[:] = [second_cg, front_cg] if wins is None else wins
+        posted.clear()
+        warps.clear()
+        ax_stub_box[0] = None
+        cursor_px[0] = (80, 400)
+        ctrl.guard.record_dispatched_pointer((80, 400))
+
+    async def _dispatch(aid: str) -> tuple[_DispatchOutcome, Any, str]:
+        return await asyncio.to_thread(
+            ctrl._safe_dispatch_sync,
+            DesktopAction(kind=ActionKind.CLICK, target=target_pt),
+            aid,
+            safari_fg.title,
+            tok,
+            expected_window=safari_fg,
+        )
+
+    with patch.dict(sys.modules, {"Quartz": fake_quartz}):
+        # 1. Protected/secure/malformed targets in same-PID second window: 0 warps, 0 clicks, 0 leaks!
+        for case, expected_reason in (
+            ("second_secure_subrole", "secure_field"),
+            ("second_secure_role", "secure_field"),
+            ("second_secure_descendant", "secure_field"),
+            ("second_sheet", "protected_window"),
+            ("second_popover", "protected_window"),
+            ("second_cycle", "protected_window"),
+            ("second_truncated", "protected_window"),
+            ("second_parent_timeout", "protected_window"),
+            ("second_missing_role", "protected_window"),
+        ):
+            _reset()
+            prov, hit = _build_second_tree(case)
+            direct = activate_ax_at_point_from_provider(
+                prov,
+                pid=310,
+                x_pt=410.0,
+                y_pt=584.0,
+                screen_bounds=(0, 0, 1440, 900),
+                expected_window_id=7101,
+                expected_window_title="Front",
+                is_protected_title=ctrl.guard.is_protected_window,
+            )
+            assert direct.ok is False and direct.reason_code == expected_reason
+            assert prov.live_handles == {}
+            assert any(nid == id(hit) and attr == "AXRole" for nid, attr in prov.attr_reads)
+
+            prov2, _hit2 = _build_second_tree(case)
+            provider_box[:] = [prov2]
+            out, _rec, _det = await _dispatch(f"rev3-block-{case}")
+            assert out is _DispatchOutcome.BLOCKED and warps == [] and posted == []
+            assert prov2.live_handles == {}
+
+        # 2. Safe same-PID second windows succeed in non-strict and block in strict mode.
+        for case in ("second_ordinary", "second_window", "second_web"):
+            _reset()
+            prov, hit = _build_second_tree(case)
+            direct = activate_ax_at_point_from_provider(
+                prov,
+                pid=310,
+                x_pt=410.0,
+                y_pt=584.0,
+                screen_bounds=(0, 0, 1440, 900),
+                expected_window_id=7101,
+                expected_window_title="Front",
+                is_protected_title=ctrl.guard.is_protected_window,
+            )
+            assert direct.ok is False and direct.reason_code == "window_unverified"
+            assert direct.hit_window_id == 7103
+            assert prov.live_handles == {}
+            assert any(nid == id(hit) and attr == "AXRole" for nid, attr in prov.attr_reads)
+
+            prov_ns, _ = _build_second_tree(case)
+            provider_box[:] = [prov_ns]
+            out_ns, rec_ns, det_ns = await _dispatch(f"rev3-ok-{case}")
+            assert out_ns is _DispatchOutcome.DISPATCHED and rec_ns and rec_ns.ok and det_ns == ""
+            assert any(ev[0] == "left_down" for ev in posted) and prov_ns.live_handles == {}
+
+            _reset()
+            prov_st, _ = _build_second_tree(case)
+            provider_box[:] = [prov_st]
+            monkeypatch.setenv("MYSKY_MACOS_STRICT_INDEPENDENT_CURSOR", "1")
+            out_st, _rec_st, _det_st = await _dispatch(f"rev3-strict-{case}")
+            monkeypatch.delenv("MYSKY_MACOS_STRICT_INDEPENDENT_CURSOR", raising=False)
+            assert out_st is _DispatchOutcome.BLOCKED and warps == [] and posted == []
+            assert prov_st.live_handles == {}
+
+        # 3. Same-PID hit_window_id != bound target.window_id -> blocked (0 warps/clicks).
+        _reset(wins=[second_cg, front_cg])  # Quartz binds WID 7103 (pid=310)
+        prov_aba, _ = _build_second_tree("second_ordinary", second_wid=7104)  # AX saw WID 7104
+        provider_box[:] = [prov_aba]
+        out_aba, _rec_aba, det_aba = await _dispatch("rev3-aba-wid-mismatch")
+        assert out_aba is _DispatchOutcome.BLOCKED and "target window changed" in det_aba.lower()
+        assert warps == [] and posted == [] and prov_aba.live_handles == {}
+
+        # 4. Different-PID cross-window (Mail pid=311 WID 7102) stays unaffected when AX sees Safari WID 7103.
+        _reset(wins=[mail_cg, front_cg])
+        prov_other, _ = _build_second_tree("second_ordinary", second_wid=7103)
+        provider_box[:] = [prov_other]
+        out_other, rec_other, det_other = await _dispatch("rev3-other-pid-ok")
+        assert (
+            out_other is _DispatchOutcome.DISPATCHED
+            and rec_other
+            and rec_other.ok
+            and det_other == ""
+        )
+        assert any(ev[0] == "left_down" for ev in posted) and prov_other.live_handles == {}

@@ -302,6 +302,7 @@ class AXActivationResult:
     subrole: str = ""
     ax_error: int = 0
     ancestors_verified_safe: bool = False
+    hit_window_id: int | None = None
 
 
 class AXActionProvider(Protocol):
@@ -572,6 +573,32 @@ class _AXPointActivator:
                     return focused
         return None
 
+    def _window_unverified_after_security_check(
+        self,
+        hit_elem: Any,
+        owned: list[Any],
+        *,
+        hit_window_id: int | None,
+    ) -> AXActivationResult:
+        sec_err = self._verify_enclosing_containers_safe(
+            hit_elem,
+            owned,
+            check_disabled=False,
+            include_self=True,
+            require_expected_window_id=False,
+        )
+        if sec_err is not None:
+            return sec_err
+        return AXActivationResult(
+            ok=False,
+            reason_code="window_unverified",
+            detail=(
+                "blocked: macOS independent activation unavailable "
+                "(target outside verified foreground window)"
+            ),
+            hit_window_id=hit_window_id,
+        )
+
     def _verify_hit_window(
         self,
         app_node: Any,
@@ -594,6 +621,7 @@ class _AXPointActivator:
                 )
 
         win_wid = self._provider.window_id(hit_win) if hit_win is not None else None
+        resolved_wid = win_wid if win_wid is not None else hit_wid
         wid_matched = False
         if self._expected_window_id is not None:
             if (
@@ -601,13 +629,8 @@ class _AXPointActivator:
                 or (win_wid is not None and win_wid != self._expected_window_id)
                 or (hit_wid is None and win_wid is None)
             ):
-                return None, AXActivationResult(
-                    ok=False,
-                    reason_code="window_unverified",
-                    detail=(
-                        "blocked: macOS independent activation unavailable "
-                        "(target outside verified foreground window)"
-                    ),
+                return None, self._window_unverified_after_security_check(
+                    hit_elem, owned, hit_window_id=resolved_wid
                 )
             wid_matched = True
 
@@ -622,13 +645,8 @@ class _AXPointActivator:
                 )
             )
         ):
-            return None, AXActivationResult(
-                ok=False,
-                reason_code="window_unverified",
-                detail=(
-                    "blocked: macOS independent activation unavailable "
-                    "(target outside verified foreground window)"
-                ),
+            return None, self._window_unverified_after_security_check(
+                hit_elem, owned, hit_window_id=resolved_wid
             )
 
         ref_w = float(self._screen_bounds[2])
@@ -889,22 +907,142 @@ class _AXPointActivator:
             raise
 
     def _verify_enclosing_containers_safe(
-        self, target_node: Any, owned: list[Any], *, check_disabled: bool = True
+        self,
+        target_node: Any,
+        owned: list[Any],
+        *,
+        check_disabled: bool = True,
+        include_self: bool = False,
+        require_expected_window_id: bool = True,
     ) -> AXActivationResult | None:
-        """Walk ancestors of `target_node` to a verified `AXWindow`/`AXApplication` boundary.
+        """Walk `target_node` (optional) and ancestors to a verified `AXWindow`/`AXApplication`.
 
         Fails closed on parent IPC/type errors, cycles, truncated chains, missing root boundary,
-        enclosing secure fields, and protected containers. When `check_disabled=True`, records the
-        first disabled ancestor but still finishes walking to the root so any higher secure field
-        or protected container always takes precedence over `target_disabled`.
+        secure fields, and protected containers. When `check_disabled=True`, records the first
+        disabled ancestor but still finishes walking to the root so any higher secure field or
+        protected container always takes precedence over `target_disabled`.
         """
-        target_role = self._provider.role(target_node)
-        if target_role == "AXApplication":
-            return None
+        if self._is_cancelled():
+            return AXActivationResult(ok=False, reason_code="cancelled", detail="cancelled")
+
+        disabled_err: AXActivationResult | None = None
+
+        def _check_node(node: Any, *, is_self: bool) -> tuple[bool, AXActivationResult | None]:
+            nonlocal disabled_err
+            ax_role = self._provider.role(node)
+            if not ax_role:
+                return (
+                    False,
+                    AXActivationResult(
+                        ok=False,
+                        reason_code="protected_window",
+                        detail="blocked: protected foreground window",
+                    ),
+                )
+            sub_res = self._provider.subrole_status(node)
+            if (
+                ax_role in _SECURE_ROLES
+                or sub_res.value in _SECURE_SUBROLES
+                or (ax_role in _TEXT_INPUT_ROLES and sub_res.failed)
+            ):
+                return (
+                    False,
+                    AXActivationResult(
+                        ok=False,
+                        reason_code="secure_field",
+                        detail="blocked: macOS independent activation refused on secure text field",
+                        role=ax_role,
+                        subrole=sub_res.value,
+                    ),
+                )
+            if sub_res.failed:
+                return (
+                    False,
+                    AXActivationResult(
+                        ok=False,
+                        reason_code="protected_window",
+                        detail="blocked: protected foreground window",
+                        role=ax_role,
+                    ),
+                )
+            if ax_role in _WINDOW_CONTAINER_ROLES or sub_res.value in _WINDOW_CONTAINER_SUBROLES:
+                safe, _ = self._check_container_safe(node)
+                if not safe:
+                    return (
+                        False,
+                        AXActivationResult(
+                            ok=False,
+                            reason_code="protected_window",
+                            detail="blocked: protected foreground window",
+                            role=ax_role,
+                            subrole=sub_res.value,
+                        ),
+                    )
+                if (
+                    ax_role == "AXWindow"
+                    and require_expected_window_id
+                    and self._expected_window_id is not None
+                ):
+                    win_wid = self._provider.window_id(node)
+                    if win_wid is not None and win_wid != self._expected_window_id:
+                        return (
+                            False,
+                            AXActivationResult(
+                                ok=False,
+                                reason_code="protected_window",
+                                detail="blocked: protected foreground window",
+                                role=ax_role,
+                                subrole=sub_res.value,
+                            ),
+                        )
+            if ax_role == "AXApplication":
+                safe, _ = self._check_container_safe(node)
+                if not safe:
+                    return (
+                        False,
+                        AXActivationResult(
+                            ok=False,
+                            reason_code="protected_window",
+                            detail="blocked: protected foreground window",
+                            role=ax_role,
+                            subrole=sub_res.value,
+                        ),
+                    )
+                return (True, None)
+            if (
+                not is_self
+                and check_disabled
+                and disabled_err is None
+                and self._node_is_enabled(node) is False
+            ):
+                disabled_err = AXActivationResult(
+                    ok=False,
+                    reason_code="target_disabled",
+                    detail=(
+                        "blocked: macOS independent activation unavailable "
+                        "(target control is disabled)"
+                    ),
+                    role=ax_role,
+                    subrole=sub_res.value,
+                    ancestors_verified_safe=True,
+                )
+            return (ax_role == "AXWindow", None)
+
+        target_role = ""
+        if include_self:
+            self_root, self_err = _check_node(target_node, is_self=True)
+            if self_err is not None:
+                return self_err
+            if self_root:
+                return None
+        else:
+            target_role = self._provider.role(target_node)
+            if target_role == "AXApplication":
+                return None
+
         cur = target_node
         visited: list[Any] = [target_node]
         reached_root = False
-        disabled_err: AXActivationResult | None = None
         for _ in range(_MAX_WINDOW_WALK_DEPTH):
             if self._is_cancelled():
                 return AXActivationResult(ok=False, reason_code="cancelled", detail="cancelled")
@@ -928,78 +1066,10 @@ class _AXPointActivator:
                     detail="blocked: protected foreground window",
                 )
             visited.append(nxt)
-            ax_role = self._provider.role(nxt)
-            if not ax_role:
-                return AXActivationResult(
-                    ok=False,
-                    reason_code="protected_window",
-                    detail="blocked: protected foreground window",
-                )
-            sub_res = self._provider.subrole_status(nxt)
-            if (
-                ax_role in _SECURE_ROLES
-                or sub_res.value in _SECURE_SUBROLES
-                or (ax_role in _TEXT_INPUT_ROLES and sub_res.failed)
-            ):
-                return AXActivationResult(
-                    ok=False,
-                    reason_code="secure_field",
-                    detail="blocked: macOS independent activation refused on secure text field",
-                    role=ax_role,
-                    subrole=sub_res.value,
-                )
-            if sub_res.failed:
-                return AXActivationResult(
-                    ok=False,
-                    reason_code="protected_window",
-                    detail="blocked: protected foreground window",
-                    role=ax_role,
-                )
-            if ax_role in _WINDOW_CONTAINER_ROLES or sub_res.value in _WINDOW_CONTAINER_SUBROLES:
-                safe, _ = self._check_container_safe(nxt)
-                if not safe:
-                    return AXActivationResult(
-                        ok=False,
-                        reason_code="protected_window",
-                        detail="blocked: protected foreground window",
-                        role=ax_role,
-                        subrole=sub_res.value,
-                    )
-                if ax_role == "AXWindow" and self._expected_window_id is not None:
-                    win_wid = self._provider.window_id(nxt)
-                    if win_wid is not None and win_wid != self._expected_window_id:
-                        return AXActivationResult(
-                            ok=False,
-                            reason_code="protected_window",
-                            detail="blocked: protected foreground window",
-                            role=ax_role,
-                            subrole=sub_res.value,
-                        )
-            if ax_role == "AXApplication":
-                safe, _ = self._check_container_safe(nxt)
-                if not safe:
-                    return AXActivationResult(
-                        ok=False,
-                        reason_code="protected_window",
-                        detail="blocked: protected foreground window",
-                        role=ax_role,
-                        subrole=sub_res.value,
-                    )
-                reached_root = True
-                break
-            if check_disabled and disabled_err is None and self._node_is_enabled(nxt) is False:
-                disabled_err = AXActivationResult(
-                    ok=False,
-                    reason_code="target_disabled",
-                    detail=(
-                        "blocked: macOS independent activation unavailable "
-                        "(target control is disabled)"
-                    ),
-                    role=ax_role,
-                    subrole=sub_res.value,
-                    ancestors_verified_safe=True,
-                )
-            if ax_role == "AXWindow":
+            is_root, node_err = _check_node(nxt, is_self=False)
+            if node_err is not None:
+                return node_err
+            if is_root:
                 reached_root = True
                 break
             cur = nxt
