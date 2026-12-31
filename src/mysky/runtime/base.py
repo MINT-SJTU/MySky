@@ -300,7 +300,7 @@ def encode_frame_jpeg(
     image: Image.Image,
     *,
     max_width: int = 1280,
-    quality: int = 80,
+    quality: int = 85,
     digest: str | None = None,
 ) -> tuple[bytes, str]:
     """Resize if wider than `max_width`, encode JPEG, and return `(bytes, sha256_prefix)`."""
@@ -580,7 +580,7 @@ class DesktopRuntime(ABC):
         frame_seq: int,
         *,
         max_width: int = 1280,
-        quality: int = 80,
+        quality: int = 85,
     ) -> FrameRecord:
         win_before = self.foreground_window()
         img = self.capture_image()
@@ -616,7 +616,7 @@ class DesktopRuntime(ABC):
         last_digest: str,
         force: bool = False,
         max_width: int = 1280,
-        quality: int = 80,
+        quality: int = 85,
         pre_capture_allow: Callable[[WindowInfo], bool] | None = None,
     ) -> FrameRecord | None:
         """Capture and hash first; skip pixel grab if disallowed or JPEG if screen is unchanged."""

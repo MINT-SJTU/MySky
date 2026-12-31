@@ -147,7 +147,7 @@ def test_duplex_persistent_config_env_cli_and_sync_hooks_without_loop(
     monkeypatch.delenv("MYSKY_DUPLEX_MAX_SESSION_TURNS", raising=False)
     defaults = DuplexSettings.from_env()
     assert defaults.persistent_session is True
-    assert defaults.max_session_turns == 20
+    assert defaults.max_session_turns == 12
 
     monkeypatch.setenv("MYSKY_DUPLEX_PERSISTENT_SESSION", "false")
     monkeypatch.setenv("MYSKY_DUPLEX_MAX_SESSION_TURNS", "0")
@@ -156,10 +156,10 @@ def test_duplex_persistent_config_env_cli_and_sync_hooks_without_loop(
     assert clamped.max_session_turns == 1
 
     monkeypatch.setenv("MYSKY_DUPLEX_PERSISTENT_SESSION", "1")
-    monkeypatch.setenv("MYSKY_DUPLEX_MAX_SESSION_TURNS", "12")
+    monkeypatch.setenv("MYSKY_DUPLEX_MAX_SESSION_TURNS", "16")
     custom = DuplexSettings.from_env()
     assert custom.persistent_session is True
-    assert custom.max_session_turns == 12
+    assert custom.max_session_turns == 16
 
     parser = build_parser()
     args_off = parser.parse_args(

@@ -52,7 +52,7 @@ async def test_fifty_turns_preserve_prefix_images_actions_and_ax() -> None:
         first = first_image = ax_step = 1
         for step in range(1, 51):
             ctx = _turn(step)
-            if step == 19:
+            if step == 13:
                 # Both batches are due. Silence and malformed output must leave them pending.
                 assert session is not None
                 before = [replace(turn) for turn in session.turns]
@@ -62,7 +62,7 @@ async def test_fifty_turns_preserve_prefix_images_actions_and_ax() -> None:
                 with pytest.raises(PlannerError):
                     await planner.plan(ctx)
                 assert session.turns == before
-                assert session.last_ax_turn_idx == 16
+                assert session.last_ax_turn_idx == 10
                 assert sum(t.image_b64 is not None for t in session.turns) == 6
 
             reply = f"move {step},200\nclick"
@@ -73,16 +73,16 @@ async def test_fifty_turns_preserve_prefix_images_actions_and_ax() -> None:
             assert planner._sessions["editor"] is session
             if step >= 7 and step % 3 == 1:
                 first_image += 3
+                if step - first + 3 > 12:
+                    first += 4
             else:
                 assert requests[-1].startswith(previous)
             # Compare the actual HTTP bytes through the final user message.
             # httpx versions differ in the whitespace between JSON fields.
             previous = requests[-1].partition(b'"temperature"')[0].rsplit(b"]", 1)[0]
             assert previous.endswith(b"}")
-            if step >= 19 and step % 6 == 1:
-                first += 6
             msgs = json.loads(requests[-1])["messages"]
-            assert len(session.turns) == step - first + 1 <= 20
+            assert len(session.turns) == step - first + 1 <= 12
             assert len(msgs) == 2 * len(session.turns)
             actions = [f"<|respond|>move {i},200\nclick" for i in range(first, step + 1)]
             assert [t.assistant_content for t in session.turns] == actions
@@ -139,7 +139,11 @@ async def test_compact_history_has_its_own_text_eviction_schedule() -> None:
 
 
 def test_defaults_and_window_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mysky.config import GatewaySettings
+
     monkeypatch.delenv("MYSKY_MAX_STEPS", raising=False)
+    monkeypatch.delenv("MYSKY_JPEG_QUALITY", raising=False)
+    monkeypatch.delenv("MYSKY_DUPLEX_MAX_SESSION_TURNS", raising=False)
     monkeypatch.delenv("MYSKY_DUPLEX_EVICT_TEXT_TURNS", raising=False)
     assert (
         SafetySettings.from_env().max_steps
@@ -147,11 +151,13 @@ def test_defaults_and_window_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
         == UiSettings().max_steps
         == 40
     )
-    assert DuplexSettings.from_env().evict_text_turns == 6
-    monkeypatch.setenv("MYSKY_MAX_STEPS", "17")
-    monkeypatch.setenv("MYSKY_DUPLEX_EVICT_TEXT_TURNS", "4")
-    assert UiSettings.from_app_settings(AppSettings.from_env()).max_steps == 17
+    assert GatewaySettings().jpeg_quality == GatewaySettings.from_env().jpeg_quality == 85
+    assert DuplexSettings.from_env().max_session_turns == 12
     assert DuplexSettings.from_env().evict_text_turns == 4
+    monkeypatch.setenv("MYSKY_MAX_STEPS", "17")
+    monkeypatch.setenv("MYSKY_DUPLEX_EVICT_TEXT_TURNS", "3")
+    assert UiSettings.from_app_settings(AppSettings.from_env()).max_steps == 17
+    assert DuplexSettings.from_env().evict_text_turns == 3
     assert main(["gateway", "--duplex-evict-text-turns", "0"]) == 2
     monkeypatch.setenv("MYSKY_DUPLEX_EVICT_TEXT_TURNS", "0")
     with pytest.raises(ValueError, match="evict_text_turns"):

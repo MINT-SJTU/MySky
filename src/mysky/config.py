@@ -262,7 +262,7 @@ class GatewaySettings:
     port: int = 8000
     auth_token: str = ""
     max_frame_width: int = 1280
-    jpeg_quality: int = 80
+    jpeg_quality: int = 85
     max_fps: float = 4.0
 
     @classmethod
@@ -272,7 +272,7 @@ class GatewaySettings:
             port=_env_int("MYSKY_GATEWAY_PORT", 8000),
             auth_token=_env_str("MYSKY_GATEWAY_AUTH_TOKEN", ""),
             max_frame_width=max(320, _env_int("MYSKY_MAX_FRAME_WIDTH", 1280)),
-            jpeg_quality=min(95, max(30, _env_int("MYSKY_JPEG_QUALITY", 80))),
+            jpeg_quality=min(95, max(30, _env_int("MYSKY_JPEG_QUALITY", 85))),
             max_fps=min(15.0, max(0.5, _env_float("MYSKY_MAX_FPS", 4.0))),
         )
 
@@ -531,8 +531,8 @@ class DuplexSettings:
     persistent_session: bool = True
     # vLLM bounds retained turns (including images) and rebases only when the
     # window cannot accommodate the visual history.
-    max_session_turns: int = 20
-    evict_text_turns: int = field(default=6, kw_only=True)
+    max_session_turns: int = 12
+    evict_text_turns: int = field(default=4, kw_only=True)
     prompt_protocol: PromptProtocol = field(default="skydive_17", kw_only=True)
     action_format: ActionFormat = "skydive_17"
     video_stream_fps: float = 0.0

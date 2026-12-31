@@ -371,8 +371,8 @@ async def test_history_windows_and_reasoning_isolation() -> None:
         messages = body["messages"]
         assert all(s not in json.dumps(messages) for s in ("private", "AX-only", "<image>"))
         # Six frames including the current one, evicting three at once. Text
-        # trims by six at the image boundaries before the 20-turn cap.
-        first = 0 if i < 18 else 6 if i < 24 else 12
+        # trims by four at image boundaries whenever the 12-turn cap would be crossed.
+        first = 0 if i < 12 else 4 if i < 15 else 8 if i < 18 else 12 if i < 24 else 16
         assert len(messages) == 2 + 2 * (i - first)
         users = messages[1::2]
         assert sum(isinstance(m["content"], list) for m in users) == (i + 1 if i < 6 else 4 + i % 3)

@@ -2341,7 +2341,7 @@ class LocalDesktopRuntime(DesktopRuntime):
         frame_seq: int,
         *,
         max_width: int = 1280,
-        quality: int = 80,
+        quality: int = 85,
     ) -> FrameRecord:
         if (
             self._can_use_win32_dxgi_fast_frame()
@@ -2361,7 +2361,7 @@ class LocalDesktopRuntime(DesktopRuntime):
         last_digest: str,
         force: bool = False,
         max_width: int = 1280,
-        quality: int = 80,
+        quality: int = 85,
         pre_capture_allow: Callable[[WindowInfo], bool] | None = None,
     ) -> FrameRecord | None:
         if (

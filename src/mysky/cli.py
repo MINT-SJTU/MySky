@@ -157,13 +157,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Retained turns in vllm_mysky (batch trim, rebase if smaller than image window) "
-            "or turns before WebSocket rebase (default: env or 20)"
+            "or turns before WebSocket rebase (default: env or 12)"
         ),
     )
     gw.add_argument(
         "--duplex-evict-text-turns",
         type=int,
-        help="Oldest text-only turns to drop per vllm_mysky batch (default: env or 6)",
+        help="Oldest text-only turns to drop per vllm_mysky batch (default: env or 4)",
     )
     gw.add_argument(
         "--duplex-max-image-rounds",

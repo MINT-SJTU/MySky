@@ -486,7 +486,7 @@ class ScreenMonitor:
         *,
         max_fps: float = 4.0,
         max_width: int = 1280,
-        jpeg_quality: int = 80,
+        jpeg_quality: int = 85,
         heartbeat_s: float = 1.0,
     ) -> None:
         self.runtime = runtime
