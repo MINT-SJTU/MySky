@@ -578,17 +578,22 @@ class _AXPointActivator:
         hit_elem: Any,
         owned: list[Any],
         *,
-        hit_window_id: int | None,
+        hit_wid: int | None,
+        win_wid: int | None,
     ) -> AXActivationResult:
+        observed_wids: list[int] = [wid for wid in (hit_wid, win_wid) if wid is not None]
         sec_err = self._verify_enclosing_containers_safe(
             hit_elem,
             owned,
             check_disabled=False,
             include_self=True,
             require_expected_window_id=False,
+            observed_window_ids=observed_wids,
         )
         if sec_err is not None:
             return sec_err
+        unique_wids = set(observed_wids)
+        verified_wid = next(iter(unique_wids)) if len(unique_wids) == 1 else None
         return AXActivationResult(
             ok=False,
             reason_code="window_unverified",
@@ -596,7 +601,8 @@ class _AXPointActivator:
                 "blocked: macOS independent activation unavailable "
                 "(target outside verified foreground window)"
             ),
-            hit_window_id=hit_window_id,
+            ancestors_verified_safe=verified_wid is not None,
+            hit_window_id=verified_wid,
         )
 
     def _verify_hit_window(
@@ -621,7 +627,6 @@ class _AXPointActivator:
                 )
 
         win_wid = self._provider.window_id(hit_win) if hit_win is not None else None
-        resolved_wid = win_wid if win_wid is not None else hit_wid
         wid_matched = False
         if self._expected_window_id is not None:
             if (
@@ -630,7 +635,7 @@ class _AXPointActivator:
                 or (hit_wid is None and win_wid is None)
             ):
                 return None, self._window_unverified_after_security_check(
-                    hit_elem, owned, hit_window_id=resolved_wid
+                    hit_elem, owned, hit_wid=hit_wid, win_wid=win_wid
                 )
             wid_matched = True
 
@@ -646,7 +651,7 @@ class _AXPointActivator:
             )
         ):
             return None, self._window_unverified_after_security_check(
-                hit_elem, owned, hit_window_id=resolved_wid
+                hit_elem, owned, hit_wid=hit_wid, win_wid=win_wid
             )
 
         ref_w = float(self._screen_bounds[2])
@@ -914,6 +919,7 @@ class _AXPointActivator:
         check_disabled: bool = True,
         include_self: bool = False,
         require_expected_window_id: bool = True,
+        observed_window_ids: list[int] | None = None,
     ) -> AXActivationResult | None:
         """Walk `target_node` (optional) and ancestors to a verified `AXWindow`/`AXApplication`.
 
@@ -978,13 +984,20 @@ class _AXPointActivator:
                             subrole=sub_res.value,
                         ),
                     )
-                if (
-                    ax_role == "AXWindow"
-                    and require_expected_window_id
-                    and self._expected_window_id is not None
-                ):
-                    win_wid = self._provider.window_id(node)
-                    if win_wid is not None and win_wid != self._expected_window_id:
+                if ax_role == "AXWindow":
+                    node_wid: int | None = None
+                    if observed_window_ids is not None or (
+                        require_expected_window_id and self._expected_window_id is not None
+                    ):
+                        node_wid = self._provider.window_id(node)
+                    if observed_window_ids is not None and node_wid is not None:
+                        observed_window_ids.append(node_wid)
+                    if (
+                        require_expected_window_id
+                        and self._expected_window_id is not None
+                        and node_wid is not None
+                        and node_wid != self._expected_window_id
+                    ):
                         return (
                             False,
                             AXActivationResult(

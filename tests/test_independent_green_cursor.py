@@ -6226,3 +6226,301 @@ async def test_macos_rev3_same_pid_second_window_security_and_hit_window_id_lock
             and det_other == ""
         )
         assert any(ev[0] == "left_down" for ev in posted) and prov_other.live_handles == {}
+
+
+@pytest.mark.asyncio
+async def test_macos_rev4_same_pid_second_window_fail_closed_whitelist_and_wid_conflicts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rev 4 P0/P2: same-PID layer-0 whitelist blocks 7 unverified AX paths & 4 WID conflicts."""
+    monkeypatch.delenv("MYSKY_MACOS_STRICT_INDEPENDENT_CURSOR", raising=False)
+    monkeypatch.setenv("MYSKY_SHELL_PID", "777")
+
+    cursor_px = [(80, 400)]
+    posted: list[tuple[str, tuple[float, float], int]] = []
+    warps: list[tuple[float, float]] = []
+    target_pt = NormCoord(285, 650)  # (410, 584)
+
+    def _cg_win(
+        wid: int,
+        pid: int,
+        layer: int,
+        owner: str,
+        title: str,
+        bounds_xy: tuple[float, float, float, float],
+    ) -> dict[str, Any]:
+        return {
+            "kCGWindowNumber": wid,
+            "kCGWindowOwnerPID": pid,
+            "kCGWindowLayer": layer,
+            "kCGWindowAlpha": 1.0,
+            "kCGWindowOwnerName": owner,
+            "kCGWindowName": title,
+            "kCGWindowBounds": {
+                "X": bounds_xy[0],
+                "Y": bounds_xy[1],
+                "Width": bounds_xy[2],
+                "Height": bounds_xy[3],
+            },
+        }
+
+    front_cg = _cg_win(7101, 310, 0, "Safari", "Front", (740.0, 25.0, 700.0, 875.0))
+    second_cg = _cg_win(7103, 310, 0, "Safari", "Other", (0.0, 25.0, 730.0, 875.0))
+    mail_cg = _cg_win(7102, 311, 0, "Mail", "Inbox", (0.0, 25.0, 730.0, 875.0))
+    dock_cg = _cg_win(7111, 319, 20, "Dock", "Dock", (300.0, 490.0, 260.0, 170.0))
+    windows_ref: list[dict[str, Any]] = [second_cg, front_cg]
+
+    safari_fg = WindowInfo(
+        title="Front",
+        app_name="Safari",
+        owner_name="Safari",
+        window_id="cgwin:310:7101",
+        readable=True,
+        bounds=(740, 25, 700, 875),
+        bundle_id="com.apple.Safari",
+    )
+
+    fake_quartz = SimpleNamespace(
+        kCGWindowListOptionOnScreenOnly=1,
+        kCGNullWindowID=0,
+        kCGCursorWindowLevelKey=19,
+        kCGDockWindowLevelKey=7,
+        CGWindowLevelForKey=lambda k: 2147483630 if k == 19 else (20 if k == 7 else 0),
+        CGWindowListCopyWindowInfo=lambda _o, _n: list(windows_ref),
+        kCGMouseButtonLeft=0,
+        kCGMouseButtonRight=1,
+        kCGMouseButtonCenter=2,
+        kCGHIDEventTap=0,
+        kCGEventMouseMoved="mouse_moved",
+        kCGEventLeftMouseDown="left_down",
+        kCGEventLeftMouseUp="left_up",
+        kCGMouseEventClickState=1,
+        CGEventCreateMouseEvent=lambda _s, typ, pt, btn: (typ, pt, btn),
+        CGEventSetIntegerValueField=lambda _e, _f, _v: None,
+        CGEventPost=lambda _tap, ev: posted.append(ev),
+        CGWarpMouseCursorPosition=lambda pt: (
+            warps.append(pt),
+            cursor_px.__setitem__(0, (round(pt[0]), round(pt[1]))),
+            0,
+        )[2],
+        CGAssociateMouseAndMouseCursorPosition=lambda _yes: 0,
+    )
+
+    class _Rev4Rt(LocalDesktopRuntime):
+        def __init__(self) -> None:
+            super().__init__()
+            self.system = "darwin"
+
+        def screen_bounds(self) -> tuple[int, int, int, int]:
+            return (0, 0, 1440, 900)
+
+        def foreground_window(self) -> WindowInfo:
+            return safari_fg
+
+        def pointer_position(self) -> tuple[int, int] | None:
+            return cursor_px[0]
+
+        def _macos_foreground_inprocess(self) -> WindowInfo | None:
+            return safari_fg
+
+    pid_map = {
+        310: ("Safari", "com.apple.Safari"),
+        311: ("Mail", "com.apple.mail"),
+        319: ("Dock", "com.apple.dock"),
+    }
+    provider_box: list[_FakeAXActionProvider] = []
+    monkeypatch.setattr(desktop_mod, "_macos_app_info_for_pid", lambda pid: pid_map.get(pid))
+    monkeypatch.setattr(
+        desktop_mod,
+        "activate_macos_ax_at_point",
+        lambda **kw: activate_ax_at_point_from_provider(provider_box[0], **kw),
+    )
+
+    rt = _Rev4Rt()
+    ctrl = MySkyController(
+        rt,
+        AppSettings(safety=SafetySettings(mode="autonomous", takeover_mouse_threshold_px=40)),
+    )
+    tok = _RunToken(1, asyncio.get_running_loop(), guard=ctrl.guard)
+    ctrl._active_token = tok
+
+    def _make_prov(case: str) -> _FakeAXActionProvider:
+        _clear_enhanced_ui_cache()
+        front = _make_chrome_window(7101, "Front")
+        front.frame = (740.0, 25.0, 700.0, 875.0)
+        other = _make_chrome_window(7103, "Other")
+        other.frame = (0.0, 25.0, 730.0, 875.0)
+
+        def _elem(role: str, parent: _ActionNode | None, **kw: Any) -> _ActionNode:
+            return _ActionNode(
+                role=role,
+                window=other,
+                window_id=7103,
+                parent=parent,
+                frame=(390.0, 560.0, 45.0, 46.0),
+                **kw,
+            )
+
+        web = _elem("AXWebArea", other)
+        hit: _ActionNode | None = _elem("AXButton", web, enabled=False)
+        hit_err = _K_AX_ERROR_SUCCESS
+        supports_wid = True
+        app_none = False
+
+        if case == "err_timeout":
+            hit_err, hit = _K_AX_ERROR_CANNOT_COMPLETE, None
+        elif case == "err_no_value":
+            hit_err, hit = _K_AX_ERROR_NO_VALUE, None
+        elif case == "err_failure":
+            hit_err, hit = _K_AX_ERROR_FAILURE, None
+        elif case == "no_wid_api":
+            supports_wid = False
+        elif case == "app_unavailable":
+            app_none = True
+        elif case == "no_ids_root":
+            hit = _ActionNode(role="AXApplication", title="Safari")
+        elif case == "no_ids":
+            assert hit is not None
+            hit.window_id = web.window_id = other.window_id = None
+        elif case == "hit_conflict":
+            assert hit is not None
+            hit.window_id = 7104
+        elif case == "owner_conflict":
+            other.window_id = 7104
+        elif case == "front_id":
+            assert hit is not None
+            hit.window_id = 7101
+        elif case == "root_conflict":
+            web.parent = _make_chrome_window(7104, "Third")
+        elif case == "normal":
+            pass
+        elif case == "parent_only":
+            assert hit is not None
+            hit.window_id = None
+            hit.window = None
+        elif case == "owner_only":
+            assert hit is not None
+            hit.window_id = None
+        elif case == "hit_only":
+            other.window_id = None
+        elif case == "window":
+            hit = other
+        elif case == "web":
+            hit = web
+        elif case == "application":
+            assert hit is not None
+            hit.parent = _ActionNode(role="AXApplication", title="Safari")
+        elif case == "depth64":
+            assert hit is not None
+            parent: _ActionNode = other
+            for _ in range(63):
+                parent = _elem("AXGroup", parent)
+            hit.parent = parent
+        else:
+            raise AssertionError(case)
+
+        prov = _FakeAXActionProvider(
+            hit_resolver=lambda _x, _y: (hit_err, hit),
+            app_title="Safari",
+            focused_win=front,
+            accept_enhanced_ui=False,
+            supports_wid=supports_wid,
+        )
+        if app_none:
+            monkeypatch.setattr(prov, "app_element", lambda *_a, **_kw: None)
+        return prov
+
+    def _reset(wins: list[dict[str, Any]]) -> None:
+        windows_ref[:] = wins
+        posted.clear()
+        warps.clear()
+        cursor_px[0] = (80, 400)
+        ctrl.guard.record_dispatched_pointer((80, 400))
+
+    async def _dispatch(aid: str) -> tuple[_DispatchOutcome, Any, str]:
+        return await asyncio.to_thread(
+            ctrl._safe_dispatch_sync,
+            DesktopAction(kind=ActionKind.CLICK, target=target_pt),
+            aid,
+            safari_fg.title,
+            tok,
+            expected_window=safari_fg,
+        )
+
+    with patch.dict(sys.modules, {"Quartz": fake_quartz}):
+        # 1. All 7 unverified AX paths + 4 WID conflicts on same-PID second window: 0 warp/click!
+        for case in (
+            "err_timeout",
+            "err_no_value",
+            "err_failure",
+            "no_wid_api",
+            "app_unavailable",
+            "no_ids_root",
+            "no_ids",
+            "hit_conflict",
+            "owner_conflict",
+            "front_id",
+            "root_conflict",
+        ):
+            _reset([second_cg, front_cg])
+            prov = _make_prov(case)
+            direct = activate_ax_at_point_from_provider(
+                prov,
+                pid=310,
+                x_pt=410.0,
+                y_pt=584.0,
+                screen_bounds=(0, 0, 1440, 900),
+                expected_window_id=7101,
+                expected_window_title="Front",
+                is_protected_title=ctrl.guard.is_protected_window,
+            )
+            assert direct.ok is False and direct.ancestors_verified_safe is False
+            assert direct.hit_window_id is None and prov.live_handles == {}
+
+            prov2 = _make_prov(case)
+            provider_box[:] = [prov2]
+            out, _rec, _det = await _dispatch(f"rev4-block-{case}")
+            assert out is _DispatchOutcome.BLOCKED and warps == [] and posted == []
+            assert prov2.live_handles == {}
+
+        # 2. All 8 safe same-PID second-window shapes pass with verified_wid=7103!
+        for case in (
+            "normal",
+            "parent_only",
+            "owner_only",
+            "hit_only",
+            "window",
+            "web",
+            "application",
+            "depth64",
+        ):
+            _reset([second_cg, front_cg])
+            prov = _make_prov(case)
+            direct = activate_ax_at_point_from_provider(
+                prov,
+                pid=310,
+                x_pt=410.0,
+                y_pt=584.0,
+                screen_bounds=(0, 0, 1440, 900),
+                expected_window_id=7101,
+                expected_window_title="Front",
+                is_protected_title=ctrl.guard.is_protected_window,
+            )
+            assert direct.ok is False and direct.reason_code == "window_unverified"
+            assert direct.ancestors_verified_safe is True and direct.hit_window_id == 7103
+            assert prov.live_handles == {}
+
+            prov2 = _make_prov(case)
+            provider_box[:] = [prov2]
+            out, rec, det = await _dispatch(f"rev4-ok-{case}")
+            assert out is _DispatchOutcome.DISPATCHED and rec and rec.ok and det == ""
+            assert any(ev[0] == "left_down" for ev in posted) and prov2.live_handles == {}
+
+        # 3. Different-PID (Mail) & Dock still succeed even when foreground AX returns -25204!
+        for label, wins in (("mail", [mail_cg, front_cg]), ("dock", [dock_cg, front_cg])):
+            _reset(wins)
+            prov = _make_prov("err_timeout")
+            provider_box[:] = [prov]
+            out, rec, det = await _dispatch(f"rev4-cross-{label}")
+            assert out is _DispatchOutcome.DISPATCHED and rec and rec.ok and det == ""
+            assert any(ev[0] == "left_down" for ev in posted) and prov.live_handles == {}

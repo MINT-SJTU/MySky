@@ -3807,14 +3807,31 @@ class LocalDesktopRuntime(DesktopRuntime):
                     is_cross_window_fallback
                     and not is_safe_foreground_fallback
                     and target.owner_pid == pid
-                    and res.reason_code == "window_unverified"
-                    and res.hit_window_id is not None
-                    and target.window_id != res.hit_window_id
                 ):
-                    raise DispatchAborted(
-                        "blocked",
-                        "blocked: macOS target window changed before input",
-                    )
+                    if target.layer == 0:
+                        if not (
+                            res.reason_code == "window_unverified"
+                            and res.ancestors_verified_safe
+                            and res.hit_window_id is not None
+                            and target.window_id == res.hit_window_id
+                        ):
+                            raise DispatchAborted(
+                                "blocked",
+                                (
+                                    "blocked: macOS target window changed before input"
+                                    if res.hit_window_id is not None
+                                    and target.window_id != res.hit_window_id
+                                    else (
+                                        res.detail
+                                        or "blocked: macOS independent activation unavailable"
+                                    )
+                                ),
+                            )
+                    elif res.hit_window_id is not None and target.window_id != res.hit_window_id:
+                        raise DispatchAborted(
+                            "blocked",
+                            "blocked: macOS target window changed before input",
+                        )
                 self._macos_physical_click_at(
                     px,
                     py,
